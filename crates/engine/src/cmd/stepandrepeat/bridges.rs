@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{Dash, LineCap, LineJoin, Node, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
+use vectorcraft_color::{Color, GradientKind, Paint};
+use vectorcraft_doc::{AppearanceItem, Dash, LineCap, LineJoin, Node, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
 use vectorcraft_render::effects::{
     draws_effects,
     stroke::{line_outline, round_cap_support},
@@ -17,9 +17,12 @@ use super::DEFAULT_CUT_STROKE_WIDTH;
 const ACCURACY: f64 = 1e-6;
 const MAX_BRIDGES: usize = 512;
 const OUTLINE_TOL: f64 = 1e-4;
-// Bound the geometry checks for one command, independently of its copy count.
+// Bound geometry checks per layout. A command tries at most two layouts before making copies.
 const MAX_PAINT_CHECKS: usize = 262_144;
 const COMPLEX_PAINT: &str = "the stroke geometry is too complex to check the bridges";
+const CAPS_CLOSE: &str = "the stroke caps can close a painted bridge";
+const CAP_TOUCHES_BODY: &str = "a stroke cap touches the neighboring stroke across a bridge";
+const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
 
 pub(super) struct StrokeEnd {
     cap: LineCap,
@@ -30,10 +33,14 @@ pub(super) struct StrokeEnd {
     profiled: bool,
 }
 
-/// Validate paint that survives opening the contour and collect the painted stroke ends.
-pub(super) fn collect_stroke_ends(node: &Node, remove_fills: bool, ends: &mut Vec<StrokeEnd>) -> Result<(), &'static str> {
+/// Validate paint that survives opening the contour, including any stroke that replaces its fill.
+pub(super) fn collect_stroke_ends(node: &Node, remove_fills: bool, ends: &mut Vec<StrokeEnd>) -> Result<Option<StrokeLayer>, &'static str> {
     let appearance = &node.appearance;
-    if !remove_fills && appearance.has_drawn_fill() {
+    let top_fill = appearance.items.iter().rev().find_map(|item| match item {
+        AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && paint_can_draw(&fill.paint, false) => Some(&fill.paint),
+        _ => None,
+    });
+    if !remove_fills && top_fill.is_some() {
         return Err("bridges cannot have an inherited fill");
     }
     // A surviving paint row can draw effects even when its source paint contributes no pixels.
@@ -45,16 +52,41 @@ pub(super) fn collect_stroke_ends(node: &Node, remove_fills: bool, ends: &mut Ve
     {
         return Err("bridges need a cut path without live effects");
     }
-    if remove_fills && !appearance.has_drawn_stroke() {
-        ends.push(stroke_end(&StrokeLayer::new(Paint::None, DEFAULT_CUT_STROKE_WIDTH))?);
-    }
-    for stroke in appearance.painted_strokes().filter(|stroke| stroke.width > 0.0 && stroke.opacity > 0.0) {
+    let mut strokes = appearance
+        .painted_strokes()
+        .filter(|stroke| stroke.width > 0.0 && stroke.opacity > 0.0 && paint_can_draw(&stroke.paint, stroke.path_gradient().is_some()))
+        .peekable();
+    let has_drawn_stroke = strokes.peek().is_some();
+    for stroke in strokes {
         let end = stroke_end(stroke)?;
         if end.left > 0.0 || end.right > 0.0 {
             ends.push(end);
         }
     }
-    Ok(())
+    if remove_fills && !has_drawn_stroke {
+        let paint = top_fill.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
+        let stroke = StrokeLayer::new(paint, DEFAULT_CUT_STROKE_WIDTH);
+        ends.push(stroke_end(&stroke)?);
+        return Ok(Some(stroke));
+    }
+    Ok(None)
+}
+
+fn paint_can_draw(paint: &Paint, path_gradient: bool) -> bool {
+    match paint {
+        Paint::None => false,
+        Paint::Gradient(g) => {
+            let freeform = g.gradient.kind == GradientKind::Freeform;
+            if freeform && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
+                return f.points.iter().any(|point| point.opacity > 0.0);
+            }
+            // Automatic freeform points and along/across slices sample opaque black without
+            // stops. A stop-based fill or within-stroke gradient draws nothing in that case.
+            let stops = &g.gradient.stops;
+            (stops.is_empty() && (freeform || path_gradient)) || stops.iter().any(|stop| stop.opacity > 0.0)
+        }
+        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+    }
 }
 
 fn stroke_end(stroke: &StrokeLayer) -> Result<StrokeEnd, &'static str> {
@@ -180,7 +212,12 @@ impl PaintChecks {
     }
 }
 
-fn validate_painted_gaps(path: &BezPath, strokes: &[StrokeEnd], single_span_bodies: Option<&[BezPath; 2]>) -> Result<(), &'static str> {
+fn validate_painted_gaps(
+    path: &BezPath,
+    strokes: &[StrokeEnd],
+    single_span_bodies: Option<&[BezPath; 2]>,
+    checks: &mut PaintChecks,
+) -> Result<(), &'static str> {
     if strokes.is_empty() {
         return Ok(());
     }
@@ -196,7 +233,6 @@ fn validate_painted_gaps(path: &BezPath, strokes: &[StrokeEnd], single_span_bodi
             Some((elements, first, last))
         })
         .collect();
-    let mut checks = PaintChecks(MAX_PAINT_CHECKS);
     checks.spend(spans.len().saturating_mul(caps.len().saturating_pow(2)))?;
     let mut seen_bodies = HashSet::new();
     let bodies: Vec<_> =
@@ -211,7 +247,7 @@ fn validate_painted_gaps(path: &BezPath, strokes: &[StrokeEnd], single_span_bodi
         let before_caps: Vec<_> = caps.iter().map(|stroke| stroke.cap(tangent(before, 1.0), false)).collect();
         let after_caps: Vec<_> = caps.iter().map(|stroke| stroke.cap(-tangent(after, 0.0), true)).collect();
         if before_caps.iter().any(|a| after_caps.iter().any(|b| convex_shapes_touch(gap, |d| a.support(d) - b.support(-d)))) {
-            return Err("the stroke caps can close a painted bridge");
+            return Err(CAPS_CLOSE);
         }
         let neighboring_bodies;
         let [after_body, before_body] = if let Some(halves) = single_span_bodies {
@@ -220,8 +256,8 @@ fn validate_painted_gaps(path: &BezPath, strokes: &[StrokeEnd], single_span_bodi
             neighboring_bodies = [BezPath::from_vec(after_path.to_vec()), BezPath::from_vec(before_path.to_vec())];
             &neighboring_bodies
         };
-        check_neighboring_body(before.end(), &before_caps, after_body, &bodies, &mut checks)?;
-        check_neighboring_body(after.start(), &after_caps, before_body, &bodies, &mut checks)?;
+        check_neighboring_body(before.end(), &before_caps, after_body, &bodies, checks)?;
+        check_neighboring_body(after.start(), &after_caps, before_body, &bodies, checks)?;
     }
     Ok(())
 }
@@ -250,11 +286,11 @@ fn check_neighboring_body(
             checks.spend(outline.elements().len())?;
             // The cap's origin can lie wholly within the body without crossing its boundary.
             if kurbo::Shape::winding(&outline, endpoint) != 0 {
-                return Err("a stroke cap touches the neighboring stroke across a bridge");
+                return Err(CAP_TOUCHES_BODY);
             }
             for segment in outline.segments().filter(|segment| segment.bounding_box().inflate(ACCURACY, ACCURACY).overlaps(near)) {
                 if cap_touches_curve(endpoint, cap, segment, checks, 0)? {
-                    return Err("a stroke cap touches the neighboring stroke across a bridge");
+                    return Err(CAP_TOUCHES_BODY);
                 }
             }
         }
@@ -290,9 +326,23 @@ fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut 
 
 type MeasuredSegment = (f64, f64, PathSeg);
 
+struct Interval {
+    start: f64,
+    length: f64,
+    pieces: usize,
+}
+
 pub(super) enum Frequency {
     Count(usize),
     Spacing(f64),
+}
+
+fn spacing_pieces(length: f64, spacing: f64, roundoff: f64) -> usize {
+    ((length - roundoff) / spacing).ceil().max(1.0) as usize
+}
+
+fn center_intervals(centers: &[f64], total: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+    centers.iter().copied().zip(centers.iter().skip(1).copied().chain([centers[0] + total]))
 }
 
 /// A bridge's width is measured along the contour in document points.
@@ -320,17 +370,40 @@ impl Bridges {
                 total += length;
             }
         }
-        let count = match self.frequency {
-            Frequency::Count(count) => count,
-            Frequency::Spacing(spacing) => (total / spacing).ceil().max(1.0) as usize,
-        };
-        if !(1..=MAX_BRIDGES).contains(&count) {
-            return Err("use between 1 and 512 bridges per contour");
-        }
-        if !total.is_finite() || !self.width.is_finite() || self.width <= 0.0 || self.width * count as f64 >= total {
+        if !total.is_finite() || !self.width.is_finite() || self.width <= 0.0 {
             return Err("the bridges must leave room to cut the contour");
         }
-        let centers = self.centers(&segments, total, count)?;
+        // Allow floating-point roundoff in the sum of segment lengths and in subtracting
+        // interval endpoints. Apply it once to the measured length.
+        let roundoff = total * f64::EPSILON * (segments.len() as f64 + 4.0);
+        let count = match self.frequency {
+            Frequency::Count(count) => count,
+            Frequency::Spacing(spacing) => spacing_pieces(total, spacing, roundoff),
+        };
+        if !(1..=MAX_BRIDGES).contains(&count) {
+            return Err(BRIDGE_LIMIT);
+        }
+        if self.width * count as f64 >= total {
+            return Err("the bridges must leave room to cut the contour");
+        }
+        if !self.at_extremes {
+            let centers: Vec<_> = (0..count).map(|i| (i as f64 + 0.5) * total / count as f64).collect();
+            return self.cut_at_centers(&segments, total, &centers, stroke_ends);
+        }
+        let extremes = extreme_centers(&segments, total, count);
+        let centers = self.subdivide_extremes(&extremes, total, count, roundoff)?;
+        match self.cut_at_centers(&segments, total, &centers, stroke_ends) {
+            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | COMPLEX_PAINT) if centers.len() > extremes.len() => {
+                // Midpoints can move a bridge off a corner or cut away geometry that made the
+                // first layout too complex to validate. Each layout has its own paint budget.
+                let centers = self.midpoint_centers(extremes, total, count, roundoff)?;
+                self.cut_at_centers(&segments, total, &centers, stroke_ends)
+            }
+            result => result,
+        }
+    }
+
+    fn cut_at_centers(&self, segments: &[MeasuredSegment], total: f64, centers: &[f64], stroke_ends: &[StrokeEnd]) -> Result<PathData, &'static str> {
         let mut output = BezPath::new();
         let mut single_span_bodies = None;
         for (i, center) in centers.iter().enumerate() {
@@ -340,69 +413,95 @@ impl Bridges {
             if end - start <= ACCURACY {
                 return Err("the bridges overlap on the contour");
             }
-            append_wrapped_range(&mut output, &segments, total, start, end);
+            append_wrapped_range(&mut output, segments, total, start, end);
             if centers.len() == 1 && !stroke_ends.is_empty() {
                 // The two ends border the same retained span. Check each cap against the half
                 // toward the other end so its own attached stroke cannot count as contact.
                 let middle = start.midpoint(end);
                 let mut halves = [BezPath::new(), BezPath::new()];
-                append_wrapped_range(&mut halves[0], &segments, total, start, middle);
-                append_wrapped_range(&mut halves[1], &segments, total, middle, end);
+                append_wrapped_range(&mut halves[0], segments, total, start, middle);
+                append_wrapped_range(&mut halves[1], segments, total, middle, end);
                 single_span_bodies = Some(halves);
             }
         }
-        validate_painted_gaps(&output, stroke_ends, single_span_bodies.as_ref())?;
+        validate_painted_gaps(&output, stroke_ends, single_span_bodies.as_ref(), &mut PaintChecks(MAX_PAINT_CHECKS))?;
         Ok(PathData::from_bezpath(&output))
     }
 
-    fn centers(&self, segments: &[MeasuredSegment], total: f64, count: usize) -> Result<Vec<f64>, &'static str> {
-        if !self.at_extremes {
-            return Ok((0..count).map(|i| (i as f64 + 0.5) * total / count as f64).collect());
-        }
-        let mut centers = Vec::with_capacity(count);
-        // Map top, bottom, left and right to minimum y. Exact axis swaps keep flat edges level.
-        for axis in [
-            Affine::IDENTITY,
-            Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
-            Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
-            Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, 0.0]),
-        ] {
-            if centers.len() == count {
-                break;
+    fn subdivide_extremes(&self, centers: &[f64], total: f64, count: usize, roundoff: f64) -> Result<Vec<f64>, &'static str> {
+        let mut intervals: Vec<_> = center_intervals(centers, total).map(|(start, end)| Interval { start, length: end - start, pieces: 1 }).collect();
+        match self.frequency {
+            Frequency::Count(_) => {
+                // Take the subdivision that leaves the longest interval after adding a center.
+                for _ in intervals.len()..count {
+                    if let Some(interval) =
+                        intervals.iter_mut().max_by(|a, b| (a.length / (a.pieces + 1) as f64).total_cmp(&(b.length / (b.pieces + 1) as f64)))
+                    {
+                        interval.pieces += 1;
+                    }
+                }
             }
-            if let Some(at) = extreme_center(segments, total, axis) {
-                let at = at.rem_euclid(total);
-                if centers.iter().all(|old: &f64| (old - at).abs().min(total - (old - at).abs()) > ACCURACY) {
-                    centers.push(at);
+            Frequency::Spacing(spacing) => {
+                let mut remaining = MAX_BRIDGES;
+                for interval in &mut intervals {
+                    interval.pieces = spacing_pieces(interval.length, spacing, roundoff);
+                    remaining = remaining.checked_sub(interval.pieces).ok_or(BRIDGE_LIMIT)?;
                 }
             }
         }
-        if centers.is_empty() {
-            centers.push(0.0);
-        }
+        let mut centers: Vec<_> = intervals
+            .into_iter()
+            .flat_map(|interval| {
+                (0..interval.pieces).map(move |i| (interval.start + interval.length * (i as f64 / interval.pieces as f64)).rem_euclid(total))
+            })
+            .collect();
         centers.sort_by(f64::total_cmp);
+        Ok(centers)
+    }
+
+    fn midpoint_centers(&self, mut centers: Vec<f64>, total: f64, count: usize, roundoff: f64) -> Result<Vec<f64>, &'static str> {
         loop {
-            let end = centers[0] + total;
-            let (start, end) = centers
-                .iter()
-                .copied()
-                .zip(centers.iter().skip(1).copied().chain([end]))
-                .max_by(|&(a, b), &(c, d)| (b - a).total_cmp(&(d - c)))
-                .unwrap_or((0.0, total));
+            let (start, end) = center_intervals(&centers, total).max_by(|&(a, b), &(c, d)| (b - a).total_cmp(&(d - c))).unwrap_or((0.0, total));
             let fits_spacing = match self.frequency {
                 Frequency::Count(_) => true,
-                Frequency::Spacing(spacing) => end - start <= spacing + ACCURACY,
+                Frequency::Spacing(spacing) => spacing_pieces(end - start, spacing, roundoff) == 1,
             };
             if centers.len() >= count && fits_spacing {
                 return Ok(centers);
             }
             if centers.len() == MAX_BRIDGES {
-                return Err("use between 1 and 512 bridges per contour");
+                return Err(BRIDGE_LIMIT);
             }
             let at = start.midpoint(end).rem_euclid(total);
             centers.insert(centers.partition_point(|old| *old < at), at);
         }
     }
+}
+
+fn extreme_centers(segments: &[MeasuredSegment], total: f64, count: usize) -> Vec<f64> {
+    let mut centers = Vec::with_capacity(count.min(4));
+    // Map top, bottom, left and right to minimum y. Exact axis swaps keep flat edges level.
+    for axis in [
+        Affine::IDENTITY,
+        Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
+        Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+        Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, 0.0]),
+    ] {
+        if centers.len() == count {
+            break;
+        }
+        if let Some(at) = extreme_center(segments, total, axis) {
+            let at = at.rem_euclid(total);
+            if centers.iter().all(|old: &f64| (old - at).abs().min(total - (old - at).abs()) > ACCURACY) {
+                centers.push(at);
+            }
+        }
+    }
+    if centers.is_empty() {
+        centers.push(0.0);
+    }
+    centers.sort_by(f64::total_cmp);
+    centers
 }
 
 /// Pick a true extreme, preferring the midpoint of the longest continuous, nearly level run.

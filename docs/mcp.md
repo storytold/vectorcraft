@@ -11483,6 +11483,15 @@ whose new copies (every cell but the first) would hold more than 250,000 objects
 the art of opacity masks and the group made for a selection of several objects.
 A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
 
+To leave uncut bridges, pass `bridges` with `width` in points and either `count` (1–512) or `spacing` (the maximum
+center-to-center distance along the path in points). The default `placement: "even"` spaces bridges evenly around
+the contour. `placement: "extremes"` starts at the top, bottom, left, and right, then divides the intervals as needed.
+Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
+fills. If the path has no drawn stroke, it uses the topmost drawn fill's paint for a new stroke, or black if there
+is no drawn fill. The command skips fully transparent gradients when choosing a cut stroke. A gradient used for
+the new stroke must already have a fixed placement. The command rejects stroke geometry that can close the gaps or
+is too complex to check. Global Edit must be off.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
 ```

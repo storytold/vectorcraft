@@ -309,6 +309,33 @@ mod tests {
     }
 
     #[test]
+    fn bridge_modes_preview_and_an_invalid_request_keeps_the_dialog_open() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        let cut_spans = |h: &Harness| {
+            let doc = &h.state().session.doc().unwrap().doc;
+            let path = doc.layers[0].children().unwrap()[0].path_data().unwrap();
+            path.subpaths.iter().filter(|span| !span.closed).count()
+        };
+        assert_eq!(cut_spans(&h), 0);
+        set(&mut h, "bridges", json!("count"));
+        set(&mut h, "bridgeCount", json!(3));
+        assert_eq!(cut_spans(&h), 3);
+        set(&mut h, "bridges", json!("spacing"));
+        set(&mut h, "bridgeSpacing", json!(40.0));
+        assert_eq!(cut_spans(&h), 5);
+        set(&mut h, "bridgeWidth", json!(40.0));
+        confirm(&mut h);
+        assert_eq!(cut_spans(&h), 0);
+        assert!(h.state().object_dialogs.step.is_some());
+        set(&mut h, "bridgeWidth", json!(2.25));
+        confirm(&mut h);
+        assert_eq!(cut_spans(&h), 5);
+        assert!(h.state().object_dialogs.step.is_none());
+    }
+
+    #[test]
     fn preview_and_ok_stay_on_the_opening_document() {
         let mut h = start(two_documents());
         open(h.state_mut());

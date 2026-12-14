@@ -8,8 +8,7 @@ use super::edit::selected_roots;
 use super::object::group_nodes;
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, Scaling};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, Scaling, StrokeLayer};
 
 mod bridges;
 
@@ -36,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides)} (leave real uncut spans in one closed cutId, or in the sole selected path; the opened cut paths keep or gain a stroke and have no fills; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; a selection of several objects is grouped first, so that a cut contour stays with its artwork in every copy; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (the art of opacity masks and the group of a multi-object selection counted), is refused; one undo step; a single cell that makes no change to the artwork or selection adds no undo step; the copies are selected → {ids: [id…], rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the opened cut paths keep or gain a stroke and have no fills; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; a selection of several objects is grouped first, so that a cut contour stays with its artwork in every copy; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (the art of opacity masks and the group of a multi-object selection counted), is refused; one undo step; a single cell that makes no change to the artwork or selection adds no undo step; the copies are selected → {ids: [id…], rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -145,7 +144,13 @@ fn bridge_params(p: &Value) -> Result<Option<bridges::Bridges>> {
     Ok(Some(bridges::Bridges { width, frequency, at_extremes }))
 }
 
-fn prepare_bridged_cut(doc: &Document, roots: &[NodeId], cut: Option<NodeId>, cells: usize, bridges: bridges::Bridges) -> Result<(NodeId, PathData)> {
+struct PreparedCut {
+    id: NodeId,
+    open: PathData,
+    fallback_stroke: Option<StrokeLayer>,
+}
+
+fn prepare_bridged_cut(doc: &Document, roots: &[NodeId], cut: Option<NodeId>, cells: usize, bridges: bridges::Bridges) -> Result<PreparedCut> {
     let cut = cut.or_else(|| (roots.len() == 1).then(|| roots[0])).ok_or_else(|| bad(CMD, "choose a cut path for the bridges"))?;
     let node = doc
         .node(cut)
@@ -156,7 +161,7 @@ fn prepare_bridged_cut(doc: &Document, roots: &[NodeId], cut: Option<NodeId>, ce
         return Err(bad(CMD, "bridges need a cut path without perspective or an opacity mask"));
     }
     let mut stroke_ends = Vec::new();
-    bridges::collect_stroke_ends(node, true, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
+    let fallback_stroke = bridges::collect_stroke_ends(node, true, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
     for parent in doc.ancestry(cut).into_iter().flatten().filter(|id| *id != cut).filter_map(|id| doc.node(id)) {
         if !plain_bridge_parent(parent) {
             return Err(bad(CMD, "choose an independent cut path outside a clipped or live object for the bridges"));
@@ -167,7 +172,7 @@ fn prepare_bridged_cut(doc: &Document, roots: &[NodeId], cut: Option<NodeId>, ce
     if open.subpaths.len().saturating_mul(cells) > MAX_COPIED_OBJECTS {
         return Err(bad(CMD, "the repeated bridges would create too many cut segments"));
     }
-    Ok((cut, open))
+    Ok(PreparedCut { id: cut, open, fallback_stroke })
 }
 
 fn plain_bridge_parent(parent: &Node) -> bool {
@@ -212,7 +217,12 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
-    let d = &s.doc()?.doc;
+    let state = s.doc()?;
+    let bridges = bridge_params(p)?;
+    if bridges.is_some() && state.global_edit.is_some() {
+        return Err(bad(CMD, "exit Global Edit before adding cut bridges"));
+    }
+    let d = &state.doc;
     let cut = match p.get("cutId").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => {
@@ -331,7 +341,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if objects.saturating_mul(rows * cols - 1) > MAX_COPIED_OBJECTS {
         return Err(bad(CMD, format!("the copies would hold more than {MAX_COPIED_OBJECTS} objects")));
     }
-    let bridged = bridge_params(p)?.map(|bridges| prepare_bridged_cut(d, &roots, cut, rows * cols, bridges)).transpose()?;
+    let bridged = bridges.map(|bridges| prepare_bridged_cut(d, &roots, cut, rows * cols, bridges)).transpose()?;
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() };
     if bridged.is_none() && rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
         let selection = &s.doc()?.selection;
@@ -347,16 +357,14 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         if c.turned { t * Affine::translate(center) * rotate_deg(180.0) * Affine::translate(-center) } else { t }
     };
     let ids = s.edit("Step and Repeat", |d, sel| {
-        if let Some((cut, open)) = bridged {
+        if let Some(PreparedCut { id: cut, open, fallback_stroke }) = bridged {
             let node = d.node_mut(cut).ok_or_else(|| bad(CMD, "the cut path no longer exists"))?;
             if let NodeKind::Path { path, live, .. } = &mut node.kind {
                 *path = open;
                 *live = None;
-                let paint = node.appearance.fill_paint();
                 node.appearance.items.retain(|item| !matches!(item, AppearanceItem::Fill(_)));
-                if !node.appearance.has_drawn_stroke() {
-                    let color = if paint.is_none() { Paint::solid(Color::BLACK) } else { paint };
-                    node.appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(color, DEFAULT_CUT_STROKE_WIDTH)));
+                if let Some(stroke) = fallback_stroke {
+                    node.appearance.items.push(AppearanceItem::Stroke(stroke));
                 }
                 // The spacing still uses whole-point placements when the original was aligned. Avoid snapping the
                 // new bridge endpoints themselves, which could change their physical widths.

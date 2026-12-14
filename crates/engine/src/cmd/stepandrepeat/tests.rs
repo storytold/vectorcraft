@@ -1,4 +1,5 @@
 use serde_json::json;
+use vectorcraft_color::{Color, Paint};
 
 use super::*;
 
@@ -299,6 +300,374 @@ fn each_cut_contour_leaves_four_real_bridges_of_measured_width() {
     }
 }
 
+#[test]
+fn cut_bridges_leave_global_edit_matches_untouched() {
+    let (mut s, cut) = setup();
+    let other = s.execute("shape.rectangle", &json!({"x": 70, "y": 0, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [cut]})).unwrap();
+    let global_edit = s.execute("select.globalEdit", &json!({"size": false})).unwrap();
+    assert_eq!(global_edit["count"], json!(2));
+    let steps = undo_steps(&s);
+    let command = json!({"bridges": {"count": 4, "width": 2.25, "placement": "extremes"}});
+    assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("Global Edit"));
+    let is_closed = |s: &Session, id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().path_data().unwrap().subpaths[0].closed;
+    assert!(is_closed(&s, cut) && is_closed(&s, other));
+    assert_eq!(undo_steps(&s), steps);
+
+    assert_eq!(s.execute(CMD, &json!({})).unwrap()["ids"], json!([cut]));
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["active"], json!(false));
+    assert_eq!(s.execute(CMD, &command).unwrap()["ids"], json!([cut]));
+    assert!(!is_closed(&s, cut) && is_closed(&s, other));
+}
+
+#[test]
+fn cut_bridges_refuse_unplaced_fallback_gradients_and_keep_placed_paint() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let set_fill = |s: &mut Session, paint: Paint| {
+        s.edit("Set cut fill", |doc, _| {
+            doc.node_mut(cut).unwrap().appearance = vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+    };
+    let mut gradient = Gradient::default();
+    gradient.stops[0].opacity = 0.0;
+    let mut gradient = GradientPaint::new(gradient);
+    set_fill(&mut s, Paint::Gradient(Box::new(gradient.clone())));
+    let steps = undo_steps(&s);
+    let command = json!({"bridges": {"count": 1, "width": 70, "placement": "extremes"}});
+    assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("gradients that keep their placement"));
+    assert_eq!(undo_steps(&s), steps);
+    assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
+
+    gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+    let placed = Paint::Gradient(Box::new(gradient));
+    set_fill(&mut s, placed.clone());
+    s.execute(CMD, &command).unwrap();
+    let node = s.doc().unwrap().doc.node(cut).unwrap();
+    assert!(!node.path_data().unwrap().subpaths[0].closed);
+    assert_eq!(node.appearance.stroke_paint(), placed);
+}
+
+#[test]
+fn cut_bridges_use_drawn_fill_for_the_fallback_stroke() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let drawn = Paint::solid(Color::gray(0.6));
+    s.edit("Stack invisible fills above the cut fill", |doc, _| {
+        let appearance = &mut doc.node_mut(cut).unwrap().appearance;
+        **appearance = vectorcraft_doc::Appearance::basic(drawn.clone(), Paint::None, 0.0);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let mut hidden = vectorcraft_doc::FillLayer::new(gradient);
+        hidden.visible = false;
+        let mut transparent = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        transparent.opacity = 0.0;
+        appearance.items.extend([AppearanceItem::Fill(hidden), AppearanceItem::Fill(transparent)]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), drawn);
+}
+
+#[test]
+fn cut_bridges_skip_clear_gradients_when_choosing_cut_paint() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{FillLayer, StrokeLayer};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let black = Paint::solid(Color::BLACK);
+    let gray = Paint::solid(Color::gray(0.6));
+    for (kind, lower, with_clear_stroke, expected) in [
+        (GradientKind::Linear, Paint::None, false, &black),
+        (GradientKind::Linear, gray.clone(), true, &gray),
+        (GradientKind::Freeform, gray.clone(), false, &gray),
+    ] {
+        let mut gradient = Gradient { kind, ..Gradient::default() };
+        gradient.stops.iter_mut().for_each(|stop| stop.opacity = 0.0);
+        let mut gradient = GradientPaint::new(gradient);
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Stack clear paints on a closed contour", |doc, _| {
+            let items = &mut doc.node_mut(cut).unwrap().appearance.items;
+            *items = [lower, paint.clone(), Paint::None].into_iter().map(|paint| AppearanceItem::Fill(FillLayer::new(paint))).collect();
+            if with_clear_stroke {
+                items.push(AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), 1.0)));
+                let parent = doc.ancestry(cut).unwrap()[0];
+                doc.node_mut(parent).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
+        let node = s.doc().unwrap().doc.node(cut).unwrap();
+        assert!(node.path_data().unwrap().subpaths.iter().all(|span| !span.closed));
+        assert_eq!(&node.appearance.stroke_paint(), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn cut_bridges_space_subdivisions_equally_between_extremes() {
+    use craft_geom::kurbo::{ParamCurveArclen as _, Point};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let steps = undo_steps(&s);
+    let spaced = |spacing, width| json!({"bridges": {"spacing": spacing, "width": width, "placement": "extremes"}});
+    assert!(s.execute(CMD, &spaced(15.0, 13.5)).unwrap_err().to_string().contains("overlap"));
+    assert!(s.execute(CMD, &spaced(0.25, 0.1)).unwrap_err().to_string().contains("512 bridges"));
+    assert_eq!(undo_steps(&s), steps);
+
+    s.execute(CMD, &spaced(15.0, 12.0)).unwrap();
+    let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 12);
+    for span in &path.subpaths {
+        let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-7)).sum();
+        assert!(!span.closed && (length - (40.0 / 3.0 - 12.0)).abs() < 1e-6);
+    }
+    for center in [Point::new(25.0, 0.0), Point::new(50.0, 15.0), Point::new(25.0, 30.0), Point::new(0.0, 15.0)] {
+        assert!(
+            path.subpaths
+                .iter()
+                .zip(path.subpaths.iter().cycle().skip(1))
+                .any(|(a, b)| { a.anchors.last().unwrap().p.midpoint(b.anchors[0].p).distance(center) < 1e-6 })
+        );
+    }
+}
+
+#[test]
+fn cut_bridges_keep_extreme_spacing_at_a_rounded_boundary() {
+    let (mut s, _) = setup();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.1, "height": 29.9})).unwrap()["id"].as_u64().unwrap();
+    let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 25, "placement": "extremes"}});
+    let steps = undo_steps(&s);
+    assert!(s.execute(CMD, &command(39.99999)).unwrap_err().to_string().contains("overlap"));
+    assert_eq!(undo_steps(&s), steps);
+
+    s.execute(CMD, &command(40.0)).expect("a rounded extreme interval should still fit one bridge");
+    let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 4);
+    assert!(path.subpaths.iter().all(|span| !span.closed));
+}
+
+#[test]
+fn cut_bridges_keep_even_spacing_at_a_rounded_perimeter_boundary() {
+    let (mut s, _) = setup();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.10000000000002, "height": 29.9})).unwrap()["id"].as_u64().unwrap();
+    let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 35, "placement": "even"}});
+    let steps = undo_steps(&s);
+    assert!(s.execute(CMD, &command(39.99999)).unwrap_err().to_string().contains("leave room"));
+    assert_eq!(undo_steps(&s), steps);
+
+    s.execute(CMD, &command(40.0)).expect("a rounded perimeter should still fit four bridges");
+    let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 4);
+    assert!(path.subpaths.iter().all(|span| !span.closed));
+}
+
+#[test]
+fn cut_bridges_with_an_extreme_count_leave_room_for_the_cuts() {
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let steps = undo_steps(&s);
+    let counted = |width| json!({"bridges": {"count": 9, "width": width, "placement": "extremes"}});
+    assert!(s.execute(CMD, &counted(14.0)).unwrap_err().to_string().contains("overlap"));
+    assert_eq!(undo_steps(&s), steps);
+    s.execute(CMD, &counted(12.0)).unwrap();
+    let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 9);
+    assert!(path.subpaths.iter().all(|span| !span.closed));
+}
+
+#[test]
+fn cut_bridges_respect_micropoint_spacing_maxima() {
+    use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
+
+    for (placement, expected_count) in [("even", 10), ("extremes", 12)] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Use a tiny cut contour", |doc, _| {
+            let square = BezPath::from_svg("M0 0H0.00001V0.00001H0Z").unwrap();
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&square);
+            node.appearance.stroke_mut().unwrap().width = 0.1e-6;
+            Ok(())
+        })
+        .unwrap();
+        let (spacing, width) = (4.1e-6, 1.9e-6);
+        s.execute(CMD, &json!({"bridges": {"spacing": spacing, "width": width, "placement": placement}})).unwrap();
+        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        assert_eq!(path.subpaths.len(), expected_count, "{placement}");
+        for span in &path.subpaths {
+            let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-12)).sum();
+            assert!(!span.closed && length + width <= spacing + 1e-12, "{placement} must leave open spans within the requested spacing");
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_keep_clear_of_corners_between_extremes() {
+    use craft_geom::kurbo::ParamCurveArclen as _;
+    use vectorcraft_doc::LineCap;
+
+    for bridges in [json!({"count": 9, "width": 4, "placement": "extremes"}), json!({"spacing": 13.5, "width": 4, "placement": "extremes"})] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        for cap in [LineCap::Square, LineCap::Butt] {
+            s.edit("Set a thick cut stroke", |doc, _| {
+                let stroke = doc.node_mut(cut).unwrap().appearance.stroke_mut().unwrap();
+                stroke.width = 9.0;
+                stroke.cap = cap;
+                Ok(())
+            })
+            .unwrap();
+            let steps = undo_steps(&s);
+            let result = s.execute(CMD, &json!({"bridges": bridges}));
+            let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+            if cap == LineCap::Square {
+                assert!(result.is_err(), "square caps close a gap in either layout");
+                assert_eq!(undo_steps(&s), steps);
+                assert!(path.subpaths[0].closed);
+                continue;
+            }
+            result.expect("midpoint subdivision leaves bridges with clear butt caps");
+            assert!(path.subpaths.iter().all(|span| !span.closed));
+            if let Some(count) = bridges["count"].as_u64() {
+                assert_eq!(path.subpaths.len() as u64, count);
+            }
+            if let Some(spacing) = bridges["spacing"].as_f64() {
+                for span in &path.subpaths {
+                    let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-7)).sum();
+                    assert!(length + 4.0 <= spacing);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_keep_midpoint_validation_within_budget() {
+    use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
+    use vectorcraft_doc::StrokeLayer;
+
+    let width = 4.0;
+    let spacing = 102.4;
+    // Both requests divide the perimeter into 500 equal intervals before the retry.
+    for bridges in
+        [json!({"count": 500, "width": width, "placement": "extremes"}), json!({"spacing": spacing, "width": width, "placement": "extremes"})]
+    {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Set a large cut contour with ten distinct butt strokes", |doc, _| {
+            let rectangle = BezPath::from_svg("M0 0H18432V7168H0Z").unwrap();
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&rectangle);
+            node.appearance.items =
+                (41..=50).map(|tenths| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), f64::from(tenths) / 10.0))).collect();
+            Ok(())
+        })
+        .unwrap();
+
+        s.execute(CMD, &json!({"bridges": bridges})).expect("the clear midpoint layout should fit its paint validation budget");
+        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        assert!(path.subpaths.iter().all(|span| !span.closed));
+        if let Some(count) = bridges["count"].as_u64() {
+            assert_eq!(path.subpaths.len() as u64, count);
+        } else {
+            assert!((500..=512).contains(&path.subpaths.len()));
+            for span in &path.subpaths {
+                let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-7)).sum();
+                assert!(length + width <= spacing);
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_retry_when_equal_subdivision_exhausts_its_budget() {
+    use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
+    use vectorcraft_doc::StrokeLayer;
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Add dense segments within a midpoint bridge", |doc, _| {
+        let mut rectangle = BezPath::new();
+        rectangle.move_to((0.0, 0.0));
+        for i in 0..=6_500 {
+            rectangle.line_to((44.5 + 0.75 * f64::from(i) / 6_500.0, 0.0));
+        }
+        rectangle.line_to((50.0, 0.0));
+        rectangle.line_to((50.0, 30.0));
+        rectangle.line_to((0.0, 30.0));
+        rectangle.close_path();
+        let node = doc.node_mut(cut).unwrap();
+        *node.path_data_mut().unwrap() = PathData::from_bezpath(&rectangle);
+        node.appearance.items =
+            (20..44).map(|hundredths| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), f64::from(hundredths) / 100.0))).collect();
+        Ok(())
+    })
+    .unwrap();
+
+    let width = 2.5;
+    let spacing = 13.5;
+    let steps = undo_steps(&s);
+    let even = json!({"bridges": {"count": 12, "width": width, "placement": "even"}});
+    assert!(s.execute(CMD, &even).unwrap_err().to_string().contains("too complex to check"));
+    assert_eq!(undo_steps(&s), steps);
+    assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
+
+    for mut bridges in [json!({"count": 12}), json!({"spacing": spacing})] {
+        bridges["width"] = json!(width);
+        bridges["placement"] = json!("extremes");
+        s.execute(CMD, &json!({"bridges": bridges})).expect("midpoint placement cuts away the dense segments");
+        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        assert!(path.subpaths.iter().all(|span| !span.closed && span.anchors.iter().all(|a| !(44.5..=45.25).contains(&a.p.x) || a.p.y != 0.0)));
+        if bridges["count"].is_number() {
+            assert_eq!(path.subpaths.len(), 12);
+        } else {
+            assert!(path.subpaths.len() >= 12);
+            for span in &path.subpaths {
+                let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-7)).sum();
+                assert!(length + width <= spacing);
+            }
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn cut_bridges_limit_the_count_after_subdividing_unequal_extreme_intervals() {
+    use craft_geom::kurbo::BezPath;
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Use a triangular cut contour", |doc, _| {
+        let contour = BezPath::from_svg("M0 0L100 0L0 100Z").unwrap();
+        let node = doc.node_mut(cut).unwrap();
+        *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+        node.appearance.stroke_mut().unwrap().width = 0.01;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    // 512 bridges could cover the perimeter at this spacing, but the required extreme centers
+    // split it into four intervals that need 513 bridges in total.
+    let spacing = (200.0 + 100.0 * 2.0_f64.sqrt()) / 511.99;
+    let command = json!({"bridges": {"spacing": spacing, "width": 0.1, "placement": "extremes"}});
+    assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("512 bridges"));
+    assert_eq!(undo_steps(&s), steps);
+    s.execute(CMD, &json!({"bridges": {"spacing": 0.67, "width": 0.1, "placement": "extremes"}})).unwrap();
+    let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 512);
+}
+
 fn bridge_stroke_case(inherited: bool, strokes: impl IntoIterator<Item = vectorcraft_doc::StrokeLayer>, accepted: bool) {
     let (mut s, cut) = setup();
     let cut = NodeId(cut);
@@ -507,19 +876,23 @@ fn cut_bridges_bound_work_by_distinct_stroke_geometry() {
         })
         .unwrap();
     };
-    let params = json!({"bridges": {"count": 512, "width": 2.0}});
+    let params = |placement| json!({"bridges": {"count": 512, "width": 2.0, "placement": placement}});
     let distinct_widths = (1..=32).map(|n| (f64::from(n) / 32.0, 10.0)).collect();
     let distinct_miters = (1..=64).map(|n| (1.0, f64::from(n))).collect();
-    for styles in [distinct_widths, distinct_miters] {
+    // Distinct caps exceed the up-front budget in either layout. Distinct joins consume
+    // their budget during validation, where an extreme layout can hit a corner first.
+    for (styles, placements) in [(distinct_widths, &["even", "extremes"][..]), (distinct_miters, &["even"][..])] {
         set_strokes(&mut s, styles);
         let steps = undo_steps(&s);
-        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("too complex to check"));
+        for &placement in placements {
+            assert!(s.execute(CMD, &params(placement)).unwrap_err().to_string().contains("too complex to check"));
+        }
         assert_eq!(undo_steps(&s), steps);
         assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
     }
 
     set_strokes(&mut s, vec![(1.0, 10.0); 1_000]);
-    s.execute(CMD, &params).unwrap();
+    s.execute(CMD, &params("even")).unwrap();
     let node = s.doc().unwrap().doc.node(cut).unwrap();
     assert_eq!(node.path_data().unwrap().subpaths.len(), 512);
     assert_eq!(node.appearance.painted_strokes().count(), 1_000);
