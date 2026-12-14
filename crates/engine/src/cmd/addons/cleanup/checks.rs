@@ -1,13 +1,14 @@
 //! Document Health Check: the kinds of issue Artwork Cleanup looks for, and how each is fixed. A
 //! check runs a kind's fix on a copy of the document, so what a check finds is what Fix changes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::{PathData, Point, Rect, SubPath};
+use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
-use vectorcraft_geom::{PathData, Point, Rect};
-use vectorcraft_pathops::addons as po;
 
 use super::super::super::edit::outermost;
 use super::super::super::layer::{empty_artboards, remove_artboards};
@@ -103,10 +104,10 @@ impl Kind {
     /// Fix this kind of issue in `scope` of `d` → what changed.
     pub(super) fn fix(self, d: &mut Document, sel: &mut Selection, scope: &mut Scope) -> Result<Outcome> {
         match self {
-            Kind::DuplicateAnchors => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::merge_duplicate_anchors(sp, NEAR)).sum()),
+            Kind::DuplicateAnchors => renumber(d, sel, scope, |sp| po::merge_duplicate_anchors_mapped(sp, NEAR).into_iter().map(Some).collect()),
             Kind::TinyHandles => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::retract_tiny_handles(sp, NEAR)).sum()),
-            Kind::CollinearAnchors => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::remove_collinear_anchors(sp, COLLINEAR)).sum()),
-            Kind::NearlyClosed => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| usize::from(po::close_nearly_closed(sp, NEAR))).sum()),
+            Kind::CollinearAnchors => renumber(d, sel, scope, |sp| po::remove_collinear_anchors_mapped(sp, COLLINEAR)),
+            Kind::NearlyClosed => renumber(d, sel, scope, close_ends),
             Kind::FilledOpenPaths => reshape(d, scope, close_filled),
             Kind::NearPoints => near_points(d, scope),
             Kind::EmptyArtboards => artboards(d, sel, scope),
@@ -155,7 +156,7 @@ pub(super) enum Scope {
 struct Place {
     /// A member of a compound path.
     in_compound: bool,
-    /// The clipping path of its group or layer.
+    /// Geometry of the clipping path of a group or layer, including descendants.
     clips: bool,
     /// A top-level object of the scope (on a layer, or given).
     top: bool,
@@ -188,7 +189,7 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
     if !n.visible || n.locked || n.is_ruler_guide() || out.len() >= MAX_OBJECTS {
         return;
     }
-    let inner = |clip: bool, i: usize, top: bool| Place { clips: clip && i == 0, top, in_compound: false };
+    let inner = |clip: bool, i: usize, top: bool| Place { clips: place.clips || clip && i == 0, top, in_compound: false };
     match &n.kind {
         // A layer's objects are top-level ones.
         NodeKind::Layer { children, clip, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, true), out)),
@@ -198,15 +199,18 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
         }
         NodeKind::Compound { children, .. } => {
             out.push((n, place));
-            children.iter().for_each(|c| visit(c, Place { in_compound: true, ..Place::default() }, out));
+            children.iter().for_each(|c| visit(c, Place { in_compound: true, clips: place.clips, ..Place::default() }, out));
         }
         _ => out.push((n, place)),
     }
 }
 
-/// Is `id` the clipping path of its group or layer?
+/// Is `id` inside the clipping geometry of a group or layer?
 fn is_clipping_path(d: &Document, id: NodeId) -> bool {
-    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    d.ancestry(id)
+        .unwrap_or_default()
+        .iter()
+        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
 }
 
 /// A group that stands for live or generated art: its members aren't loose art to clean.
@@ -231,7 +235,8 @@ fn is_painted(a: &Appearance) -> bool {
 }
 
 /// A container with nothing of its own to show: full opacity, normal blending, no fill, stroke,
-/// effect, mask, knockout or anything else attached.
+/// effect, mask, knockout or anything else attached. The mark Make Clipping Mask sets on the clip
+/// group it makes ([`NodeExtras::clip_wrapper`]) shows nothing.
 fn is_plain(n: &Node) -> bool {
     n.opacity >= 1.0
         && n.blend == BlendMode::Normal
@@ -239,7 +244,7 @@ fn is_plain(n: &Node) -> bool {
         && n.appearance.effects.is_empty()
         && !n.isolate
         && n.knockout == Knockout::Neutral
-        && *n.extras() == NodeExtras::default()
+        && (*n.extras() == NodeExtras::default() || *n.extras() == NodeExtras { clip_wrapper: true, ..NodeExtras::default() })
 }
 
 /// Is `n` a plain path or type object (full opacity, normal blending) that doubles the object just
@@ -334,12 +339,22 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     if paint.fill.is_some() || paint.stroke.is_some() {
         return None;
     }
-    let clip_box = clip.geometric_bounds()?;
+    // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;
+    // an evaluated rectangle's bounding box alone cannot prove that unwrapping preserves it.
+    use craft_geom::Shape;
+    let evaluated = vectorcraft_render::effects::reshaped_clip_outline(clip);
+    let clip_box = match &evaluated {
+        Some(Some((bp, _))) => bp.bounding_box(),
+        Some(None) => return Some(vec![]),
+        None => clip.geometric_bounds()?,
+    };
     let art_box = art.iter().filter_map(|a| a.visual_bounds_with(&cx.symbols)).reduce(|a, b| a.union(b));
     match art_box {
         None => Some(vec![]),
         Some(b) if !meets(clip_box, b) => Some(vec![]),
-        Some(b) if is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => Some(art.iter().map(|a| (**a).clone()).collect()),
+        Some(b) if evaluated.is_none() && is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => {
+            Some(art.iter().map(|a| (**a).clone()).collect())
+        }
         _ => None,
     }
 }
@@ -427,6 +442,39 @@ fn reshape(d: &mut Document, scope: &Scope, f: impl Fn(&Node, &mut PathData) -> 
         out.ids.push(id);
     }
     Ok(out)
+}
+
+/// [`reshape`] with `f` on each subpath. `f` returns where each anchor the subpath had is now
+/// (`None` for one that is gone); each anchor fewer is one issue fixed, and the selected anchors
+/// and the key anchor of the paths follow their points.
+fn renumber(d: &mut Document, sel: &mut Selection, scope: &Scope, f: impl Fn(&mut SubPath) -> Vec<Option<usize>>) -> Result<Outcome> {
+    let numbers = RefCell::new(vec![]);
+    let out = reshape(d, scope, |n, p| {
+        let before = p.anchor_count();
+        let to: Vec<Vec<Option<usize>>> = p.subpaths.iter_mut().map(&f).collect();
+        let fixed = before - p.anchor_count();
+        if fixed > 0 {
+            numbers.borrow_mut().push((n.id, to));
+        }
+        fixed
+    })?;
+    for (id, to) in numbers.into_inner() {
+        if let Some(path) = d.node(id).and_then(Node::path_data) {
+            sel.renumber_anchors(id, &to, path);
+        }
+    }
+    Ok(out)
+}
+
+/// Nearly Closed Paths: close `sp` when its ends meet, its last anchor going to its first.
+fn close_ends(sp: &mut SubPath) -> Vec<Option<usize>> {
+    let mut to: Vec<Option<usize>> = (0..sp.anchors.len()).map(Some).collect();
+    if po::close_nearly_closed(sp, NEAR)
+        && let Some(last) = to.last_mut()
+    {
+        *last = Some(0);
+    }
+    to
 }
 
 /// Give path `id` the geometry `p` (it stops being a live shape).

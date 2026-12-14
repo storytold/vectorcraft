@@ -1,9 +1,9 @@
 //! Gradient defs: text gradients span the laid-out text, stroke gradients the stroked area,
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export, import};
 
 fn black_to_white() -> GradientPaint {

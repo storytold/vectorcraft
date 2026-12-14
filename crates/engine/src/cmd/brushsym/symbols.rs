@@ -347,13 +347,8 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     let dynamic = type_param(p, C)?;
     let pixel = pixel_grid_param(p, C)?;
     let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    if new_name.is_none() && export.is_none() && reg.is_none() && nine.is_none() && dynamic.is_none() {
-        match pixel {
-            None => return Err(bad(C, "pass newName, registration, exportType, nineSlice, type and/or alignToPixelGrid")),
-            // Align to Pixel Grid alone, already as asked: nothing changes and no undo step is added.
-            Some(on) if on == s.doc()?.doc.symbol_pixel_aligned(&name) => return Ok(options_json(&s.doc()?.doc, &name)),
-            Some(_) => {}
-        }
+    if new_name.is_none() && export.is_none() && reg.is_none() && nine.is_none() && dynamic.is_none() && pixel.is_none() {
+        return Err(bad(C, "pass newName, registration, exportType, nineSlice, type and/or alignToPixelGrid"));
     }
     if let Some(ref n) = new_name
         && n != &name
@@ -362,7 +357,8 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("a symbol named `{n}` already exists")));
     }
     let final_name = new_name.clone().unwrap_or_else(|| name.clone());
-    s.edit("Symbol Options", |d, _| {
+    // Values the symbol already has leave the document as it is, and no undo step is added.
+    crate::cmd::colorcmds::edit_if_changed(s, "Symbol Options", |before, d| {
         if let Some(ref n) = new_name
             && n != &name
         {
@@ -439,7 +435,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(on) = pixel {
             d.set_symbol_pixel_aligned(&final_name, on);
         }
-        Ok(())
+        Ok(((), before != &*d))
     })?;
     Ok(options_json(&s.doc()?.doc, &final_name))
 }
@@ -859,7 +855,8 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
-    s.edit("Replace Symbol", |d, _| {
+    // Instances that already show the symbol leave the document as it is, and no undo step is added.
+    crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
         let new = natural_size(d, &name);
         for id in &ids {
             let (old, other) = match d.node(*id).map(|n| &n.kind) {
@@ -877,7 +874,7 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         fit_overrides(d, &ids);
-        Ok(())
+        Ok(((), ids.iter().any(|id| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -898,7 +895,7 @@ fn reset_transformation(boxes: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Optio
     let scale = d.symbol_natural_xf(symbol);
     // The art's box in symbol space (the ±HALF square when the art cannot be measured): its
     // center keeps its place on the page.
-    let art = boxes.art_bounds(symbol).unwrap_or_else(|| vectorcraft_geom::Rect::new(-HALF, -HALF, HALF, HALF));
+    let art = boxes.art_bounds(symbol).unwrap_or_else(|| craft_geom::Rect::new(-HALF, -HALF, HALF, HALF));
     let center = xf.transform_rect_bbox(art).center();
     Some(Affine::translate(center - scale * art.center()) * scale)
 }
@@ -1035,7 +1032,8 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     // Only a new Symbol Set needs a layer that takes new art.
     let parent = if alt || set.is_some() { st.insertion_parent() } else { st.target_parent()? };
     if alt {
-        // Remove instances of this symbol under the brush (within the set, or anywhere).
+        // Remove instances of this symbol under the brush (within the set, or anywhere; in isolation
+        // mode, within the isolated object).
         let d = &st.doc;
         let scope: Vec<NodeId> = match set {
             Some(g) => d.node(g).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default(),
@@ -1047,7 +1045,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
                 d.node(*id).is_some_and(|n| {
                     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if *symbol == name)
                         && n.geometric_bounds().is_some_and(|b| pts.iter().any(|q| q.distance(b.center()) <= radius))
-                })
+                }) && vectorcraft_tools::in_isolation(d, st.isolation, *id)
             })
             .collect();
         let n = doomed.len();
@@ -1195,7 +1193,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &st.doc;
         let mut v =
             if st.selection.is_empty() { instances_of(d, None) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
-        let editable = d.editable();
+        let editable = st.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
     };
@@ -1215,10 +1213,12 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     // Shift with the Symbol Shifter: the instances under the brush come one place forward among
     // their siblings (with `alt`, go one place backward), once for the whole stroke.
     if tool == "shift" && shift {
+        let isolated = st.isolation;
         let count = crate::cmd::colorcmds::edit_if_changed(s, label, |_, d| {
             let under: std::collections::HashSet<NodeId> = candidates
                 .iter()
                 .copied()
+                .filter(|id| Some(*id) != isolated)
                 .filter(|id| {
                     d.node(*id).and_then(instance_center).is_some_and(|c| {
                         pts.iter().any(|(q, pressure)| (if use_pressure { *pressure } else { intensity }) > 0.0 && c.distance(*q) < radius)

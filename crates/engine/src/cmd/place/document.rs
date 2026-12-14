@@ -1,6 +1,7 @@
 //! Placed documents (`file.place` of a VectorCraft document, a PDF, a `.ai` file or an EPS file
 //! from a file, with `link`): one locked object showing an artboard of the document, a page of the
-//! PDF or the EPS file's art, a [`PlacedDocument`].
+//! PDF or the EPS file's art, a [`PlacedDocument`]. An EPS file whose bytes a `.ai` file's editing
+//! data includes opens as one too, read from those bytes.
 //!
 //! The object keeps the file's bytes (in the document's images, like image data) and the link; the
 //! art it shows is read from them the way placing the file without Link reads it
@@ -18,10 +19,10 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
@@ -69,8 +70,12 @@ pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
         return None;
     }
     let opts = fileio::LoadOptions::default();
-    let read = fileio::page_document(bytes, 0, &opts);
-    match fileio::page_or_editing_data(name, bytes, &opts, 0, read) {
+    let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
+    let read = match &opened {
+        Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
+        None => fileio::page_document(bytes, 0, &opts),
+    };
+    match fileio::page_or_editing_data(name, bytes, opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
         _ => None,
     }
@@ -139,15 +144,16 @@ pub(crate) fn document_art(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None), path, page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes, None, false), path, page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again.
+/// the file again. `linked_pages` means the linked-pages command already checked the file's editing
+/// attachment once, before reading its pages.
 fn opened_document_art(
     name: &str,
-    (bytes, opened): (&[u8], Option<&vectorcraft_pdf::Opened>),
+    (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
     path: Option<&str>,
     page: u32,
     bounding: bool,
@@ -164,7 +170,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened), path, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (bytes, opened, !linked_pages), path, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -177,6 +183,10 @@ fn opened_document_art(
         super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
     }
     l.doc.drop_edit_modes();
+    // Measure and crop in this source's composite fonts, not those of the front document.
+    // The existing thread-local loan restores its caller's context on every return or unwind.
+    let source_fonts = l.doc.composite_fonts.clone();
+    let _source_fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts);
     // The native file does not store type's layout bounds. Measure them before cropping or
     // copying the art, so the placed group keeps the positions of aligned point type.
     for warning in crate::Session::refresh_text_bounds(&mut l.doc) {
@@ -188,6 +198,10 @@ fn opened_document_art(
     let board = (page as usize).checked_sub(1).and_then(|i| l.doc.artboards.get(i)).map(|a| a.rect);
     let artboards = if n == 1 { "artboard" } else { "artboards" };
     let board = board.ok_or_else(|| bad(cmd, format!("page {page}: `{file}` has {n} {artboards}")))?;
+    // Native and restored page artwork stores the fill outside the layers we extract.
+    if let Some(filled) = l.doc.with_artboard_fills([page as usize - 1]) {
+        l.doc = filled;
+    }
     let layers = std::mem::take(&mut l.doc.layers);
     let symbols = l.doc.symbol_boxes();
     let nodes = super::on_artboard(&symbols, &layers, board);
@@ -223,6 +237,27 @@ impl Drop for Reading {
     }
 }
 
+std::thread_local! {
+    /// How many placed documents [`read_document`] is reading inside one another on this thread.
+    static DRAWING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A placed document being read for drawing ([`DRAWING`]): the count goes down when this goes.
+struct Drawing;
+
+impl Drawing {
+    /// `None` when [`MAX_NESTED_READS`] are being read.
+    fn enter() -> Option<Self> {
+        DRAWING.with(|d| (d.get() < MAX_NESTED_READS).then(|| d.set(d.get() + 1))).map(|()| Drawing)
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWING.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// `nodes` as one group, clipped to `clip` (its own ids: what drawing reads).
 fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     let mut children: Vec<Arc<Node>> = nodes.into_iter().map(Arc::new).collect();
@@ -234,9 +269,22 @@ fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
 
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
+/// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
+/// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let _drawing = Drawing::enter()?;
+    #[cfg(test)]
+    DOCUMENT_READS.with(|n| n.set(n.get() + 1));
+    let mut a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    // Resource preparation must also see placements kept only in stored brush art.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     Some((a.doc, group(a.nodes, a.clip), a.frame))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Placed documents read for drawing on this thread, for tests that count work.
+    pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -338,7 +386,9 @@ fn read_source(
         }
         return Ok(s);
     }
-    let a = opened_document_art(name, (bytes, opened), path, page, bounding, page_box, cmd)?;
+    let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), path, page, bounding, page_box, cmd)?;
+    // Primed reads need the same stored brush roots as reads through the loader.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
@@ -511,7 +561,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
-    super::adopt::adopt(d, &a.doc, &mut nodes);
+    super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));

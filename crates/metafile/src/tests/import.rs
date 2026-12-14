@@ -1,9 +1,9 @@
 //! Metafiles read back: VectorCraft's own EMF and WMF round-trip, hand-built records of other
 //! writers play as they draw, and damaged files fail or import partly without a panic.
 
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::{Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, Dash, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::bytes::Out;
 use crate::tests::*;
@@ -731,7 +731,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(p.len(), 1);
     let [r, g, b] = fill_rgb(&p[0]).unwrap();
-    assert!(b == 255 && r == g && r > 0 && r < 255, "{:?}", [r, g, b]);
+    // The horizontal hatch covers one row in eight of its 8 × 8 tile: 8 blue and 56 white pixels.
+    assert_eq!([r, g, b], [223, 223, 255]);
     // With a transparent background (SETBKMODE 1) the hatch is blue with gaps: a translucent fill.
     let mut records = records;
     records.insert(0, (18, le(&[1])));
@@ -739,7 +740,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(fill_rgb(&p[0]), Some([0, 0, 255]));
     let AppearanceItem::Fill(f) = &p[0].appearance.items[0] else { panic!("a fill") };
-    assert!(f.opacity > 0.0 && f.opacity < 1.0, "{}", f.opacity);
+    // One eighth of 255, truncated to 31.
+    assert!((f.opacity - 31.0 / 255.0).abs() < 1e-6, "{}", f.opacity);
 }
 
 #[test]
@@ -1101,7 +1103,7 @@ fn opaque_backgrounds_fill_behind_the_character_cells() {
         let b = layer[0].geometric_bounds().unwrap();
         assert!((b.y0 - top * mm).abs() < 0.01 && (b.height() - 10.0 * (a + d) / em * mm).abs() < 0.01, "{align}: {b:?}");
         let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
-        let baseline = (t.xf * vectorcraft_geom::Point::ZERO).y;
+        let baseline = (t.xf * craft_geom::Point::ZERO).y;
         assert!((baseline - (top + 10.0 * a / em) * mm).abs() < 0.01, "{align}: {baseline}");
     }
     // A leading NUL's advance is filled too: right aligned at 50 mm, "\0Hi" fills from 10 mm.
@@ -1138,7 +1140,7 @@ fn opaque_backgrounds_reach_as_far_as_the_advances() {
     // Two lines: a rectangle behind each, not one block over the space between them.
     let layer = opaque(arial(), "Hi\nHi", &[]);
     let NodeKind::Path { path, .. } = &layer[0].kind else { panic!("a path") };
-    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, vectorcraft_geom::PathEl::MoveTo(_))).count();
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
     assert_eq!(rects, 2);
     // Without advances, one line's cells run across its glyphs' advances, trailing spaces
     // included: right aligned, they run from the "H" to the end of the space after the "i".
@@ -1167,11 +1169,11 @@ fn opaque_backgrounds_reach_as_far_as_the_advances() {
     let mut rects: Vec<(f64, f64, f64)> = Vec::new();
     for el in path.to_bezpath().elements() {
         let p = match el {
-            vectorcraft_geom::PathEl::MoveTo(p) => {
+            craft_geom::PathEl::MoveTo(p) => {
                 rects.push((p.x, p.x, p.y));
                 *p
             }
-            vectorcraft_geom::PathEl::LineTo(p) => *p,
+            craft_geom::PathEl::LineTo(p) => *p,
             _ => continue,
         };
         if let Some(r) = rects.last_mut() {
@@ -1230,7 +1232,7 @@ fn first_text(d: &Document) -> TextObject {
 fn glyph_xs(t: &TextObject) -> (Vec<f64>, f64) {
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let xs = laid.glyphs.iter().map(|g| (t.xf * g.origin).x).collect();
-    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + vectorcraft_geom::Vec2::new(g.advance, 0.0))).x);
+    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + craft_geom::Vec2::new(g.advance, 0.0))).x);
     (xs, end)
 }
 
@@ -1457,7 +1459,7 @@ fn split_type_keeps_its_underline_and_right_to_left_order() {
     let gaps: Vec<Node> = all(&back.document).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
     assert_eq!(gaps.len(), 1);
     let NodeKind::Path { path, .. } = &gaps[0].kind else { panic!("a path") };
-    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, vectorcraft_geom::PathEl::MoveTo(_))).count();
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
     assert_eq!(rects, 1);
     let b = gaps[0].geometric_bounds().unwrap();
     assert!(b.x0 > 20.0 * mm && (b.x1 - 140.0 * mm).abs() < 0.01, "{b:?}");
@@ -1557,4 +1559,52 @@ fn emf_without_a_frame_is_read_at_its_device_resolution() {
     assert!(near(back.document.artboards[0].rect, Rect::new(0.0, 0.0, 50.0 * mm, 15.0 * mm), 0.01), "{:?}", back.document.artboards[0].rect);
     let p = paths(&back.document);
     assert!(near(p[0].geometric_bounds().unwrap(), Rect::new(10.0 * mm, 5.0 * mm, 20.0 * mm, 7.5 * mm), 0.01), "{:?}", p[0].geometric_bounds());
+}
+
+/// Whether each subpath of each path in `bytes` is closed, in order.
+fn closed_subpaths(bytes: &[u8]) -> Vec<Vec<bool>> {
+    paths(&import(bytes).unwrap().document)
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.closed).collect(),
+            _ => panic!("a path"),
+        })
+        .collect()
+}
+
+#[test]
+fn filled_ellipses_and_filled_path_figures_come_in_closed() {
+    // A green brush in slot 1, selected; a null pen.
+    let brush = vec![(39, le(&[1, 0, 0x00_ff_00, 0])), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32]))];
+    // EMR_ELLIPSE.
+    let ellipse = [brush.clone(), vec![(42, le(&[1000, 1000, 2000, 1500]))]].concat();
+    assert_eq!(closed_subpaths(&hand_emf(5000, 3000, &ellipse)), vec![vec![true]]);
+    // EmfPlusFillEllipse with an inline green color, in a dual file.
+    let header = le(&[0xDBC0_1002u32 as i32, 0, 96, 96]);
+    let fill = [le(&[0xFF00_FF00u32 as i32]), le_f32(&[1000.0, 1000.0, 1000.0, 500.0])].concat();
+    let comment = emf_plus(&[(0x4001, 1, header), (0x400E, 0x8000, fill), (0x4002, 0, vec![])]);
+    assert_eq!(closed_subpaths(&hand_emf(5000, 3000, &[(70, comment)])), vec![vec![true]]);
+    // BEGINPATH, two figures of MOVETOEX and POLYBEZIERTO16 (half an ellipse each) without
+    // CLOSEFIGURE, ENDPATH, then `paint`.
+    let bracket = |paint: u32, pen: bool| {
+        let mut r = brush.clone();
+        if pen {
+            r.push((37, le(&[0x8000_0007u32 as i32])));
+        }
+        r.push((59, vec![]));
+        for x in [1000, 3000] {
+            let half: [i16; 12] = [x + 1000, 1500, x + 200, 1500, x, 1400, x, 1250, x, 1100, x + 200, 1000];
+            r.push((27, le(&[i32::from(x) + 1000, 1250])));
+            let mut body = le(&[0, 0, 0, 0, 6]);
+            body.extend(half.iter().flat_map(|v| v.to_le_bytes()));
+            r.push((88, body));
+        }
+        r.push((60, vec![]));
+        r.push((paint, le(&[0, 0, 0, 0])));
+        closed_subpaths(&hand_emf(5000, 3000, &r))
+    };
+    // FILLPATH: a fill closes every open figure.
+    assert_eq!(bracket(62, false), vec![vec![true, true]]);
+    // STROKEPATH: a stroke leaves them open.
+    assert_eq!(bracket(64, true), vec![vec![false, false]]);
 }

@@ -87,5 +87,10 @@ fn nothing_is_cancelled_outside_a_scope() {
     token.cancel();
     // The token only counts for work run under it, on its thread.
     let mut s = session(1);
-    assert!(s.execute("document.exportPdf", &json!({})).is_ok());
+    let r = cancel::scope(&token, None, || s.execute("document.exportPdf", &json!({})));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "under the token: {r:?}");
+    let r = s.execute("document.exportPdf", &json!({})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"), "outside it the whole file is written");
+    assert!(bytes.ends_with(b"%%EOF"), "to its end");
 }

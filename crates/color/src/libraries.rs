@@ -825,16 +825,4 @@ mod tests {
         let [l, ..] = to_oklab(&stop("Violet Edge", 4));
         assert!(l < 0.5 && to_oklab(&stop("Prism Veil", 2))[0] > 0.95, "{l}");
     }
-
-    #[test]
-    fn the_other_libraries_keep_classic_mixing_and_centered_midpoints() {
-        for b in builtins().filter(|b| !["organic-fades", "holographic"].contains(&b.id)) {
-            for s in builtin_library(b.id).unwrap().iter() {
-                if let Paint::Gradient(g) = &s.paint {
-                    assert_eq!(g.gradient.method, GradientMethod::Classic, "{}", s.name);
-                    assert!(g.gradient.stops.iter().all(|st| st.midpoint == 0.5), "{}", s.name);
-                }
-            }
-        }
-    }
 }

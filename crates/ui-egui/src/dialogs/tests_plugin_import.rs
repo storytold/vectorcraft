@@ -12,7 +12,7 @@ use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
 use crate::Services;
 use crate::VectorcraftApp;
-use crate::tests::picks::{poll, scripted};
+use crate::tests::picks::{poll, scripted, scripted_browser};
 
 /// Sends `app.open` with `params` through the control channel and returns the reply.
 fn control(app: &mut VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
@@ -165,6 +165,48 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// On the web, whose picker answers a file's name and bytes, Open With opens the picked file with
+/// the importer chosen, also an `.svg` the built-in reader reads; an importer with parameters asks
+/// for them first and opens the bytes with the values set, and a file past the importer's input
+/// limit is refused before the importer runs.
+#[test]
+fn open_with_in_the_browser_opens_the_picked_bytes_with_the_importer() {
+    let mut app = app();
+    install(&mut app, &tpl::returning(&tpl::importer("test.ui.websvg", r#"["svg"]"#, "{}"), RECT));
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    install(&mut app, &tpl::when_given(&tpl::importer("test.ui.webparams", r#"["twp"]"#, params), Given::Params, r#""density":7.0"#, RECT));
+    let picker = scripted_browser(&mut app);
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#;
+
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
+    picker.answer_contents(&[("a.svg", svg)]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(app.session.documents().len(), 1, "{}", app.ui.status);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, not the built-in SVG reader");
+
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.webparams"})).unwrap();
+    picker.answer_contents(&[("a.twp", b"not json")]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
+    assert_eq!(app.session.documents().len(), 1, "nothing opened before Open");
+    frame(&mut app);
+    set(&mut app, "density", json!(7));
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, given density 7");
+
+    let big = vec![b' '; vectorcraft_plugins::import::MAX_INPUT_BYTES + 1];
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
+    picker.answer_contents(&[("big.svg", &big)]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.ui.status.contains("big.svg"), "{}", app.ui.status);
+
+    app.run("plugin.remove", json!({"id": "test.ui.websvg"})).unwrap();
+    app.run("plugin.remove", json!({"id": "test.ui.webparams"})).unwrap();
+}
+
 /// File › Open's dialog lists an importer's files; the open dialogs whose files only the built-in
 /// readers read (New from Template, Load Styles, the library panels' Other Library…) don't.
 #[test]
@@ -220,7 +262,7 @@ fn a_dropped_file_only_an_importer_reads_opens() {
     let mut app = app();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-    let on_canvas = DropSpot::Canvas(vectorcraft_geom::Point::new(400.0, 300.0));
+    let on_canvas = DropSpot::Canvas(craft_geom::Point::new(400.0, 300.0));
     let placed = |app: &VectorcraftApp, name, spot| matches!(app.drop_target(name, spot, false), DropTarget::Place(_));
     assert!(placed(&app, "a.tud", on_canvas), "no importer lists the extension yet");
 
@@ -246,7 +288,7 @@ fn a_dropped_file_a_placing_importer_reads_is_placed_on_the_canvas() {
     let mut app = app();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-    let on_canvas = DropSpot::Canvas(vectorcraft_geom::Point::new(400.0, 300.0));
+    let on_canvas = DropSpot::Canvas(craft_geom::Point::new(400.0, 300.0));
     let manifest = tpl::importer("test.ui.dropplace", r#"["tdp"]"#, "{}").replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
     assert!(manifest.contains(r#""place":true"#), "{manifest}");
     install(&mut app, &tpl::returning(&manifest, RECT));
@@ -358,12 +400,21 @@ fn a_pick_places_with_the_importer_and_params_given() {
     let picker = scripted(&mut app);
     let ctx = crate::testing::ui_context();
     let with = json!({"importer": "plugin.test.ui.placepick", "params": {"density": 7}, "showImportOptions": false});
+    let picked_files = |app: &VectorcraftApp| {
+        let mut files = fields(app)["files"].clone();
+        for file in files.as_array_mut().unwrap() {
+            let source = file.as_object_mut().unwrap().remove("__pickedSource").expect("browser files keep their source identity");
+            let token = source.as_str().unwrap();
+            assert!(app.place.picked.iter().any(|(key, bytes)| key == token && bytes == b"?"));
+        }
+        files
+    };
 
     // The web: the picker answers with the files' contents.
     app.run("file.place", with.clone()).unwrap();
     picker.answer_contents(&[("a.svg", b"?")]);
     poll(&mut app, &ctx);
-    assert_eq!(fields(&app)["files"], json!([{"name": "a.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
+    assert_eq!(picked_files(&app), json!([{"name": "a.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
     let steps = app.session.active().unwrap().history.undo.len();
     try_confirm(&mut app).unwrap();
     assert_eq!(placed_group(&app).as_deref(), Some("a.svg"), "{}", app.ui.status);
@@ -383,7 +434,7 @@ fn a_pick_places_with_the_importer_and_params_given() {
     app.run("file.place", json!({})).unwrap();
     picker.answer_contents(&[("c.svg", b"?")]);
     poll(&mut app, &ctx);
-    assert_eq!(fields(&app)["files"], json!([{"name": "c.svg"}]));
+    assert_eq!(picked_files(&app), json!([{"name": "c.svg"}]));
     cancel(&mut app);
 
     // Two picks open at once: each one's files keep that pick's importer and parameters, also when
@@ -392,11 +443,11 @@ fn a_pick_places_with_the_importer_and_params_given() {
     app.run("file.place", json!({})).unwrap();
     picker.answer_contents(&[("e.svg", b"?")]);
     poll(&mut app, &ctx);
-    assert_eq!(fields(&app)["files"], json!([{"name": "e.svg"}]));
+    assert_eq!(picked_files(&app), json!([{"name": "e.svg"}]));
     cancel(&mut app);
     picker.answer_contents(&[("d.svg", b"?")]);
     poll(&mut app, &ctx);
-    assert_eq!(fields(&app)["files"], json!([{"name": "d.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
+    assert_eq!(picked_files(&app), json!([{"name": "d.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
     try_confirm(&mut app).unwrap();
     assert_eq!(placed_group(&app).as_deref(), Some("d.svg"), "{}", app.ui.status);
 

@@ -128,6 +128,34 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
+    /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
+    #[command(
+        label = "Step Type Spacing Left",
+        default = "Alt+Left",
+        default = "Alt+Shift+Left",
+        default = "Cmd+Alt+Left",
+        default = "Cmd+Alt+Shift+Left"
+    )]
+    StepLeft,
+    #[command(
+        label = "Step Type Spacing Right",
+        default = "Alt+Right",
+        default = "Alt+Shift+Right",
+        default = "Cmd+Alt+Right",
+        default = "Cmd+Alt+Shift+Right"
+    )]
+    StepRight,
+    #[command(label = "Step Type Spacing Up", default = "Alt+Up", default = "Alt+Shift+Up", default = "Cmd+Alt+Up", default = "Cmd+Alt+Shift+Up")]
+    StepUp,
+    #[command(
+        label = "Step Type Spacing Down",
+        default = "Alt+Down",
+        default = "Alt+Shift+Down",
+        default = "Cmd+Alt+Down",
+        default = "Cmd+Alt+Shift+Down"
+    )]
+    StepDown,
 }
 
 /// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
@@ -178,6 +206,18 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
 pub(crate) const TYPE_EDITOR_SCOPE: craft::ui::runtime::commands::CommandScope = <TypeEditorCommand as CommandSet>::SCOPE;
 
 impl TypeEditorCommand {
+    /// The arrow key of a command that steps the type (kerning or tracking, leading, baseline shift), which the tool
+    /// reads with Alt held; `None` for the other commands.
+    fn step_key(self) -> Option<ToolKey> {
+        Some(match self {
+            Self::StepLeft => ToolKey::Left,
+            Self::StepRight => ToolKey::Right,
+            Self::StepUp => ToolKey::Up,
+            Self::StepDown => ToolKey::Down,
+            _ => return None,
+        })
+    }
+
     /// The character the command types, with the text its key types without Alt; `None` for the other commands.
     fn character(self) -> Option<(char, &'static str)> {
         Some(match self {
@@ -208,7 +248,7 @@ impl TypeEditorCommand {
 /// goes when the text that came with it is other than its key's own (Alt+G typing ğ on a Turkish layout), so that text
 /// is typed as it came, as production typed what the layout typed; with its key's own text or none it types its
 /// character. An input method's text after the press is typed whatever the press binds.
-pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
     let platform = crate::keymap::platform();
     let host = WindowHost::of(ctx);
     if platform.is_mac() || !app.session.tool_wants_text() || raw.viewport_id != host.key_window() || !host.typing() {
@@ -238,8 +278,14 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
             })
         })
         .collect();
-    let mut dropped = dropped.into_iter();
-    raw.events.retain(|_| !dropped.next().unwrap_or(false));
+    let mut dropped = dropped.into_iter().enumerate();
+    raw.events.retain(|_| {
+        if let Some((index, true)) = dropped.next() {
+            removed(index);
+            return false;
+        }
+        true
+    });
 }
 
 /// End an IME composition outside the IME (a click away, the editor losing the keys): the marked text stays as typed.
@@ -462,7 +508,14 @@ impl Component for TypeEditor<'_> {
                         fired.command = CommandRef::new(id);
                         crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
                     }
-                    None => self.run(command, view),
+                    None => match command.step_key() {
+                        // The chord's Shift and command modifier go with it: the tool reads which attribute and how far.
+                        Some(key) if self.app.session.tool_wants_text() => {
+                            text_key(self.app, key, Mods { alt: true, shift: fired.mods.shift, cmd: fired.mods.cmd, ..Mods::default() });
+                        }
+                        Some(_) => {}
+                        None => self.run(command, view),
+                    },
                 },
                 _ => {}
             }
@@ -486,7 +539,8 @@ impl Component for TypeEditor<'_> {
 }
 
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
-/// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition.
+/// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
+/// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
@@ -495,9 +549,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let (a, b) = app.session.tool_ime_caret(view)?;
     let target = app.session.tool_ime_target(view)?;
     let canvas_view = app.canvas_view()?;
-    let caret = Rect::from_two_pos(canvas_view.to_screen(a), canvas_view.to_screen(b)).expand2(egui::vec2(1.0, 0.0));
-    let out =
-        ui.scope_builder(egui::UiBuilder::new().max_rect(caret), |ui| TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show(ui)).inner;
+    // At a quarter turn, and in vertical type, the caret is horizontal. Its editor still needs positive area to take focus.
+    let caret = Rect::from_two_pos(canvas_view.to_screen(a), canvas_view.to_screen(b)).expand(1.0);
+    let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
         focus::request(ui.ctx(), FocusTarget::Id(out.response.id));

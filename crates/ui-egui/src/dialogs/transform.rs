@@ -7,6 +7,8 @@
 //! Objects boxes it was last confirmed with, so Enter, Enter repeats a move or a copy at the same
 //! spacing.
 
+use std::sync::Arc;
+
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId; // PLAN: assumed path of `DialogId` in the craft_ui facade
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -106,19 +108,26 @@ impl Kind {
 pub(crate) struct Open {
     /// The dialog's id on the window's host.
     pub id: DialogId,
-    /// The drawing whose selection and reference point the dialog acts on.
-    document: Option<u64>,
+    /// The drawing whose selection and reference point the dialog acts on: its uid and revert count.
+    document: Option<(u64, u64)>,
     /// Which transform it is.
     pub kind: Kind,
     /// The reference point of a tool click, sent with every command but Move's.
     pub origin: Option<Value>,
     /// The preview on the canvas.
     pub preview: LivePreview,
+    /// Names this opening to its Cancel hook, so a dialog it replaced does not cancel it.
+    token: Arc<()>,
 }
 
 impl Open {
     fn in_source(&self, app: &VectorcraftApp) -> bool {
-        self.document == app.session.active().map(|doc| doc.uid)
+        self.document == app.session.active().map(|doc| (doc.uid, doc.reverts))
+    }
+
+    /// Whether the active drawing is the opening one, reverted since the dialog opened.
+    fn reverted(&self, app: &VectorcraftApp) -> bool {
+        self.document.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|doc| doc.uid == uid && doc.reverts != reverts))
     }
 
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
@@ -137,35 +146,57 @@ impl Open {
 
 /// Opens the dialog of `kind`; `tool` is the tool click's params (its `origin`), or `{}` from a menu.
 pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
+    open_with_origin(app, kind, |_| tool.get("origin").cloned());
+}
+
+/// Opens a transform dialog whose origin is measured after restoring any preview it replaces.
+pub(crate) fn open_with_origin(app: &mut VectorcraftApp, kind: Kind, origin: impl FnOnce(&mut VectorcraftApp) -> Option<Value>) {
     let Some(ctx) = app.ui_ctx.clone() else {
         app.status("no window".to_string());
         return;
     };
     let Value::Object(opening) = opening(app, kind) else { return };
-    let document = app.session.active().map(|doc| doc.uid);
+    let document = app.session.active().map(|doc| (doc.uid, doc.reverts));
     let rows = rows(app, kind, &opening);
     let fields = fields_of(&rows, &opening);
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, kind.command(), fields, move |f| {
         if kind == Kind::Move {
             link_distance_and_angle(f);
         }
         let dialog = ParamDialog::new(kind.command(), kind.title(), rows.clone()).previews(true).values(Bind::bound(f));
+        let dialog = match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        };
         if kind == Kind::Move { dialog.remember(MOVE_KEY) } else { dialog }
     });
     // A dialog this one replaces leaves its preview behind otherwise.
-    cancel_preview(app);
+    let replaced = app.object_dialogs.transform.take().map(|mut old| {
+        old.cancel_preview(app);
+        old.id
+    });
+    let origin = origin(app);
     let ok_ctx = ctx.clone();
-    let options = HeldOptions { parent: None, cancel: Some(Box::new(cancel_preview)) };
+    let token = Arc::new(());
+    let cancel_token = Arc::clone(&token);
+    let options = HeldOptions { parent: None, cancel: Some(Box::new(move |app| cancel_preview(app, &cancel_token))) };
     let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, kind, &ok_ctx, result), options) else {
         app.status("no window".to_string());
         return;
     };
-    app.object_dialogs.transform = Some(Open { id, document, kind, origin: tool.get("origin").cloned(), preview: LivePreview::default() });
+    // A replaced dialog of another kind closes too; a reopened one of the same kind was replaced in place.
+    if let Some(old) = replaced.filter(|old| *old != id)
+        && let Some(dialogs) = app.dialogs()
+    {
+        dialogs.with(|h| h.cancel_by_id(&ctx, old));
+    }
+    app.object_dialogs.transform = Some(Open { id, document, kind, origin, preview: LivePreview::default(), token });
 }
 
-/// Rolls the preview back and drops the record: Cancel, Esc and the close box.
-fn cancel_preview(app: &mut VectorcraftApp) {
-    if let Some(mut open) = app.object_dialogs.transform.take() {
+/// Rolls the preview back and drops the record of the opening `token` names: Cancel, Esc and the close box.
+fn cancel_preview(app: &mut VectorcraftApp, token: &Arc<()>) {
+    if let Some(mut open) = app.object_dialogs.transform.take_if(|open| Arc::ptr_eq(&open.token, token)) {
         open.cancel_preview(app);
     }
 }
@@ -204,10 +235,26 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
         return Err("the Transform dialog was replaced".into());
     }
     if !open.in_source(app) {
+        let why = if open.reverted(app) {
+            tl!("The document was reverted. Reopen this dialog to continue.")
+        } else {
+            tl!("Return to the original drawing to apply the transform")
+        };
         app.object_dialogs.transform = Some(open);
-        return Err(tl!("Return to the original drawing to apply the transform").into());
+        return Err(why.into());
     }
     open.cancel_preview(app);
+    // Keep typing first, then refuse OK while another edit remains active, as `LivePreview::commit`
+    // does; the command would otherwise run inside that edit.
+    let finished = if app.session.in_interaction() { app.keep_typing() } else { Ok(()) };
+    if let Err(error) = finished {
+        app.object_dialogs.transform = Some(open);
+        return Err(error);
+    }
+    if app.session.in_interaction() {
+        app.object_dialogs.transform = Some(open);
+        return Err(tl!("Finish the active edit first.").into());
+    }
     let fields = &result.fields;
     let (cmd, mut params) = command(app, kind, fields, open.origin.as_ref());
     app.object_dialogs.transform = Some(open);
@@ -474,7 +521,7 @@ mod tests {
             self.app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().bool(key))).unwrap()
         }
 
-        fn bounds(&self) -> vectorcraft_geom::Rect {
+        fn bounds(&self) -> craft_geom::Rect {
             self.app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap()
         }
 
@@ -546,6 +593,33 @@ mod tests {
         assert_eq!(rig.bounds().x0, 10.0);
     }
 
+    #[test]
+    fn transform_refuses_its_draft_after_file_revert() {
+        let mut rig = Rig::new();
+        let dir = vectorcraft_testkit::TempDir::new("transform-revert");
+        rig.app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        rig.app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        rig.app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        rig.open("object.move");
+        rig.set("dx", json!(35));
+        assert_eq!(rig.bounds().x0, 135.0);
+
+        rig.app.run("file.revert", json!({"confirmed": true})).unwrap();
+        rig.app.run("select.all", json!({})).unwrap();
+        rig.frame();
+        assert_eq!(rig.bounds().x0, 100.0, "the draft must not preview on the restored drawing");
+        let steps = rig.undo_steps();
+        let id = rig.id();
+        let dialogs = rig.app.dialogs().unwrap();
+        rig.confirm();
+        assert_eq!(rig.bounds().x0, 100.0, "OK must not move the restored drawing's art");
+        assert_eq!(rig.undo_steps(), steps);
+        assert!(matches!(
+            dialogs.with(|h| h.held_state(id)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
+        ));
+    }
+
     fn two_drawings() -> Rig {
         let mut rig = Rig::new();
         rig.app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
@@ -592,6 +666,119 @@ mod tests {
         assert_eq!(rig.last_command().0, "object.rotate");
         rig.app.run("object.transformAgain", json!({})).unwrap();
         assert_eq!(rig.size(), (60.0, 20.0));
+    }
+
+    /// Rotate opened over a previewing Scale: Scale's dialog closes, and nothing it does afterwards ends
+    /// Rotate's preview.
+    #[test]
+    fn rotate_opened_over_scale_closes_scale_and_keeps_previewing() {
+        let mut rig = Rig::new();
+        let steps = rig.undo_steps();
+        rig.open("object.scale");
+        rig.set("sx", json!(200));
+        let scale = rig.id();
+        rig.open("object.rotate");
+        rig.set("angle", json!(90));
+        let dialogs = rig.app.dialogs().unwrap();
+        assert!(dialogs.with(|h| h.get_by_id::<HostedParamDialog>(scale).is_none()), "Scale's dialog stays open beside Rotate");
+        dialogs.with(|h| h.cancel_by_id(&rig.ctx, scale));
+        rig.frame();
+        assert!(rig.app.session.in_interaction());
+        assert_eq!(rig.size(), (20.0, 60.0), "Rotate's preview stays on the canvas");
+        rig.cancel();
+        rig.frame();
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
+    }
+
+    /// Rotate reopened after Undo ended its preview and a newer Rotate edit began: the newer edit stays through the
+    /// reopened dialog's first preview, a passive frame, OK and Cancel.
+    #[test]
+    fn rotate_reopened_after_undo_keeps_a_newer_edit() {
+        let mut rig = Rig::new();
+        rig.open("object.rotate");
+        rig.set("angle", json!(90));
+        assert_eq!(rig.size(), (20.0, 60.0));
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.size(), (60.0, 20.0));
+        let steps = rig.undo_steps();
+        rig.app.session.begin_interaction("Rotate").unwrap();
+        rig.app.session.preview("object.rotate", &json!({"angle": 45})).unwrap();
+        let newer = rig.size();
+        assert_ne!(newer, (60.0, 20.0));
+        let label = |rig: &Rig| rig.app.session.active().and_then(|doc| doc.interaction.as_ref()).map(|it| it.label.clone());
+
+        rig.open("object.rotate");
+        assert_eq!((rig.size(), label(&rig).as_deref()), (newer, Some("Rotate")), "the reopened dialog's first preview");
+        rig.frame();
+        assert_eq!(rig.size(), newer, "a passive frame");
+        rig.set("angle", json!(30));
+        assert_eq!(rig.size(), newer, "a new angle while the newer edit is in progress");
+        let (id, dialogs) = (rig.id(), rig.app.dialogs().unwrap());
+        rig.confirm();
+        assert_eq!((rig.size(), rig.undo_steps()), (newer, steps), "OK");
+        assert!(matches!(
+            dialogs.with(|h| h.held_state(id)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Finish the active edit")
+        ));
+        rig.cancel();
+        assert_eq!((rig.size(), rig.undo_steps(), label(&rig).as_deref()), (newer, steps, Some("Rotate")), "Cancel");
+        rig.app.session.commit_interaction().unwrap();
+        assert_eq!((rig.size(), rig.undo_steps()), (newer, steps + 1));
+    }
+
+    /// With Preview off, OK keeps a pending typed value as its own undo step before transforming.
+    #[test]
+    fn transform_ok_keeps_typing_before_its_own_step() {
+        let mut rig = Rig::new();
+        rig.open("object.rotate");
+        rig.set("preview", json!(false));
+        rig.set("angle", json!(90));
+        let before = rig.bounds();
+        let steps = rig.undo_steps();
+        rig.app.session.begin_interaction("Typing").unwrap();
+        rig.app.session.preview("object.move", &json!({"dx": 15})).unwrap();
+        let typed = rig.bounds();
+        assert_ne!(typed, before);
+
+        rig.confirm();
+        assert!(rig.app.object_dialogs.transform.is_none());
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!(rig.bounds().center(), typed.center());
+        assert_eq!(rig.size(), (20.0, 60.0));
+        assert_eq!(rig.undo_steps(), steps + 2);
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), typed, "the first Undo keeps the typed value");
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), before, "the next Undo takes back the typed value");
+    }
+
+    /// A failed transform after keeping typing leaves the dialog available for correction and retry.
+    #[test]
+    fn transform_ok_after_typing_can_retry_a_failed_command() {
+        let mut rig = Rig::new();
+        rig.open("object.scale");
+        rig.set("preview", json!(false));
+        rig.set("sx", json!(0));
+        let steps = rig.undo_steps();
+        rig.app.session.begin_interaction("Typing").unwrap();
+        rig.app.session.preview("object.move", &json!({"dx": 15})).unwrap();
+        let typed = rig.bounds();
+        let (id, dialogs) = (rig.id(), rig.app.dialogs().unwrap());
+
+        rig.confirm();
+        assert!(matches!(dialogs.with(|h| h.held_state(id)), Some(craft::ui::dialog::HeldOk::Refused(_))));
+        assert_eq!(rig.id(), id);
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!((rig.bounds(), rig.undo_steps()), (typed, steps + 1));
+
+        rig.set("sx", json!(200));
+        rig.confirm();
+        assert!(rig.app.object_dialogs.transform.is_none());
+        assert_eq!(rig.size(), (120.0, 40.0));
+        assert_eq!(rig.undo_steps(), steps + 2);
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), typed);
     }
 
     /// A transform dialog sends its command's params: Reflect and Shear by name and by angle, and

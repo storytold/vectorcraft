@@ -1,9 +1,9 @@
 //! Gradients on type: a vector across the text, and run strokes fitted like object strokes.
 
+use craft_geom::Rect;
 use serde_json::json;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId, NodeKind, TextObject, appearance::stroke_paint_bounds};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::{exec, session_with};
 use vectorcraft_testkit::raster::{Image, render_view};
 

@@ -9,6 +9,7 @@
 //! [`stroke_pieces`] is the single source of brush geometry: the renderer paints the pieces it
 //! returns (caching them per node) and `object.expandBrush` inserts them as real objects.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod calli;
 mod colorize;
@@ -20,10 +21,10 @@ mod warp;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, Rect};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -173,7 +174,7 @@ impl Calligraphic {
         if !x.is_finite() {
             value.clamp(lo, hi)
         } else if i == 0 {
-            vectorcraft_geom::normalize_deg(x)
+            craft_geom::normalize_deg(x)
         } else {
             x.clamp(lo, hi)
         }
@@ -309,7 +310,7 @@ pub struct Scatter {
     pub art: Node,
     /// Size range in percent of the art.
     pub size: (f64, f64),
-    /// Spacing range in percent of the (scaled) art width.
+    /// Spacing range in percent of the (scaled) art width, its strokes included.
     pub spacing: (f64, f64),
     /// Perpendicular offset range in percent of the (scaled) art height.
     pub scatter: (f64, f64),
@@ -324,6 +325,22 @@ pub struct Scatter {
     /// 0 (brushes saved before there was hue jitter) leaves the colors as they are.
     #[serde(skip_serializing_if = "is_zero")]
     pub hue_jitter: f64,
+    /// Saturation jitter in percent, 0 to 100: each copy moves the saturation of the solid colors it
+    /// draws, after the colorization and the hue jitter, by its own amount between
+    /// −`saturation_jitter` and `saturation_jitter` percentage points, keeping their hue and
+    /// brightness. The stroke's path and the brush name fix the amounts, so a stroke draws the same
+    /// colors every time. 0 (brushes saved before there was saturation jitter) leaves the colors as
+    /// they are.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub saturation_jitter: f64,
+    /// Brightness jitter in percent, 0 to 100: each copy moves the brightness of the solid colors
+    /// it draws, after the colorization and the hue and saturation jitter, by its own amount
+    /// between −`brightness_jitter` and `brightness_jitter` percentage points, keeping their hue
+    /// and saturation. White, black and grays move too. The stroke's path and the brush name fix
+    /// the amounts, so a stroke draws the same colors every time. 0 (brushes saved before there
+    /// was brightness jitter) leaves the colors as they are.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub brightness_jitter: f64,
     /// How size, spacing, scatter and rotation vary between their two values: Fixed takes the
     /// first, Random any value between them, Pressure the first at the lightest pen pressure and
     /// the second at the heaviest, Tilt the first with the pen lying flat and the second upright,
@@ -346,6 +363,8 @@ impl Default for Scatter {
             rotation_relative_to_path: false,
             colorization: Colorization::None,
             hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
             modes: None,
         }
     }
@@ -356,6 +375,10 @@ impl Scatter {
     pub const RANGES: [(f64, f64); 4] = [(1.0, 10000.0), (1.0, 10000.0), (-1000.0, 1000.0), (-180.0, 180.0)];
     /// The range of [`Scatter::hue_jitter`] (°).
     pub const HUE_JITTER_RANGE: (f64, f64) = (0.0, 180.0);
+    /// The range of [`Scatter::saturation_jitter`] (%).
+    pub const SATURATION_JITTER_RANGE: (f64, f64) = (0.0, 100.0);
+    /// The range of [`Scatter::brightness_jitter`] (%).
+    pub const BRIGHTNESS_JITTER_RANGE: (f64, f64) = (0.0, 100.0);
 
     /// Size, spacing, scatter and rotation, each as its (first, second) values.
     pub fn values(&self) -> [(f64, f64); 4] {
@@ -549,6 +572,15 @@ pub struct PatternBrush {
     pub end_swatch: Option<String>,
     /// Scale in percent.
     pub scale: f64,
+    /// How the scale varies along a stroke: `None` (Fixed) always `scale`; a mode that follows the
+    /// pen goes from `scale` to [`Self::scale_max`] over the ranges [`Variation`] gives, as an Art
+    /// brush's width does ([`ArtBrush::width_mode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<Variation>,
+    /// The second scale (%) of a mode that follows the pen: at the heaviest pressure, upright, at
+    /// 180° or at the wheel's far end (`scale` without one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_max: Option<f64>,
     /// Space between tiles in percent of the tile width.
     pub spacing: f64,
     pub fit: PatternFit,
@@ -561,6 +593,15 @@ impl PatternBrush {
     /// The ranges of the scale and of the spacing (%).
     pub const SCALE_RANGE: (f64, f64) = (1.0, 10000.0);
     pub const SPACING_RANGE: (f64, f64) = (0.0, 10000.0);
+
+    /// The scales (%) where the pen reads 0 and 1 for the scale's mode (the lightest and the
+    /// heaviest pressure, for Pressure): `scale` for both unless the scale follows the pen.
+    pub fn scale_range(&self) -> (f64, f64) {
+        match self.scale_mode {
+            Some(m) if m.follows_pen() => (self.scale, self.scale_max.unwrap_or(self.scale)),
+            _ => (self.scale, self.scale),
+        }
+    }
 }
 
 impl Default for PatternBrush {
@@ -584,6 +625,8 @@ impl Default for PatternBrush {
             end_frame: None,
             end_swatch: None,
             scale: 100.0,
+            scale_mode: None,
+            scale_max: None,
             spacing: 0.0,
             fit: PatternFit::Stretch,
             flip_along: false,
@@ -750,6 +793,8 @@ impl Brush {
                 s.scatter = within_pair(s.scatter, scatter, 0.0);
                 s.rotation = within_pair(s.rotation, rotation, 0.0);
                 s.hue_jitter = within(s.hue_jitter, Scatter::HUE_JITTER_RANGE, 0.0);
+                s.saturation_jitter = within(s.saturation_jitter, Scatter::SATURATION_JITTER_RANGE, 0.0);
+                s.brightness_jitter = within(s.brightness_jitter, Scatter::BRIGHTNESS_JITTER_RANGE, 0.0);
                 s.colorization.sanitize();
             }
             BrushKind::Art(a) => {
@@ -767,6 +812,11 @@ impl Brush {
             }
             BrushKind::Pattern(p) => {
                 p.scale = within(p.scale, PatternBrush::SCALE_RANGE, 100.0);
+                // The scale follows the pen (its pressure, tilt, bearing, rotation or wheel) or stays fixed.
+                if !p.scale_mode.is_some_and(Variation::follows_pen) {
+                    p.scale_mode = None;
+                }
+                p.scale_max = p.scale_max.map(|s| within(s, PatternBrush::SCALE_RANGE, p.scale));
                 p.spacing = within(p.spacing, PatternBrush::SPACING_RANGE, 0.0);
                 for frame in [&mut p.side_frame, &mut p.outer_corner_frame, &mut p.inner_corner_frame, &mut p.start_frame, &mut p.end_frame] {
                     if frame.is_some_and(|f| !valid_tile_frame(f)) {
@@ -801,6 +851,9 @@ struct ScatterOptions {
     modes: Option<[Variation; 4]>,
     rotation_relative_to_path: bool,
     colorization: Colorization,
+    hue_jitter: f64,
+    saturation_jitter: f64,
+    brightness_jitter: f64,
 }
 
 /// The Art brush fields a stroke can set for itself.
@@ -819,6 +872,8 @@ struct ArtOptions {
 #[derive(Serialize, Deserialize)]
 struct PatternOptions {
     scale: f64,
+    scale_mode: Option<Variation>,
+    scale_max: Option<f64>,
     spacing: f64,
     fit: PatternFit,
     flip_along: bool,
@@ -833,9 +888,20 @@ impl BrushKind {
     pub fn stroke_option_keys(&self) -> &'static [&'static str] {
         match self {
             BrushKind::Calligraphic(_) => &["angle", "roundness", "size", "variation", "modes"],
-            BrushKind::Scatter(_) => &["size", "spacing", "scatter", "rotation", "modes", "rotation_relative_to_path", "colorization"],
+            BrushKind::Scatter(_) => &[
+                "size",
+                "spacing",
+                "scatter",
+                "rotation",
+                "modes",
+                "rotation_relative_to_path",
+                "colorization",
+                "hue_jitter",
+                "saturation_jitter",
+                "brightness_jitter",
+            ],
             BrushKind::Art(_) => &["width", "width_mode", "width_max", "flip_along", "flip_across", "overlap", "colorization"],
-            BrushKind::Pattern(_) => &["scale", "spacing", "fit", "flip_along", "flip_across", "colorization"],
+            BrushKind::Pattern(_) => &["scale", "scale_mode", "scale_max", "spacing", "fit", "flip_along", "flip_across", "colorization"],
             BrushKind::Bristle(_) => &[],
         }
     }
@@ -858,6 +924,9 @@ impl BrushKind {
                 modes: s.modes,
                 rotation_relative_to_path: s.rotation_relative_to_path,
                 colorization: s.colorization,
+                hue_jitter: s.hue_jitter,
+                saturation_jitter: s.saturation_jitter,
+                brightness_jitter: s.brightness_jitter,
             }),
             BrushKind::Art(a) => serde_json::to_value(ArtOptions {
                 width: a.width,
@@ -870,6 +939,8 @@ impl BrushKind {
             }),
             BrushKind::Pattern(p) => serde_json::to_value(PatternOptions {
                 scale: p.scale,
+                scale_mode: p.scale_mode,
+                scale_max: p.scale_max,
                 spacing: p.spacing,
                 fit: p.fit,
                 flip_along: p.flip_along,
@@ -890,6 +961,7 @@ impl BrushKind {
                 let o: ScatterOptions = serde_json::from_value(v)?;
                 (s.size, s.spacing, s.scatter, s.rotation, s.modes) = (o.size, o.spacing, o.scatter, o.rotation, o.modes);
                 (s.rotation_relative_to_path, s.colorization) = (o.rotation_relative_to_path, o.colorization);
+                (s.hue_jitter, s.saturation_jitter, s.brightness_jitter) = (o.hue_jitter, o.saturation_jitter, o.brightness_jitter);
             }
             BrushKind::Art(a) => {
                 let o: ArtOptions = serde_json::from_value(v)?;
@@ -898,8 +970,8 @@ impl BrushKind {
             }
             BrushKind::Pattern(p) => {
                 let o: PatternOptions = serde_json::from_value(v)?;
-                (p.scale, p.spacing, p.fit, p.flip_along, p.flip_across, p.colorization) =
-                    (o.scale, o.spacing, o.fit, o.flip_along, o.flip_across, o.colorization);
+                (p.scale, p.scale_mode, p.scale_max, p.spacing) = (o.scale, o.scale_mode, o.scale_max, o.spacing);
+                (p.fit, p.flip_along, p.flip_across, p.colorization) = (o.fit, o.flip_along, o.flip_across, o.colorization);
             }
             BrushKind::Bristle(_) => {}
         }
@@ -1123,17 +1195,55 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, &brush.name),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, &brush.name),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
+    // Attribution follows only solid paints that colorization changes. Gradient and pattern
+    // paints keep their own inks, and omitted pieces are never reported by the exporter.
+    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources, mode: Colorization) {
+        let used = |paint: &Paint| paint.color().is_some_and(|c| colorize::uses_stroke(&c, mode)).then(|| sources.clone()).flatten();
+        for item in &mut n.appearance.items {
+            if matches!(item.paint(), Paint::Solid { .. }) {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
+                }
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for run in &mut t.runs {
+                if matches!(run.style.fill, Paint::Solid { .. }) {
+                    run.style.fill_source_inks = used(&run.style.fill);
+                }
+                if matches!(run.style.stroke, Paint::Solid { .. }) {
+                    run.style.stroke_source_inks = used(&run.style.stroke);
+                }
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            attribute(Arc::make_mut(child), sources, mode);
+        }
+    }
+    let uses_color = matches!(stroke.paint, Paint::Solid { .. })
+        && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
+    let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
+        if uses_color {
+            attribute(n, &sources, colorization);
+        }
         colorize(n, colorization, &stroke.paint);
     }
     // One piece per copy, in the order the copies run along the path.
-    if let BrushKind::Scatter(s) = &brush.kind
-        && s.hue_jitter > 0.0
-    {
-        colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+    if let BrushKind::Scatter(s) = &brush.kind {
+        if s.hue_jitter > 0.0 {
+            colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+        }
+        if s.saturation_jitter > 0.0 {
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, track::seed_of(bp, &brush.name));
+        }
+        if s.brightness_jitter > 0.0 {
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, track::seed_of(bp, &brush.name));
+        }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());
     out
@@ -1235,8 +1345,9 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
     }
 }
 
-/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order, each
-/// with the stroke's opacity folded into the piece opacity. `None` if nothing is brushed.
+/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
+/// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
+/// preserving each piece's own transparency. `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     let bp = node_bezpath(n)?;
     // The library is parsed for a stroke that names a brush, not for every path.
@@ -1254,12 +1365,15 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
             continue;
         }
         any = true;
-        for mut p in stroke_pieces(doc, b, &bp, st) {
-            p.opacity *= st.opacity;
-            if st.blend != vectorcraft_color::BlendMode::Normal {
-                p.blend = st.blend;
-            }
-            out.push(p);
+        let pieces = stroke_pieces(doc, b, &bp, st);
+        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
+            let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+            row.opacity = st.opacity;
+            row.blend = st.blend;
+            row.isolate = true;
+            out.push(row);
+        } else {
+            out.extend(pieces);
         }
     }
     any.then_some(out)
@@ -1325,28 +1439,51 @@ pub fn reach_within(n: &Node) -> f64 {
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any
 /// paint remains), the brush art…]. Ids are 0 (the caller re-ids). `None` if not brushed.
 pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
-    let pieces = node_pieces(doc, n)?;
+    expand_along(doc, n, [n])
+}
+
+/// [`expand`] of `n` with brush art made from the brushed paths it draws, in paint order.
+pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item = &'a Node>) -> Option<Node> {
+    let mut strokes = drawn.into_iter().filter_map(|path| node_pieces(doc, path));
+    let mut pieces = strokes.next()?;
+    pieces.extend(strokes.flatten());
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
-    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
-    let painted = base.appearance.items.iter().any(|i| match i {
-        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
+    let lib = library(doc);
+    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
+    // Visibility belongs to the replacement so showing it later also shows the editable base.
+    base.visible = true;
+    // Hidden paint still belongs to the editable base, even though it does not affect paint order.
+    let has_paint = base.appearance.items.iter().any(|i| match i {
+        AppearanceItem::Fill(f) => !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => !s.paint.is_none() && s.width > 0.0,
     });
-    if painted {
+    if has_paint {
         base.id = NodeId(0);
+        // Object transparency composites the whole replacement, including paint shown later.
+        base.opacity = 1.0;
+        base.blend = vectorcraft_color::BlendMode::Normal;
+        base.isolate = false;
+        base.knockout = Default::default();
+        base.knockout_shape = false;
+        base.extras_mut().mask = None;
         children.push(Arc::new(base));
     }
     children.extend(pieces.into_iter().map(Arc::new));
     let mut g = Node::group(NodeId(0), children);
+    g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
+    g.isolate = n.isolate;
+    g.knockout = n.knockout;
+    g.knockout_shape = n.knockout_shape;
+    g.extras_mut().mask = n.extras().mask.clone();
     g.name = n.name.clone();
     Some(g)
 }
 
 /// A filled path node painted with `paint` (brush output).
-pub(crate) fn filled(path: vectorcraft_geom::PathData, paint: &Paint) -> Node {
+pub(crate) fn filled(path: craft_geom::PathData, paint: &Paint) -> Node {
     Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))], ..Default::default() })
 }
 
@@ -1361,7 +1498,7 @@ pub fn preview_path(w: f64, h: f64) -> BezPath {
 
 /// Union of the geometric bounds of `nodes`.
 pub fn pieces_bounds(nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
 }
 
 #[cfg(test)]

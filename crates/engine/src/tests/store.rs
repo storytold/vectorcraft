@@ -79,6 +79,7 @@ fn file_names(dir: &std::path::Path) -> Vec<String> {
 
 /// Windows does not allow replacing a read-only file or writing into it, so the write fails.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_rename_that_only_changes_case_and_cannot_be_written_keeps_the_old_file() {
     let root = fresh_dir("rename-case-fails");
@@ -157,6 +158,24 @@ fn a_write_reads_the_file_it_replaces_only_one_byte_past_the_new_length() {
     assert!(holds(&[][..], &[]));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_plain_capped_read_refuses_a_link_and_reads_a_plain_file() {
+    use crate::store::{NOT_PLAIN, read_capped_plain};
+    let root = fresh_dir("plain-read");
+    let target = root.join("target.bin");
+    std::fs::write(&target, b"outside").unwrap();
+    let link = root.join("profile.vectorcraft");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(read_capped_plain(&link, 100), Err(NOT_PLAIN.to_string()));
+    let folder = root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(read_capped_plain(&folder, 100), Err(NOT_PLAIN.to_string()));
+    assert_eq!(read_capped_plain(&target, 100), Ok(b"outside".to_vec()));
+    assert_eq!(read_capped_plain(&target, 7), Ok(b"outside".to_vec()));
+    assert!(read_capped_plain(&target, 6).is_err());
+}
+
 #[test]
 fn a_saved_preset_replaces_an_oversized_file_in_its_place() {
     let root = fresh_dir("oversized-put");
@@ -220,6 +239,9 @@ fn icc_named(name: &str) -> Vec<u8> {
 
 #[test]
 fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
+    if !super::in_own_process("tests::store::stored_profiles_register_again_and_removing_one_removes_its_copy") {
+        return;
+    }
     let root = fresh_dir("profiles");
     let dir = root.join("Color Profiles");
     std::fs::create_dir_all(&dir).unwrap();
@@ -250,4 +272,11 @@ fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
     assert!(s.execute("color.removeProfile", &json!({"name": name})).is_err(), "already gone");
     assert!(s.execute("color.removeProfile", &json!({"name": cms::SRGB})).is_err(), "built-in profiles stay");
     s.execute("color.removeProfile", &json!({"name": other})).unwrap();
+}
+
+#[test]
+fn stored_profiles_preserve_parent_registry_generation() {
+    let before = cms::profiles_generation();
+    stored_profiles_register_again_and_removing_one_removes_its_copy();
+    assert_eq!(cms::profiles_generation(), before, "profile store tests must not mutate the parent registry");
 }

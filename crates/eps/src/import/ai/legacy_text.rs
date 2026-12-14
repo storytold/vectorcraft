@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Burasagari, CharStyle, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
-use vectorcraft_geom::AnchorKind;
 
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
@@ -564,7 +564,7 @@ impl Reader<'_> {
                     st.cmap = cmap;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
-                    let text = super::super::super::text::named_font(name, None);
+                    let text = super::super::super::text::named_font(name, None, None);
                     let (family, style, version) = text.unwrap_or_else(|| {
                         let (family, style) = super::super::super::text::family_style(name);
                         (family, style, None)

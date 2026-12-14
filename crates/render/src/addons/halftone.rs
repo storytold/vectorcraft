@@ -8,9 +8,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeId};
 use vectorcraft_effects::addons::halftone::{Halftone, Samples, art_outline, dot_nodes, split};
-use vectorcraft_geom::Rect;
 
 use crate::live::Found;
 use crate::{RenderOptions, Renderer, region_pixels};
@@ -18,9 +18,10 @@ use crate::{RenderOptions, Renderer, region_pixels};
 /// How many halftone arts are kept, the most recently used first.
 const KEPT: usize = 8;
 
-/// A halftone art kept: the object it was made for, what that read from the document, and the art
-/// (`None`: the object draws as it is).
-type Kept = (Node, Found, Option<Node>);
+/// A halftone art kept: the object it was made for, what that read from the document, whether its
+/// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
+/// the object draws as it is).
+type Kept = (Node, Found, bool, Option<Node>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -34,6 +35,11 @@ thread_local! {
 /// white as RGBA for a mono screen, as CMYK ink amounts for CMYK screens (`mono` false). `None`
 /// when the pixels couldn't be made.
 pub fn sample(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool) -> Option<Samples> {
+    sample_drafted(doc, nodes, region, scale, mono, invert, false)
+}
+
+/// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
+fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
     let mut tmp = doc.clone();
     let mut layer = Node::layer(NodeId(u64::MAX), "halftone", LayerColor::Preset(0));
     if let Some(ch) = layer.children_mut() {
@@ -43,9 +49,10 @@ pub fn sample(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: 
     let mut r = Renderer::new();
     let (w, h) = region_pixels(region, scale);
     let px = if mono {
-        r.render_region(&tmp, region, scale, true).pixels
+        let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
+        r.render_region_with(&tmp, region, scale, &white).pixels
     } else {
-        r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, ..Default::default() })
+        r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, three_d_draft: draft, ..Default::default() })
     };
     Samples::new(px, (w as usize, h as usize), region, scale, mono, invert)
 }
@@ -56,33 +63,45 @@ pub fn sample(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: 
 /// group that takes `n`'s place. `None` without the effect, or when the art has no area or would
 /// take too many cells: `n` then draws as it is.
 pub fn art(doc: &Document, n: &Node) -> Option<Node> {
+    drafted_art(doc, n, false)
+}
+
+/// [`art`], with the 3D effects of `n` sampled at Low quality when `draft` is set, as the canvas
+/// draws them while a 3D and Materials panel control is dragged.
+pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(at) = cache.iter().position(|(node, was, _)| was.0 == found.0 && node == n) {
+    if let Some(at) = cache.iter().position(|(node, was, drafted, _)| was.0 == found.0 && *drafted == draft && node == n) {
         let kept = cache.remove(at);
-        let art = kept.2.clone();
+        let art = kept.3.clone();
         cache.insert(0, kept);
         return art;
     }
     // Sampling draws other objects that may have the effect: not under the lock.
     drop(cache);
-    let art = make(doc, n, &ht);
+    let stills = crate::pattern::stills_in_draft();
+    let art = make(doc, n, &ht, draft);
+    // Dots sampled around a pattern tile kept at stored quality, or grey, are not what later
+    // drafts sample: they are not kept.
+    if crate::pattern::stills_in_draft() != stills {
+        return art;
+    }
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, art.clone()));
+    cache.insert(0, (n.clone(), found, draft, art.clone()));
     cache.truncate(KEPT);
     art
 }
 
-/// [`art`] made: `n` sampled and its dots built.
-fn make(doc: &Document, n: &Node, ht: &Halftone) -> Option<Node> {
+/// [`drafted_art`] made: `n` sampled and its dots built.
+fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);
     let bounds = crate::drawn_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
     let outline = if ht.clip { art_outline(std::slice::from_ref(&object)) } else { None };
-    let samples = sample(doc, vec![object], region, scale, ht.mono, ht.invert)?;
+    let samples = sample_drafted(doc, vec![object], region, scale, ht.mono, ht.invert, draft)?;
     let (layers, _) = ht.layers(&samples, bounds, outline.as_ref());
     if let Some(ch) = group.children_mut() {
         *ch = dot_nodes(layers, ht.mono, &mut || n.id);

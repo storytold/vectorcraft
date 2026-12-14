@@ -22,12 +22,15 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[
         t("directSelection", "Direct Selection Tool", Some("A"), "tool-direct"),
         t("groupSelection", "Group Selection Tool", None, "tool-group-select"),
+        t("selectByPath", "Select by Path Tool", None, "tool-select-by-path"),
     ],
     &[t("magicWand", "Magic Wand Tool", Some("Y"), "tool-magic-wand")],
     &[
         t("lasso", "Lasso Tool", Some("Q"), "tool-lasso"),
-        // Enclosing Lasso's tool, kept out of `addons::GROUPS` so that `all_tools` lists it once.
+        // Enclosing Lasso's and Polygonal Lasso's tools, kept out of `addons::GROUPS` so that
+        // `all_tools` lists each once.
         t(crate::addons::enclosing_lasso::ID, "Enclosing Lasso Tool", None, "tool-lasso-enclosing"),
+        t(crate::addons::polygonal_lasso::ID, "Polygonal Lasso Tool", None, "dc-lasso-polygonal"),
     ],
     &[
         t("pen", "Pen Tool", Some("P"), "tool-pen"),
@@ -164,6 +167,7 @@ pub fn tool_info(id: &str) -> Option<&'static ToolInfo> {
 /// shows on hover.
 const DESCRIPTIONS: &[(&str, &str)] = &[
     ("selection", "Selects whole objects and groups to move, resize or rotate them."),
+    ("selectByPath", "Selects objects touched along a path you drag across them."),
     ("directSelection", "Selects anchor points and path segments to reshape a path."),
     ("pen", "Draws paths point by point, with straight segments and smooth curves."),
     ("curvature", "Draws smooth curves through the points you click."),

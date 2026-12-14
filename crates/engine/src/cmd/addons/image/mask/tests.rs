@@ -1,9 +1,9 @@
+use craft_geom::Rect;
 use image::DynamicImage;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
 
 use super::{APPLY_COLOR_MASK, COLOR_MASK, REMOVE_COLOR_MASK};
 use crate::Session;
@@ -97,12 +97,12 @@ fn drawn(d: &Document, id: NodeId, x: u32, y: u32) -> [u8; 4] {
 }
 
 /// Where the center of pixel (`x`, `y`) of image `id` is in `d`.
-fn pixel_at(d: &Document, id: NodeId, x: u32, y: u32) -> vectorcraft_geom::Point {
-    image_of(d, id).xf * vectorcraft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)
+fn pixel_at(d: &Document, id: NodeId, x: u32, y: u32) -> craft_geom::Point {
+    image_of(d, id).xf * craft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)
 }
 
 /// The straight RGBA that `d` draws at `at`, on nothing.
-fn drawn_at(d: &Document, at: vectorcraft_geom::Point) -> [u8; 4] {
+fn drawn_at(d: &Document, at: craft_geom::Point) -> [u8; 4] {
     let r = vectorcraft_render::Renderer::new().render_region(d, Rect::new(at.x - 0.5, at.y - 0.5, at.x + 0.5, at.y + 0.5), 1.0, false);
     let px = r.to_straight();
     [px[0], px[1], px[2], px[3]]
@@ -449,6 +449,7 @@ fn cropping_off_the_pixel_grid_keeps_the_hidden_colors_in_the_pixels() {
         })
         .unwrap()
         .to_rgba8();
+    assert_eq!(own.dimensions(), (6, 5), "the cut's pixels");
     assert!(own.pixels().all(|p| p.0[3] == 255), "the cut pixels are the image's own, white included");
     assert_eq!(drawn(d, id, 0, 0)[3], 0, "white is hidden");
     s.execute(REMOVE_COLOR_MASK, &json!({"ids": [id.0]})).unwrap();
@@ -1022,7 +1023,7 @@ fn an_envelope_warp_draws_the_masked_pixels() {
 fn a_transform_effect_keeps_the_mask() {
     let (mut s, id) = open(&framed());
     s.execute(COLOR_MASK, &hide_white()).unwrap();
-    let moved = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(p.x + 30.0, p.y);
+    let moved = |p: craft_geom::Point| craft_geom::Point::new(p.x + 30.0, p.y);
     let (white, red) = (moved(pixel_at(doc(&s), id, 1, 1)), moved(pixel_at(doc(&s), id, 4, 4)));
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
     assert_eq!(drawn_at(doc(&s), white)[3], 0, "the hidden white");
@@ -1103,7 +1104,7 @@ fn wrapped(wrap: impl FnOnce(&mut Document, vectorcraft_doc::Node) -> vectorcraf
 
 /// The rectangle of the opened image's frame (12 × 10 at the origin) filled with `fill`.
 fn frame(d: &mut Document, fill: vectorcraft_color::Paint) -> vectorcraft_doc::Node {
-    let rect = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 10.0));
+    let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 10.0));
     vectorcraft_doc::Node::path(d.alloc_id(), rect, vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0))
 }
 

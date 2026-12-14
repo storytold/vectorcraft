@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
+use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
@@ -43,7 +43,7 @@ impl OrientedBox {
     }
     /// One of the 9 reference points (row-major from the box's own top-left), on the page.
     pub fn reference_point(&self, index: usize) -> Point {
-        self.to_doc() * vectorcraft_geom::reference_point(self.rect, index)
+        self.to_doc() * craft_geom::reference_point(self.rect, index)
     }
     /// The corners on the page: top-left, top-right, bottom-right, bottom-left of the box itself.
     pub fn corners(&self) -> [Point; 4] {
@@ -115,16 +115,39 @@ impl Node {
         }
     }
 
+    /// This object's center point (Attributes panel › Show Center), symbol instances measured by
+    /// their art from `symbols`: the center a live rectangle, ellipse, polygon or star was drawn
+    /// about ([`LiveShape::center`](crate::LiveShape::center)), else the center of its geometric
+    /// bounding box square to its own angle ([`Node::bbox_angle`]). Either one stays in place when
+    /// the object turns about it. None for an object with no bounds and no finite live-shape center.
+    pub fn center_point_with(&self, symbols: &SymbolBoxes) -> Option<Point> {
+        if let Some(c) = self.live_shape().and_then(crate::LiveShape::center).filter(|c| c.x.is_finite() && c.y.is_finite()) {
+            return Some(c);
+        }
+        if self.bbox_angle == 0.0 {
+            return self.geometric_bounds_with(symbols).map(|b| b.center());
+        }
+        let frame = OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO };
+        let rect = self.bounds_in(symbols, frame.to_doc().inverse(), false)?;
+        Some(OrientedBox { rect, ..frame }.center())
+    }
+
     /// Bounds of this object as `a` would place it (geometric, or `visual` with its strokes),
     /// without changing it, symbol instances measured by their art from `symbols`
     /// ([`Node::geometric_bounds_with`]).
     pub fn bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { clip: false, .. } => {
-                let b = self.editing_children().iter().fold(None, |acc, c| union_opt(acc, c.bounds_in(symbols, a, visual)));
-                // The group's own strokes paint around its members (as in `visual_bounds`).
-                let o = if visual { self.appearance.outset() } else { 0.0 };
-                b.map(|b| b.inflate(o, o))
+                // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
+                let stroked = visual && self.appearance.painted_strokes().next().is_some();
+                self.editing_children().iter().fold(None, |acc, c| {
+                    let own = stroked.then(|| {
+                        let mut placed = (**c).clone();
+                        placed.transform(a, false);
+                        placed.painted_by_container(&self.appearance, Some(symbols))
+                    });
+                    union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
+                })
             }
             NodeKind::Group { children, clip: true } => {
                 let clip = children.first()?;
@@ -176,7 +199,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

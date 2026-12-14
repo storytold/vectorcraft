@@ -1,0 +1,1 @@
+SVGs reopened from editing data retain physical root sizing separately from native ruler units. Save, Save As, Save a Copy, Revert, recovery, and pathless Open keep that sizing. Bare roots keep their existing document-unit behavior, and explicit units and Responsive remain available.

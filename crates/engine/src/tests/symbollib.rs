@@ -56,11 +56,11 @@ fn kit() -> Session {
     s.edit("Pattern", |d, _| {
         let dot = vectorcraft_doc::Node::path(
             d.alloc_id(),
-            vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
+            craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
             vectorcraft_doc::Appearance::default_art(),
         );
         let def = vectorcraft_doc::PatternDef {
-            tile: vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile: craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
             ..vectorcraft_doc::PatternDef::new("Dots", vec![std::sync::Arc::new(dot)])
         };
         d.patterns.push(def);
@@ -265,6 +265,7 @@ fn nature_icons_library_places_and_survives_save() {
     for (i, name) in names.iter().enumerate() {
         let symbol = &library["symbols"][i];
         let size = symbol["size"].as_array().unwrap();
+        assert_eq!(size.len(), 2, "{name}: width and height");
         assert!(size.iter().all(|n| n.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)), "{name}");
         let added = run(
             &mut s,

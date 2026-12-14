@@ -12,10 +12,10 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
 
 use super::super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process};
 use super::super::super::{CommandSpec, Result, Session, bad, cmd};
@@ -367,14 +367,7 @@ fn stale_in(doc: &Document, n: &Arc<Node>, old: Option<&Arc<Node>>) -> bool {
     }
     let Some(children) = n.children() else { return false };
     let before = old.and_then(|o| o.children()).map_or(&[][..], Vec::as_slice);
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    children.iter().enumerate().any(|(i, c)| {
-        let b = match before.get(i) {
-            Some(b) if b.id == c.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&c.id).copied(),
-        };
-        stale_in(doc, c, b)
-    })
+    changed_nodes(before, children).any(|(_, c, b)| stale_in(doc, c, b))
 }
 
 /// Whether `n` is an image whose color mask was not made from its own pixels (or whose masked

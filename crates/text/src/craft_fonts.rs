@@ -11,6 +11,21 @@ pub use craft_fonts_build::ServedFace;
 /// The craft-fonts faces embedded in the build (empty unless built with `CRAFT_FONTS_DIR`).
 pub static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
+/// The bundled Inter Regular, as a fallback face of the interface's font stack: it draws the Latin,
+/// Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of Inter leaves out.
+/// Empty without the `bundled-fonts` feature.
+#[cfg(feature = "bundled-fonts")]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[EmbeddedFace {
+    family: "Inter",
+    style: "Regular",
+    scripts: &["Latn", "Grek", "Cyrl"],
+    index: 0,
+    bytes: crate::fontdb::INTER_REGULAR,
+    role: None,
+}];
+#[cfg(not(feature = "bundled-fonts"))]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[];
+
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
 /// built with `CRAFT_FONTS_DIR`).
@@ -72,6 +87,7 @@ fn japanese_document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
 /// first: the fallback for Arabic text; the other families are picked by name), then the Thai ones
 /// (Noto Sans Thai: the fallback for Thai text where no Thai font is installed, and on the web),
 /// then the Georgian ones (Noto Sans Georgian, the same for Georgian). Remaining faces follow in manifest order, so every explicitly supplied family can be selected.
+/// The tab-title face (role `tab`), which only document tab titles draw in, is left out.
 /// Empty when built without craft-fonts.
 pub fn document_fonts() -> Vec<&'static EmbeddedFace> {
     document_fonts_from(CRAFT_FONTS)
@@ -79,7 +95,9 @@ pub fn document_fonts() -> Vec<&'static EmbeddedFace> {
 
 fn document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
     let mut v = japanese_document_fonts_from(fonts);
-    let rest = |f: &&EmbeddedFace, earlier: &[&str]| !f.has_script("Jpan") && !earlier.iter().any(|s| f.has_script(s));
+    let rest = |f: &&EmbeddedFace, earlier: &[&str]| {
+        f.role != Some(craft_fonts_build::TAB_ROLE) && !f.has_script("Jpan") && !earlier.iter().any(|s| f.has_script(s))
+    };
     v.extend(fonts.iter().filter(|f| f.has_script("Arab") && rest(f, &[])));
     v.extend(fonts.iter().filter(|f| f.has_script("Thai") && rest(f, &["Arab"])));
     v.extend(fonts.iter().filter(|f| f.has_script("Geor") && rest(f, &["Arab", "Thai"])));
@@ -132,6 +150,14 @@ mod tests {
     }
 
     #[test]
+    fn document_fonts_leave_out_the_tab_title_face() {
+        let latin = EmbeddedFace { family: "Latin", style: "Regular", scripts: &["Latn"], index: 0, bytes: &[], role: None };
+        let tab = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", role: Some(craft_fonts_build::TAB_ROLE), ..latin };
+        let listed: Vec<_> = document_fonts_from(&[latin, tab]).into_iter().map(|f| f.family).collect();
+        assert_eq!(listed, ["Latin"]);
+    }
+
+    #[test]
     fn web_fonts_follow_the_list() {
         if CRAFT_FONTS.is_empty() {
             eprintln!("skipping: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout)");
@@ -160,10 +186,13 @@ mod tests {
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean and Devanagari faces are fetched only on demand, never at startup or in the
-        // background queue every session runs.
+        // Korean, Devanagari, Gujarati, Lao and Hebrew faces are fetched only on demand, never at startup or in
+        // the background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
+        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew"]
+            .into_iter()
+            .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
+            .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
     }

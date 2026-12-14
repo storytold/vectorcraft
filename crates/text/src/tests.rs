@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 mod aki;
 mod alternates;
@@ -1028,6 +1028,7 @@ fn whitespace_the_primary_font_lacks_takes_the_fallback_face() {
     assert!((width - 60.0).abs() < 0.01, "あ　あ sets at 3 em: {:?}", l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>());
     assert_ne!(l.glyphs[1].font_id, primary.id());
     let l = layout(db(), &point("a\tb", style(20.0)));
+    assert_eq!(l.glyphs.len(), 3, "{:?}", l.glyphs);
     assert!(l.glyphs.iter().all(|g| g.font_id == primary.id()));
 }
 
@@ -1146,28 +1147,36 @@ fn many_paragraphs_of_their_own_runs_lay_out_in_linear_time() {
     let n = 20_000;
     let mut t = point("", style(10.0));
     t.runs = (0..n).map(|i| TextRun { text: "a\n".into(), style: style(if i % 2 == 0 { 10.0 } else { 11.0 }), inline: None }).collect();
-    let start = std::time::Instant::now();
+    let before = crate::layout::paragraph_runs_read();
     let l = layout(db(), &t);
-    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    let read = crate::layout::paragraph_runs_read() - before;
+    assert!(read <= 4 * n, "{read} runs read for {n} paragraphs");
     assert!(l.glyphs.iter().any(|g| g.run == n - 1));
 }
 
+/// Laying out twice the text takes about twice the steps (shaping, line breaking, composing), not
+/// four times: the work grows with the text, not with its square, and stays at a few dozen steps a
+/// character ([`MAX_LAYOUT_STEPS_PER_CHAR`]).
 #[test]
-fn layout_is_fast() {
-    let text: String = LOREM.chars().cycle().take(1000).collect();
-    let t = area(&text, style(12.0), Rect::new(0.0, 0.0, 300.0, 2000.0), Justify::JustifyLeft);
-    let _ = layout(db(), &t); // warm caches
-    let n = 20;
-    let start = std::time::Instant::now();
-    for _ in 0..n {
+fn layout_work_grows_in_proportion_to_the_text() {
+    let work = |chars: usize| {
+        let text: String = LOREM.chars().cycle().take(chars).collect();
+        let t = area(&text, style(12.0), Rect::new(0.0, 0.0, 300.0, 2000.0), Justify::JustifyLeft);
+        let before = crate::layout::layout_work();
         let l = layout(db(), &t);
-        assert_eq!(l.glyphs.len(), 1000);
-    }
-    let per = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    eprintln!("layout of 1000 chars: {per:.3} ms");
-    let budget = if cfg!(debug_assertions) { 100.0 } else { 5.0 };
-    assert!(per < budget, "{per} ms");
+        assert_eq!(l.glyphs.len(), chars);
+        assert!(!l.overflow);
+        crate::layout::layout_work() - before
+    };
+    let (one, two) = (work(1000), work(2000));
+    eprintln!("layout of 1000 characters: {one} steps; 2000: {two}");
+    assert!(two <= one * 5 / 2, "1000 characters: {one} steps; 2000: {two}");
+    assert!(two <= 2000 * MAX_LAYOUT_STEPS_PER_CHAR, "2000 characters: {two} steps");
 }
+
+/// The most layout steps ([`crate::layout::layout_work`]) a character of plain area type may take.
+/// The layouts these tests make take 2 to 15.
+pub(crate) const MAX_LAYOUT_STEPS_PER_CHAR: usize = 32;
 
 #[test]
 fn tab_stops_position_text() {
@@ -1927,7 +1936,9 @@ fn all_supplied_craft_font_families_are_registered_without_system_fonts() {
         return;
     }
     let db = FontDb::with_font_dirs(vec![]);
-    for font in CRAFT_FONTS {
+    // The faces the document font database loads: the tab-title face draws document tab titles
+    // alone and is left out.
+    for font in crate::craft_fonts::document_fonts() {
         let face = db.face(font.family, font.style).unwrap();
         assert_eq!(face.family, font.family, "{} {}", font.family, font.style);
     }
@@ -2632,6 +2643,34 @@ fn thai_lines_break_between_words() {
     assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
 }
 
+/// Lao is written without spaces between words too: area type breaks its lines between words,
+/// never inside a word nor before a vowel or tone mark.
+#[test]
+fn lao_lines_break_between_words() {
+    let text = "ສະບາຍດີ ພາສາລາວ";
+    let l = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 40.0, 2000.0), Justify::Left));
+    let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
+    assert!(lines.len() >= 3, "{lines:?}");
+    // Its words: ສະບາຍ ດີ, ພາສາ ລາວ ("hello", as "well" and "good"; "the Lao language").
+    let words = ["ສະບາຍ", "ດີ ", "ພາສາ", "ລາວ"];
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |at, w| {
+            *at += w.len();
+            Some(*at)
+        })
+        .collect();
+    assert_eq!(ends.last(), Some(&text.len()));
+    for ln in &l.lines {
+        assert!(ends.contains(&ln.end), "a line ends inside a word: {lines:?}");
+    }
+    for w in l.lines.windows(2) {
+        assert_eq!(w[0].end, w[1].start, "lines tile the text");
+    }
+    let mark = |c: char| matches!(c, '\u{0EB1}' | '\u{0EB4}'..='\u{0EBC}' | '\u{0EC8}'..='\u{0ECE}');
+    assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
+}
+
 /// The desktop's dictionaries keep loanwords whole that a smaller model splits: โปรแกรม
 /// ("program").
 #[test]
@@ -2641,6 +2680,8 @@ fn thai_loanwords_stay_whole() {
     let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
     // No line ends inside the word, whatever the Thai font's widths put beside it.
     let word = text.find("โปรแกรม").unwrap();
+    assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
+    assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 
@@ -2998,4 +3039,76 @@ fn no_break_keeps_marked_words_on_one_line() {
     let kept = layout(db(), &area("hello world", marked, frame, Justify::Left));
     assert_eq!(kept.lines.len(), 1, "the marked words stay together");
     assert_eq!(kept.lines[0].end, "hello world".len());
+}
+
+/// Font aliases keep version and variation settings; changing fonts clears them and any glyph choice.
+#[test]
+fn inserted_font_preserves_settings_only_for_the_same_face() {
+    use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let original = CharStyle {
+        font_family: VARIABLE_FAMILY.into(),
+        font_style: "Regular".into(),
+        font_version: Some("Version 1".into()),
+        font_axes: [("wght".into(), 650.0)].into(),
+        glyph_alternate: Some(vectorcraft_doc::GlyphChoice { ch: 'a', gid: 1, font: "VaritestSans-Regular".into(), version: "Version 1".into() }),
+        size: 27.0,
+        tracking: 45.0,
+        ..Default::default()
+    };
+    let mut same = original.clone();
+    same.glyph_alternate = None;
+    for family in [VARIABLE_FAMILY.to_uppercase(), "VaritestSans-Regular".into()] {
+        assert_eq!(edit::with_insert_font(original.clone(), family, "Regular".into()), same);
+    }
+    let composite = "Insertion Composite 11735";
+    db.set_composite_font(&vectorcraft_doc::CompositeFont::new(composite, VARIABLE_FAMILY, "Regular"));
+    for (source, family) in [
+        (original.clone(), FALLBACK_FAMILY),
+        (CharStyle { font_family: FALLBACK_FAMILY.into(), ..original.clone() }, "Unavailable Insertion Font 11735"),
+        (CharStyle { font_family: composite.into(), ..original.clone() }, VARIABLE_FAMILY),
+    ] {
+        let expected =
+            CharStyle { font_family: family.into(), font_version: None, font_axes: Default::default(), glyph_alternate: None, ..source.clone() };
+        assert_eq!(edit::with_insert_font(source, family.into(), "Regular".into()), expected);
+    }
+    db.remove_composite_font(composite);
+}
+
+/// Layout supplies the freshly measured glyph ink and measures the decoration bars once.
+#[test]
+fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
+    let text = point("H  ", CharStyle { underline: true, ..style(40.0) });
+    let (outlines_before, bars_before) = crate::test_fonts::ink_work_on_this_thread();
+    let (mut laid, ink) = layout_and_ink(db(), &text);
+    let (outlines_after, bars_after) = crate::test_fonts::ink_work_on_this_thread();
+    assert_eq!(outlines_after - outlines_before, 1, "the H outline is measured once");
+    assert_eq!(bars_after - bars_before, 1, "the underline is measured once");
+    let glyph = laid.ink_bounds().unwrap();
+    let bars = decorations(&laid, db(), &text);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(ink, Some(glyph.union(bars[0].1.bounding_box())));
+    assert!(ink.unwrap().x1 > glyph.x1, "the underline reaches the trailing spaces");
+
+    let dx = Vec2::new(17.0, 0.0);
+    laid.glyphs[0].outline.apply_affine(Affine::translate(dx));
+    assert_eq!(laid.ink_bounds(), Some(Affine::translate(dx).transform_rect_bbox(glyph)), "a live ink query measures the new geometry");
+
+    let mut spaces = point("  ", CharStyle { strikethrough: true, ..style(40.0) });
+    let (laid, ink) = layout_and_ink(db(), &spaces);
+    assert_eq!(laid.ink_bounds(), None);
+    assert!(ink.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0));
+    spaces.runs[0].style.strikethrough = false;
+    assert_eq!(layout_and_ink(db(), &spaces).1, None);
+}
+
+#[test]
+fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
+    let mut t = area(&LOREM.repeat(4), style(30.0), Rect::new(0.0, 0.0, 150.0, 200.0), Justify::Left);
+    t.area.fit = AreaFit::ShrinkText { min_percent: 20.0 };
+    let (laid, ink) = layout_and_ink(db(), &t);
+    assert!(laid.fit_scale < 1.0 && !laid.overflow, "the story has shrunk to fit");
+    assert!(ink.is_some(), "the fitted story draws ink");
+    assert_eq!(ink, laid.ink_bounds());
 }

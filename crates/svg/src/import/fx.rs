@@ -11,6 +11,7 @@ use craft_svg::tree::usvg;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Vec2};
 use craft_svg::tree::usvg::filter::{
     ColorInterpolation, ColorMatrixKind, CompositeOperator, Filter, Input, Kind, MorphologyOperator, TransferFunction,
 };
@@ -18,7 +19,6 @@ use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, Vec2};
 
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
 /// (filters composite normally; the mode comes back on import).

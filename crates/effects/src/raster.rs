@@ -7,7 +7,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel, RasterEffectsSettings};
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
@@ -365,8 +365,13 @@ impl Rasterize {
 
 /// Parse a blend mode name (`"multiply"`, `"Screen"`, `"color-burn"`…).
 pub fn blend_mode(s: &str) -> BlendMode {
+    named_blend_mode(s).unwrap_or(BlendMode::Normal)
+}
+
+/// The blend mode `s` names as [`blend_mode`] reads it; `None` when it names none.
+pub(crate) fn named_blend_mode(s: &str) -> Option<BlendMode> {
     let key: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
-    BlendMode::ALL.iter().copied().find(|m| format!("{m:?}").to_ascii_lowercase() == key).unwrap_or(BlendMode::Normal)
+    BlendMode::ALL.iter().copied().find(|m| format!("{m:?}").to_ascii_lowercase() == key)
 }
 
 /// An effect's `color` parameter (`"#rrggbb"`, `[r, g, b]` 0..1 or a colour object).
@@ -663,7 +668,7 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 /// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
 /// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
 /// stack. `None` when `staged` is empty or a map is not a number.
-pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &vectorcraft_geom::PathData) -> Option<Vec<Affine>> {
+pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
     // The original's map first, then each copy's.

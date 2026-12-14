@@ -176,6 +176,8 @@ const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
 /// A plain style's paint, as the object comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ArtStyle {
+    /// Full ink definitions supplied by its paint operators.
+    pub named: Vec<paint::Named>,
     /// The style reads as [`Self::items`] and [`Self::effects`].
     pub plain: bool,
     /// It is one fill and one stroke at most, none of them [`Self::uneven`], in solid colours or the object's own gradient, with
@@ -215,10 +217,19 @@ pub(super) struct ArtStyle {
     /// paint is a pattern: its [`StyleItem::Pattern`]. A text document's characters name such
     /// styles for their fills and strokes (`ate`). `None` for any other paint or style.
     pub simple_pattern: Option<StyleItem>,
+    /// Its simple fill is a pattern and is not explicitly disabled, even when conversion fails.
+    pub simple_pattern_fill: bool,
+    /// A style that is one paint, when that paint is a colour with a swatch (a spot ink or a
+    /// global process colour, `x`, `Xx`, `Xk`; Registration): the paint at its tint, linked to the
+    /// swatch, with the named colour that makes the swatch (none for Registration). Only when the
+    /// style's fill alone is on (`0 1 Xd`) and it sets no stroke colour or pattern, before or after. A text
+    /// document's characters name such styles for their fills and strokes (`ate`), and keep only
+    /// the colour's process values themselves. `None` for any other paint or style.
+    pub simple_color: Option<(Paint, Option<paint::Named>)>,
     /// A style that is one paint: its fill and stroke, bottom first, each there when its
     /// `stroke fill Xd` turns it on (none when neither is on). `Err` when it turns on a fill or
     /// stroke whose paint isn't read here (a gradient that names no swatch or isn't in a gradient
-    /// instance, a pattern, a color that isn't read) or has
+    /// instance, a pattern stroke, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
 }
@@ -317,6 +328,7 @@ enum Kind {
 
 #[derive(Debug)]
 struct Filter {
+    named: Vec<paint::Named>,
     name: String,
     visible: bool,
     /// The compound filter it is in (`None`: the style's first).
@@ -362,6 +374,7 @@ struct Filter {
 impl Default for Filter {
     fn default() -> Self {
         Self {
+            named: Vec::new(),
             name: String::new(),
             visible: true,
             parent: None,
@@ -477,21 +490,27 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     let mut open: Vec<usize> = vec![];
     let mut pending: Option<bool> = None;
     let mut in_basic = false;
-    // A style that is one paint being read, and its pattern so far.
-    let mut simple: Option<Option<StyleItem>> = None;
+    // A style that is one paint being read, and its pattern or swatch colour so far.
+    let mut simple: Option<SimplePaint> = None;
     // The same style's paint operators so far.
     let mut one_paint: Option<OnePaint> = None;
-    let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple_pattern: Option<StyleItem>, one_paint: Option<OnePaint>| {
+    let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple: SimplePaint, one_paint: Option<OnePaint>| {
         if let Some(name) = name {
-            // Only a style that is one paint holds a pattern for type: one with filters as well
-            // paints with more than that.
-            let simple_pattern = simple_pattern.filter(|_| filters.is_empty());
-            let mut st = ArtStyle { simple_pattern, ..style(filters) };
+            // Only a style that is one paint holds a pattern or a swatch colour for type: one with
+            // filters as well paints with more than that.
+            let SimplePaint { pattern, color, stroke_painted } = if filters.is_empty() { simple } else { SimplePaint::default() };
+            // The colour is the style's one paint: only its fill is on (`0 1 Xd`) and nothing sets a
+            // stroke's colour or pattern.
+            let filled = one_paint.as_ref().is_some_and(|one| one.xd && one.paint.paints == (false, true));
+            let color = color.filter(|_| filled && !stroke_painted);
+            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, ..style(filters) };
             if let Some(one) = one_paint.filter(|_| filters.is_empty()) {
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
                     st.transparency = Some((opacity, super::read::blend_mode(mode), isolate, knockout));
                 }
+                st.named.extend(one.paint.named.iter().cloned());
+                st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -531,12 +550,12 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
             }
             Tok::Name(n) => match n {
                 b"KnownStyle" => {
-                    finish(name.take(), &mut filters, simple.take().flatten(), one_paint.take());
+                    finish(name.take(), &mut filters, simple.take().unwrap_or_default(), one_paint.take());
                     operands.clear();
                     open.clear();
                     (pending, in_basic, style_entry, other_entry) = (None, false, None, None);
                 }
-                b"SimpleStyle" if filters.is_empty() => (simple, one_paint) = (Some(None), Some(OnePaint::default())),
+                b"SimpleStyle" if filters.is_empty() => (simple, one_paint) = (Some(SimplePaint::default()), Some(OnePaint::default())),
                 b"FillStyle" => style_entry = Some(Kind::Fill),
                 b"StrokeStyle" | b"BlendStyle" => style_entry = Some(Kind::Other),
                 b"Name" if name.is_none() && filters.is_empty() => name = operands.iter().rev().find_map(|v| names.text(v)),
@@ -653,7 +672,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
             operands.clear();
         }
     }
-    finish(name, &mut filters, simple.take().flatten(), one_paint.take());
+    finish(name, &mut filters, simple.take().unwrap_or_default(), one_paint.take());
     styles
 }
 
@@ -719,7 +738,8 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
     match op {
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
         | "xz" => {
-            let Some((p, _)) = paint::color_op_in(op, vals, names) else { return };
+            let Some((p, named)) = paint::color_op_in(op, vals, names) else { return };
+            f.named.extend(named);
             if op.ends_with(|c: char| c.is_ascii_lowercase()) {
                 (f.fill, f.fill_last) = (Some(p), LastPaint::Color);
             } else {
@@ -814,7 +834,7 @@ fn pattern_operands(vals: &[V], names: &mut Names) -> Option<(String, Option<[f6
 /// that is one paint (`simple` and `one_paint`, while one is read).
 fn style_paint_op(
     filters: &mut [Filter],
-    simple: &mut Option<Option<StyleItem>>,
+    simple: &mut Option<SimplePaint>,
     one_paint: &mut Option<OnePaint>,
     op: &str,
     vals: &[V],
@@ -848,6 +868,8 @@ struct OnePaint {
     /// The gradient swatch's name and angle of its last fill paint, when that is a gradient
     /// instance's `Bg`.
     fill_gradient: Option<(String, f64)>,
+    /// The named pattern and its placement when the last fill paint is a pattern.
+    fill_pattern: Option<StyleItem>,
     /// The same for its last stroke paint.
     stroke_gradient: Option<(String, f64)>,
 }
@@ -856,7 +878,10 @@ impl OnePaint {
     fn op(&mut self, op: &str, vals: &[V], names: &mut Names) {
         match op {
             "Xd" => self.xd |= vals.iter().filter_map(V::num).count() >= 2,
-            "p" => self.fill_unread = true,
+            "p" => {
+                self.fill_unread = true;
+                self.fill_pattern = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls });
+            }
             "P" => self.stroke_unread = true,
             // The flag of the instance it is in says which one it paints, as an object's does
             // (`Instance::begin` in `paint.rs`); outside one it is read as either one's.
@@ -864,12 +889,12 @@ impl OnePaint {
             "BB" => self.instance = None,
             "Bg" => match self.instance {
                 Some(true) => self.stroke_unread = true,
-                Some(false) => self.fill_unread = true,
-                None => (self.fill_unread, self.stroke_unread) = (true, true),
+                Some(false) => (self.fill_unread, self.fill_pattern) = (true, None),
+                None => (self.fill_unread, self.stroke_unread, self.fill_pattern) = (true, true, None),
             },
             // A color replaces what came before it; one that isn't read leaves none.
             "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
-                (self.fill_unread, self.paint.fill) = (false, None);
+                (self.fill_unread, self.paint.fill, self.fill_pattern) = (false, None, None);
             }
             "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" => (self.stroke_unread, self.paint.stroke) = (false, None),
             _ => {}
@@ -906,6 +931,7 @@ impl OnePaint {
             match (&f.fill, &self.fill_gradient) {
                 (Some(p), _) if !self.fill_unread => items.push(StyleItem::Fill(p.clone())),
                 (_, Some((name, angle))) if self.fill_unread => items.push(StyleItem::Gradient { name: Some(name.clone()), angle: *angle }),
+                _ if self.fill_pattern.is_some() => items.extend(self.fill_pattern.iter().cloned()),
                 _ => return Err(()),
             }
         }
@@ -937,14 +963,35 @@ impl OnePaint {
     }
 }
 
+/// What type takes from a style that is one paint ([`ArtStyle::simple_pattern`],
+/// [`ArtStyle::simple_color`]): one of them at most.
+#[derive(Default)]
+struct SimplePaint {
+    pattern: Option<StyleItem>,
+    color: Option<(Paint, Option<paint::Named>)>,
+    /// A stroke's colour or pattern was set, before or after the fill's: the style isn't one
+    /// colour, so it holds none for type (its pattern is kept as before).
+    stroke_painted: bool,
+}
+
 /// A paint operator of a style that is one paint: a pattern (`p`) is kept as its
-/// [`StyleItem::Pattern`], and any other paint after it (a colour, a stroke's pattern or a
-/// gradient) leaves the style without one.
-fn simple_paint_op(paint: &mut Option<StyleItem>, op: &str, vals: &[V], names: &mut Names) {
+/// [`StyleItem::Pattern`] and a fill colour that has a swatch as its paint and named colour. Any
+/// other paint after one of them (a colour, a stroke's colour or pattern, a gradient) leaves the
+/// style without it, and a stroke's colour or pattern anywhere is remembered
+/// ([`SimplePaint::stroke_painted`]).
+fn simple_paint_op(simple: &mut SimplePaint, op: &str, vals: &[V], names: &mut Names) {
+    let stroke_painted = simple.stroke_painted;
     match op {
-        "p" => *paint = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls }),
-        "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
-        | "xz" | "P" | "Bg" => *paint = None,
+        "p" => {
+            let pattern = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls });
+            *simple = SimplePaint { pattern, color: None, stroke_painted };
+        }
+        "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
+            let color = paint::color_op_in(op, vals, names).filter(|(p, _)| matches!(p, Paint::Solid { swatch: Some(_), .. }));
+            *simple = SimplePaint { pattern: None, color, stroke_painted };
+        }
+        "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "P" => *simple = SimplePaint { stroke_painted: true, ..SimplePaint::default() },
+        "Bg" => *simple = SimplePaint { stroke_painted, ..SimplePaint::default() },
         _ => {}
     }
 }
@@ -1901,7 +1948,7 @@ fn affine(p: &serde_json::Value) -> bool {
 }
 
 fn style(filters: &[Filter]) -> ArtStyle {
-    let mut st = ArtStyle { plain: true, ..ArtStyle::default() };
+    let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;

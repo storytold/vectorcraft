@@ -14,13 +14,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::behavior::{Axis, EditEvent, IconId, keyed};
+use craft::behavior::{Axis, EditEvent, EditPolicy, IconId, keyed};
 use craft::host::PickRequest;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, SelectMode, Show as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
     ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
@@ -41,8 +41,9 @@ use craft::ui::text::TextField;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use egui::{Color32, ColorImage, CornerRadius, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
-use vectorcraft_color::{GradientPaint, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_doc::swatches::color_channels;
 use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryGroup};
 
 use crate::VectorcraftApp;
@@ -190,7 +191,7 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
 /// which keep their test, can read it: what a drop into a group, or out of every group, does.
 struct Membership {
     library: String,
-    active_document: Option<u64>,
+    active_document: Option<(u64, u64)>,
     /// The group of each grouped item, by its index in the library's groups.
     index: HashMap<(ItemKind, String), usize>,
     /// The groups' names, in the library's order.
@@ -198,20 +199,24 @@ struct Membership {
 }
 
 impl Membership {
-    fn of(library: &str, lib: &Library, active_document: Option<u64>) -> Self {
+    fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>) -> Self {
         let index = lib.group_index().into_iter().map(|((kind, item), group)| ((kind, item.to_string()), group)).collect();
         Membership { library: library.to_string(), active_document, index, names: lib.groups.iter().map(|g| g.name.clone()).collect() }
     }
 
     /// The item of this library that `drag` holds, or what it would add. `library.add` reads object IDs in the current document.
     fn grabbed(&self, drag: &PanelDrag) -> Option<Grab> {
+        if drag.stale_rows(self.active_document) {
+            return None;
+        }
         let library = &self.library;
         match drag {
             PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(Grab::Item(ItemKind::Color, item.clone())),
             PanelDrag::LibraryGraphic { library: l, item } if l == library => Some(Grab::Item(ItemKind::Graphic, item.clone())),
             PanelDrag::LibraryItem { library: l, kind, item } if l == library => Some(Grab::Item(*kind, item.clone())),
-            PanelDrag::Art { document, ids } if Some(*document) == self.active_document => {
-                let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+            PanelDrag::Art { .. } => {
+                let (uid, reverts) = self.active_document?;
+                let ids: Vec<u64> = drag.artwork_for(uid, reverts)?.iter().map(|id| id.0).collect();
                 Some(Grab::New(ItemKind::Graphic, json!({ "kind": "graphic", "ids": ids })))
             }
             PanelDrag::Paint { .. } => swatch_add(drag, library).map(|(kind, add)| Grab::New(kind, add)),
@@ -259,13 +264,27 @@ struct ItemMenu(Option<(ItemKind, String)>);
 
 /// How an item paints in its chip, tile or row thumbnail.
 enum Look<'a> {
-    Color(vectorcraft_color::Color),
+    Color(Color),
     Gradient(&'a GradientPaint),
     /// A PNG thumbnail (base64), stored as a texture under the library and the item's kind and key.
     Png {
         key: (String, String),
         png: &'a str,
     },
+}
+
+/// The stored channels of a CMYK, gray or Lab color in the Swatches and Info panels' notation
+/// ("C 10% M 20% Y 30% K 0%", "K 40%", "L 52 a 70 b -30"), rounded as the color's generated name
+/// ([`vectorcraft_doc::swatches::color_name`]) rounds them; `None` for an RGB color.
+fn model_value(color: &Color) -> Option<String> {
+    let unit = if matches!(color, Color::Cmyk { .. } | Color::Gray { .. }) { "%" } else { "" };
+    (!matches!(color, Color::Rgb { .. }))
+        .then(|| color_channels(*color).into_iter().map(|(channel, value)| format!("{channel} {value}{unit}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The values of a color in its own model: [`model_value`], or the hex of an RGB color.
+pub(super) fn own_value(color: &Color) -> String {
+    model_value(color).unwrap_or_else(|| color.to_hex())
 }
 
 impl Look<'_> {
@@ -305,7 +324,15 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn new(library: &'a str, lib: &'a Library, query: &str, list: bool, fill_active: bool, active_document: Option<u64>, can_apply: bool) -> Self {
+    fn new(
+        library: &'a str,
+        lib: &'a Library,
+        query: &str,
+        list: bool,
+        fill_active: bool,
+        active_document: Option<(u64, u64)>,
+        can_apply: bool,
+    ) -> Self {
         let membership = Membership::of(library, lib, active_document);
         let query = query.trim().to_lowercase();
         let searching = !query.is_empty();
@@ -337,13 +364,14 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The list: the ungrouped items, then the groups as sections. A drop anywhere on it away from
-    /// the items and groups takes an item out of its group, or adds art or a swatch ungrouped.
+    /// The list: the ungrouped items, then the groups as sections, scrolling under the header when
+    /// they are taller than the panel. A drop anywhere on it away from the items and groups takes an
+    /// item out of its group, or adds art or a swatch ungrouped.
     fn show(&self, ui: &mut Ui, closed: &mut HashSet<(String, String)>, acts: &RefCell<Vec<Act>>) {
         let membership = Arc::clone(&self.membership);
         let list = DropAction::new(move |drag: &PanelDrag| membership.landing(drag, None).is_some())
             .sizing(Sizing::Fill)
-            .show(ui, |ui, _| Stack::new().fill().show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
+            .show(ui, |ui, _| Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
         if let Some(drag) = &list.output.dropped
             && let Some(act) = self.membership.landing(drag, None)
         {
@@ -353,15 +381,19 @@ impl<'a> View<'a> {
 
     fn contents(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, closed: &mut HashSet<(String, String)>, acts: &RefCell<Vec<Act>>) {
         if self.empty {
-            Notice::new(Tone::Neutral, tl!("Drag art or swatches here, or use + to add the selection's colors and text styles."))
-                .title(tl!("This library is empty"))
-                .layout(NoticeLayout::Centred)
-                .show(ui);
+            super::notice_frame(ui, |ui| {
+                Notice::new(Tone::Neutral, tl!("Drag art or swatches here, or use + to add the selection's colors and text styles."))
+                    .title(tl!("This library is empty"))
+                    .layout(NoticeLayout::Centred)
+                    .show(ui);
+            });
             return;
         }
         if self.searching && self.counts.iter().all(|n| *n == 0) {
             let message = crate::i18n::fmt(tl!("No items in this library match “{query}”."), &[("query", &self.query)]);
-            Notice::new(Tone::Neutral, message).title(tl!("No results")).layout(NoticeLayout::Centred).show(ui);
+            super::notice_frame(ui, |ui| {
+                Notice::new(Tone::Neutral, message.clone()).title(tl!("No results")).layout(NoticeLayout::Centred).show(ui);
+            });
             return;
         }
         if !self.kinds(ui, cx, None, acts) && self.dragging_grouped(ui) {
@@ -622,6 +654,7 @@ impl<'a> View<'a> {
                         params: json!({ "color": color }),
                         rows: None,
                         library: Some((library.clone(), item)),
+                        source: None,
                     }
                 }
                 ItemKind::Graphic => PanelDrag::LibraryGraphic { library: library.clone(), item },
@@ -643,8 +676,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Item `key` of `kind`, named `name`, as a row: a text style with its icon, a colour with its
-    /// hex value where that is not its name, the others with their thumbnail.
+    /// Item `key` of `kind`, named `name`, as a row: a style with its icon, a colour with its value
+    /// where that differs from its name, and other items with their thumbnail.
     fn row(&self, kind: ItemKind, key: &str, name: &str) -> ListRow<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
@@ -653,9 +686,9 @@ impl<'a> View<'a> {
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
-                let hex = color.to_hex();
+                let value = own_value(&color);
                 // Named, so a screen reader reads the value with the row, as it is seen beside the name.
-                let row = if hex.eq_ignore_ascii_case(name) { row } else { row.trailing_named(hex.clone(), hex) };
+                let row = if value.eq_ignore_ascii_case(name) { row } else { row.trailing_named(value.clone(), value) };
                 row.thumb(ThumbSize::Small, move |cx, rect| Look::Color(color).paint(cx, rect))
             }
             (_, Some(look)) => {
@@ -666,10 +699,22 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Item `key` of `kind`, named `name`, as a chip or tile, which says its name when hovered.
+    /// Item `key` of `kind`, named `name`, as a chip or tile. The tip includes a CMYK, gray or Lab
+    /// color's values.
     fn tile(&self, kind: ItemKind, key: &str, name: &str) -> Tile<'a> {
-        let tile = Tile::new(name.to_string()).tooltip(name.to_string());
-        match self.look(kind, key) {
+        let look = self.look(kind, key);
+        let value = match &look {
+            Some(Look::Color(color)) => model_value(color),
+            _ => None,
+        };
+        let tile = Tile::new(name.to_string());
+        let tile = if let Some(value) = value {
+            let name_and_value = format!("{name}, {value}");
+            tile.tooltip(name_and_value.clone()).accessible_name(name_and_value)
+        } else {
+            tile.tooltip(name.to_string())
+        };
+        match look {
             Some(look) => tile.thumb(ThumbAspect::SQUARE, move |cx, rect| look.paint(cx, rect)),
             None => tile,
         }
@@ -776,7 +821,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let acts = RefCell::new(Vec::new());
-    let active_document = app.session.active().map(|st| st.uid);
+    let active_document = app.session.active().map(|st| (st.uid, st.reverts));
     let has_doc = active_document.is_some();
     {
         // PLAN: assumed `UiState::{libraries_list_view: bool, library_search: String, library_groups_closed: HashSet<(String, String)>}` (ap.AS17, hub-w1).
@@ -800,19 +845,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel with no library: what libraries are, and Create New Library. → whether it was pressed.
 fn no_library(ui: &mut Ui) -> bool {
     let shown = Panel::new(tl!("Libraries")).show(ui, |ui, _| {
-        Notice::new(
-            Tone::Neutral,
-            tl!(
-                "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
-            ),
-        )
-        .title(tl!("Local Libraries"))
-        .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
-        .layout(NoticeLayout::Centred)
-        .action(NoticeAction::new(tl!("Create New Library")))
-        .show(ui)
-        .action
-        .is_some()
+        super::notice_frame(ui, |ui| {
+            Notice::new(
+                Tone::Neutral,
+                tl!(
+                    "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
+                ),
+            )
+            .title(tl!("Local Libraries"))
+            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
+            .layout(NoticeLayout::Centred)
+            .action(NoticeAction::new(tl!("Create New Library")))
+            .show(ui)
+            .action
+            .is_some()
+        })
+        .unwrap_or_default()
     });
     shown.inner.unwrap_or_default()
 }
@@ -827,7 +875,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
     ];
     let mut picked = current.to_string();
     Row::new().fill_width().show(ui, |ui, _| {
-        Select::new(tl!("Library"), Bind::bound(&mut picked), &names).sizing(Sizing::FillWidth).show(ui);
+        Select::new(tl!("Library"), Bind::bound(&mut picked).policy(EditPolicy::OnCommit), &names).sizing(Sizing::FillWidth).show(ui);
         Segmented::new(tl!("View"), Bind::bound(&mut *list_view), &views).show(ui);
     });
     if picked != current {

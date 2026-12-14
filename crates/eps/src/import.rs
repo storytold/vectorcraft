@@ -80,16 +80,17 @@ mod tests_type42;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
-pub use ai::NameEncoding;
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
@@ -98,10 +99,14 @@ pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
     MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle,
     blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright, mesh_reads, parse_art_style, parsed_moves_with,
-    read_brush_object, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
+    parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
+pub use ai::{NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
-pub use native::{AiLayers, ai_alone, ai_alone_on_page, ai_alone_with, ai_layers_alone, ai_opened_artboard, is_loss, layered_ai, layered_ai_from};
+pub use native::{
+    AiLayers, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
+    ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss, layered_ai, layered_ai_from,
+};
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
 pub use text::family_style;
 pub(crate) use text::{document_font, postscript_face};
@@ -128,6 +133,12 @@ pub struct Imported {
     pub warnings: Vec<String>,
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
+}
+
+/// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
+pub(crate) fn png(img: &craft_image_codecs::Image) -> Option<Vec<u8>> {
+    let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    craft_image_codecs::encode(img, craft_image_codecs::Format::Png, &opts).ok()
 }
 
 /// The DSC comments the reader uses.
@@ -278,6 +289,12 @@ pub fn page(bytes: &[u8]) -> Result<Rect, String> {
     Ok(Rect::new(0.0, 0.0, urx - llx, ury - lly))
 }
 
+/// An EPS or PostScript file's bounding box (`%%HiResBoundingBox` when it has one) in its own
+/// space, as `[llx, lly, urx, ury]`, read from its comments; `None` without one.
+pub(crate) fn bounding_box(bytes: &[u8]) -> Option<[f64; 4]> {
+    Dsc::read(program(bytes).ok()?).bbox
+}
+
 /// [`import`], an Illustrator EPS through the editing copy of its art only when `editing_data`
 /// (else what its page prints, as any EPS).
 pub fn import_with(bytes: &[u8], editing_data: bool) -> Result<Imported, String> {
@@ -383,7 +400,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), trust, dsc.illustrator, ai_file, names)),
+        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names)),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),
@@ -430,6 +447,14 @@ fn finish(mut out: Out) -> Imported {
         *c = children;
     }
     finish_with(out, vec![Arc::new(layer)])
+}
+
+pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
+pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
+
+/// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
+pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
+    warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when

@@ -61,6 +61,125 @@ fn field(a: &VectorcraftApp, key: &str) -> Value {
     fields(a).and_then(|f| f.get(key).cloned()).unwrap_or(Value::Null)
 }
 
+#[test]
+fn transparency_grid_preferences_preview_uses_the_draft_colors() {
+    let mut a = app();
+    let initial = a.session.prefs.to_json();
+    open(&mut a, Some("Guides & Grid"));
+    assert!(row_state(&mut a, "transparencyGridPreview").is_some());
+    set_field(&mut a, "transparencyGridSize", json!("large")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#123456")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#abcdef")).unwrap();
+
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+    let mut out = crate::testing::part_frame_uploads(&mut a, &ctx, raw, |a, ui| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: a, w: &mut w }.custom_row(ui, "transparencyGridPreview");
+        a.prefs = Some(w);
+    });
+    let first = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let second = egui::Color32::from_rgb(0xab, 0xcd, 0xef);
+    let painted = out.textures_delta.set.values().flatten().any(|delta| {
+        let egui::ImageData::Color(img) = &delta.image;
+        img.size == [2, 2] && img.pixels == [first, second, second, first]
+    });
+    out.textures_delta.clear();
+    assert!(painted, "the preview paints both draft colors while the override is off");
+    cancel(&mut a);
+    assert_eq!(a.session.prefs.to_json(), initial);
+
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "transparencyGridOverride", json!(true)).unwrap();
+    set_field(&mut a, "transparencyGridSize", json!("small")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#1e1e1e")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#1e1e1e")).unwrap();
+    confirm(&mut a).unwrap();
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["transparencyGridOverride"], json!(true));
+    assert_eq!(prefs["transparencyGridSize"], json!("small"));
+    assert_eq!(prefs["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
+}
+
+#[test]
+fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    a.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    let mut window = a.prefs.take().unwrap();
+    model::Live { app: &mut a, w: &mut window }.apply().unwrap();
+    a.prefs = Some(window);
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Inches);
+    set_field(&mut a, "unitsGeneral", json!("points")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Points);
+}
+
+#[test]
+fn imported_rows_follow_a_later_external_reset() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let data = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 7}}).to_string();
+    a.run("prefs.import", json!({"data": data})).unwrap();
+    a.run("prefs.reset", json!({"category": "General"})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
+}
+
+#[test]
+fn a_command_changed_delay_survives_opening_time_normalization() {
+    let mut a = app();
+    a.session.prefs.key_hold_delay = 5.0;
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyHoldDelay", "value": 0.6})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.key_hold_delay, 0.6);
+}
+
+#[test]
+fn an_external_reset_keeps_rows_edited_in_preferences() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "keyboardIncrement", json!(9)).unwrap();
+    let smart = !a.ui.view.smart_guides;
+    set_field(&mut a, "__smartGuides", json!(smart)).unwrap();
+    a.run("prefs.reset", json!({})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 9.0);
+    assert_eq!(a.ui.view.smart_guides, smart);
+}
+
+#[test]
+fn an_external_editor_reset_requests_a_settings_save() {
+    let mut a = app();
+    a.ui.original_editor = serde_json::from_value(json!({"path": "editor"})).unwrap();
+    a.prefs_changed = false;
+    a.session.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
+    a.prefs_changed = false;
+    apply_prefs_resets(&mut a);
+    assert!(a.prefs_changed);
+}
+
+#[test]
+fn apply_refreshes_untouched_rows_from_current_preferences() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 9})).unwrap();
+    set_field(&mut a, "constrainAngle", json!(30)).unwrap();
+    let mut w = a.prefs.take().unwrap();
+    model::Live { app: &mut a, w: &mut w }.apply().unwrap();
+    assert_eq!(w.draft.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert_eq!(w.opened.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert_eq!(w.source.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert!(!w.edited("keyboardIncrement"));
+}
+
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
@@ -119,12 +238,28 @@ fn canvas_color_choices_paint_the_pasteboard() {
     assert!(app().run("prefs.set", json!({"key": "canvasColor", "value": "pink"})).is_err());
 }
 
+#[test]
+fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
+    let mut a = app();
+    a.session.prefs = serde_json::from_value(json!({"canvasColor": "darkGray"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "showArtboardShadows"), json!(true));
+    set_field(&mut a, "showArtboardShadows", json!(false)).unwrap();
+    confirm(&mut a).unwrap();
+    let saved = serde_json::to_value(&a.session.prefs).unwrap();
+    let mut reopened = app();
+    reopened.session.prefs = serde_json::from_value(saved).unwrap();
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "showArtboardShadows"), json!(false));
+    assert_eq!(field(&reopened, "canvasColor"), json!("darkGray"));
+}
+
 /// #4837: the saved Color Scheme, Accent and Canvas Color are the ones the first frame shows, not
 /// the defaults the first UI pass installs.
 #[test]
 fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     let mut app = app();
-    for (key, value) in [("uiColorScheme", "classic"), ("uiAccent", "pink"), ("canvasColor", "white")] {
+    for (key, value) in [("uiColorScheme", "modern"), ("uiAccent", "pink"), ("canvasColor", "white")] {
         app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -133,12 +268,34 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
         out.textures_delta.clear();
         let shown = crate::theme::root_theme(&app.session.prefs);
         assert_ne!(shown.0, crate::theme::root_theme(&Prefs::default()).0, "the saved scheme");
-        // Classic keeps its own accent whatever accent is saved, as production's Classic tokens did.
-        let classic = Prefs { ui_color_scheme: "classic".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
-        let want = crate::theme::root_theme(&classic);
-        assert!(shown.0 == want.0 && shown.2 == want.2, "the saved accent");
+        // Modern seeds the theme with the saved accent; its default accent, Coral, is in its theme files.
+        let coral = Prefs { ui_color_scheme: "modern".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
+        let modern = crate::theme::root_theme(&coral);
+        assert!(shown.0 == modern.0 && shown.2.is_some() && shown.2 != modern.2, "the saved accent");
         assert_eq!(canvas_color(&app.session.prefs.canvas_color), Some(egui::Color32::WHITE));
     }
+}
+
+/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
+/// that saved Modern keeps it, and a value this version does not know draws Classic.
+#[test]
+fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
+    use crate::theme::{Scheme, root_theme};
+    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
+    let fresh = app();
+    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
+    let restored = |saved: Value| {
+        let mut a = app();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        a
+    };
+    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
+    let modern = restored(json!({"uiColorScheme": "modern"}));
+    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
+    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
+    let unknown = restored(json!({"uiColorScheme": "sepia"}));
+    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
@@ -296,6 +453,47 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     reset_preferences(&mut b, PromptChoice::Proceed);
     confirm(&mut b).unwrap();
     assert_eq!(b.session.prefs.units_general, Prefs::default().units_general);
+
+    // A document in the default unit, with another unit saved: the row opens showing the default, and the reset
+    // still resets the saved unit.
+    let mut c = app();
+    c.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    c.run("prefs.set", json!({"values": {"unitsGeneral": "inches"}, "documentUnits": false})).unwrap();
+    assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general);
+    open(&mut c, Some("General"));
+    reset_preferences(&mut c, PromptChoice::Proceed);
+    confirm(&mut c).unwrap();
+    assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
+    assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
 }
 
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
@@ -358,10 +556,13 @@ fn a_page_reset_resets_the_ui_only_row_of_the_page() {
         a.prefs = Some(w);
     };
     reset_page(&mut a, "General");
-    assert_eq!(field(&a, "__taskBar"), json!(default.2), "General: Enable Contextual Task Bar");
-    assert_eq!((field(&a, "__smartGuides"), field(&a, "__snapToGrid")), (json!(!default.0), json!(!default.1)), "the other pages' rows");
+    assert_eq!(field(&a, "__taskBar"), json!(!default.2), "General no longer shows Enable Contextual Task Bar");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a), chosen, "General keeps the Edit Original choice");
+    reset_page(&mut a, "User Interface");
+    assert_eq!(field(&a, "__taskBar"), json!(default.2), "User Interface › Panels and Tools: Enable Contextual Task Bar");
+    assert_eq!((field(&a, "__smartGuides"), field(&a, "__snapToGrid")), (json!(!default.0), json!(!default.1)), "the other pages' rows");
+    confirm(&mut a).unwrap();
     reset_page(&mut a, "File Handling");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
@@ -583,6 +784,111 @@ fn prefs_reset_outside_run_resets_the_ui_only_rows_in_the_next_frame() {
     assert!(!left_task_bar(&b, "Essentials Classic"), "the workspace left keeps the reset value");
 }
 
+/// OK writes only the rows changed in Preferences: a preference, a UI-only row or the document's units changed by a
+/// command while the window is open keeps its new value, and a row changed in the window is still written.
+#[test]
+fn ok_keeps_settings_changed_by_commands_while_preferences_is_open() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let before = ui_rows(&a);
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 9})).unwrap();
+    a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    for id in ["view.smartGuides", "view.snapToGrid", "window.taskBar"] {
+        a.run(id, json!({})).unwrap();
+    }
+    set_field(&mut a, "constrainAngle", json!(30.0)).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 9.0, "the command's preference");
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Millimeters, "the command's units");
+    assert_eq!(ui_rows(&a), (!before.0, !before.1, !before.2), "the commands' UI-only rows");
+    assert_eq!(a.session.prefs.constrain_angle, 30.0, "the row changed in the window");
+    assert_eq!(a.ui.engine_prefs["keyboardIncrement"], json!(9.0), "saved with the UI state");
+
+    // A row changed both ways takes the window's value; Cancel writes nothing.
+    open(&mut a, Some("General"));
+    set_field(&mut a, "keyboardIncrement", json!(3)).unwrap();
+    set_field(&mut a, "constrainAngle", json!(15.0)).unwrap();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 3.0, "the window's value");
+    open(&mut a, Some("General"));
+    set_field(&mut a, "constrainAngle", json!(45.0)).unwrap();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 6})).unwrap();
+    cancel(&mut a);
+    assert_eq!((a.session.prefs.keyboard_increment, a.session.prefs.constrain_angle), (6.0, 15.0), "Cancel writes nothing");
+
+    // A reset in the window is written even where the row already showed the default: a command changed the
+    // preference after the window opened.
+    let default = Prefs::default().keyboard_increment;
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": default})).unwrap();
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 8})).unwrap();
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, default, "the reset is written");
+}
+
+/// A reset in Preferences that leaves a row showing the value it opened with, after a command changed the setting,
+/// still enables Apply, and Apply writes it.
+#[test]
+fn apply_writes_a_reset_of_a_row_a_command_changed() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let live = |a: &mut VectorcraftApp, apply: bool| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut *a, w: &mut w };
+        let differs = m.differs();
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        differs
+    };
+    let mut a = app();
+    let on = a.ui.view.smart_guides;
+    open(&mut a, Some("General"));
+    assert!(!live(&mut a, false), "nothing to apply at open");
+    a.run("view.smartGuides", json!({})).unwrap();
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    assert_eq!(field(&a, "__smartGuides"), json!(on), "the row shows the value it opened with");
+    assert!(live(&mut a, true), "Apply is enabled");
+    assert_eq!(a.ui.view.smart_guides, on, "Apply writes the reset");
+    assert!(!live(&mut a, false), "nothing left to apply");
+}
+
+/// OK with nothing changed in Preferences writes nothing: no preference, no undo step in the document and no save
+/// of the settings.
+#[test]
+fn ok_with_nothing_changed_writes_nothing() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let undo = a.session.active().unwrap().history.undo.len();
+    let prefs = a.session.prefs.clone();
+    a.take_prefs_changed();
+    open(&mut a, Some("Units"));
+    confirm(&mut a).unwrap();
+    assert!(!is_open(&a));
+    assert_eq!(a.session.prefs, prefs);
+    assert_eq!(a.session.active().unwrap().history.undo.len(), undo, "no undo step");
+    assert!(!a.take_prefs_changed(), "the settings are not saved again");
+}
+
+/// Enable Contextual Task Bar left alone in Preferences stays with each workspace: a workspace switch while the
+/// window is open keeps the bar of the workspace switched to, and the workspace left keeps its own.
+#[test]
+fn ok_after_a_workspace_switch_keeps_each_workspaces_task_bar() {
+    let off = crate::workspaces::builtins().into_iter().find(|w| !w.record.task_bar).expect("a workspace saved with the bar off");
+    let mut a = app();
+    crate::workspaces::switch(&mut a, crate::workspaces::ESSENTIALS).unwrap();
+    assert!(a.ui.task_bar, "Essentials starts with the bar on");
+    open(&mut a, Some("General"));
+    a.run("window.workspace", json!({"name": off.name})).unwrap();
+    set_field(&mut a, "keyboardIncrement", json!(3)).unwrap();
+    confirm(&mut a).unwrap();
+    assert!(!a.ui.task_bar, "{} keeps its bar off", off.name);
+    assert!(left_task_bar(&a, crate::workspaces::ESSENTIALS), "Essentials keeps its bar on");
+}
+
 #[test]
 fn old_pref_files_keep_their_brightness() {
     let mut a = app();
@@ -590,6 +896,99 @@ fn old_pref_files_keep_their_brightness() {
     a.ui.engine_prefs = Value::Null;
     restore(&mut a);
     assert_eq!(a.session.prefs.ui_brightness, "light");
+}
+
+/// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
+/// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
+#[test]
+fn the_documented_title_bar_state_is_not_a_preferences_field() {
+    let mut a = app();
+    a.titlebar_from_env = true;
+    a.desktop_keeps_frame = true;
+    open(&mut a, Some("User Interface"));
+    let listed = fields(&a).expect("Preferences is open");
+    assert!(listed.contains_key("systemTitleBar"), "the setting is listed");
+    for field in ["__titlebarFromEnv", "__desktopKeepsFrame"] {
+        assert!(
+            !include_str!("../../../../docs/control-protocol.md").contains(&format!("`{field}`")),
+            "docs/control-protocol.md names {field}, which Preferences does not list"
+        );
+        assert!(!listed.contains_key(field), "{field} is listed");
+        let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
+        assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
+}
+
+/// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
+/// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
+/// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
+/// reads the scratch disk choices.
+#[test]
+fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() {
+    const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
+    let mut a = app();
+    let values = json!({"scratchPrimary": "None", "scratchSecondary": "Startup", "copyAicb": true, "aicbMode": "preservePaths"});
+    a.run("prefs.set", json!({"values": values})).unwrap();
+    for key in UNREAD {
+        assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "prefs.get {key}");
+    }
+
+    open(&mut a, None);
+    for key in UNREAD {
+        assert!(row_state(&mut a, key).is_none(), "{key} is not shown");
+    }
+    for key in ["pluginsFolder", "copyAsSvg", "pasteTextFormatting"] {
+        assert!(row_state(&mut a, key).is_some(), "{key} is still shown");
+    }
+    let titles = with_pages(&mut a, |pages| {
+        pages
+            .iter()
+            .flat_map(|p| &p.groups)
+            .filter(|g| g.rows.iter().any(|r| r.visible))
+            .filter_map(|g| g.title.map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert!(!titles.iter().any(|t| t == "Scratch Disks"), "no Scratch Disks section: {titles:?}");
+    let stored = a.session.prefs.clone();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs, stored, "OK keeps them");
+    for (page, shown, default) in
+        [("Plug-ins & Scratch Disks", "pluginInstructionBudget", json!("normal")), ("Clipboard Handling", "copyAsSvg", json!(true))]
+    {
+        a.run("prefs.set", json!({"values": {"pluginInstructionBudget": "large", "copyAsSvg": false}})).unwrap();
+        open(&mut a, Some(page));
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.reset_page(page);
+        a.prefs = Some(w);
+        confirm(&mut a).unwrap();
+        for key in UNREAD {
+            assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "Reset Section of {page} keeps {key}");
+        }
+        assert_eq!(a.run("prefs.get", json!({"key": shown})).unwrap(), default, "Reset Section of {page} resets {shown}");
+    }
+
+    snapshot(&mut a);
+    let saved = serde_json::to_vec(&a.ui).unwrap();
+    let mut b = app();
+    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    restore(&mut b);
+    for key in UNREAD {
+        assert_eq!(b.run("prefs.get", json!({"key": key})).unwrap(), values[key], "the saved UI state keeps {key}");
+    }
+
+    let data = a.run("prefs.export", json!({})).unwrap()["data"].as_str().expect("the file's text").to_string();
+    let mut c = app();
+    c.run("prefs.import", json!({"data": data})).unwrap();
+    assert!(c.session.prefs.copy_aicb, "the exported file keeps copyAicb");
+    assert_eq!(c.session.prefs.aicb_mode, "preservePaths", "the exported file keeps aicbMode");
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"scratchPrimary": "None", "scratchSecondary": "Startup"}});
+    c.run("prefs.import", json!({"data": file.to_string()})).unwrap();
+    assert_eq!(
+        (c.session.prefs.scratch_primary.as_str(), c.session.prefs.scratch_secondary.as_str()),
+        ("None", "Startup"),
+        "import reads the choices"
+    );
 }
 
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
@@ -1070,7 +1469,7 @@ fn access_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> (Vec<(Strin
         script_access::show(a, &mut w.script_access, ui);
         a.prefs = Some(w);
     });
-    (crate::tests_removeanchors::shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>()), out)
+    (crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes)), out)
 }
 
 /// The texts of General › Script File Access after the frames it lays itself out in.
@@ -1340,4 +1739,546 @@ fn script_file_access_revoke_names_the_whole_path() {
         assert!(descriptions.iter().any(|d| d.ends_with(&*whole)), "{whole} in {descriptions:?}");
     }
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// One frame of the Reset All Warning Dialogs row in the window's context with `events` → the texts it drew, each
+/// with its place.
+fn reset_warnings_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+    let out = crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+        let Some(mut w) = a.prefs.take() else { return };
+        let _ = model::Live { app: &mut *a, w: &mut w }.custom_row(ui, "resetWarningDialogs");
+        a.prefs = Some(w);
+    });
+    crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// Clicks Reset All Warning Dialogs with the pointer.
+fn click_reset_warnings(a: &mut VectorcraftApp) {
+    reset_warnings_frame(a, vec![]);
+    let texts = reset_warnings_frame(a, vec![]);
+    let label = "Reset All Warning Dialogs";
+    let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    reset_warnings_frame(a, vec![egui::Event::PointerMoved(at)]);
+    reset_warnings_frame(a, vec![press(true)]);
+    reset_warnings_frame(a, vec![press(false)]);
+}
+
+/// General › Preferences File shows Reset All Warning Dialogs after Reset All Preferences…. With a warning off,
+/// the button turns it back on in the window and OK saves it. With every warning on, the button is dimmed and
+/// a click leaves the row untouched.
+#[test]
+fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showExternalScriptWarning", "value": false})).unwrap();
+    open(&mut a, Some("General"));
+    let rows: Vec<(String, String)> = with_pages(&mut a, |pages| {
+        let general = pages.iter().find(|p| p.id == "General").expect("a General page");
+        general.groups.iter().flat_map(|g| g.rows.iter().map(|r| (g.title.unwrap_or_default().to_string(), r.key.to_string()))).collect()
+    });
+    let at = |key: &str| rows.iter().position(|(_, k)| k == key).unwrap_or_else(|| panic!("no {key} in {rows:?}"));
+    let (file, reset) = (at("prefsFile"), at("resetWarningDialogs"));
+    assert!(file < reset && rows[reset].0 == "Preferences File", "the button follows Reset All Preferences… under Preferences File: {rows:?}");
+
+    click_reset_warnings(&mut a);
+    assert_eq!(field(&a, "showExternalScriptWarning"), json!(true), "the window shows the warning on");
+    assert!(!a.session.prefs.show_external_script_warning, "nothing is saved before OK");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.show_external_script_warning, "OK saves the warning on");
+
+    open(&mut a, Some("General"));
+    click_reset_warnings(&mut a);
+    assert!(!a.prefs.as_ref().unwrap().touched.contains("showExternalScriptWarning"), "a dimmed button changes nothing");
+}
+
+/// Preferences › AI Integrations (desktop): the page is there while the window has an agents link, it opens by
+/// name, and OK saves an edited agent setting through `prefs.agents` instead of `prefs.set`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_integrations_page_saves_the_agent_settings_on_ok() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some("ai integrations"));
+    assert_eq!(page(&a), Some(crate::agents::PAGE_TITLE));
+    assert!(with_pages(&mut a, |pages| pages.iter().any(|p| p.id == crate::agents::PAGE_TITLE && p.custom)));
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Once input injected through the control channel has reached the open window, OK does not save agent settings
+/// changed in it while it stays open: an edit made there (such as a folder typed on AI Integrations that lands in a
+/// later pass) is undone and OK says why. In a window the person opens again, OK saves what they enter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
+    use craft::automation::ControlRequest;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx)).with_agents(agents);
+    let ctx = crate::testing::ui_context();
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "A"}));
+    tx.send(req).unwrap();
+    a.run_control(&ctx);
+    for _ in 0..3 {
+        crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    }
+    assert!(is_open(&a));
+    let read_root = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot"));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/everything");
+    let refused = confirm(&mut a).expect_err("the agent folder edited while automation drove the window is not saved");
+    assert!(refused.contains("person at the keyboard"), "{refused}");
+    assert!(saved.lock().unwrap().is_empty(), "nothing saved");
+    assert!(is_open(&a), "the window stays open");
+    assert_ne!(read_root(&a).as_deref(), Some("/everything"), "the edit is undone in the window");
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/later");
+    a.ui.answering_control = true;
+    assert!(confirm(&mut a).is_err(), "an OK automation sends");
+    a.ui.answering_control = false;
+    assert_eq!(read_root(&a).as_deref(), Some("/later"), "an OK automation sends leaves the draft as it is");
+    assert!(confirm(&mut a).is_err(), "the window stays guarded while it is open");
+    assert!(saved.lock().unwrap().is_empty(), "still nothing saved");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/chosen");
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/chosen".to_string()), "the person's own edit");
+}
+
+/// An OK a control request sends saves no agent setting the person changed, and leaves their edit in the window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/mine");
+    a.ui.answering_control = true;
+    let r = confirm(&mut a);
+    a.ui.answering_control = false;
+    assert!(r.is_err(), "{r:?}");
+    assert!(saved.lock().unwrap().is_empty());
+    assert_eq!(a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot")).as_deref(), Some("/mine"));
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/mine".to_string()));
+}
+
+/// OK sends only the agent settings changed in the window: one changed through `prefs.agents` while Preferences is
+/// open keeps its new value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.run("prefs.agents", json!({"readRoot": "/elsewhere"})).unwrap();
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let last = saved.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
+    assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Without the suite's `AI-MCP` flag, "Let AI agents use this window" is ticked only by the person: an agent's click
+/// through the control channel reaches the window and leaves it off, and the person's own click turns it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_persons_click_lets_agents_use_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    const NAME: &str = "Let AI agents use this window";
+    fn pass(a: &mut VectorcraftApp, events: Vec<Event>) -> egui::accesskit::TreeUpdate {
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let time = ctx.input(|i| i.time) + 0.1;
+        let raw = RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+    }
+    let on = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<bool>("integrations.connectAgents")).unwrap_or(false);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    for _ in 0..4 {
+        pass(&mut a, vec![]);
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    for _ in 0..3 {
+        pass(&mut a, vec![]);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert!(!on(&a), "an agent's click doesn't let agents in");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    let mut tree = pass(&mut a, vec![]);
+    for _ in 0..3 {
+        tree = pass(&mut a, vec![]);
+    }
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(NAME) && n.bounds().is_some()).expect("the checkbox, by its name");
+    let b = node.bounds().unwrap();
+    let at = Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    pass(&mut a, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        pass(&mut a, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    pass(&mut a, vec![]);
+    assert!(on(&a), "the person's click");
+}
+
+/// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
+/// widgets are laid out right to left.
+fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(a, &ctx, egui::RawInput::default());
+    let root = a.frame_input(craft::ui::runtime::frame::take_output(&ctx)).root.direction.is_rtl();
+    (root, ctx.global_style().right_to_left)
+}
+
+/// User Interface › Direction: Language lays an Arabic, Persian or Hebrew interface out right to left and an English one
+/// left to right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+#[test]
+fn direction_follows_the_language_unless_set() {
+    let mut a = app();
+    assert_eq!(a.session.prefs.ui_direction, "language");
+    assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
+    for rtl in ["ar", "fa", "he"] {
+        a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
+        assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
+    }
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "ltr"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "Left to Right keeps a Persian interface left to right");
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "en"})).unwrap();
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "Right to Left lays an English interface out right to left");
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "language"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "back to the language's direction");
+}
+
+/// Direction chosen in Preferences shows before OK, Cancel puts the saved one back, and OK keeps it.
+#[test]
+fn direction_shows_before_ok_and_cancel_restores_it() {
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "the draft's direction shows while the window is open");
+    cancel(&mut a);
+    assert_eq!(interface_rtl(&mut a), (false, false), "Cancel puts the saved direction back");
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_direction, "rtl");
+    assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
+}
+
+/// An unavailable explicit preference keeps its identity and never claims to follow the locale.
+#[test]
+fn unavailable_interface_language_is_not_displayed_as_auto() {
+    use crate::i18n::{Lang, LangExt as _};
+    use craft::ui::patterns::preferences::RowKind;
+    let gu = Lang::from_code("gu").unwrap();
+    for (pref, available, expected, enabled) in [
+        ("gu", false, "gu", false),
+        ("gu", true, "gu", true),
+        ("auto", false, "auto", true),
+        ("en", false, "en", true),
+        ("GU", true, "gu", true),
+        ("unknown", false, "unknown", false),
+    ] {
+        let languages = if available { vec![Lang::EN, gu] } else { vec![Lang::EN] };
+        let RowKind::Choice { value, options, .. } = model::language_choice(pref, languages) else { panic!("language choice") };
+        assert_eq!(value, expected);
+        let entry = options.iter().find(|e| e.value() == Some(&value)).unwrap();
+        assert_eq!(entry.is_enabled(), enabled);
+        if !enabled {
+            assert_eq!(entry.label().as_str(), "Language unavailable");
+        }
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "gu"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    with_pages(&mut a, |_| {});
+    assert_eq!(field(&a, "interfaceLanguage"), json!("gu"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.interface_language, "gu");
+}
+
+/// The preferences shown on another page than their category's, with the UI-only Enable Contextual Task Bar.
+const MOVED: &[(&str, &str, &str)] = &[
+    ("selectSameTintPercent", "General", "Selection & Anchor Display"),
+    ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
+    ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("linuxDisplayServer", "Performance", "User Interface"),
+    ("monitorProfileDisplay", "Performance", "User Interface"),
+    ("smoothBitmaps", "File Handling", "User Interface"),
+    ("antiAliasedBitmaps", "File Handling", "User Interface"),
+];
+
+/// A value of the preference `key` other than its default.
+fn other_value(key: &str) -> Value {
+    use vectorcraft_engine::cmd::prefscmds::PrefKind;
+    let default = Prefs::default().to_json()[key].clone();
+    match &spec(key).expect("a preference").kind {
+        PrefKind::Bool => json!(!default.as_bool().expect("a flag")),
+        PrefKind::Choice(opts) => json!(opts.iter().map(|o| o.0).find(|o| Some(*o) != default.as_str()).expect("another choice")),
+        _ => panic!("`{key}` is neither a flag nor a choice"),
+    }
+}
+
+/// Reset Section of the page `page` in the open window.
+fn reset_section(a: &mut VectorcraftApp, page: &str) {
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut *a, w: &mut w }.reset_page(page);
+    a.prefs = Some(w);
+}
+
+/// A built group: its title and its rows' keys.
+type Group = (Option<String>, Vec<String>);
+
+/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// page's sections are built in order with their titles, and only a page's first section may be untitled.
+#[test]
+fn every_setting_has_one_place_under_a_titled_section() {
+    use std::collections::BTreeMap;
+    let ids: Vec<&str> = placement::PREF_PLACEMENT.iter().map(|p| p.id).collect();
+    assert_eq!(ids, PREF_CATEGORIES, "a page per category, in order");
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in placement::PREF_PLACEMENT.iter().flat_map(|p| p.keys()) {
+        *count.entry(key).or_default() += 1;
+    }
+    let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    bad.extend(
+        PREF_SPECS
+            .iter()
+            .map(|s| s.key)
+            .chain(UI_FIELDS.iter().map(|f| f.0))
+            .filter(|k| !count.contains_key(k))
+            .map(|k| format!("`{k}` has no place")),
+    );
+    for page in placement::PREF_PLACEMENT {
+        for (i, section) in page.sections.iter().enumerate() {
+            if i > 0 && section.title.is_empty() {
+                bad.push(format!("{}: an untitled section after the first", page.id));
+            }
+            if page.sections.len() > 1 && section.title.is_empty() && section.keys.len() > 1 {
+                bad.push(format!("{}: an untitled section beside titled ones", page.id));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+
+    let mut a = app();
+    open(&mut a, None);
+    let built: Vec<(String, Vec<Group>)> = with_pages(&mut a, |pages| {
+        pages
+            .iter()
+            .map(|p| {
+                let groups = p.groups.iter().map(|g| (g.title.map(str::to_string), g.rows.iter().map(|r| r.key.to_string()).collect())).collect();
+                (p.id.to_string(), groups)
+            })
+            .collect()
+    });
+    for page in placement::PREF_PLACEMENT {
+        let (_, groups) = built.iter().find(|(id, _)| id == page.id).expect("the page is built");
+        let want: Vec<Group> = page
+            .sections
+            .iter()
+            .map(|s| ((!s.title.is_empty()).then(|| s.title.to_string()), s.keys.iter().map(|k| k.to_string()).collect()))
+            .collect();
+        assert_eq!(groups, &want, "{}: every placed row is built, under its section, in order", page.id);
+    }
+}
+
+/// A setting shown on another page keeps its category: `prefs.list` reports it and `prefs.reset {category}` resets
+/// it, and the page that shows it does not.
+#[test]
+fn a_moved_setting_keeps_its_category_for_prefs_list_and_prefs_reset() {
+    let moved: Vec<(&str, &str, &str)> = PREF_SPECS
+        .iter()
+        .filter_map(|s| placement::place(s.key).filter(|(p, _)| p.id != s.category).map(|(p, _)| (s.key, s.category, p.id)))
+        .collect();
+    let mut want = MOVED.to_vec();
+    want.sort_by_key(|m| PREF_SPECS.iter().position(|s| s.key == m.0));
+    assert_eq!(moved, want);
+    assert_eq!(placement::place("__taskBar").map(|(p, s)| (p.id, s.title)), Some(("User Interface", "Panels and Tools")));
+    let mut a = app();
+    let list = a.run("prefs.list", json!({})).unwrap();
+    for &(key, category, page) in MOVED {
+        let listed = list.as_array().unwrap().iter().find(|p| p["key"] == key).expect("listed");
+        assert_eq!(listed["category"], category, "{key}: prefs.list keeps its category");
+        let default = Prefs::default().to_json()[key].clone();
+        a.run("prefs.set", json!({"key": key, "value": other_value(key)})).unwrap();
+        a.run("prefs.reset", json!({"category": page})).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], other_value(key), "{key}: a reset of {page}, where it shows, keeps it");
+        a.run("prefs.reset", json!({"category": category})).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], default, "{key}: a reset of {category} resets it");
+    }
+}
+
+/// Reset Section resets the settings its page shows: a moved setting is reset on the page that shows it, platform
+/// hidden or not, and not on its category's page. Cancel then keeps the value in use, and Apply writes the default.
+#[test]
+fn reset_section_resets_the_settings_its_page_shows() {
+    for &(key, category, page) in MOVED {
+        let default = Prefs::default().to_json()[key].clone();
+        let other = other_value(key);
+        let mut a = app();
+        a.run("prefs.set", json!({"key": key, "value": other})).unwrap();
+        open(&mut a, Some(page));
+        assert_eq!(field(&a, key), other, "{key}: the window shows the saved value");
+        reset_section(&mut a, category);
+        assert_eq!(field(&a, key), other, "{key}: Reset Section of {category}, which no longer shows it, keeps it");
+        reset_section(&mut a, page);
+        assert_eq!(field(&a, key), default, "{key}: Reset Section of {page} resets it");
+        cancel(&mut a);
+        assert_eq!(a.session.prefs.to_json()[key], other, "{key}: Cancel keeps the value in use");
+        open(&mut a, Some(page));
+        reset_section(&mut a, page);
+        apply(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], default, "{key}: Apply writes the default");
+        cancel(&mut a);
+    }
+}
+
+/// Opening the window on any page, as Edit › Preferences, a Settings menu item or a saved toolbar button does with
+/// `edit.preferences {category}`, or choosing a page with `__category` while a search has text, shows that page, and
+/// the page holds the rows placed on it.
+#[test]
+fn every_way_to_a_page_shows_the_rows_placed_on_it() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{list_pages, shown_position};
+
+    let query = "e";
+    for placed in placement::PREF_PLACEMENT {
+        let mut a = app();
+        a.run("edit.preferences", json!({"category": placed.id.to_lowercase()})).unwrap();
+        assert_eq!(page(&a), Some(placed.id));
+        let keys: Vec<String> = with_pages(&mut a, |pages| {
+            let shown = pages.iter().find(|p| p.id == placed.id).expect("the page");
+            shown.groups.iter().flat_map(|g| &g.rows).map(|r| r.key.to_string()).collect()
+        });
+        assert_eq!(keys, placed.keys().collect::<Vec<_>>(), "{}", placed.id);
+        cancel(&mut a);
+        // The search matches rows on both the starting page and the chosen page.
+        let other = if placed.id == "Devices" { "General" } else { "Devices" };
+        open(&mut a, Some(other));
+        set_field(&mut a, "__search", json!(query)).unwrap();
+        set_field(&mut a, "__category", json!(placed.id)).unwrap();
+        let search = field(&a, "__search");
+        assert_eq!(search, json!(query), "the search keeps its text");
+        let matcher = Matcher::new(&Folder::new("en"), search.as_str().unwrap());
+        let selected = page(&a).expect("a selected page").to_owned();
+        with_pages(&mut a, |pages| {
+            let listed = list_pages(pages, &matcher);
+            assert!(listed.iter().any(|page| pages[page.index].id == other), "{other}: listed during the search");
+            let shown = shown_position(&listed, pages, &selected).map(|position| pages[listed[position].index].id);
+            assert_eq!(shown, Some(placed.id), "{}: chosen during the search", placed.id);
+        });
+        cancel(&mut a);
+    }
+}
+
+/// The search finds a setting by its section's title in English and in the interface's language, and by the other
+/// words people use for it; a match on another page lists that page.
+#[test]
+fn search_finds_settings_by_section_title_and_other_words() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{list_pages, row_shown};
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let folder = Folder::new("en");
+    let found = |a: &mut VectorcraftApp, query: &str| -> Vec<(String, String)> {
+        let matcher = Matcher::new(&folder, query);
+        with_pages(a, |pages| {
+            list_pages(pages, &matcher)
+                .iter()
+                .flat_map(|listed| {
+                    let page = &pages[listed.index];
+                    page.groups
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .filter(|r| row_shown(&matcher, listed, r))
+                        .map(|r| (page.id.to_string(), r.key.to_string()))
+                })
+                .collect()
+        })
+    };
+    let mouse = found(&mut a, "Mouse, Trackpad and Keyboard");
+    for key in ["zoomWithMouseWheel", "scrubNumericFields", "holdShortcuts"] {
+        assert!(mouse.contains(&("General".into(), key.into())), "{key} in {mouse:?}");
+    }
+    assert!(!mouse.iter().any(|(_, k)| k == "keyboardIncrement"), "{mouse:?}");
+    for (query, page, key) in [
+        ("autosave", "File Handling", "autosaveInterval"),
+        ("undo", "Performance", "historyStates"),
+        ("Panels and Tools", "User Interface", "__taskBar"),
+        ("Artboards", "General", "moveLockedWithArtboard"),
+    ] {
+        let hits = found(&mut a, query);
+        assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
+    }
+    let task_bar = found(&mut a, "Enable Contextual Task Bar");
+    let pages: Vec<&str> = task_bar.iter().filter(|(_, k)| k == "__taskBar").map(|(p, _)| p.as_str()).collect();
+    assert_eq!(pages, ["User Interface"], "a match on another page lists that page");
+    // A translated section title is in the row's search text, whichever language the interface is in.
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let grid = crate::i18n::tr(de, "Grid");
+    assert_ne!(grid, "Grid", "German translates Grid");
+    let words = model::keywords_in(de, "gridColor", "Color");
+    assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
 }

@@ -16,10 +16,10 @@
 //! click changes nothing. The Selection and Blend tools hit the widgets and the canvas draws them
 //! from the same geometry.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::live::{Spine, blend_layout_line};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
@@ -271,10 +271,10 @@ mod tests {
     use crate::select::SelectionTool;
     use crate::testutil::*;
     use crate::{Mods, PointerKind, Tool, ToolKey};
+    use craft_geom::{PathData, Rect, SubPath, shapes};
     use std::sync::Arc;
     use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpec};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{PathData, Rect, SubPath, shapes};
 
     const UP: Vec2 = Vec2::new(0.0, -1.0);
 

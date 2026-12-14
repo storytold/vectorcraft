@@ -45,8 +45,9 @@ fn raster_option_rows_reach_the_export_params() {
             assert_eq!(gif[10] & 0x07, 1, "a global colour table of 4 entries");
         }),
         ("png8", &[("reduction", json!("gray"))], |png| assert_eq!(png[25], 3, "indexed")),
-        ("webp", &[("lossless", json!("false")), ("quality", json!(40))], |file| {
+        ("webp", &[("lossless", json!("false")), ("quality", json!(40)), ("embedIcc", json!(false))], |file| {
             assert!(file.windows(4).any(|w| w == b"VP8 ") && !file.windows(4).any(|w| w == b"VP8L"), "lossy");
+            assert!(!file.windows(4).any(|w| w == b"ICCP"), "no profile");
         }),
         ("tiff", &[("byteOrder", json!("big")), ("colorModel", json!("cmyk")), ("lzw", json!(false))], |tiff| assert_eq!(&tiff[..4], b"MM\0*")),
         ("tga", &[("depth", json!("32"))], |tga| assert_eq!((tga[16], tga[17]), (32, 8))),
@@ -165,7 +166,8 @@ fn text_export_options_write_the_stories() {
     assert_eq!((path.as_str(), bytes.as_slice()), ("/out/Untitled-1.txt", &b"Hello\r\nthere\r\n"[..]));
 }
 
-/// WebP is lossless by default, and OK writes a lossless file without a note.
+/// WebP is lossless with the sRGB profile by default, and OK writes a lossless file holding the
+/// profile, without a note.
 #[test]
 fn webp_is_lossless_by_default() {
     let (mut app, written) = app(1);
@@ -175,7 +177,9 @@ fn webp_is_lossless_by_default() {
     frame(&mut app);
     confirm(&mut app);
     assert!(!app.ui.status.contains("note"), "{}", app.ui.status);
-    assert_eq!(&written.borrow()[0].1[12..16], b"VP8L", "lossless by default");
+    let file = written.borrow()[0].1.clone();
+    assert!(file.windows(4).any(|w| w == b"VP8L"), "lossless by default");
+    assert!(file.windows(4).any(|w| w == b"ICCP"), "the profile by default");
 }
 
 #[test]

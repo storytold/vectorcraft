@@ -5,13 +5,13 @@
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use craft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use vectorcraft_doc::{
     Node, NodeId, NodeKind,
     dimension::{self, Dimension, DimensionMode, DimensionOptions, DimensionSource, FreePoint, Orientation, PointRef, SegmentRef},
 };
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 /// The three kinds of dimension the tool draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,7 +41,8 @@ impl Kind {
     }
 }
 
-/// What the pointer is over. `Extent` is a path hovered with Alt held: its overall width or height.
+/// What the pointer is over. `Extent` is a path hovered with Alt held: its overall width or height,
+/// to the outside of its strokes.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     Segment(SegmentRef),
@@ -50,17 +51,28 @@ enum Target {
     Extent { node: NodeId },
 }
 
-/// A path and the document its outermost points ([`dimension::extents`]) were read from
-/// ([`whole_box_source`]), with the points.
-type WholeBox = ((NodeId, (u64, u64, usize)), Option<[(Point, Point); 2]>);
+/// A path and the document its outermost points ([`whole_ends`]) were read from
+/// ([`whole_box_source`]).
+type WholeBoxKey = (NodeId, (u64, u64, usize));
+
+/// The key of a path's outermost points ([`WholeBoxKey`]), with the points.
+type WholeBox = (WholeBoxKey, Option<[(Point, Point); 2]>);
 
 /// The document a path's box is read from, with what identifies it: while an interaction is in
 /// progress, the document as it began; otherwise the document `cx` shows, at its revision.
-fn whole_box_source<'a>(cx: &ToolContext<'a>, node: NodeId) -> (&'a vectorcraft_doc::Document, (NodeId, (u64, u64, usize))) {
+fn whole_box_source<'a>(cx: &ToolContext<'a>, node: NodeId) -> (&'a vectorcraft_doc::Document, WholeBoxKey) {
     match cx.interaction_doc {
         Some(began) => (began, (node, (cx.revision.0, 0, std::ptr::from_ref(began).addr()))),
         None => (cx.doc, (node, (cx.revision.0, cx.revision.1, 0))),
     }
+}
+
+/// The outermost points a dimension the tool places on the whole path `node` measures
+/// ([`dimension::preview_extents`]): moved out to the outside of the path's strokes, whether Use
+/// Preview Bounds is on or off. The dimension records `"preview": true`, so it measures to there
+/// after later edits too.
+fn whole_ends(doc: &vectorcraft_doc::Document, node: NodeId) -> Option<[(Point, Point); 2]> {
+    dimension::preview_extents(doc, node)
 }
 
 #[derive(Default)]
@@ -85,13 +97,13 @@ pub struct DimensionTool {
     /// Where the next Linear pick lands, as last worked out for the pointer (for the overlays).
     snapped: Option<(Point, Option<PointRef>)>,
     /// Whether the last Linear pick worked out landed on the end of a line of a dimension already
-    /// drawn, or on a corner of a path's preview bounds (shown as an anchor).
+    /// drawn, or on a corner of an object's preview bounds (shown as an anchor).
     on_end: bool,
-    /// The path that holds the last Linear pick worked out, when it landed on a corner of that
-    /// path's preview bounds.
+    /// The path that holds the last Linear pick worked out, when it landed on a corner or an edge
+    /// of an object's preview bounds (the type object, when type holds it).
     corner: Option<NodeId>,
-    /// The path that holds the first Linear point, when it was picked on a corner of that path's
-    /// preview bounds.
+    /// The path that holds the first Linear point, when it was picked on a corner or an edge of an
+    /// object's preview bounds (the type object, when type holds it).
     first_corner: Option<NodeId>,
     /// The link the first Linear point took at its click when it was not on an anchor: held
     /// against the path whose preview-bounds corner it was picked on, or on the segment under it.
@@ -165,8 +177,8 @@ fn orientation_at(a: Point, b: Point, p: Point) -> Orientation {
         .map_or(Orientation::Aligned, |(_, orientation)| orientation)
 }
 
-/// The box through a path's outermost points ([`dimension::extents`]): left, top, right and
-/// bottom.
+/// The box through a path's outermost points moved out to its strokes ([`whole_ends`]): left, top,
+/// right and bottom.
 fn extent_box([(left, right), (top, bottom)]: [(Point, Point); 2]) -> Rect {
     Rect::new(left.x, top.y, right.x, bottom.y)
 }
@@ -202,7 +214,7 @@ const ANCHOR_REACH: f64 = 8.0;
 /// `at` as a Shift click picks it: the direction from `last` snapped to 45° steps (from the
 /// constrain angle), the distance kept.
 fn constrained(cx: &ToolContext, last: Point, at: Point) -> Point {
-    last + vectorcraft_geom::constrain_angle_from(at - last, 45.0, cx.constrain_angle)
+    last + craft_geom::constrain_angle_from(at - last, 45.0, cx.constrain_angle)
 }
 
 /// Nearest editable segment, with bounded work and no snapping to dimension artwork itself.
@@ -226,7 +238,7 @@ fn pick_among<'a>(cx: &ToolContext, p: Point, roots: impl Iterator<Item = &'a No
                         return;
                     }
                     *budget -= 1;
-                    use vectorcraft_geom::kurbo::ParamCurveNearest;
+                    use craft_geom::kurbo::ParamCurveNearest;
                     let near = sp.segment(i).nearest(p, 1e-4);
                     if near.distance_sq < *dist * *dist {
                         *dist = near.distance_sq.sqrt();
@@ -298,19 +310,28 @@ fn anchor_under_where(cx: &ToolContext, p: Point, keep: impl Fn(NodeId) -> bool)
     best.map(|(_, at, r)| (at, r))
 }
 
-/// The geometric bounds of the paths [`preview_corner`] looked at, and the preview bounds of
+/// The geometric bounds of the objects [`preview_snap`] looked at, and the preview bounds of
 /// those it measured, kept while the document is unchanged, so that the pointer moving over the
-/// art measures each path once.
+/// art measures each object once.
 #[derive(Default)]
 struct PreviewBoxes {
     revision: Option<(u64, u64)>,
     geometric: HashMap<NodeId, Option<Rect>>,
     preview: HashMap<NodeId, Option<Rect>>,
-    /// The editable path holding each corner of a measured object's preview bounds, found when
-    /// the object is measured, so that a pointer move reads no member.
+    /// The editable path or type object holding each corner of a measured object's preview
+    /// bounds, found when the object is measured, so that a pointer move reads no member.
     holders: HashMap<NodeId, [Option<NodeId>; 4]>,
     /// Whether a point at each corner (by object and corner number) can be held against its path.
     holdable: HashMap<(NodeId, usize), bool>,
+}
+
+/// Where [`preview_snap`] puts a Linear pick on the preview bounds: the nearest corner within
+/// reach, and the nearest point of an edge within reach with the path or type object it is held
+/// against.
+#[derive(Clone, Copy, Debug, Default)]
+struct PreviewSnap {
+    corner: Option<PreviewCorner>,
+    edge: Option<(Point, NodeId)>,
 }
 
 /// How many member paths one pointer move may read to measure objects not yet measured, apart
@@ -322,21 +343,24 @@ const PREVIEW_MEMBER_WORK: usize = 20_000;
 #[derive(Clone, Copy, Debug)]
 struct PreviewCorner {
     at: Point,
-    /// The path the point is held against.
+    /// The path the point is held against, or the type object it lies on (type holds no point).
     holder: NodeId,
     /// The same corner of the object's geometric bounds: an anchor of `holder` there is the
     /// anchor the corner stands in for.
     stands_for: Point,
 }
 
-/// With Use Preview Bounds on, the corner of a path's or compound path's preview bounds (its
-/// strokes and effects included) nearest `p` within reach, on any editable one whose preview
-/// bounds differ from its geometric bounds. In a compound path, the member whose own box reaches
-/// nearest to the corner holds it. The work is bounded, and dimension artwork is skipped, as in
-/// [`pick`]: the objects visited count against one budget, and the member paths read to measure
-/// them against [`PREVIEW_MEMBER_WORK`]. `cache` keeps the bounds and holders measured for the
-/// document's revision.
-fn preview_corner(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Option<PreviewCorner> {
+/// With Use Preview Bounds on, where a Linear pick at `p` lands on the preview bounds (strokes and
+/// effects included) of a path, a compound path, type, or a group or layer with fills, strokes or
+/// effects of its own, on any editable one whose preview bounds differ from its geometric bounds:
+/// the corner nearest `p` within reach, and the point of an edge nearest `p` within the same
+/// reach. In a compound path, group or layer, the member path or type object whose own box
+/// reaches nearest to a corner holds it, and a point on an edge is held by the holder of the
+/// edge's nearer corner. The work is bounded, and dimension artwork is skipped, as in [`pick`]:
+/// the objects visited count against one budget, and the members read to measure them against
+/// [`PREVIEW_MEMBER_WORK`]. `cache` keeps the bounds and holders measured for the document's
+/// revision.
+fn preview_snap(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> PreviewSnap {
     struct Walk<'a, 'c> {
         symbols: Option<vectorcraft_doc::SymbolBoxes<'a>>,
         doc: &'a vectorcraft_doc::Document,
@@ -344,9 +368,11 @@ fn preview_corner(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Optio
         p: Point,
         reach: f64,
         budget: usize,
-        /// Member paths left to read for objects not yet measured.
+        /// Members left to read for objects not yet measured.
         work: usize,
         best: Option<(f64, PreviewCorner)>,
+        /// The nearest point of an edge so far: its distance, where it is and what holds it.
+        edge: Option<(f64, Point, NodeId)>,
     }
     /// Takes `count` from the member work left, or nothing when less is left.
     fn charge(work: &mut usize, count: usize) -> bool {
@@ -359,14 +385,65 @@ fn preview_corner(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Optio
     fn corners(r: Rect) -> [Point; 4] {
         [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
     }
-    /// For each corner of `preview`, the path whose own box reaches nearest to it: in a compound
-    /// path, the member that puts that corner where it is. A hidden or locked member, or one made
-    /// into a guide, gives no corner. One pass reads each member once for all four corners.
-    fn holders<'n>(members: impl Iterator<Item = &'n Node>, preview: Rect) -> [Option<NodeId>; 4] {
+    /// Whether a point at `q` can be held against `holder`: a path holds it by its anchors, except
+    /// a path that cannot (a stroked dot, whose anchors all coincide). Type has no anchors to hold
+    /// a point against: a point on it stays where it was picked.
+    fn holds(doc: &vectorcraft_doc::Document, holder: NodeId, q: Point) -> bool {
+        doc.node(holder).is_some_and(|h| h.path_data().is_none() || FreePoint::on(doc, holder, q).is_some())
+    }
+    /// The objects that can hold a corner of `n`'s preview bounds, each with whether it can be
+    /// edited, read within the member work left in `work` and taken from it. A path or type object
+    /// is its own member, a compound path's members are its paths, and a group's or layer's are
+    /// the paths and type objects in it at any depth. A group or layer holding dimension artwork
+    /// has none: its bounds take in the dimensions. A hidden or locked member, one made into a
+    /// guide, and anything in a hidden or locked group cannot be edited. `None` when `n` holds more
+    /// than is left: a path or compound path then takes nothing from `work`, and a group or layer
+    /// takes as many objects as it read.
+    fn members<'n>(n: &'n Node, work: &mut usize) -> Option<Vec<(&'n Node, bool)>> {
+        /// Reads the members of `n` into `out` until it meets dimension artwork, which sets
+        /// `dimensions`. False when the work ran out first.
+        fn gather<'n>(n: &'n Node, editable: bool, work: &mut usize, dimensions: &mut bool, out: &mut Vec<(&'n Node, bool)>) -> bool {
+            for c in n.children().into_iter().flatten() {
+                if *dimensions {
+                    return true;
+                }
+                if !charge(work, 1) {
+                    return false;
+                }
+                if c.extras().dimension.is_some() {
+                    *dimensions = true;
+                    return true;
+                }
+                let editable = editable && c.visible && !c.locked && !c.is_guide();
+                match &c.kind {
+                    NodeKind::Path { .. } | NodeKind::Text(_) => out.push((c.as_ref(), editable)),
+                    _ => {
+                        if !gather(c, editable, work, dimensions, out) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        let editable = |m: &Node| m.visible && !m.locked && !m.is_guide();
+        match &n.kind {
+            NodeKind::Compound { children, .. } => charge(work, children.len())
+                .then(|| children.iter().map(|c| c.as_ref()).filter(|m| m.path_data().is_some()).map(|m| (m, editable(m))).collect()),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+                let (mut out, mut dimensions) = (vec![], false);
+                gather(n, true, work, &mut dimensions, &mut out).then(|| if dimensions { vec![] } else { out })
+            }
+            _ => charge(work, 1).then(|| vec![(n, editable(n))]),
+        }
+    }
+    /// For each corner of `preview`, the member whose own box reaches nearest to it: in a compound
+    /// path, group or layer, the member that puts that corner where it is. A member that cannot be
+    /// edited gives no corner. One pass reads each member once for all four corners.
+    fn holders(members: &[(&Node, bool)], preview: Rect) -> [Option<NodeId>; 4] {
         let mut best: [Option<(f64, NodeId, bool)>; 4] = [None; 4];
-        for m in members {
+        for &(m, editable) in members {
             let Some(b) = m.geometric_bounds() else { continue };
-            let editable = m.visible && !m.locked && !m.is_guide();
             for ((holder, c), q) in best.iter_mut().zip(corners(b)).zip(corners(preview)) {
                 let gap = c.distance(q);
                 if holder.is_none_or(|(near, _, was)| gap < near || (gap == near && editable && !was)) {
@@ -384,75 +461,105 @@ fn preview_corner(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Optio
         // Only effects, on the object or on one of its fills or strokes, paint further out than
         // its strokes reach.
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-        let reach = n.appearance.outset() + w.reach;
-        // A path is its own member; a compound path's members are its paths.
-        let compound = match &n.kind {
-            NodeKind::Compound { children, .. } => Some(children.as_slice()),
-            _ => None,
+        // Type's character strokes paint around its glyphs as far as its own strokes do.
+        let outset = match &n.kind {
+            NodeKind::Text(t) => n.appearance.outset().max(t.char_stroke_outset()),
+            _ => n.appearance.outset(),
         };
-        let members =
-            || compound.into_iter().flatten().map(|c| c.as_ref()).chain(compound.is_none().then_some(n)).filter(|m| m.path_data().is_some());
-        // Measuring the object, its bounds or its holders, reads every member once.
-        let count = compound.map_or(1, <[_]>::len);
+        let reach = outset + w.reach;
+        // A group or layer is measured when it has fills, strokes or effects of its own. The
+        // strokes and effects of its members paint past its own reach, so it is measured wherever
+        // the pointer is.
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let measures = match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => true,
+            _ => container && vectorcraft_effects::has_container_appearance(n),
+        };
         // A path made into a guide draws as a guide, without its strokes or effects. The pointer
         // test includes the right and bottom edges, as the distance test below does.
         let within = |r: Rect| (r.x0..=r.x1).contains(&w.p.x) && (r.y0..=r.y1).contains(&w.p.y);
-        // Set once this move has paid for reading the members: measuring the preview bounds and
-        // holders on the same move reads them again without a second charge.
-        let mut paid = false;
+        // The members this move read to measure the object's bounds: measuring the preview bounds
+        // and holders on the same move uses them without reading them again.
+        let mut read = None;
+        let full = w.work == PREVIEW_MEMBER_WORK;
         let geometric = match w.cache.geometric.get(&n.id) {
-            _ if n.is_guide() || members().next().is_none() => None,
+            _ if !measures || n.is_guide() => None,
             Some(g) => *g,
-            None if charge(&mut w.work, count) => {
-                paid = true;
-                let g = n.geometric_bounds();
-                w.cache.geometric.insert(n.id, g);
-                g
-            }
-            None => None,
+            None => match members(n, &mut w.work) {
+                Some(m) => {
+                    let g = if m.is_empty() { None } else { n.geometric_bounds() };
+                    w.cache.geometric.insert(n.id, g);
+                    read = Some(m);
+                    g
+                }
+                // A group or layer holding more than a whole move may read is not read again for
+                // this revision.
+                None if container && full => {
+                    w.cache.geometric.insert(n.id, None);
+                    None
+                }
+                None => None,
+            },
         };
         if let Some(geometric) = geometric
-            && (effects || within(geometric.inflate(reach, reach)))
+            && (effects || container || within(geometric.inflate(reach, reach)))
         {
             let doc = w.doc;
             let measured = match w.cache.preview.get(&n.id) {
                 Some(r) => Some(*r),
-                None if paid || charge(&mut w.work, count) => {
+                None => read.take().or_else(|| members(n, &mut w.work)).map(|m| {
                     let symbols = w.symbols.get_or_insert_with(|| doc.symbol_boxes());
                     let r = vectorcraft_effects::preview::visual_bounds(symbols, n);
                     w.cache.preview.insert(n.id, r);
                     if let Some(r) = r
                         && r != geometric
                     {
-                        w.cache.holders.insert(n.id, holders(members(), r));
+                        w.cache.holders.insert(n.id, holders(&m, r));
                     }
-                    Some(r)
-                }
-                None => None,
+                    r
+                }),
             };
             if let Some(Some(r)) = measured
                 && r != geometric
             {
-                for (k, q) in corners(r).into_iter().enumerate() {
+                let held = w.cache.holders.get(&n.id).copied().unwrap_or_default();
+                let at = corners(r);
+                // The holder of corner `k`, when it can hold a point there, worked out once per
+                // revision. A path that cannot hold a point at the corner gives no corner.
+                let holder = |k: usize, cache: &mut PreviewBoxes| {
+                    let (id, q) = (held.get(k).copied().flatten()?, *at.get(k)?);
+                    cache.holdable.entry((n.id, k)).or_insert_with(|| holds(doc, id, q)).then_some(id)
+                };
+                for (k, q) in at.into_iter().enumerate() {
                     let d = q.distance(w.p);
                     if d > w.reach || w.best.is_some_and(|(nearest, ..)| d >= nearest) {
                         continue;
                     }
-                    let holder = w.cache.holders.get(&n.id).and_then(|h| h.get(k).copied().flatten());
-                    // A path that cannot hold a point at the corner (a stroked dot, whose anchors
-                    // all coincide) gives no corner.
-                    let holdable = |id: NodeId, cache: &mut PreviewBoxes| {
-                        *cache.holdable.entry((n.id, k)).or_insert_with(|| FreePoint::on(doc, id, q).is_some())
-                    };
-                    if let Some((holder, stands_for)) = holder.filter(|id| holdable(*id, w.cache)).zip(corners(geometric).get(k).copied()) {
+                    if let Some((holder, stands_for)) = holder(k, w.cache).zip(corners(geometric).get(k).copied()) {
                         w.best = Some((d, PreviewCorner { at: q, holder, stands_for }));
+                    }
+                }
+                // Edge `k` runs from corner `k` to the next one. A point on it is held by the
+                // holder of its nearer end that can hold a point at that end, so a pointer move
+                // reads no anchor.
+                for (k, (&a, &b)) in at.iter().zip(at.iter().cycle().skip(1)).enumerate() {
+                    let along = b - a;
+                    let t = if along.hypot2() > 0.0 { ((w.p - a).dot(along) / along.hypot2()).clamp(0.0, 1.0) } else { 0.0 };
+                    let q = a + along * t;
+                    let d = q.distance(w.p);
+                    if !d.is_finite() || d > w.reach || w.edge.is_some_and(|(nearest, ..)| d >= nearest) {
+                        continue;
+                    }
+                    let ends = if t <= 0.5 { [k, (k + 1) % 4] } else { [(k + 1) % 4, k] };
+                    if let Some(holder) = ends.into_iter().find_map(|e| holder(e, w.cache)) {
+                        w.edge = Some((d, q, holder));
                     }
                 }
             }
         }
         // A compound path draws its members with its own appearance: they give no corners of
         // their own.
-        if compound.is_none()
+        if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(ch) = n.children()
         {
             for c in ch.iter().rev() {
@@ -462,16 +569,17 @@ fn preview_corner(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Optio
     }
     // Anchors take a pick whatever the snapping options, and so do the corners standing in for them.
     if !cx.preview_bounds {
-        return None;
+        return PreviewSnap::default();
     }
     if cache.revision != Some(cx.revision) {
         *cache = PreviewBoxes { revision: Some(cx.revision), ..Default::default() };
     }
-    let mut w = Walk { symbols: None, doc: cx.doc, cache, p, reach: cx.tol(ANCHOR_REACH), budget: 20_000, work: PREVIEW_MEMBER_WORK, best: None };
+    let mut w =
+        Walk { symbols: None, doc: cx.doc, cache, p, reach: cx.tol(ANCHOR_REACH), budget: 20_000, work: PREVIEW_MEMBER_WORK, best: None, edge: None };
     for n in cx.doc.layers.iter().rev() {
         visit(n, &mut w);
     }
-    w.best.map(|(_, corner)| corner)
+    PreviewSnap { corner: w.best.map(|(_, corner)| corner), edge: w.edge.map(|(_, q, holder)| (q, holder)) }
 }
 
 /// The anchor a pick at `p` lands on instead of `corner`, given `anchor`, the nearest anchor
@@ -512,7 +620,7 @@ fn anchor_over_corner(cx: &ToolContext, p: Point, corner: &PreviewCorner, anchor
 /// an end here: it lies a few points off that point. Only with Smart Guides or Snap to Point on.
 /// Bounded work, and the topmost dimension wins a tie, as in [`anchor_under`].
 fn on_dimensions(cx: &ToolContext, p: Point) -> Option<(Point, bool)> {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
     #[derive(Default)]
     struct Best {
         end: Option<(f64, Point)>,
@@ -604,7 +712,7 @@ fn on_dimensions(cx: &ToolContext, p: Point) -> Option<(Point, bool)> {
 /// a geometry effect on it, on a part of it or on a group around it draws elsewhere is not taken
 /// where effects are drawn.
 fn dimension_under(cx: &ToolContext, p: Point) -> Option<(NodeId, f64)> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     fn art(n: &Node, p: Point, budget: &mut usize, near: &mut f64) {
         if *budget == 0 || !n.visible {
             return;
@@ -781,14 +889,14 @@ fn line_level(levels: &[DimensionLine], d: &Dimension, p: Point, reach: f64) -> 
 
 /// The point of `edge` closest to `p`.
 fn nearest_on(cx: &ToolContext, edge: &SegmentRef, p: Point) -> Option<Point> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     let sp = cx.doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
     if edge.segment >= sp.segment_count() {
         return None;
     }
     let c = sp.segment(edge.segment);
     let t = c.nearest(p, 1e-4).t;
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let q = c.eval(t);
     (q.x.is_finite() && q.y.is_finite()).then_some(q)
 }
@@ -797,9 +905,10 @@ fn nearest_on(cx: &ToolContext, edge: &SegmentRef, p: Point) -> Option<Point> {
 /// A point on a segment keeps its place along the segment. Any other point is held
 /// against the anchors of the path under it, or, with no path under it, the path of the other
 /// point, so that it moves with that path. None when neither point has a path to link to.
-/// `held_a` and `held_b` name the path holding a point picked on a corner of that path's
-/// preview bounds: such a point is held against that path, however far its strokes or effects
-/// put the corner from the path and whatever other segment lies there. `link_a` is the link the
+/// `held_a` and `held_b` name the path holding a point picked on a corner or an edge of an
+/// object's preview bounds: such a point is held against that path, however far its strokes or
+/// effects put the corner from the path and whatever other segment lies there. A point that type
+/// holds that way has no link. `link_a` is the link the
 /// first point took at its own click ([`own_link`]): while it still resolves, the point keeps it,
 /// whatever other art lies there now.
 fn points_source(
@@ -837,9 +946,9 @@ fn points_source(
 }
 
 /// The link a point picked at `p` off any anchor takes from its own pick, as [`points_source`]
-/// links it: held against `corner`'s path when it was picked on a corner of that path's preview
-/// bounds, else on the segment under it, or held against that segment's path. None when nothing
-/// under it holds it.
+/// links it: held against `corner`'s path when it was picked on a corner or an edge of an object's
+/// preview bounds (none when type holds it), else on the segment under it, or held against that
+/// segment's path. None when nothing under it holds it.
 fn own_link(cx: &ToolContext, p: Point, corner: Option<NodeId>) -> Option<FreePoint> {
     match corner.filter(|node| cx.doc.node(*node).is_some()) {
         Some(node) => FreePoint::on(cx.doc, node, p),
@@ -848,8 +957,8 @@ fn own_link(cx: &ToolContext, p: Point, corner: Option<NodeId>) -> Option<FreePo
 }
 
 impl DimensionTool {
-    /// Where a Linear pick at `p` lands: with Use Preview Bounds on, on the nearest corner of a
-    /// path's preview bounds within reach, where they differ from its anchors, unless another
+    /// Where a Linear pick at `p` lands: with Use Preview Bounds on, on the nearest corner of an
+    /// object's preview bounds within reach, where they differ from its anchors, unless another
     /// anchor is nearer (held against the path, labeled "anchor"; [`anchor_over_corner`]); else on the
     /// nearest anchor of any path, within reach (kept as
     /// a link to its path), labeled "anchor"; else on the nearest end of a line of a dimension
@@ -857,7 +966,9 @@ impl DimensionTool {
     /// line with one, or for the second point square to a segment or grazing a curve from the
     /// first with Snap to Perpendicular or Snap to Tangent on, or on a construction guide through
     /// a first point picked on an anchor), its guides showing; else on the closest point of the
-    /// line under the pointer, of the art or of a dimension, labeled "path"; else `p` itself. A
+    /// line under the pointer, of the art or of a dimension, or with Use Preview Bounds on of an
+    /// edge of an object's preview bounds (held against the path holding the edge), labeled
+    /// "path"; else `p` itself. A
     /// first point not on an anchor has no construction guides through it.
     /// A point the guides leave where the pointer is (right on a guide line) stays there, and with
     /// Snap to Pixel or Snap to Grid on a point stays where they place it.
@@ -871,7 +982,8 @@ impl DimensionTool {
         self.on_end = false;
         self.corner = None;
         let mut anchor = anchor_under(cx, p);
-        if let Some(corner) = preview_corner(cx, p, &mut self.preview_boxes) {
+        let bounds = preview_snap(cx, p, &mut self.preview_boxes);
+        if let Some(corner) = bounds.corner {
             anchor = anchor_over_corner(cx, p, &corner, anchor);
             if anchor.is_none() {
                 self.on_end = true;
@@ -894,11 +1006,14 @@ impl DimensionTool {
             return (guided, None);
         }
         // Not on an anchor or a guide: snap to the closest point of the line (#2432), of the art
-        // or of a dimension already drawn.
+        // or of a dimension already drawn, or with Use Preview Bounds on of an edge of the preview
+        // bounds, held against the path that holds the edge. The art and the lines win a tie.
         let art = pick(cx, p).and_then(|e| nearest_on(cx, &e, p));
         let line = drawn.map(|(q, _)| q);
-        match art.into_iter().chain(line).min_by(|a, b| a.distance(p).total_cmp(&b.distance(p))) {
-            Some(q) => {
+        let near = art.into_iter().chain(line).map(|q| (q, None)).chain(bounds.edge.map(|(q, holder)| (q, Some(holder))));
+        match near.min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p))) {
+            Some((q, holder)) => {
+                self.corner = holder;
                 self.snap.label(q, "path");
                 (q, None)
             }
@@ -929,9 +1044,9 @@ impl DimensionTool {
         };
         Some(now.or(self.first_pick).unwrap_or(*at))
     }
-    /// The outermost points of `node` ([`dimension::extents`]), read again only when the path or
-    /// the document changes. While an interaction is in progress they are read from the document
-    /// as the interaction began, which each preview starts again from (as the levels in
+    /// The outermost points of `node` ([`whole_ends`]), read again only when the path or the
+    /// document changes. While an interaction is in progress they are read from the document as
+    /// the interaction began, which each preview starts again from (as the levels in
     /// [`Self::preview`] are), so the previews themselves do not make the tool read the path again.
     fn whole_box(&mut self, cx: &ToolContext, node: NodeId) -> Option<[(Point, Point); 2]> {
         let (from, key) = whole_box_source(cx, node);
@@ -940,12 +1055,12 @@ impl DimensionTool {
         {
             return ends;
         }
-        let ends = dimension::extents(from, node);
+        let ends = whole_ends(from, node);
         self.whole_box = Some((key, ends));
         ends
     }
     /// What the pointer at `p` is over. A Linear path hovered with `alt` held, before any point
-    /// is picked, is the whole path.
+    /// is picked, is the whole path, to the outside of its strokes.
     fn target(&self, cx: &ToolContext, p: Point, alt: bool) -> Option<Target> {
         let edge = pick(cx, p)?;
         match self.kind {
@@ -1002,8 +1117,8 @@ impl DimensionTool {
                 self.recipe(mode, *center, p, Point::ZERO, Some(source.clone()))
             }
             Target::Extent { node } => {
-                let mut d =
-                    self.recipe(DimensionMode::Linear, Point::ZERO, Point::new(1.0, 0.0), Point::ZERO, Some(DimensionSource::Extent { node: *node }));
+                let source = DimensionSource::Extent { node: *node, preview: true };
+                let mut d = self.recipe(DimensionMode::Linear, Point::ZERO, Point::new(1.0, 0.0), Point::ZERO, Some(source));
                 d.orientation = Orientation::Horizontal;
                 d
             }
@@ -1027,7 +1142,7 @@ impl DimensionTool {
         }
         self.level_guide = None;
         let whole = match self.pending.as_ref().and_then(|d| d.source.as_ref()) {
-            Some(DimensionSource::Extent { node }) => Some(self.whole_box(cx, *node)),
+            Some(DimensionSource::Extent { node, .. }) => Some(self.whole_box(cx, *node)),
             _ => None,
         };
         let Some(d) = &mut self.pending else { return vec![] };
@@ -1319,7 +1434,7 @@ impl Tool for DimensionTool {
                 // pointer.
                 self.press_on_anchor = self.kind == Kind::Linear
                     && (anchor_under(cx, ev.pos).is_some()
-                        || preview_corner(cx, ev.pos, &mut self.preview_boxes).is_some()
+                        || preview_snap(cx, ev.pos, &mut self.preview_boxes).corner.is_some()
                         || on_dimensions(cx, ev.pos).is_some_and(|(_, end)| end));
                 let target = self.target(cx, ev.pos, ev.mods.alt);
                 // A press on a dimension drawn already, nearer to its lines and label than to any
@@ -1412,35 +1527,35 @@ impl Tool for DimensionTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let color = [60, 150, 255];
         let mut out = vec![];
-        let segment = |edge: &SegmentRef, out: &mut Vec<Overlay>| {
-            if let Some(sp) = cx.doc.node(edge.node).and_then(Node::path_data).and_then(|p| p.subpaths.get(edge.subpath))
-                && edge.segment < sp.segment_count()
-            {
-                let c = sp.segment(edge.segment);
-                let mut path = BezPath::new();
-                path.move_to(c.p0);
-                path.curve_to(c.p1, c.p2, c.p3);
-                out.push(Overlay::Path { path, color, width: 3.0, dashed: false });
-            }
+        let curve = |edge: &SegmentRef| {
+            let sp = cx.doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
+            (edge.segment < sp.segment_count()).then(|| sp.segment(edge.segment))
+        };
+        let highlight = |c: CubicBez, out: &mut Vec<Overlay>| {
+            let mut path = BezPath::new();
+            path.move_to(c.p0);
+            path.curve_to(c.p1, c.p2, c.p3);
+            out.push(Overlay::Path { path, color, width: 3.0, dashed: false });
         };
         if self.pending.is_none() {
             match &self.hover {
                 Some(Target::Segment(edge)) => {
-                    segment(edge, &mut out);
-                    if let Some((a, b)) = edge.endpoints(cx.doc) {
-                        for p in [a, b] {
+                    if let Some(c) = curve(edge) {
+                        highlight(c, &mut out);
+                        for p in [c.p0, c.p3] {
                             out.push(Overlay::Anchor { p, color, filled: true, size: 6.0 });
                         }
                         if cx.measurement_labels
-                            && let Ok(text) = self.style.label(a.distance(b), false)
+                            && let Ok(text) = self.style.label(measured_arclen(&PathSeg::Cubic(c), 1e-6), false)
                         {
                             out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
                         }
                     }
                 }
                 Some(Target::Corner { first, second, at }) => {
-                    segment(first, &mut out);
-                    segment(second, &mut out);
+                    for c in [first, second].into_iter().filter_map(curve) {
+                        highlight(c, &mut out);
+                    }
                     out.push(Overlay::Anchor { p: *at, color, filled: true, size: 7.0 });
                 }
                 Some(Target::Radial { center, radius, .. }) => {
@@ -1451,13 +1566,13 @@ impl Tool for DimensionTool {
                     }
                 }
                 Some(Target::Extent { node }) => {
-                    // The box through the path's outermost points: a Smart Guide, or with Smart
-                    // Guides off a line in the tool's own color.
-                    // Read again when the path changed since the pointer last moved.
+                    // The box through the path's outermost points, out to its strokes: a Smart
+                    // Guide, or with Smart Guides off a line in the tool's own color. Read again
+                    // when the path changed since the pointer last moved.
                     let (from, at) = whole_box_source(cx, *node);
                     let b = match self.whole_box {
                         Some((key, ends)) if key == at => ends,
-                        _ => dimension::extents(from, *node),
+                        _ => whole_ends(from, *node),
                     }
                     .map(extent_box);
                     if let Some(b) = b {
@@ -1481,8 +1596,8 @@ impl Tool for DimensionTool {
         for (p, _) in &self.points {
             out.push(Overlay::Anchor { p: first.unwrap_or(*p), color, filled: true, size: 6.0 });
         }
-        for edge in &self.lines {
-            segment(edge, &mut out);
+        for c in self.lines.iter().filter_map(curve) {
+            highlight(c, &mut out);
         }
         // Linear: show where the next click lands (anchor ring, or a dot on a line), and draw the
         // rubber band to that point, so the user sees the snap before clicking (#2516).
@@ -1528,6 +1643,36 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use vectorcraft_doc::Selection;
+
+    #[test]
+    fn linear_hover_measures_a_quarter_circle_along_the_curve() {
+        let mut doc = vectorcraft_doc::Document::new(720.0, 720.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        let circle = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 720.0, 720.0));
+        doc.insert(Some(layer), 0, Node::path(id, circle, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut context = cx(&doc, &selection, &paint);
+        context.measurement_labels = true;
+
+        let mut tool = DimensionTool::default();
+        tool.set_option("style", &json!({"units": "in", "precision": 3}));
+        // Hover midway along the top-right quarter of the 10-inch circle.
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 615.0, 105.0));
+        let overlays = tool.overlays(&context);
+        let inches = overlays
+            .iter()
+            .find_map(|overlay| match overlay {
+                Overlay::Measure { text, .. } => text.strip_suffix(" in"),
+                _ => None,
+            })
+            .expect("hover shows a length in inches")
+            .parse::<f64>()
+            .expect("hover label contains a number");
+        let quarter_circumference = std::f64::consts::PI * 2.5;
+        // Allow for the circle's cubic approximation and the rounding in the label.
+        assert!((inches - quarter_circumference).abs() < 0.01, "expected about {quarter_circumference:.3} in, got {inches} in");
+    }
 
     /// A dropped click picks nothing and keeps the point an earlier click picked. A dropped drag
     /// out from a segment is canceled as by Escape.
@@ -1678,7 +1823,7 @@ mod tests {
         assert!(t.levels.is_empty(), "an angular dimension reads no lines");
         // A radius (dragged outwards from a circle) and a diameter (inwards) read none either.
         let circle = d.alloc_id();
-        let round = vectorcraft_geom::shapes::ellipse(Rect::new(400.0, 150.0, 500.0, 250.0));
+        let round = craft_geom::shapes::ellipse(Rect::new(400.0, 150.0, 500.0, 250.0));
         d.insert(Some(l), usize::MAX, Node::path(circle, round, vectorcraft_doc::Appearance::default_art())).unwrap();
         let c = cx(&d, &s, &p);
         for (to, mode) in [(530.0, "radius"), (470.0, "diameter")] {
@@ -2047,7 +2192,7 @@ mod tests {
         // A line of another path through the corner leaves the point held against the rectangle.
         let mut crossed = d.clone();
         let (l, line) = (crossed.layers[0].id, crossed.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
         crossed.insert(Some(l), 1, Node::path(line, path, vectorcraft_doc::Appearance::default_art())).expect("the line");
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&crossed, &s, &p) });
         assert!(near(pending.a, Point::new(99.5, 99.5)), "{:?}", pending.a);
@@ -2067,7 +2212,7 @@ mod tests {
         let mut compound = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (compound.layers[0].id, compound.alloc_id(), compound.alloc_id(), compound.alloc_id());
         let square = |id, a: f64, b: f64| {
-            std::sync::Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(a, a, b, b)), Default::default()))
+            std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(a, a, b, b)), Default::default()))
         };
         let children = vec![square(hole, 140.0, 160.0), square(part, 100.0, 200.0)];
         let mut n = Node::new(whole, NodeKind::Compound { children, rule: Default::default() });
@@ -2116,7 +2261,7 @@ mod tests {
         wide.stroke_mut().expect("a stroke").width = 40.0;
         d.node_mut(id).expect("the rectangle").appearance = wide.into();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 82.0), Point::new(95.0, 82.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 82.0), Point::new(95.0, 82.0)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2132,7 +2277,7 @@ mod tests {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
         let square =
-            |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
+            |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
         let mut children = vec![square(hole, 140.0, 160.0), square(part, 100.0, 200.0)];
         for _ in 0..extra {
             children.push(square(d.alloc_id(), 150.0, 151.0));
@@ -2152,13 +2297,13 @@ mod tests {
         let (s, p) = (Selection::default(), paint());
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut cache = PreviewBoxes::default();
-        let corner = preview_corner(&c, Point::new(99.5, 99.5), &mut cache).expect("the corner of the stroke");
+        let corner = preview_snap(&c, Point::new(99.5, 99.5), &mut cache).corner.expect("the corner of the stroke");
         assert_eq!(corner.holder, part, "the member that reaches the corner holds it");
         assert_eq!(cache.holders.get(&whole), Some(&[Some(part); 4]));
         // A move over the same revision reads the holder from the cache: one changed there is the
         // one it gives.
         cache.holders.insert(whole, [Some(hole); 4]);
-        let corner = preview_corner(&c, Point::new(200.5, 200.5), &mut cache).expect("the corner of the stroke");
+        let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
         assert_eq!(corner.holder, hole, "the cached holder is used");
     }
 
@@ -2173,7 +2318,7 @@ mod tests {
             let (d, [whole, ..]) = stroked_compound(extra);
             let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
             let mut cache = PreviewBoxes::default();
-            let corner = preview_corner(&c, Point::new(99.5, 99.5), &mut cache);
+            let corner = preview_snap(&c, Point::new(99.5, 99.5), &mut cache).corner;
             assert_eq!(corner.is_some(), within, "{} members", extra + 2);
             assert_eq!(cache.preview.contains_key(&whole), within, "{} members", extra + 2);
             assert_eq!(cache.geometric.contains_key(&whole), within, "{} members", extra + 2);
@@ -2228,7 +2373,7 @@ mod tests {
         // An unstroked line whose end lies 2.5 points outside the corner.
         let mut other = d.clone();
         let (l, line) = (other.layers[0].id, other.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(97.0, 97.0), Point::new(50.0, 50.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(97.0, 97.0), Point::new(50.0, 50.0)], false));
         other.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&other, &s, &p) };
         let pending = pick(&c, [(97.5, 97.5), (199.0, 199.0)]);
@@ -2241,8 +2386,7 @@ mod tests {
         // anchor takes the point, not the rectangle's own anchor on the stroke's centerline.
         let mut beside = d.clone();
         let (l, line) = (beside.layers[0].id, beside.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(100.5, 100.0), Point::new(150.0, 50.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.5, 100.0), Point::new(150.0, 50.0)], false));
         beside.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&beside, &s, &p) }, [(100.0, 100.0), (199.0, 199.0)]);
         let Some(DimensionSource::Points { a: Some(a), .. }) = &pending.source else { panic!("{:?}", pending.source) };
@@ -2251,7 +2395,7 @@ mod tests {
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&d, &s, &p) }, [(101.0, 101.0), (199.0, 199.0)]);
         let Some(DimensionSource::Points { free_a: Some(free), .. }) = &pending.source else { panic!("{:?}", pending.source) };
         let mut moved = d.clone();
-        moved.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+        moved.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::translate((10.0, 0.0)), false);
         assert!(free.position(&moved).is_some_and(|q| near(q, Point::new(109.5, 99.5))), "{:?}", free.position(&moved));
         let mut wider = d.clone();
         let mut wide = vectorcraft_doc::Appearance::default_art();
@@ -2261,7 +2405,7 @@ mod tests {
         // Scaled 200% with Scale Strokes off, the point moves with the anchors and no longer sits
         // on the corner of the preview bounds, which the 1 point stroke puts at (199.5, 199.5).
         let mut scaled = d.clone();
-        scaled.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::scale(2.0), false);
+        scaled.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::scale(2.0), false);
         assert!(free.position(&scaled).is_some_and(|q| near(q, Point::new(199.0, 199.0))), "{:?}", free.position(&scaled));
     }
 
@@ -2276,7 +2420,7 @@ mod tests {
         let near = |a: Point, b: Point| a.distance(b) < 1e-9;
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, circle) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::shapes::ellipse(Rect::new(296.0, 296.0, 304.0, 304.0));
+        let path = craft_geom::shapes::ellipse(Rect::new(296.0, 296.0, 304.0, 304.0));
         d.insert(Some(l), 0, Node::path(circle, path, vectorcraft_doc::Appearance::default_art())).expect("the circle");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2288,8 +2432,7 @@ mod tests {
         // end, and a click nearer the corner picks the corner.
         let (mut d, id) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(50.0, 20.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(50.0, 20.0)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2300,7 +2443,7 @@ mod tests {
         // Another path's end right on the corner: a click on the rectangle's anchor picks that end.
         let (mut d, _) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(99.5, 99.5), Point::new(50.0, 20.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(99.5, 99.5), Point::new(50.0, 20.0)], false));
         d.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2310,8 +2453,7 @@ mod tests {
         // click by it picks its anchor.
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, dot) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(300.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(300.0, 300.0)], false));
         let mut round = vectorcraft_doc::Appearance::default_art();
         let stroke = round.stroke_mut().expect("a stroke");
         (stroke.width, stroke.cap) = (10.0, vectorcraft_doc::LineCap::Round);
@@ -2335,7 +2477,7 @@ mod tests {
             } else {
                 let mut fresh = vectorcraft_doc::Document::new(500.0, 500.0);
                 let (l, part, whole) = (fresh.layers[0].id, fresh.alloc_id(), fresh.alloc_id());
-                let mut member = Node::path(part, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+                let mut member = Node::path(part, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
                 member.appearance = wide.into();
                 let n = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() });
                 fresh.insert(Some(l), 0, n).expect("the compound path");
@@ -2350,11 +2492,11 @@ mod tests {
         // the corner its box puts there.
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let mut guide = Node::path(part, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+        let mut guide = Node::path(part, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
-        let small = Node::path(hole, vectorcraft_geom::shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0)), Default::default());
+        let small = Node::path(hole, craft_geom::shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0)), Default::default());
         let mut n =
             Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(small), std::sync::Arc::new(guide)], rule: Default::default() });
         n.appearance = vectorcraft_doc::Appearance::default_art().into();
@@ -2366,7 +2508,7 @@ mod tests {
         // Two stroked rectangles sharing the edge x = 200; the right one is on top.
         let (mut d, left) = doc_with_rect();
         let (l, right) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 200.0));
+        let path = craft_geom::shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 200.0));
         d.insert(Some(l), 1, Node::path(right, path, vectorcraft_doc::Appearance::default_art())).expect("the right rectangle");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         for (pointer, corner, holder) in [((200.4, 99.6), (200.5, 99.5), left), ((199.6, 99.6), (199.5, 99.5), right)] {
@@ -2390,7 +2532,7 @@ mod tests {
     fn a_point_is_held_for_a_corner_only_when_picked_on_it() {
         let (mut d, id) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let (s, p) = (Selection::default(), paint());
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
@@ -2406,6 +2548,155 @@ mod tests {
         }
     }
 
+    /// Clicks of a Linear dimension at `at`, with the tool's pending dimension.
+    fn linear_picks(c: &ToolContext, at: [(f64, f64); 2]) -> Dimension {
+        let mut t = DimensionTool::default();
+        for (x, y) in at {
+            for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+                t.pointer(c, &PointerEvent::new(kind, x, y));
+            }
+        }
+        t.pending.expect("both points were picked")
+    }
+
+    /// A group of a small square and the unpainted square from 100 to 200, with a 10 point stroke
+    /// of its own with round joins, its preview bounds from 95 to 205, and the ids of the group and
+    /// the square.
+    fn group_stroked_on_its_own() -> (vectorcraft_doc::Document, [NodeId; 2]) {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let (l, small, square, group) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let path = |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
+        let mut g = Node::group(group, vec![path(small, 140.0, 160.0), path(square, 100.0, 200.0)]);
+        let mut stroked = vectorcraft_doc::Appearance::default_art();
+        let stroke = stroked.stroke_mut().expect("a stroke");
+        (stroke.width, stroke.join) = (10.0, vectorcraft_doc::LineJoin::Round);
+        g.appearance = stroked.into();
+        d.insert(Some(l), 0, g).expect("the group");
+        (d, [group, square])
+    }
+
+    /// With Use Preview Bounds on, a group's own stroke and stroked type give the corners of their
+    /// preview bounds. A group's corner is held against the member path that reaches it, and a
+    /// point on a corner of type has no link.
+    #[test]
+    fn a_groups_own_stroke_and_stroked_type_give_preview_corners() {
+        use vectorcraft_doc::dimension::FreePoint;
+        let (s, p) = (Selection::default(), paint());
+        let near = |a: Point, b: Point| a.distance(b) < 1e-9;
+        let (d, [_, square]) = group_stroked_on_its_own();
+        let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let pending = linear_picks(&c, [(97.0, 97.0), (203.0, 203.0)]);
+        assert!(near(pending.a, Point::new(95.0, 95.0)) && near(pending.b, Point::new(205.0, 205.0)), "{:?} {:?}", pending.a, pending.b);
+        let Some(DimensionSource::Points { a: None, b: None, free_a: Some(free_a), free_b: Some(free_b), .. }) = &pending.source else {
+            panic!("{:?}", pending.source)
+        };
+        for (free, at) in [(free_a, pending.a), (free_b, pending.b)] {
+            assert!(matches!(free, FreePoint::Anchors { node, .. } if *node == square), "{free:?}");
+            assert!(free.position(&d).is_some_and(|q| near(q, at)), "{free:?}");
+        }
+        // The same group holding a dimension drawn below the square: its bounds take in the
+        // dimension, so it gives no corner, and the click picks the square's anchor.
+        let mut held = d.clone();
+        let (group, id, line) = (held.layers[0].children().and_then(|c| c.first()).map(|g| g.id), held.alloc_id(), held.alloc_id());
+        let rule = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false));
+        let mut drawn =
+            Node::new(id, NodeKind::Group { children: vec![std::sync::Arc::new(Node::path(line, rule, Default::default()))], clip: false });
+        let recipe = DimensionTool::default().recipe(DimensionMode::Linear, Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::ZERO, None);
+        drawn.extras_mut().dimension = Some(Box::new(recipe));
+        held.insert(group, 0, drawn).expect("the dimension");
+        let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&held, &s, &p) };
+        let pending = linear_picks(&c, [(97.0, 97.0), (203.0, 203.0)]);
+        assert!(near(pending.a, Point::new(100.0, 100.0)), "{:?}", pending.a);
+        // Type stroked 20 points: its corners lie 10 points outside its frame, at (290, 290) and
+        // (430, 350), further from it than a click reaches. The second point lands on the stroked
+        // rectangle's corner.
+        let (mut d, rect) = doc_with_rect();
+        let (l, text) = (d.layers[0].id, d.alloc_id());
+        let style = vectorcraft_doc::CharStyle {
+            stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+            stroke_width: 20.0,
+            ..Default::default()
+        };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(300.0, 300.0), "Some words", style);
+        t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 40.0)) };
+        d.insert(Some(l), 1, Node::new(text, NodeKind::Text(Box::new(t)))).expect("the type");
+        let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let pending = linear_picks(&c, [(289.0, 289.0), (199.0, 199.0)]);
+        assert!(near(pending.a, Point::new(290.0, 290.0)) && near(pending.b, Point::new(200.5, 200.5)), "{:?} {:?}", pending.a, pending.b);
+        let Some(DimensionSource::Points { a: None, free_a: None, free_b: Some(free_b), .. }) = &pending.source else {
+            panic!("{:?}", pending.source)
+        };
+        assert!(matches!(free_b, FreePoint::Anchors { node, .. } if *node == rect), "{free_b:?}");
+        let pending = linear_picks(&c, [(431.0, 351.0), (199.0, 199.0)]);
+        assert!(near(pending.a, Point::new(430.0, 350.0)), "{:?}", pending.a);
+        // With the preference off, the same clicks find no corner.
+        let off = ToolContext { preview_bounds: false, ..c };
+        let pending = linear_picks(&off, [(289.0, 289.0), (199.0, 199.0)]);
+        assert!(near(pending.a, Point::new(289.0, 289.0)), "{:?}", pending.a);
+    }
+
+    /// A group with more members than one pointer move may read gives no corner, and is not read
+    /// again for the revision. A group within the limit still gives its corner.
+    #[test]
+    fn a_group_past_the_member_work_gives_no_corner() {
+        let (s, p) = (Selection::default(), paint());
+        // Two members plus `extra`: exactly the limit, then one more.
+        for (extra, within) in [(PREVIEW_MEMBER_WORK - 2, true), (PREVIEW_MEMBER_WORK - 1, false)] {
+            let (mut d, [group, _]) = group_stroked_on_its_own();
+            for _ in 0..extra {
+                let (id, at) = (d.alloc_id(), d.node(group).map_or(0, |g| g.children().map_or(0, Vec::len)));
+                let dot = Node::path(id, craft_geom::shapes::rectangle(Rect::new(150.0, 150.0, 151.0, 151.0)), Default::default());
+                d.insert(Some(group), at, dot).expect("a member");
+            }
+            let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+            let mut cache = PreviewBoxes::default();
+            let corner = preview_snap(&c, Point::new(96.0, 96.0), &mut cache).corner;
+            assert_eq!(corner.is_some(), within, "{} members", extra + 2);
+            assert_eq!(cache.preview.contains_key(&group), within, "{} members", extra + 2);
+            assert_eq!(cache.geometric.get(&group).copied().flatten().is_some(), within, "{} members", extra + 2);
+            assert!(cache.geometric.contains_key(&group), "{} members", extra + 2);
+        }
+    }
+
+    /// With Use Preview Bounds on, a Linear pick off any anchor or segment lands on the nearest
+    /// point of an edge of the preview bounds within 8 pixels, held against the path, so a dimension across a stroked rectangle measures the outside of the stroke. A
+    /// segment nearer the pointer than the edge takes the pick, and with the preference off the
+    /// segment takes it.
+    #[test]
+    fn with_preview_bounds_points_land_on_the_edges_of_the_stroke() {
+        use vectorcraft_doc::dimension::FreePoint;
+        let (s, p) = (Selection::default(), paint());
+        let near = |a: Point, b: Point| a.distance(b) < 1e-9;
+        let (mut d, id) = doc_with_rect();
+        let mut wide = vectorcraft_doc::Appearance::default_art();
+        wide.stroke_mut().expect("a stroke").width = 10.0;
+        d.node_mut(id).expect("the rectangle").appearance = wide.into();
+        let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let pending = linear_picks(&c, [(150.0, 97.0), (150.0, 203.0)]);
+        assert!(near(pending.a, Point::new(150.0, 95.0)) && near(pending.b, Point::new(150.0, 205.0)), "{:?} {:?}", pending.a, pending.b);
+        assert!((pending.length - 110.0).abs() < 1e-9, "{}", pending.length);
+        let Some(DimensionSource::Points { a: None, b: None, free_a: Some(free_a), free_b: Some(free_b), .. }) = &pending.source else {
+            panic!("{:?}", pending.source)
+        };
+        for (free, at) in [(free_a, pending.a), (free_b, pending.b)] {
+            assert!(matches!(free, FreePoint::Anchors { node, .. } if *node == id), "{free:?}");
+            assert!(free.position(&d).is_some_and(|q| near(q, at)), "{free:?}");
+        }
+        // Nearer the segment than the edge: the segment takes it.
+        let pending = linear_picks(&c, [(150.0, 101.0), (150.0, 203.0)]);
+        assert!(near(pending.a, Point::new(150.0, 100.0)), "{:?}", pending.a);
+        let off = ToolContext { preview_bounds: false, ..c };
+        let pending = linear_picks(&off, [(150.0, 97.0), (150.0, 203.0)]);
+        assert!(near(pending.a, Point::new(150.0, 100.0)) && near(pending.b, Point::new(150.0, 200.0)), "{:?} {:?}", pending.a, pending.b);
+        // A group's own stroke: its edges take the pick too, held against its member.
+        let (d, [_, square]) = group_stroked_on_its_own();
+        let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let pending = linear_picks(&c, [(97.0, 150.0), (203.0, 150.0)]);
+        assert!(near(pending.a, Point::new(95.0, 150.0)) && near(pending.b, Point::new(205.0, 150.0)), "{:?} {:?}", pending.a, pending.b);
+        let Some(DimensionSource::Points { free_a: Some(free_a), .. }) = &pending.source else { panic!("{:?}", pending.source) };
+        assert!(matches!(free_a, FreePoint::Anchors { node, .. } if *node == square), "{free_a:?}");
+    }
+
     /// A first point keeps its link when the art moves before the second click: a point picked on
     /// a corner of the preview bounds, on a segment or on an anchor is measured, shown and
     /// constrained by Shift from where the art puts it now.
@@ -2416,7 +2707,7 @@ mod tests {
         let near = |a: Point, b: Point| a.distance(b) < 1e-9;
         let moved = |by: (f64, f64)| {
             let mut m = d.clone();
-            m.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::translate(by), false);
+            m.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::translate(by), false);
             m
         };
         let click = |t: &mut DimensionTool, c: &ToolContext, (x, y): (f64, f64), shift: bool| {
@@ -2448,8 +2739,7 @@ mod tests {
         let mut gone = right.clone();
         gone.remove(id).expect("the rectangle");
         let (l, line) = (gone.layers[0].id, gone.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(400.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(400.0, 300.0)], false));
         gone.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let mut t = DimensionTool::default();
         click(&mut t, &base(&d), (101.0, 101.0), false);
@@ -2485,8 +2775,7 @@ mod tests {
         // point keeps the segment it was picked on, where a pick there now finds the line.
         let mut covered = down.clone();
         let (l, line) = (covered.layers[0].id, covered.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(300.0, 120.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(300.0, 120.0)], false));
         covered.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let c = unbounded(&covered);
         let at = Point::new(150.0, 120.0);
@@ -2510,8 +2799,7 @@ mod tests {
     fn hovering_right_on_a_dimension_lines_end_shows_the_anchor_ring() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
         let mut n = Node::path(id, path, Default::default());
         let recipe = DimensionTool::default().recipe(DimensionMode::Linear, Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::ZERO, None);
         n.extras_mut().dimension = Some(Box::new(recipe));
@@ -2546,14 +2834,14 @@ mod tests {
     /// compound path's own segments. A press there that moves a few pixels picks it too.
     #[test]
     fn an_anchor_under_another_objects_edge_is_picked() {
+        use craft_geom::Rect;
         use std::sync::Arc;
         use vectorcraft_doc::{Appearance, NodeKind};
-        use vectorcraft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let (outer, inner, compound) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let mut path = vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
-        path.subpaths.extend(vectorcraft_geom::shapes::rectangle(Rect::new(150.0, 103.0, 180.0, 130.0)).subpaths);
+        let mut path = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+        path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(150.0, 103.0, 180.0, 130.0)).subpaths);
         let art = Node::path(compound, path, Appearance::default_art());
         let inner_group = Node::new(inner, NodeKind::Group { children: vec![Arc::new(art)], clip: false });
         let group = Node::new(outer, NodeKind::Group { children: vec![Arc::new(inner_group)], clip: false });
@@ -2610,7 +2898,7 @@ mod tests {
         }
     }
 
-    /// With Alt held, hovering a path shows the box through its outermost points as a Smart Guide,
+    /// With Alt held, hovering a path shows the box its strokes paint as a Smart Guide,
     /// and a click starts placing a dimension of the whole path: above or below it, its width;
     /// beside it, its height. A drag places it on release. Without Alt the same click picks a point.
     #[test]
@@ -2643,7 +2931,7 @@ mod tests {
         t.pointer(&c, &held(PointerKind::Up, 150.0, 100.0));
         assert!(t.pending.is_some() && t.points.is_empty());
         let above = preview(t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 60.0)));
-        assert_eq!(above["source"], json!({"kind":"extent","node":id}));
+        assert_eq!(above["source"], json!({"kind":"extent","node":id,"preview":true}));
         assert_eq!(above["orientation"], json!("horizontal"));
         // Past a corner, the side the pointer is farther out on decides.
         let corner = preview(t.pointer(&c, &PointerEvent::new(PointerKind::Move, 280.0, 70.0)));
@@ -2688,6 +2976,33 @@ mod tests {
         let o = t.overlays(&zoomed);
         let near = |o: &Overlay| matches!(o, Overlay::Measure { p, .. } if p.distance(Point::new(150.0, 100.0)) < zoomed.tol(20.0));
         assert!(o.iter().any(near), "{o:?}");
+    }
+
+    /// With Use Preview Bounds on or off, the box Alt shows over a stroked path reaches the outside
+    /// of its stroke, and the dimension of the whole path it places measures to there; it keeps
+    /// doing so after the art changes (`"preview": true`).
+    #[test]
+    fn an_alt_placed_dimension_measures_the_outside_of_the_stroke_with_preview_bounds_on_or_off() {
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let held = |kind, x: f64, y: f64| PointerEvent::new(kind, x, y).with_mods(Mods { alt: true, ..Mods::default() });
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let (left, right) = (99.5, 200.5);
+        for preview in [true, false] {
+            let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+            let mut t = DimensionTool::default();
+            t.pointer(&c, &held(PointerKind::Move, 150.0, 100.0));
+            assert_eq!(t.hover, Some(Target::Extent { node: id }));
+            let xs: Vec<f64> = t.overlays(&c).iter().filter_map(|o| if let Overlay::Line { a, .. } = o { Some(a.x) } else { None }).collect();
+            assert!(xs.iter().any(|x| near(*x, left)) && xs.iter().any(|x| near(*x, right)), "preview {preview}: {xs:?}");
+            t.pointer(&c, &held(PointerKind::Down, 150.0, 100.0));
+            t.pointer(&c, &held(PointerKind::Up, 150.0, 100.0));
+            let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 60.0));
+            let Some(Action::Preview(_, params)) = acts.last() else { panic!("{acts:?}") };
+            assert_eq!(params["source"], json!({"kind":"extent","node":id,"preview":true}), "preview {preview}");
+            let (a, b) = (params["a"][0].as_f64().unwrap_or(f64::NAN), params["b"][0].as_f64().unwrap_or(f64::NAN));
+            assert!(near(a, left) && near(b, right), "preview {preview}: {a} to {b}");
+        }
     }
 
     /// A point that Smart Guides leave where the pointer already is (the pointer right in line
@@ -2750,8 +3065,8 @@ mod tests {
     /// point reaches. With Snap to Perpendicular and Snap to Tangent off it stays at the pointer.
     #[test]
     fn the_second_point_lands_square_to_a_segment_or_grazing_a_curve() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::Appearance;
-        use vectorcraft_geom::{Rect, shapes};
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let (line, circle) = (d.alloc_id(), d.alloc_id());

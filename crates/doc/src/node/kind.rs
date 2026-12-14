@@ -63,7 +63,8 @@ pub enum NodeKind {
         /// Boxed: few paths are live shapes, and the shape is larger than the rest of the variant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         live: Option<Box<LiveShape>>,
-        /// This path acts as a clipping path inside a clip group.
+        /// This path is marked as the clipping path of the clip group or clipping layer that holds
+        /// it ([`Node::is_clipping_path`]).
         #[serde(default, skip_serializing_if = "crate::skip::is_default")]
         clipping: bool,
         /// Guide (non-printing) path.
@@ -126,9 +127,13 @@ pub enum NodeKind {
     /// screen only. It is always a direct child of a layer or sublayer, above the layer's other
     /// children, and has no bounds.
     RulerGuide {
-        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`.
+        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`, or an angled
+        /// one ([`crate::Guide::angle`]).
         vertical: bool,
         pos: f64,
+        /// The angle of a guide that is not vertical, as [`crate::Guide::angle`].
+        #[serde(default, skip_serializing_if = "crate::guides::level")]
+        angle: f64,
         /// The [`crate::Artboard::id`] of the artboard it runs across; None: across the canvas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artboard: Option<u32>,
@@ -146,10 +151,10 @@ mod kind_de {
     use std::fmt;
     use std::sync::Arc;
 
+    use craft_geom::{Affine, FillRule, PathData};
     use serde::de::value::{MapAccessDeserializer, StringDeserializer};
     use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, VariantAccess, Visitor};
     use serde::{Deserialize, forward_to_deserialize_any};
-    use vectorcraft_geom::{Affine, FillRule, PathData};
 
     use super::{LayerColor, LiveShape, Node, NodeKind, yes};
     use crate::live::{BlendSpec, EnvelopeKind, GradientMesh};
@@ -229,6 +234,8 @@ mod kind_de {
         RulerGuide {
             vertical: bool,
             pos: f64,
+            #[serde(default)]
+            angle: f64,
             #[serde(default)]
             artboard: Option<u32>,
         },

@@ -12,13 +12,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect};
 
+use super::brushsym::frame_marker;
 use super::edit::{outermost, selected_roots};
 use super::pathops::Beside;
 use super::{
@@ -43,9 +44,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Pattern Art",
             [],
             None,
-            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch, tile and options (with Size Tile to Art on, the tile fits the new art), every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art matches the tile art already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
+            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
             can_replace_pattern_art,
             pattern_replace_art
+        ),
+        cmd!(
+            "pattern.placeArt",
+            "Place Pattern Art",
+            [],
+            None,
+            "{name, x?, y?} place a copy of pattern `name`'s tile art, as dragging its swatch from the Swatches panel onto an empty part of the canvas does: one group with an unpainted rectangle of the tile at its back, centered on (x, y) (default: the center of the first artboard) in the layer new art goes into, and selected; object.pattern.replaceArt reads the rectangle back as the tile; the pattern does not change; one undo step; refused while a pattern is edited and for a pattern with no art → {id}",
+            can_replace_pattern_art,
+            pattern_place_art
         ),
         cmd!(
             "object.pattern.edit",
@@ -88,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pattern Options",
             ["Window", "Pattern Options"],
             None,
-            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
+            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
             has_doc,
             pattern_options
         ),
@@ -216,7 +226,7 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 
 /// The repeats of the selection: selected ones, and those around a selected object. None while
 /// an object of a dynamic symbol instance's art is selected.
-fn selected_repeats(s: &Session) -> Vec<NodeId> {
+pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
@@ -230,6 +240,13 @@ fn selected_repeats(s: &Session) -> Vec<NodeId> {
         }
     }
     out
+}
+
+/// Is `r` a Repeater ([`RepeatKind::Repeater`])?
+pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
+    s.active()
+        .and_then(|st| st.doc.node(r))
+        .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
 }
 
 fn has_repeat(s: &Session) -> std::result::Result<(), String> {
@@ -246,7 +263,7 @@ fn ids_json(ids: &[NodeId]) -> Value {
 
 /// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
 /// no object is an error, so the command never acts on the other ids alone.
-fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     match ids_param(p, "ids", cmd)? {
         Some(ids) => {
             let st = s.doc()?;
@@ -312,7 +329,7 @@ fn leave_edit(d: &mut Document, sel: &mut Selection) -> Result<(PatternEdit, Vec
 
 fn after_edit_mode(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     st.revision += 1;
     Ok(())
@@ -434,39 +451,100 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 }
 
 /// Give pattern `name` fresh-id copies of the selected art (or of `ids`) as its tile art, as one
-/// undo step (`object.pattern.replaceArt`). The pattern keeps its name, swatch, tile and options,
-/// and its tile fits the new art when its Size Tile to Art is on; paints refer to a pattern by
-/// name, so every fill and stroke of it draws the new tile. The art stays where it is, selected as
-/// before. Art that matches the tile art already records nothing.
+/// undo step (`object.pattern.replaceArt`). The pattern keeps its name, swatch and options. An
+/// unpainted rectangle at the back of the art becomes the tile ([`tile_and_art`]); without one the
+/// tile keeps its size and moves as far as the art's bounds moved from the old tile art's, so art
+/// drawn anywhere stays in its tile. With Size Tile to Art on, the tile fits the new art. Paints
+/// refer to a pattern by name, so every fill and stroke of it draws the new tile. The art stays
+/// where it is, selected as before. Art and a tile that match the pattern's already record nothing.
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.replaceArt";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
     let roots = roots(s, p, C)?;
     let d = &s.doc()?.doc;
-    let old = d.pattern(&name).map(|def| def.art.clone()).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
-    if roots.is_empty() {
+    let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
+    let (src, marked) = tile_and_art(roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect());
+    if src.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
-    let src: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
     if paints_pattern(d, &src, &name) {
         return Err(bad(C, format!("art painted with `{name}` can't be its tile")));
     }
+    let mut next = def.clone();
+    next.tile = match (marked, vectorcraft_doc::live::nodes_bounds(&def.art), vectorcraft_doc::live::nodes_bounds(&src)) {
+        (Some(tile), ..) => tile,
+        (None, Some(was), Some(now)) => def.tile + (now.origin() - was.origin()),
+        (None, ..) => def.tile,
+    };
+    next.art = src.clone();
+    if next.size_tile_to_art {
+        next.fit_tile_to_art();
+    }
+    let tile = next.tile;
     // Copies made from the same next id are equal when the art matches the tile art.
     let fresh = |art: &[Arc<Node>]| copies(&mut Document::clone(d), art);
-    if fresh(&old) == fresh(&src) {
+    if tile == def.tile && fresh(&def.art) == fresh(&src) {
         return Ok(json!({ "name": name }));
     }
     s.edit("Replace Pattern Art", |d, _| {
         let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
         if let Some(def) = d.pattern_mut(&name) {
             def.art = art;
-            if def.size_tile_to_art {
-                def.fit_tile_to_art();
-            }
+            def.tile = tile;
         }
         Ok(())
     })?;
     Ok(json!({ "name": name }))
+}
+
+/// The tile art and the tile that art `src` (in paint order) gives a pattern: an unpainted
+/// rectangle at the back of the art ([`frame_marker`]), or at the back of a lone plain group as
+/// `pattern.placeArt` places it, is the tile and is left out of the art, and that group's members
+/// are the art. Without such a rectangle the art is `src` and there is no tile.
+fn tile_and_art(src: Vec<Arc<Node>>) -> (Vec<Arc<Node>>, Option<Rect>) {
+    let mut art = src;
+    if let [g] = art.as_slice()
+        && let NodeKind::Group { children, clip: false } = &g.kind
+        && children.first().is_some_and(|c| frame_marker(c).is_some())
+        && **g == Node::group(g.id, children.clone())
+    {
+        art = children.clone();
+    }
+    match art.first().and_then(|c| frame_marker(c)) {
+        Some(tile) => (art.split_off(1), Some(tile)),
+        None => (art, None),
+    }
+}
+
+/// `pattern.placeArt`: a copy of pattern `name`'s tile art in one group, with an unpainted
+/// rectangle of its tile at the back, centered on (`x`, `y`) (default: the center of the first
+/// artboard) in the layer new art goes into, and selected, as one undo step. The pattern does not
+/// change; `object.pattern.replaceArt` reads the rectangle back as the tile ([`tile_and_art`]).
+fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "pattern.placeArt";
+    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
+    let d = &s.doc()?.doc;
+    let center = d.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
+    let at = Point::new(super::number_or(p, "x", center.x, C)?, super::number_or(p, "y", center.y, C)?);
+    let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
+    if def.art.is_empty() {
+        return Err(bad(C, "no artwork"));
+    }
+    let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
+    let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
+    let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
+    if let Some(r) = art.geometric_bounds_with(&d.symbol_boxes()) {
+        art.transform(craft_geom::Affine::translate(at - r.center()), false);
+    }
+    let parent = s.doc()?.target_parent()?;
+    let id = s.edit("Place Pattern Art", |d, sel| {
+        let art = d.reid(&art);
+        let id = art.id;
+        d.insert(parent, usize::MAX, art)?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0 }))
 }
 
 /// What a piece of art uses by name, for [`paints_pattern`].
@@ -639,6 +717,22 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// The size `pattern.options` gives a tile that is `tile` now, for its `width` and `height`
+/// params: a missing one keeps its side. With `proportional`, the other side scales with the given
+/// one so the tile keeps its proportions; with both given, the width wins, as in
+/// `object.setBounds`. A tile with a side that is not a positive number has no proportions to
+/// keep, so its other side is kept or taken as given.
+fn tile_size(tile: Rect, width: Option<f64>, height: Option<f64>, proportional: bool) -> (f64, f64) {
+    let (w0, h0) = (tile.width(), tile.height());
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    match (proportional, width, height) {
+        // Divide first: `h0 * w` overflows for a large but finite width the quotient keeps.
+        (true, Some(w), _) if usable(h0 * (w / w0)) => (w, h0 * (w / w0)),
+        (true, None, Some(h)) if usable(w0 * (h / h0)) => (w0 * (h / h0), h),
+        _ => (width.unwrap_or(w0), height.unwrap_or(h0)),
+    }
+}
+
 fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.options";
     let name = match text_param(p, "name", C)? {
@@ -649,6 +743,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     let tt = tile_type_param(p, C, cur.tile_type)?;
     check_numbers(p, &["width", "height", "hSpacing", "vSpacing", "copies", "dimCopies"], C)?;
     check_switches(p, &["sizeTileToArt", "moveTileWithArt", "showTileEdge", "showSwatchBounds"], C)?;
+    let proportional = switch_or(p, "proportional", false, C)?;
     let num = |k: &str| p.get(k).and_then(Value::as_f64);
     for k in ["width", "height"] {
         if num(k).is_some_and(|v| !(v.is_finite() && v > 0.0)) {
@@ -716,7 +811,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
             def.art = saved;
         } else if num("width").is_some() || num("height").is_some() {
             let c = def.tile.center();
-            def.tile = Rect::from_center_size(c, (num("width").unwrap_or(def.tile.width()), num("height").unwrap_or(def.tile.height())));
+            def.tile = Rect::from_center_size(c, tile_size(def.tile, num("width"), num("height"), proportional));
         }
     };
     // Options that change nothing leave the document and its undo history as they are.
@@ -904,6 +999,9 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
         && let [r] = existing.as_slice()
     {
         let r = *r;
+        if is_repeater(s, r) {
+            return Err(bad(cmd, "release the Repeater first: its boundary would be repeated with its shapes"));
+        }
         s.edit(label, |d, _| {
             let n = d.node_mut(r).ok_or(EngineError::NoNode(r))?;
             if let NodeKind::Repeat(spec) = &mut n.kind {
@@ -1044,6 +1142,9 @@ pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeat.options";
     let reps = selected_repeats(s);
+    if reps.iter().any(|r| is_repeater(s, *r)) {
+        return Err(bad(C, "a Repeater's options are set with object.repeater.options"));
+    }
     let numbers = ["instances", "radius", "startAngle", "endAngle", "hSpacing", "vSpacing", "rows", "cols", "brickOffset", "angle"];
     check_numbers(p, &numbers, C)?;
     check_switches(p, &["reverseOverlap", "flipRows", "flipCols"], C)?;
@@ -1121,6 +1222,8 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                         *c = v;
                     }
                 }
+                // Refused above.
+                RepeatKind::Repeater(_) => {}
             }
         }
         Ok(())

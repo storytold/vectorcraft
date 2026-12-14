@@ -179,17 +179,21 @@ impl Renderer {
         {
             // Kept under this node from here on: the next frames find it without comparing.
             self.texts.remove(&previous);
-            let kept = self.keep_text(a, g.clone());
+            let kept = self.keep_text(a, t, g.clone());
             return (g, kept);
         }
         let g = Arc::new(text_geom(t));
-        let kept = self.keep_text(a, g.clone());
+        let kept = self.keep_text(a, t, g.clone());
         (g, kept)
     }
 
     /// Keep glyph geometry `g` of text node `a`, as the latest of its id. Whether it was kept.
-    fn keep_text(&mut self, a: &Arc<Node>, g: Arc<TextGeom>) -> bool {
+    fn keep_text(&mut self, a: &Arc<Node>, t: &TextObject, g: Arc<TextGeom>) -> bool {
         let key = Arc::as_ptr(a) as usize;
+        // An object stroke can be added while reusing the preceding fill-only glyph geometry.
+        if has_object_stroke(a) || t.runs.iter().any(|run| run.style.has_stroke()) {
+            g.stroke_outlines();
+        }
         let bytes = g.bytes();
         let kept = self.texts.insert(key, (a.clone(), g), bytes, self.stamp);
         if kept {
@@ -205,11 +209,19 @@ impl Renderer {
     pub(super) fn draw_text_geom(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
         let xf = f.view * t.xf;
         if f.opts.outline {
+            // Live type draws its characters filled black, edged with the hairline so small type
+            // still shows; type converted to outlines draws as hollow paths.
             let mut p = g.all.clone();
             p.apply_affine(xf);
             ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(if f.editor_marks.is_some() || f.neutral_editor_marks || f.editor_probe.is_some() {
+                f.editor_paint([0, 0, 0, 255])
+            } else {
+                peniko::Color::BLACK
+            });
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            ctx.fill_path(&p);
             ctx.set_stroke(kurbo::Stroke::new(self.hairline));
-            ctx.set_paint(peniko::Color::BLACK);
             ctx.stroke_path(&p);
             // Colour bitmap glyphs: their boxes, as images show in outline mode.
             for (_, image, to_text) in &g.images {
@@ -217,7 +229,7 @@ impl Renderer {
                 b.apply_affine(t.xf * *to_text);
                 self.hairline(ctx, f, &b, [0, 0, 0, 255]);
             }
-            // COLR glyphs: their layers' outlines.
+            // COLR glyphs draw their layers filled black.
             for (_, art) in &g.colours {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
@@ -244,8 +256,16 @@ impl Renderer {
             all.apply_affine(t.xf);
             all
         });
+        let stroke_all = if has_object_stroke(n)
+            && let std::borrow::Cow::Owned(mut stroke) = g.stroke(None)
+        {
+            stroke.apply_affine(t.xf);
+            Some(stroke)
+        } else {
+            None
+        };
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, below, all, tb);
+            self.draw_text_items(ctx, f, n, below, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
         if f.opts.highlight_substitutions {
             for (on, path) in [
@@ -258,18 +278,20 @@ impl Renderer {
                 if on && !path.elements().is_empty() {
                     ctx.set_transform(xf);
                     ctx.set_fill_rule(peniko::Fill::NonZero);
-                    ctx.set_paint(SUBSTITUTED);
+                    ctx.set_paint(f.editor_paint(SUBSTITUTED));
                     ctx.fill_path(path);
                 }
             }
         }
+        let original_colours = separation_glyph_colours(f, n, t, g);
+        let colours = original_colours.as_ref().unwrap_or(&g.colours);
         for (i, run) in t.runs.iter().enumerate() {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (_, image, to_text) in g.images.iter().filter(|(r, ..)| *r == i) {
                 overprint(ctx, false);
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
-            for (_, art) in g.colours.iter().filter(|(r, _)| *r == i) {
+            for (_, art) in colours.iter().filter(|(r, _)| *r == i) {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
             let path = g.run(i);
@@ -288,13 +310,14 @@ impl Renderer {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 overprint(ctx, run.style.overprint_stroke);
                 let chars = kept.then_some((g, i));
-                self.draw_stroke(ctx, f, t.xf, path, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
+                let stroke = g.stroke(Some(i));
+                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
             }
         }
         overprint(ctx, false);
         self.draw_inlines(ctx, f, t, g);
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, above, all, tb);
+            self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
     }
 
@@ -395,7 +418,7 @@ impl Renderer {
         // Pixels kept from an earlier frame, for the type of the node itself (not a copy of its
         // text): drawn on output pixels of the same size, rotation and phase, holding those needed.
         let own = matches!(&n.kind, NodeKind::Text(o) if std::ptr::eq(&**o, t));
-        let key = (std::ptr::from_ref(n) as usize, f.ink);
+        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n));
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
@@ -532,7 +555,15 @@ impl Renderer {
     /// Paint some of type `n`'s own fills and strokes (`items`) on its glyph outlines `all`
     /// (document space; `tb` their bounds). Fills composite with their own opacity and blend mode;
     /// strokes take every stroke option, as on paths.
-    fn draw_text_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, items: &[AppearanceItem], all: &BezPath, tb: Rect) {
+    fn draw_text_items(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        items: &[AppearanceItem],
+        (all, stroke): (&BezPath, &BezPath),
+        tb: Rect,
+    ) {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
             match item {
                 AppearanceItem::Fill(fl) => {
@@ -551,8 +582,8 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, all, st) {
-                        self.draw_stroke(ctx, f, Affine::IDENTITY, all, FillRule::NonZero, st, None, tb);
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                        self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }
                 AppearanceItem::Stroke(_) => {}
@@ -564,8 +595,12 @@ impl Renderer {
     /// art: kept between frames as symbol art is ([`Self::placed_art`]).
     fn draw_colour_glyph(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, xf: Affine) {
         let (node, kept) = self.placed_art(art, xf, true, None);
+        let node = if f.opts.outline { node } else { proof::generated_colors(f.doc, f.opts, &node) };
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        let type_outer = self.outline_type;
+        self.outline_type |= f.opts.outline;
         self.draw_node(ctx, f, &node, true);
+        self.outline_type = type_outer;
         self.made_again = outer;
     }
 
@@ -613,6 +648,10 @@ pub(crate) fn edge_coverage(m: TypeAntiAlias, c: u8) -> u8 {
         TypeAntiAlias::Strong => 2 * c,
     };
     shown.clamp(0, 255) as u8
+}
+
+fn has_object_stroke(n: &Node) -> bool {
+    n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if item.visible() && !item.paint().is_none() && st.width > 0.0))
 }
 
 /// Where (document space) type `t` of node `n`, laid out in `g`, paints: its glyphs grown by the
@@ -715,4 +754,26 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     let scale = |v: u8| ((u32::from(v) * to + c / 2) / c).min(255) as u8;
     let a = scale(p.a);
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
+}
+
+/// The foreground of a COLR glyph comes from the original run. Its ink is
+/// separated once along with the glyph's font palette.
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<Vec<(usize, Arc<Node>)>> {
+    if g.colours.is_empty() {
+        return None;
+    }
+    let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
+    if original.runs.len() != t.runs.len() {
+        return None;
+    }
+    let mut source = t.clone();
+    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
+        run.style.fill.clone_from(&raw.style.fill);
+        run.style.stroke.clone_from(&raw.style.stroke);
+    }
+    let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
+    if let Some(xf) = f.text_snap(t) {
+        layout.snap_to_pixels(xf);
+    }
+    Some(layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect())
 }

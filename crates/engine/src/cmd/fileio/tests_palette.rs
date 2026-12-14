@@ -120,6 +120,10 @@ fn palette_exports_take_the_transparency_dither() {
             let dithered = file(json!({"transparencyDither": method}));
             let [left, right] = opaque_halves(&dithered);
             assert!((left - 0.25).abs() < 0.1 && (right - 0.75).abs() < 0.1, "{format} {method}: {left} {right}");
+            if method == "pattern" {
+                // The ordered pattern keeps exactly one pixel of each 2x2 cell at 25% and three at 75%.
+                assert_eq!([left, right], [0.25, 0.75], "{format}");
+            }
             assert_eq!(file(json!({"transparencyDither": method})), dithered, "{format} {method}: the same art gives the same file");
             // Without transparency the dither does nothing.
             let opaque = file(json!({"transparencyDither": method, "transparency": false}));

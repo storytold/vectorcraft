@@ -12,8 +12,9 @@
 
 use craft::color_ui::ui::{ChannelRow, ChannelUnit};
 use craft::theme::Srgba;
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::form::FieldGroup;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
@@ -93,8 +94,13 @@ impl Adjust {
         {
             old.preview.cancel(app);
         }
+        let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
         let dialog = HostedParamDialog::new(&ctx, self.kind, (self.initial)(), move |fields| {
-            ParamDialog::new(self.kind, self.label, (self.rows)()).values(Bind::bound(fields)).previews(true)
+            let dialog = ParamDialog::new(self.kind, self.label, (self.rows)()).values(Bind::bound(fields)).previews(true);
+            match canvas {
+                Some(canvas) => dialog.canvas(canvas),
+                None => dialog,
+            }
         });
         let id = host::open_held(app, dialog, move |app, answer| self.commit(app, answer)).ok_or(NO_WINDOW)?;
         *(self.slot)(&mut app.color_dialogs) = Some(Open { id, document, preview: LivePreview::default() });
@@ -213,12 +219,14 @@ fn track(key: &str, x: f32) -> Srgba {
     Srgba::from(c32(&c))
 }
 
-/// The channel rows of the current mode.
+/// The channel rows of the current mode. Their labels share one column, so the sliders start at one x.
 fn channels(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut CustomContext) -> egui::Response {
     super::form::stacked(ui, fields, |ui, fields| {
-        for (key, label) in mode(fields).channels {
-            percent_row(ui, fields, key, tl!(label), |x| track(key, x));
-        }
+        FieldGroup::new(tl!("Channels")).show(ui, |ui, _| {
+            for (key, label) in mode(fields).channels {
+                percent_row(ui, fields, key, tl!(label), |x| track(key, x));
+            }
+        });
     })
 }
 
@@ -383,6 +391,31 @@ mod tests {
         assert!(app.session.in_interaction());
     }
 
+    /// With its preview turned off, OK leaves an edit that began in the same document since then in place and keeps
+    /// the dialog open.
+    #[test]
+    fn color_adjustment_ok_leaves_a_later_edit_in_its_document_intact() {
+        let (mut app, ctx, [source, _]) = two_documents("#808080");
+        let id = dialog_id(KIND);
+        let dialogs = app.dialogs().unwrap();
+        open(&mut app);
+        set(&app, &ctx, "r", json!(20));
+        host::pump(&mut app, &ctx);
+        assert_eq!(fill_hex(&app, source), "#b38080");
+        set(&app, &ctx, "preview", json!(false));
+        host::pump(&mut app, &ctx);
+        assert_eq!(fill_hex(&app, source), "#808080", "turning Preview off rolls the preview back");
+
+        app.session.begin_interaction("Change fill").unwrap();
+        app.session.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        confirm(&mut app, &ctx);
+        assert!(matches!(dialogs.with(|h| h.held_state(id)), Some(HeldOk::Refused(_))));
+        assert_eq!(fill_hex(&app, source), "#00ff00", "the later edit keeps its color");
+        assert!(app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    }
+
     #[test]
     fn previews_live_and_commits_one_undo_step() {
         let (mut app, ctx) = app();
@@ -412,8 +445,49 @@ mod tests {
         confirm(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        let lighter = vectorcraft_color::Color::from_hex(&fill_hex(&app, id)).unwrap().to_rgb()[0];
-        assert!(lighter > 0.6, "{lighter}");
+        // #808080 holds less than 50% black, so taking 50% away leaves none.
+        assert_eq!(fill_hex(&app, id), "#ffffff");
+    }
+
+    /// The channel labels share one column: in each mode the sliders start at one x and end at one x, whatever the
+    /// length of their own labels.
+    #[test]
+    fn channel_sliders_share_both_edges_in_each_mode() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        for (mode, channels) in [("rgb", &["Red", "Green", "Blue"][..]), ("cmyk", &["Cyan", "Magenta", "Yellow", "Black"][..])] {
+            let ctx = panel.ctx().clone();
+            set(&panel.app(), &ctx, "mode", json!(mode));
+            panel.frame();
+            panel.frame();
+            let first = panel.rect_role(channels[0], Role::SLIDER);
+            for name in channels {
+                let slider = panel.rect_role(name, Role::SLIDER);
+                assert!(
+                    (slider.left() - first.left()).abs() < 0.5,
+                    "{mode}: {name} starts at x {}, {} at x {}",
+                    slider.left(),
+                    channels[0],
+                    first.left()
+                );
+                assert!(
+                    (slider.right() - first.right()).abs() < 0.5,
+                    "{mode}: {name} ends at x {}, {} at x {}",
+                    slider.right(),
+                    channels[0],
+                    first.right()
+                );
+            }
+        }
     }
 
     #[test]

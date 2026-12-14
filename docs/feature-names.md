@@ -1,0 +1,32 @@
+# Feature names
+
+The checks behind VectorCraft's user-visible feature names, as rule 4 of storytold's naming standard
+([standards/naming.md](https://github.com/storytold/craft-contrib/blob/main/standards/naming.md)) asks: the
+owner's trademark list, the trademark registers, and descriptive use by unrelated products. This is a naming
+record, not trademark clearance; finding nothing doesn't mean a name is free.
+
+## Keep Handle Angles When Reshaping Segments
+
+Selection & Anchor Display › Selection preference (`reshapeKeepsHandleAngles`): dragging a curved segment keeps both of its handles'
+directions and only changes their lengths. A handle pushed through its anchor makes that anchor a corner. Shift-drag
+overrides this with perpendicular bending.
+
+- **Date:** 2026-11-30.
+- **Owner's trademark list:** Adobe Trademark List for General Distribution (as of May 21, 2026,
+  <https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf>): no mark
+  contains "Keep", "Handle", "Angle", "Reshape" or "Segment".
+- **Registers:** web searches for "Keep Handle Angles", "Keep Handle Angle", "Preserve Handle Angles" and
+  "Handle Angles" as trademarks found no such mark, only unrelated marks sharing one word (ANGLE, ANGLES, KEEP,
+  HANDLEBEND). The USPTO Trademark Search, TMview and EUIPO eSearch and the WIPO Global Brand Database need a
+  browser session (JavaScript, a CAPTCHA), so they were reached only through web searches, not searched
+  directly: their direct search is still open.
+- **Descriptive use by unrelated products:** Sketch's vector editing help describes changing a handle's distance
+  "without changing its angle" (<https://www.sketch.com/docs/vector-editing/>); Rive's Edit Vertices help
+  describes handles that "share the same angle" with lengths of their own
+  (<https://rive.app/docs/editor/fundamentals/edit-vertices.md>); Astute Graphics' PathScribe help describes a
+  segment drag that "constrains the angles of the handles to their original values"
+  (<https://docs.astutegraphics.com/vectorscribe/pathscribe-overview/pathscribe-tool/path-segment-operations>).
+  Adobe's Photoshop names its own option for this behaviour Constrained Path Dragging (seen in search results of
+  its community pages); our name shares none of its words.
+- **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
+  The direct register searches above remain open.

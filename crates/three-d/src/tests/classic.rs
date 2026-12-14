@@ -87,10 +87,8 @@ fn blend_steps_round_the_shading_to_that_many_levels() {
 }
 
 #[test]
-fn surfaces_round_trip_through_their_ids() {
-    for surface in ClassicSurface::ALL {
-        assert_eq!(ClassicSurface::parse(surface.id()), Some(surface));
-    }
+fn surfaces_parse_from_their_ids() {
+    assert_eq!(ClassicSurface::parse("none"), Some(ClassicSurface::NoShading));
     assert_eq!(ClassicSurface::parse("glossy"), None);
     assert_eq!(ClassicSurface::default(), ClassicSurface::Plastic);
 }

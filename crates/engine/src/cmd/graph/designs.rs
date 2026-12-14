@@ -88,22 +88,36 @@ pub(super) fn bring_in_for(d: &mut Document, lib: &Document, name: &str, id: sup
 /// on or the legend has an entry for the series, or as the columns of a series drawn as columns or
 /// bars.
 fn draws_with(g: &GraphSpec, name: &str) -> bool {
+    let count = g.series_markers.len().max(g.series_columns.len());
+    let drawn = series_drawn_designs(g);
+    (0..count).any(|s| {
+        let (marker, column) = drawn(s);
+        marker == Some(name) || column == Some(name)
+    })
+}
+
+/// For each series `s` of graph `g`, the designs it draws with, as [`draws_with`] counts them: its
+/// marker design and its column design, each only when the series draws it.
+pub(crate) fn series_drawn_designs<'a>(g: &'a GraphSpec) -> impl Fn(usize) -> (Option<&'a str>, Option<&'a str>) + 'a {
     let scatter = g.kind == GraphKind::Scatter;
     let nser = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
     // The legend draws entry `s` with marker design `s`, and leaves out an entry whose label is blank
     // (a scatter graph's entries are its pairs of series, labeled by the first of each pair).
-    let in_legend = |s: usize| {
+    let in_legend = move |s: usize| {
         let entries = if scatter { nser.div_ceil(2) } else { nser };
         let label = g.series.get(if scatter { s * 2 } else { s }).map_or("", String::as_str);
         g.legend && !g.series.is_empty() && s < entries && !super::labels::blank_label(label)
     };
     // Point markers use the same range of designs: a scatter graph plots a pair of series for each.
     let plotted = if scatter { nser.div_ceil(2) } else { nser };
-    let shown = |s: usize| s < plotted && (g.mark_points || in_legend(s));
-    let marked = |s: usize| shown(s) && (matches!(g.kind, GraphKind::Scatter | GraphKind::Radar) || g.series_kind(s) == GraphKind::Line);
-    let columnar = |s: usize| matches!(g.series_kind(s), GraphKind::Column | GraphKind::StackedColumn | GraphKind::Bar | GraphKind::StackedBar);
-    g.series_markers.iter().enumerate().any(|(s, m)| m.as_deref() == Some(name) && marked(s))
-        || g.series_columns.iter().enumerate().any(|(s, c)| c.as_ref().is_some_and(|c| c.design == name) && columnar(s))
+    let shown = move |s: usize| s < plotted && (g.mark_points || in_legend(s));
+    let marked = move |s: usize| shown(s) && (matches!(g.kind, GraphKind::Scatter | GraphKind::Radar) || g.series_kind(s) == GraphKind::Line);
+    let columnar = move |s: usize| matches!(g.series_kind(s), GraphKind::Column | GraphKind::StackedColumn | GraphKind::Bar | GraphKind::StackedBar);
+    move |s: usize| {
+        let marker = g.series_markers.get(s).and_then(Option::as_deref).filter(|_| marked(s));
+        let column = g.series_columns.get(s).and_then(Option::as_ref).map(|c| c.design.as_str()).filter(|_| columnar(s));
+        (marker, column)
+    }
 }
 
 /// Whether graph `g` names design `name` for a series, as its marker or its columns, whether or

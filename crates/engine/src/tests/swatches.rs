@@ -262,6 +262,22 @@ fn document_color_mode_converts_effect_colors() {
     assert_eq!((object(&s), style(&s)), before);
 }
 
+/// Document Color Mode converts the fill of a character style, so type set in the style after the
+/// switch paints in the new mode.
+#[test]
+fn document_color_mode_converts_character_style_colors() {
+    let mut s = session();
+    let id = run(&mut s, "text.create", json!({"x": 10, "y": 40, "text": "Ink", "color": "#ff0000"}))["id"].clone();
+    run(&mut s, "charStyle.new", json!({"name": "Red", "id": id}));
+    let fill = |s: &Session| {
+        let def = doc(s).char_styles.iter().find(|c| c.name == "Red").expect("the style");
+        serde_json::from_value::<Paint>(def.attrs["fill"].clone()).expect("a fill")
+    };
+    assert!(matches!(fill(&s).color(), Some(Color::Rgb { .. })), "{:?}", fill(&s));
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    assert!(matches!(fill(&s).color(), Some(Color::Cmyk { .. })), "{:?}", fill(&s));
+}
+
 /// Document Color Mode converts the series paints, label styles and line rows a graph keeps, so a
 /// graph drawn again after the switch paints its series, labels and lines in the new mode.
 #[test]
@@ -974,6 +990,64 @@ fn linked(hex: &str, name: &str) -> Paint {
 }
 
 #[test]
+fn swatch_edits_record_only_renames_and_taking_empties_the_record() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "color": "#009090"}));
+    assert!(s.take_swatch_renames().is_empty());
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    assert!(s.take_swatch_renames().is_empty());
+}
+
+#[test]
+fn failed_batches_restore_pending_swatch_renames_after_eviction() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Ink 0 letter"}));
+    let mut commands = Vec::new();
+    for i in 0..=MAX_SWATCH_RENAMES {
+        commands.push(json!({"command": "swatch.edit", "params": {"name": format!("Ink {i} letter"), "newName": format!("Ink {} letter", i + 1)}}));
+    }
+    commands.push(json!({"command": "command.batch", "params": {"commands": []}}));
+    assert!(s.execute("command.batch", &json!({"commands": commands})).is_err());
+    assert!(doc(&s).swatch("Ink 0 letter").is_some());
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Ink 0 letter".to_owned())]);
+    commands.pop();
+    run(&mut s, "command.batch", json!({"commands": commands}));
+    let renames = s.take_swatch_renames();
+    let expected: Vec<_> = (1..=MAX_SWATCH_RENAMES).map(|i| (uid, format!("Ink {i} letter"), format!("Ink {} letter", i + 1))).collect();
+    assert_eq!(renames, expected, "only the newest renames remain, in order");
+}
+
+#[test]
+fn swatch_rename_previews_leave_no_record_and_confirmation_records_once() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    s.begin_interaction("Swatch Options").unwrap();
+    for name in ["Preview teal", "Replacement teal"] {
+        s.preview("swatch.edit", &json!({"name": "Teal", "newName": name})).unwrap();
+        assert!(doc(&s).swatch(name).is_some());
+        assert!(s.take_swatch_renames().is_empty());
+    }
+    s.cancel_interaction().unwrap();
+    assert!(doc(&s).swatch("Teal").is_some());
+    assert!(s.take_swatch_renames().is_empty());
+
+    // Swatch Options cancels its preview and runs the confirmed edit again.
+    s.begin_interaction("Swatch Options").unwrap();
+    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Renamed teal"})).unwrap();
+    assert!(s.take_swatch_renames().is_empty());
+    s.cancel_interaction().unwrap();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    assert!(s.take_swatch_renames().is_empty());
+}
+
+#[test]
 fn editing_a_global_swatch_recolours_linked_art_in_one_step() {
     let mut s = session();
     run(&mut s, "swatch.new", json!({"name": "Brand", "color": "#2a6fb0", "global": true}));
@@ -1681,4 +1755,149 @@ fn global_swatch_edits_reach_the_tile_that_pattern_cancel_puts_back() {
         n.walk(&mut |m| fills.push(m.appearance.fill_paint()));
     }
     assert_eq!(fills, [Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some("Tone".into()), tint: 1.0 }]);
+}
+
+/// Repeated real commands exercise retention beyond the frontend delivery window.
+#[test]
+fn headless_swatch_creation_and_deletion_keep_no_notifications() {
+    let mut s = session();
+    for _ in 0..300 {
+        run(&mut s, "swatch.new", json!({"name": "Temporary", "color": "#008080"}));
+        run(&mut s, "swatch.delete", json!({"name": "Temporary"}));
+    }
+    assert!(s.take_swatch_changes().is_empty());
+}
+
+/// Squashing commands must keep the same ordered identity delivery as an undo group.
+#[test]
+fn swatch_history_squash_keeps_ordered_identity_edits() {
+    for delete in [false, true] {
+        let mut s = session();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        s.subscribe_swatch_changes();
+        let from = s.doc().unwrap().history.undo.len();
+        s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
+        if delete {
+            s.execute("swatch.delete", &json!({"name": "Final"})).unwrap();
+            s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+        }
+        let expected: Vec<_> = s.doc().unwrap().history.undo[from..].iter().flat_map(|e| e.swatch_edits.clone()).collect();
+        crate::cmd::menucmds::squash(&mut s, from, "Palette");
+        s.take_swatch_notifications();
+        for undo in [true, false] {
+            s.execute(if undo { "edit.undo" } else { "edit.redo" }, &json!({})).unwrap();
+            let (changes, lost) = s.take_swatch_notifications();
+            let edits: Vec<_> = changes.into_iter().map(|c| c.edit).collect();
+            let want = if undo { expected.iter().rev().map(|e| e.reversed()).collect() } else { expected.clone() };
+            assert_eq!(edits, want, "delete {delete}, undo {undo}");
+            assert!(!lost);
+        }
+    }
+}
+
+/// Removing empty type must not erase intervening palette history even when its colors match.
+#[test]
+fn swatch_history_survives_empty_type_discard() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Ink"})).unwrap();
+    s.execute("text.discardEmpty", &json!({"id": text["id"]})).unwrap();
+    s.subscribe_swatch_changes();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+    let changes = s.take_swatch_changes();
+    assert!(!changes.is_empty());
+    assert_eq!(
+        changes.into_iter().map(|c| c.edit).collect::<Vec<_>>(),
+        vec![crate::swatch_state::SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]
+    );
+}
+
+/// Leaving an unchanged symbol must keep palette edits joined to its entering step.
+#[test]
+fn swatch_history_survives_unchanged_symbol_exit() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    s.begin_undo_group();
+    s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.end_undo_group(false);
+    assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+    s.subscribe_swatch_changes();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Ink").is_some());
+    let changes = s.take_swatch_changes();
+    assert!(!changes.is_empty());
+    assert_eq!(
+        changes.into_iter().map(|c| c.edit).collect::<Vec<_>>(),
+        vec![crate::swatch_state::SwatchEdit::Rename { from: "Middle".into(), to: "Ink".into() }]
+    );
+}
+
+/// Preview identities precede commands that use them; rollback reverses only delivered edits.
+#[test]
+fn swatch_delivery_tracks_commands_during_previews() {
+    use crate::swatch_state::SwatchEdit;
+    for renamed in [false, true] {
+        for command in ["none", "delete", "rename"] {
+            for ending in ["cancel", "replace", "failed replacement", "commit"] {
+                let mut s = session();
+                run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#0066cc"}));
+                s.subscribe_swatch_changes();
+                s.begin_interaction("Palette").unwrap();
+                let name = if renamed { "Preview" } else { "Ink" };
+                s.preview("swatch.edit", &json!({"name": "Ink", "newName": name, "color": "#00ff00"})).unwrap();
+                // A command with no identity edits must not expose a tentative rename.
+                run(&mut s, "swatch.edit", json!({"name": name, "color": "#112233"}));
+                assert!(s.take_swatch_changes().is_empty());
+                match command {
+                    "delete" => {
+                        run(&mut s, "swatch.delete", json!({"name": name}));
+                    }
+                    "rename" => {
+                        run(&mut s, "swatch.edit", json!({"name": name, "newName": "Final"}));
+                    }
+                    _ => {}
+                }
+                let forward: Vec<_> = s.take_swatch_changes().into_iter().map(|c| c.edit).collect();
+                let delivered = command != "none";
+                assert_eq!(forward.len(), if delivered { 1 + usize::from(renamed) } else { 0 });
+                if delivered && renamed {
+                    assert_eq!(forward[0], SwatchEdit::Rename { from: "Ink".into(), to: "Preview".into() });
+                }
+                if command == "rename" {
+                    assert_eq!(forward.last(), Some(&SwatchEdit::Rename { from: name.into(), to: "Final".into() }));
+                }
+                match ending {
+                    "cancel" => s.cancel_interaction().unwrap(),
+                    "replace" => {
+                        s.preview("swatch.edit", &json!({"name": "Ink", "color": "#ff0000"})).unwrap();
+                    }
+                    "failed replacement" => {
+                        assert!(s.preview("swatch.edit", &json!({"name": "Missing", "color": "#ff0000"})).is_err());
+                    }
+                    _ => s.commit_interaction().unwrap(),
+                }
+                let changes: Vec<_> = s.take_swatch_changes().into_iter().map(|c| c.edit).collect();
+                if ending == "commit" {
+                    let expected = if renamed && !delivered { vec![SwatchEdit::Rename { from: "Ink".into(), to: "Preview".into() }] } else { vec![] };
+                    assert_eq!(changes, expected);
+                    let final_name = if command == "rename" { "Final" } else { name };
+                    assert_eq!(doc(&s).swatch(final_name).is_none(), command == "delete");
+                } else {
+                    assert!(doc(&s).swatch("Ink").is_some());
+                    assert_eq!(changes, forward.iter().rev().map(|e| e.reversed()).collect::<Vec<_>>(), "{ending}, {command}, renamed {renamed}");
+                    s.cancel_interaction().unwrap();
+                    assert!(s.take_swatch_changes().is_empty());
+                }
+            }
+        }
+    }
 }

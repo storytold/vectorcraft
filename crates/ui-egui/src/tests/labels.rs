@@ -25,21 +25,66 @@ pub(crate) fn painted_text(app: &mut VectorcraftApp, mut f: impl FnMut(&mut Vect
     shapes_text(&out)
 }
 
-/// Every string a frame painted, one per line.
-pub(crate) fn shapes_text(out: &egui::FullOutput) -> String {
-    fn collect(s: &Shape, out: &mut String) {
-        match s {
-            Shape::Text(t) => {
-                out.push_str(t.galley.text());
-                out.push('\n');
-            }
-            Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+/// Text shapes in paint order, with their composed window transform.
+pub(crate) fn text_shapes(out: &egui::FullOutput) -> Vec<(&egui::epaint::TextShape, egui::emath::TSTransform)> {
+    use egui::emath::TSTransform;
+
+    fn collect<'a>(shape: &'a Shape, transform: TSTransform, out: &mut Vec<(&'a egui::epaint::TextShape, TSTransform)>) {
+        match shape {
+            Shape::Text(text) => out.push((text, transform)),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, transform, out)),
+            Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| {
+                collect(&clipped.shape, transform * clipped.transform_after_tessellation, out);
+            }),
             _ => {}
         }
     }
+    let mut text = Vec::new();
+    for clipped in &out.shapes {
+        collect(&clipped.shape, clipped.transform_after_tessellation, &mut text);
+    }
+    text
+}
+
+/// Every painted shape other than `Shape::Vec` and `Shape::PaintChunk` (whose members it lists
+/// instead), in paint order, with its composed window transform and the clip rectangle it is drawn in.
+pub(crate) fn painted_shapes(clipped: &[egui::epaint::ClippedShape]) -> Vec<(&Shape, egui::emath::TSTransform, egui::Rect)> {
+    use egui::emath::TSTransform;
+
+    fn collect<'a>(shape: &'a Shape, transform: TSTransform, clip: egui::Rect, out: &mut Vec<(&'a Shape, TSTransform, egui::Rect)>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, transform, clip, out)),
+            Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| {
+                collect(&clipped.shape, transform * clipped.transform_after_tessellation, clip.intersect(transform * clipped.clip_rect), out);
+            }),
+            shape => out.push((shape, transform, clip)),
+        }
+    }
+    let mut shapes = Vec::new();
+    for clipped in clipped {
+        collect(&clipped.shape, clipped.transform_after_tessellation, clipped.clip_rect, &mut shapes);
+    }
+    shapes
+}
+
+/// [`painted_shapes`] as owned shapes, each moved by its transform.
+pub(crate) fn flat_painted_shapes(clipped: &[egui::epaint::ClippedShape]) -> Vec<Shape> {
+    painted_shapes(clipped)
+        .into_iter()
+        .map(|(shape, transform, _)| {
+            let mut shape = shape.clone();
+            shape.transform(transform);
+            shape
+        })
+        .collect()
+}
+
+/// Every string a frame painted, one per line.
+pub(crate) fn shapes_text(out: &egui::FullOutput) -> String {
     let mut text = String::new();
-    for c in &out.shapes {
-        collect(&c.shape, &mut text);
+    for (shape, _) in text_shapes(out) {
+        text.push_str(shape.galley.text());
+        text.push('\n');
     }
     text
 }

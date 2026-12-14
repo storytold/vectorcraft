@@ -3,6 +3,7 @@
 //! labels show, and whether only the swatches selected in the Swatches panel are drawn. It
 //! previews on the canvas and runs `addon.color.swatchLegend` on OK.
 
+use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind};
 use serde_json::{Value, json};
 
@@ -16,7 +17,7 @@ pub const COMMAND: &str = "addon.color.swatchLegend";
 pub const VALUES: [(&str, &str); 5] = [("hex", "HEX"), ("rgb", "RGB"), ("cmyk", "CMYK"), ("lab", "Lab"), ("gray", "Grayscale")];
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's params from the dialog's fields.
 pub(crate) fn params(fields: &DialogFields) -> Value {
@@ -75,7 +76,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         if fields.list("names").is_some_and(|names| !names.is_empty()) {
             rows.push(Param::new("selectedOnly", tl!("Selected Swatches Only"), ParamKind::bool(false)));
         }
-        ParamDialog::new(COMMAND, tl!("Create Swatch Legend"), rows).previews(true)
+        ParamDialog::new(COMMAND, tl!("Create Swatch Legend"), rows).values(Bind::bound(fields)).previews(true)
     })
 }
 

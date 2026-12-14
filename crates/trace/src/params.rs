@@ -173,7 +173,9 @@ impl Default for TraceParams {
 
 impl TraceParams {
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
-    /// 0.33 px at 50, 0.78 px at 0), Corners the turn that makes a corner (35° at 100, 90° at 0).
+    /// 0.33 px at 50, 0.78 px at 0) and, in Black and White below 100, how long the bumps along an
+    /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
+    /// corner (35° at 100, 90° at 0).
     /// Straight edges are always lines; Snap Curves To Lines also straightens slightly curved ones,
     /// makes parts of circles true arcs, and makes lines within 2.5° of level or upright exactly so.
     pub(crate) fn outline_style(&self) -> logo::Style {
@@ -191,6 +193,7 @@ impl TraceParams {
             restore: Some(logo::RestoreParams::default()),
             check_step: 0.15,
             upright: snap,
+            loose: if self.mode == Mode::BlackAndWhite { 1.0 - unit(self.paths, 0.5) } else { 0.0 },
             ..logo::Style::default()
         }
     }

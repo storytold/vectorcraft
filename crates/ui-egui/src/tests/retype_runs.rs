@@ -39,11 +39,9 @@ fn has_type(app: &VectorcraftApp) -> bool {
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
     let out = crate::testing::part_frame(app, ctx, egui::RawInput { time: Some(time), ..Default::default() }, export_progress::show);
     let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
+    for (t, _) in crate::tests_labels::text_shapes(&out) {
+        texts.push_str(t.galley.text());
+        texts.push('\n');
     }
     texts
 }
@@ -98,12 +96,14 @@ fn cancel_changes_nothing() {
 #[test]
 fn the_progress_window_shows_a_search() {
     let (mut app, _) = outlined();
+    // The app's clock stands still: the search is only old enough for its window when made so.
+    app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
     let before = undos(&app);
     crate::menus::invoke(&mut app, "type.retype", json!({}));
     assert!(app.retype_runs.running.is_some());
     assert!(!progress(&mut app, &ctx, 0.0).contains("Finding matching fonts"), "not before the delay");
-    // The delay counts on the monotonic clock: the search started that long ago.
+    // The delay counts on the app's clock: the search started that long ago.
     if let Some(r) = app.retype_runs.running.as_mut() {
         r.started -= DELAY;
     }
@@ -227,4 +227,84 @@ fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_onc
     crate::menus::invoke(&mut app, "retype.find", json!({"more": 1}));
     assert!(app.retype_runs.running.is_none() && !app.ui.retype.searched);
     assert!(app.ui.status.contains("`more` must be true or false"), "{}", app.ui.status);
+}
+
+/// A selected disposable image, without outlined shapes or an installed-font search.
+fn image_app() -> VectorcraftApp {
+    let (mut app, _) = outlined();
+    app.run("object.rasterize", json!({"ppi": 216, "background": "white", "padding": 4})).unwrap();
+    app
+}
+
+#[test]
+fn image_only_retype_runs_in_background_even_without_installed_fonts() {
+    let mut app = image_app();
+    let before = undos(&app);
+    let r = retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    assert_eq!(r["background"], json!(true));
+    assert_eq!(undos(&app), before);
+    assert_eq!(retype_runs::shown(&app).unwrap().step, "Tracing images…");
+    retype_runs::wait(&mut app);
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert_eq!(undos(&app), before + 1, "one replacement step");
+    assert!(has_type(&app));
+}
+
+#[test]
+fn image_only_retype_cancel_or_stale_inputs_change_nothing() {
+    for action in ["cancel", "selection", "content", "document"] {
+        let mut app = image_app();
+        retype_runs::start(&mut app, "type.retype", json!({}), false).unwrap();
+        match action {
+            "cancel" => {
+                retype_runs::cancel(&mut app);
+            }
+            "selection" => {
+                app.session.execute("select.set", &json!({"ids": []})).unwrap();
+            }
+            "content" => {
+                app.session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+            }
+            _ => {
+                app.session.execute("file.new", &json!({})).unwrap();
+            }
+        }
+        let before = app.session.doc().unwrap().doc.clone();
+        let undo = undos(&app);
+        retype_runs::wait(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before);
+        assert_eq!(undos(&app), undo);
+        assert!(app.ui.status.contains(if action == "cancel" { "cancel" } else { "changed meanwhile" }), "{}", app.ui.status);
+    }
+}
+
+#[test]
+fn image_only_retype_reports_worker_decode_failure_without_changes() {
+    let mut app = image_app();
+    app.session
+        .edit("test", |d, _| {
+            d.images.clear();
+            Ok(())
+        })
+        .unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo = undos(&app);
+    let r = retype_runs::start(&mut app, "type.retype", json!({}), false).unwrap();
+    assert_eq!(r["background"], json!(true));
+    retype_runs::wait(&mut app);
+    assert!(app.ui.status.contains("missing"), "{}", app.ui.status);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(undos(&app), undo);
+}
+
+#[test]
+fn image_progress_distinguishes_tracing_from_font_search() {
+    for installed in [false, true] {
+        let mut app = image_app();
+        retype_runs::start(&mut app, "type.retype", json!({"installed": installed}), false).unwrap();
+        assert_eq!(retype_runs::shown(&app).unwrap().step, if installed { "Tracing images and comparing fonts…" } else { "Tracing images…" });
+        retype_runs::cancel(&mut app);
+        assert!(retype_runs::shown(&app).is_none());
+        retype_runs::wait(&mut app);
+    }
 }

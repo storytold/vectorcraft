@@ -7,7 +7,7 @@ use craft::ui::contract::Bind;
 use craft::ui::contract::overlay::{FloatPlace, Place as OverlayPlace};
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{Document, Selection, Unit};
 use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_SHADE, MapSurface, is_classic_three_d};
@@ -63,8 +63,8 @@ pub(crate) struct Data {
     pub bevels_file: bool,
     /// The active document, for the symbol pictures.
     pub doc: Option<Arc<Document>>,
-    /// The document that owns the object IDs accepted by the Graphics drop target.
-    pub document_uid: Option<u64>,
+    /// The opening document generation while it can still supply artwork to the Graphics drop target.
+    pub document: Option<(u64, u64)>,
     /// The active document's version.
     pub revision: u64,
     /// Whether the active document has a selection.
@@ -87,7 +87,7 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
         bevels: effect.map(|e| revolve::bevel_options(app, params, e).0).unwrap_or_default(),
         bevels_file: app.session.bevels.path().is_some(),
         doc: st.map(|s| s.doc.clone()),
-        document_uid: st.map(|s| s.uid),
+        document: st.map(|s| (s.uid, s.reverts)),
         revision: st.map_or(0, |s| s.revision),
         selected: st.is_some_and(|s| !s.selection.objects.is_empty()),
         surfaces: None,
@@ -124,7 +124,7 @@ impl Session {
         let owned = self.owns_preview(app);
         let preview = std::mem::take(&mut self.preview);
         self.preview_owner = None;
-        if owned {
+        if owned && !finish_unchanged_preview(app) {
             preview.cancel(app);
         }
     }
@@ -197,22 +197,22 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let footer_effect = effect.clone();
     // The canvas of the current window: the gizmo and the droppers work there while the dialog is open.
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    // At the window's right edge from the canvas's top, where the 3D panel docks, so the dialog leaves the art the
-    // gizmo turns in view.
-    let beside = app.canvas_view().map(|v| egui::pos2(ctx.content_rect().right(), v.rect.top()));
+    // At the canvas's top, a section's gap in from the window's end edge (the right edge, or the left one in a
+    // right-to-left interface), where the 3D panel docks, so the dialog leaves the art the gizmo turns in view.
+    let rtl = app.ui_direction().is_rtl();
+    let window = ctx.content_rect().shrink2(egui::vec2(Env::of_root(&ctx).tokens.space.gap.section, 0.0));
+    let (edge, align) = if rtl { (window.left(), egui::Align2::LEFT_TOP) } else { (window.right(), egui::Align2::RIGHT_TOP) };
+    let beside = app.canvas_view().map(|v| egui::pos2(edge, v.rect.top()));
     let dialog = HostedParamDialog::new(&ctx, "effect.dialog", fields, move |f| {
         let rows = revolve::params(&read(&build_data), f, Place::Dialog);
         let reset = revolve::reset_all_button(&footer_effect, f).or_else(|| super::three_d_classic::map_done_button(f));
-        let hint = hint_for(&footer_effect, f.bool("preview").unwrap_or(false), f);
         let dialog = ParamDialog::new("effect.dialog", title.clone(), rows).values(Bind::bound(f)).previews(true).layout(ParamLayout::Stacked);
         let dialog = match reset {
-            Some(reset) => dialog.extra_buttons(vec![reset]).footer_note(hint),
+            Some(reset) => dialog.extra_buttons(vec![reset]),
             None => dialog,
         };
         let dialog = match beside {
-            Some(corner) => {
-                dialog.shaped(move |d| d.overlay(|o| o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, egui::Align2::RIGHT_TOP)))))
-            }
+            Some(corner) => dialog.shaped(move |d| d.overlay(|o| o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, align))))),
             None => dialog,
         };
         match canvas {
@@ -254,6 +254,18 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
         return Err(why);
     }
     let (cmd, p, _) = s.request(&answer.fields);
+    // OK must validate afresh: the live preview also caches refused requests. The running preview is ended first;
+    // a fresh preview refuses to start while another interaction is open, which left OK refused and the old
+    // preview's interaction open.
+    s.cancel_preview(app);
+    match s.run_preview(app, cmd, &p) {
+        Some(Ok(())) if finish_unchanged_preview(app) => return Ok(()),
+        Some(Err(why)) => {
+            app.three_d_dialog = Some(s);
+            return Err(why);
+        }
+        _ => {}
+    }
     match std::mem::take(&mut s.preview).commit(app, cmd, p.clone()) {
         Ok(_) => {
             // Last Effect repeats applied effects, not edits.
@@ -304,14 +316,14 @@ pub(crate) fn gizmo_shown(app: &VectorcraftApp) -> bool {
     peek(app, HostedParamDialog::is_previewing).unwrap_or(false)
 }
 
-/// The hint the status bar and the dialog show; `None` when no 3D dialog is open.
+/// The hint the help bar shows; `None` when no 3D dialog is open.
 pub(crate) fn hint(app: &VectorcraftApp) -> Option<&'static str> {
     let effect = app.three_d_dialog.as_ref()?.effect.clone();
     peek(app, |d| hint_for(&effect, d.is_previewing(), d.fields()))
 }
 
 /// The hint for `effect` with the dialog's `fields`: the gizmo's use while Preview is on and the page has one.
-pub(crate) fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static str {
+fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static str {
     let lighting = fields.text("__page") == Some("lighting");
     let lit = if is_classic_three_d(effect) {
         matches!(fields.text("surface"), Some("diffuse" | "plastic"))
@@ -350,6 +362,13 @@ fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params
     let listed = Arc::new(vectorcraft_effects::map_surfaces_with(Some(&st.doc), st.doc.node(object)?, (item, s.index), &s.effect, &key.params)?);
     app.canvas.map_surfaces = Some((key, listed.clone()));
     Some(listed)
+}
+
+/// Refresh drop eligibility before the dialog can receive a release in this frame.
+pub(crate) fn sync_graphics_source(app: &VectorcraftApp) {
+    let Some(open) = &app.three_d_dialog else { return };
+    let source = open.source.filter(|&(uid, reverts)| app.session.documents().iter().any(|d| (d.uid, d.reverts) == (uid, reverts)));
+    open.data.write().unwrap_or_else(PoisonError::into_inner).document = source;
 }
 
 /// Once per frame: refreshes the rows' data, runs the preview, and, with Preview off, tries the values so the dialog
@@ -403,6 +422,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     app.three_d_dialog = Some(s);
 }
 
+/// Ends an unchanged 3D interaction without advancing the revision or recording a temporary command as an action.
+fn finish_unchanged_preview(app: &mut VectorcraftApp) -> bool {
+    let Some(doc) = app.session.active_mut() else { return false };
+    let Some(interaction) = doc.interaction.as_mut() else { return false };
+    if !Arc::ptr_eq(&doc.doc, &interaction.doc) || doc.selection != *interaction.selection {
+        return false;
+    }
+    interaction.preview = None;
+    let _ = app.session.commit_interaction();
+    true
+}
+
 /// With Preview off, try changed values as a temporary interaction to expose engine refusals.
 fn try_values(app: &mut VectorcraftApp, label: &str, cmd: &str, params: &Value) -> Result<(), String> {
     app.begin_interaction(label)?;
@@ -410,12 +441,182 @@ fn try_values(app: &mut VectorcraftApp, label: &str, cmd: &str, params: &Value) 
         EngineError::BadParams { msg, .. } => msg,
         other => other.to_string(),
     });
-    let _ = app.session.cancel_interaction();
+    if !finish_unchanged_preview(app) {
+        let _ = app.session.cancel_interaction();
+    }
     verdict
 }
 
 #[cfg(test)]
 pub(crate) mod tests_support;
+
+#[cfg(test)]
+mod unchanged_tests {
+    use craft::ui::dialog::{HeldOk, StackDialog as _};
+
+    use super::tests_support::ThreeD;
+    use super::*;
+    use serde_json::json;
+
+    fn existing_effect(effect: &str) -> ThreeD {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+        app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"rotationX": 12.345}})).unwrap();
+        let mut h = ThreeD::new(app);
+        h.settle();
+        h
+    }
+
+    #[test]
+    fn unchanged_three_d_dialog_approval_keeps_the_exact_document_and_history() {
+        for effect in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::CLASSIC_EXTRUDE] {
+            for preview in [false, true] {
+                let mut h = existing_effect(effect);
+                let (document, undo, revision) = {
+                    let app = h.app();
+                    let st = app.session.active().unwrap();
+                    (st.doc.clone(), st.history.undo.len(), st.revision)
+                };
+                h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+                h.settle();
+                h.set("preview", json!(preview));
+                h.ok();
+                let app = h.app();
+                let st = app.session.active().unwrap();
+                assert_eq!(st.history.undo.len(), undo, "unchanged approval adds no Undo (effect={effect}, preview={preview})");
+                assert_eq!(st.doc, document, "unchanged approval preserves the exact stored effect");
+                assert_eq!(st.revision, revision, "unchanged preview and approval do not change the revision");
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_three_d_dialog_preview_cancel_and_ok_record_no_action_steps() {
+        let effect = vectorcraft_effects::CLASSIC_EXTRUDE;
+        for preview in [false, true] {
+            for accept in [false, true] {
+                let mut h = existing_effect(effect);
+                let start = h.app().session.journal.len();
+                h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+                h.settle();
+                h.set("preview", json!(preview));
+                if accept {
+                    h.ok();
+                } else {
+                    h.cancel();
+                }
+                assert!(
+                    h.app().session.journal_for_action(start).is_empty(),
+                    "unchanged dialog adds no recorded step (preview={preview}, accept={accept})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refused_three_d_preview_confirmation_retries_the_same_draft() {
+        let effect = vectorcraft_effects::CLASSIC_EXTRUDE;
+        let mut h = existing_effect(effect);
+        let (document, selection, undo, redo, revision, start) = {
+            let app = h.app();
+            let st = app.session.active().unwrap();
+            (st.doc.clone(), st.selection.clone(), st.history.undo.len(), st.history.redo.len(), st.revision, app.session.journal.len())
+        };
+        h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        h.settle();
+        h.set("preview", json!(true));
+        let ctx = h.fixture.ctx().clone();
+        // Capture the actual held answer before the pump reports the engine refusal. The custom
+        // row accepts this draft, but the engine requires profile points for a custom bevel.
+        let answer = with_fields(&mut h.app(), |d| {
+            d.set_json_field(&ctx, "bevel", json!("custom")).unwrap();
+            assert!(d.confirm(&ctx).is_none());
+            d.take_ok().unwrap()
+        })
+        .unwrap();
+        h.settle();
+        let refusal = h.app().dialogs().unwrap().with(|host| host.held_state(answer.id));
+        assert!(matches!(&refusal, Some(HeldOk::Refused(why)) if why.as_str().contains("bevel custom needs bevelProfile")));
+        {
+            let app = h.app();
+            assert!(app.three_d_dialog.as_ref().unwrap().owns_preview(&app));
+        }
+        with_fields(&mut h.app(), |d| {
+            assert!(d.confirm(&ctx).is_none());
+            assert!(d.take_ok().is_none(), "native OK stays disabled for the refused draft");
+        })
+        .unwrap();
+        // Preview's refusal correctly disables native OK. Exercise its held callback directly,
+        // without clearing the refusal or weakening the dialog's validation.
+        for _ in 0..2 {
+            let why = ok(&mut h.app(), &answer).unwrap_err();
+            assert!(why.contains("bevel custom needs bevelProfile"), "{why}");
+            h.settle();
+            assert_eq!(h.fields(), answer.fields, "refusal preserves the draft");
+            let app = h.app();
+            assert!(app.three_d_dialog.is_some());
+            assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(answer.id)), refusal);
+            let st = app.session.active().unwrap();
+            assert!(Arc::ptr_eq(&st.doc, &document));
+            assert_eq!(st.selection, selection);
+            assert_eq!(st.history.undo.len(), undo);
+            assert_eq!(st.history.redo.len(), redo);
+            assert_eq!(st.revision, revision);
+            assert_eq!(app.session.journal.len(), start);
+            assert!(app.session.journal_for_action(start).is_empty());
+        }
+        h.set("bevel", json!("none"));
+        h.set("rotationX", json!(25.0));
+        h.ok();
+        let app = h.app();
+        assert!(app.three_d_dialog.is_none(), "corrected values can be confirmed");
+        let st = app.session.active().unwrap();
+        assert!(st.interaction.is_none());
+        assert_ne!(st.doc, document);
+        assert_eq!(st.selection, selection);
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(app.session.journal_for_action(start).len(), 1);
+    }
+
+    #[test]
+    fn three_d_dialog_changed_options_commit_once_or_cancel() {
+        for effect in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::CLASSIC_EXTRUDE] {
+            for preview in [false, true] {
+                for accept in [false, true] {
+                    let mut h = existing_effect(effect);
+                    let (document, undo, start) = {
+                        let app = h.app();
+                        let st = app.session.active().unwrap();
+                        (st.doc.clone(), st.history.undo.len(), app.session.journal.len())
+                    };
+                    h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+                    h.settle();
+                    h.set("preview", json!(preview));
+                    h.set("rotationX", json!(25.0));
+                    if accept {
+                        h.ok();
+                        {
+                            let app = h.app();
+                            let st = app.session.active().unwrap();
+                            assert_eq!(st.history.undo.len(), undo + 1, "a changed approval saves once");
+                            assert_ne!(st.doc, document);
+                            assert_eq!(app.session.journal_for_action(start).len(), 1, "only the committed change records an action step");
+                        }
+                        h.app().run("edit.undo", json!({})).unwrap();
+                    } else {
+                        h.cancel();
+                        assert!(h.app().session.journal_for_action(start).is_empty(), "cancel records no action step");
+                    }
+                    let app = h.app();
+                    let st = app.session.active().unwrap();
+                    assert_eq!(st.doc, document, "Cancel and Undo restore the exact effect");
+                    assert_eq!(st.history.undo.len(), undo);
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod drawing_tests {
@@ -467,16 +668,17 @@ mod drawing_tests {
     fn three_d_ownership_preview_resumes_only_in_the_opening_drawing() {
         let (mut app, original) = drawing();
         open_effect(&mut app, true);
-        let first = app.session.active().unwrap().uid;
         frame(&mut app);
         assert_eq!(applied(&app, original), [EXTRUDE]);
+        let opening_document = read(&app.three_d_dialog.as_ref().unwrap().data).doc.clone().unwrap();
         let other = second_drawing(&mut app);
         frame(&mut app);
         assert!(applied(&app, other).is_empty(), "3D preview reached the other drawing");
         assert!(!app.session.in_interaction());
         assert!(!gizmo_shown(&app));
         assert!(!crate::canvas::revolve_editing(&app));
-        assert_eq!(read(&app.three_d_dialog.as_ref().unwrap().data).document_uid, Some(first));
+        let drawn_document = read(&app.three_d_dialog.as_ref().unwrap().data).doc.clone().unwrap();
+        assert!(Arc::ptr_eq(&drawn_document, &opening_document), "Map Art keeps the opening document");
         app.run("document.activate", json!({"index": 0})).unwrap();
         frame(&mut app);
         assert_eq!(applied(&app, original), [EXTRUDE]);
@@ -553,6 +755,30 @@ mod drawing_tests {
     }
 
     #[test]
+    fn three_d_ownership_new_graphics_context_rolls_back_the_old_preview_and_keeps_the_new_opening() {
+        let (mut app, original) = drawing();
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+
+        app.adopt_context(&crate::testing::ui_context());
+        frame(&mut app);
+        assert!(!app.session.in_interaction(), "the old context's 3D preview is still running");
+        assert!(app.three_d_dialog.is_none());
+        assert!(applied(&app, original).is_empty());
+
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert!(app.three_d_dialog.is_some(), "the old opening's Cancel removed the new opening");
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        let history = app.session.active().unwrap().history.undo.len();
+        hold_ok(&app);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+    }
+
+    #[test]
     fn three_d_ownership_ok_refuses_the_reloaded_drawing() {
         let (mut app, original) = drawing();
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
@@ -579,5 +805,74 @@ mod drawing_tests {
         hold_ok(&app);
         frame(&mut app);
         assert_eq!(applied(&app, original), [EXTRUDE]);
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::tests_support::ThreeD;
+    use super::*;
+    use serde_json::json;
+
+    /// The rect of the one dialog shown.
+    fn dialog_rect(h: &ThreeD) -> egui::Rect {
+        let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+        assert_eq!(dialogs.len(), 1, "the 3D dialog is the one dialog shown");
+        dialogs[0].rect
+    }
+
+    /// The dialog opens a section's gap in from the window's end edge, where the 3D panel docks: the right edge, or
+    /// the left one in a right-to-left interface.
+    #[test]
+    fn the_dialog_opens_at_the_end_edge_of_the_window() {
+        for rtl in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.prefs.ui_direction = if rtl { "rtl" } else { "ltr" }.to_owned();
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+            let mut h = ThreeD::new(app);
+            h.settle();
+            h.open(json!({"effect": vectorcraft_effects::EXTRUDE, "item": null}));
+            h.settle();
+            let window = h.fixture.ctx().content_rect();
+            let (ok, cancel) = (h.target("OK").rect, h.target("Cancel").rect);
+            let middle = window.center().x;
+            let dialog = dialog_rect(&h);
+            let gap = if rtl { dialog.left() - window.left() } else { window.right() - dialog.right() };
+            let section = Env::of_root(h.fixture.ctx()).tokens.space.gap.section;
+            assert!((gap - section).abs() < 1.0, "rtl {rtl}: {dialog:?} stands {gap} from the edge of {window:?}, not {section}");
+            if rtl {
+                assert!(ok.right() < middle && cancel.right() < middle, "rtl: OK {ok:?} and Cancel {cancel:?} are in the left half of {window:?}");
+            } else {
+                assert!(ok.left() > middle && cancel.left() > middle, "ltr: OK {ok:?} and Cancel {cancel:?} are in the right half of {window:?}");
+            }
+        }
+    }
+
+    /// Every page of a 3D effect's dialog takes its width from its rows and buttons: the help bar's hint, long in
+    /// German, and Map Art's flat view do not widen it. A third of the window leaves the art the gizmo turns in view.
+    #[test]
+    fn every_page_of_the_dialog_is_as_wide_as_its_rows() {
+        use vectorcraft_effects::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE};
+        for effect in [EXTRUDE, CLASSIC_EXTRUDE, CLASSIC_ROTATE] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.prefs.interface_language = "de".to_owned();
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+            let mut h = ThreeD::new(app);
+            h.settle();
+            h.open(json!({"effect": effect, "item": null}));
+            let window = h.fixture.ctx().content_rect();
+            let mut pages: Vec<_> = revolve::pages(effect, Place::Dialog).into_iter().map(|(page, _)| page).collect();
+            if vectorcraft_effects::takes_map_art(effect) {
+                pages.push(MAP_ART_PAGE);
+            }
+            for page in pages {
+                h.set("__page", json!(page));
+                let dialog = dialog_rect(&h);
+                assert!(dialog.width() <= window.width() / 3.0, "{effect} {page}: {dialog:?} in {window:?}");
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
     }
 }

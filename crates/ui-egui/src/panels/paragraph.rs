@@ -11,7 +11,7 @@ use craft::behavior::{IconId, Mixed};
 use craft::i18n::WordSet as _;
 use craft::keymap::CommandRef;
 use craft::text::ui::character::{DirectionRow, ParagraphChange, ParagraphControls, ParagraphDirection, ParagraphValues, ParagraphWords, TextAlign};
-use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
+use craft::ui::buttons::{Button, IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, MemoProps, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::form::Field;
@@ -22,8 +22,9 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::{Glyph, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
+use craft::ui::runtime::env::{UnitKind, WordRows, WordsOverride, with_env};
 use craft::ui::style::UiTokens;
+use craft::ui::text::NumberField;
 use egui::{Color32, Painter, Rect, Stroke, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{Bullet, Kashida, NumberStyle};
@@ -32,7 +33,7 @@ use vectorcraft_doc::{
     ParaStyle, SingleWordJustify,
 };
 
-use super::character::{Metric, Shared, doc_unit, text_style};
+use super::character::{Metric, Shared, doc_unit, paragraph_target, text_style};
 use crate::VectorcraftApp;
 use crate::edits::{self, EditPath};
 
@@ -81,8 +82,18 @@ pub const ALIGN_COMMANDS: [(&str, &str); 5] = [
 /// `justify` (an [`ALIGN_COMMANDS`] alignment, #1111).
 pub(crate) fn align(app: &mut VectorcraftApp, justify: &str) -> Result<Value, String> {
     text_style(app).ok_or("select some type first")?;
-    para_cmd(app, "text.setStyle", json!({ "justify": justify }));
+    set_justify(app, justify);
     Ok(Value::Null)
+}
+
+/// Run `text.setStyle {justify}` on the paragraphs the panel acts on, with `keepPosition` while
+/// Preferences › Type › Keep Point Type in Place When Changing Alignment is on.
+fn set_justify(app: &mut VectorcraftApp, justify: &str) {
+    let mut p = json!({ "justify": justify });
+    if app.session.prefs.keep_point_type_in_place {
+        p["keepPosition"] = json!(true);
+    }
+    para_cmd(app, "text.setStyle", p);
 }
 
 /// `type.lineComposer` (Cmd+Alt+Shift+C): the Single-line Composer for the paragraphs the panel
@@ -446,7 +457,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         let link = crate::panels::option_link(tl!("Paragraph:")).tooltip(tl!("Paragraph options")).show(ui);
         Popover::new(tl!("Paragraph"), Bind::kept())
             .overlay(|overlay| overlay.opened_by(&link.response, Trigger::Click))
-            .show(ui, |ui, _| show(app, ui));
+            .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     Row::new().fit_rank(crate::chrome::rank::TYPE).show(ui, |ui, _| alignment_toggles(app, ui, CONTROL_BAR_ALIGNMENTS));
     true
@@ -760,12 +771,13 @@ fn apply(app: &mut VectorcraftApp, change: &ParagraphChange) {
     }
 }
 
-/// A labelled select whose entries are numbered from 0; the pick, if any, this pass. `current` is blank when `None`.
+/// A labelled select whose entries are numbered from 0; the committed pick, if any, this pass.
+/// `current` is blank when `None`. Browsing a popup must not apply paragraph formatting.
 fn pick_row(ui: &mut Ui, label: &'static str, salt: &'static str, entries: &[Entry<u32>], current: Option<u32>) -> Option<u32> {
     let mut picked = None;
     Field::new(label).id_salt(salt).show(ui, |ui, _| {
         let shown = current.map_or(Mixed::Mixed, Mixed::Same);
-        picked = Select::new(label, Bind::given(shown), entries).id_salt(salt).show(ui).value().copied();
+        picked = Select::new(label, Bind::given(shown), entries).id_salt(salt).show(ui).events.committed().copied();
     });
     picked
 }
@@ -797,6 +809,41 @@ fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
         && let Some((_, _, key)) = sets.get(i as usize)
     {
         format(app, json!({"mojikumi": key}));
+    }
+}
+
+fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let target = paragraph_target(app);
+    let mut has_override = false;
+    visit_paragraphs(app, |p| {
+        has_override |= p.mojikumi_before_roman.is_some() || p.mojikumi_after_roman.is_some();
+    });
+    for (label, key, before) in [(tl!("Before Latin Text"), "mojikumiBeforeRoman", true), (tl!("After Latin Text"), "mojikumiAfterRoman", false)] {
+        let shown = shared_para(app, |p| {
+            let (first, second) = p.mojikumi_roman_spacing();
+            if before { first } else { second }
+        })
+        .map(|value| f64::from(value) / 10.0);
+        let out = Field::new(label).show(ui, |ui, _| {
+            NumberField::new(label, Bind::given(shown))
+                .id_salt(key)
+                .range(0.0..=100.0)
+                .unit_kind(UnitKind::Percent)
+                .commit_decimals(1)
+                .edit_target(&target)
+                .show(ui)
+                .edit
+        });
+        if let Some(response) = out.inner {
+            edits::apply_edits(app, &response, EditPath::Scope, |app, value: &Option<f64>, _| {
+                if let Some(percent) = value {
+                    format(app, json!({(key): percent}));
+                }
+            });
+        }
+    }
+    if Button::new(tl!("Use Mojikumi Preset Spacing")).enabled(has_override).show(ui).clicked() {
+        format(app, json!({"mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset"}));
     }
 }
 
@@ -847,6 +894,11 @@ fn localized_control_words() -> WordRows {
     .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
 }
 
+/// Whether [`show`] draws only the empty state: no type is selected.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((_, para)) = text_style(app) else {
         super::empty_state(ui, "pilcrow", tl!("No text selected"), tl!("Select a text object to edit its paragraph attributes."));
@@ -856,9 +908,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown = values(app);
     // Paragraph direction, with the Middle Eastern (Indic) options.
     let direction = if app.session.prefs.show_indic_options { DirectionRow::Explicit } else { DirectionRow::Hidden };
-    // Indents and paragraph spacing are distances (General); type sizes follow Units ▸ Type.
-    let controls =
-        ParagraphControls::new(tl!("Paragraph"), &shown).unit(doc_unit(app.session.general_unit())).hyphenate(!hidden).direction_row(direction);
+    // Indents and paragraph spacing are distances (General); type sizes follow Units ▸ Type. A value
+    // typed and not yet committed stays with the paragraphs it was typed for ([`paragraph_target`]).
+    let controls = ParagraphControls::new(tl!("Paragraph"), &shown)
+        .unit(doc_unit(app.session.general_unit()))
+        .hyphenate(!hidden)
+        .direction_row(direction)
+        .edit_target(paragraph_target(app));
     let words = localized_control_words();
     let show = |ui: &mut Ui| controls.show_with(ui, |ui| lists_row(app, ui));
     let out =
@@ -874,6 +930,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if app.session.prefs.show_east_asian_options {
         mojikumi_row(app, ui);
+        mojikumi_roman_rows(app, ui);
         kinsoku_row(app, ui);
     }
 }
@@ -922,7 +979,7 @@ fn composers() -> [(&'static str, Composer); 4] {
     ]
 }
 
-/// The Paragraph panel menu's rows; the labels and chords come from the commands' catalogue entries.
+/// The Paragraph panel menu's rows; [`menu_states`] names them, and the chords come from the commands' catalogue entries.
 pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     let cmd = |r: CommandRef| PanelRow::Command(r);
     let mut rows = vec![
@@ -964,34 +1021,38 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let has = style.is_some();
     let title = if app.ui.paragraph_hide_options { tl!("Show Options") } else { tl!("Hide Options") };
     states.set(show_ref(), CommandState::new().title(title));
-    let mut put = |r: CommandRef, enabled: bool, checked: Option<bool>| states.set(r, state(enabled, checked));
+    // Each row is named here: the rows take params the catalog's rows do not list. `title` is shown as given.
+    let mut put = |r: CommandRef, enabled: bool, checked: Option<bool>, title: &str| states.set(r, state(enabled, checked).title(title));
     // Quotation marks, hyphens, full stops and commas at a line's ends hang outside the margin.
-    put(toggle_ref("romanHangingPunctuation"), has, Some(style.as_ref().is_some_and(|(_, p)| p.roman_hanging)));
-    put(CommandRef::new("ui.justification"), has, None);
-    put(CommandRef::new("ui.hyphenation"), has, None);
+    let hanging = Some(style.as_ref().is_some_and(|(_, p)| p.roman_hanging));
+    put(toggle_ref("romanHangingPunctuation"), has, hanging, tl!("Roman Hanging Punctuation"));
+    put(CommandRef::new("ui.justification"), has, None, tl!("Justification…"));
+    put(CommandRef::new("ui.hyphenation"), has, None, tl!("Hyphenation…"));
     if app.session.prefs.show_east_asian_options {
         let top_to_top = style.as_ref().is_some_and(|(_, p)| p.leading_model == LeadingModel::EmBoxTop);
-        put(set_ref("leadingModel", "emBoxTop"), has, Some(top_to_top));
-        put(set_ref("leadingModel", "romanBaseline"), has, Some(has && !top_to_top));
+        put(set_ref("leadingModel", "emBoxTop"), has, Some(top_to_top), tl!("Top-to-Top Leading"));
+        put(set_ref("leadingModel", "romanBaseline"), has, Some(has && !top_to_top), tl!("Bottom-to-Bottom Leading"));
         let hang = style.as_ref().map(|(_, p)| p.burasagari);
-        for (_, b, key) in burasagari_rows() {
-            put(set_ref("burasagari", key), has, Some(hang == Some(b)));
+        for (label, b, key) in burasagari_rows() {
+            put(set_ref("burasagari", key), has, Some(hang == Some(b)), label);
         }
-        put(toggle_ref("kurikaeshiMojiShori"), has, Some(shared_para(app, |p| p.kurikaeshi_moji_shori) == Some(true)));
+        let repeat = Some(shared_para(app, |p| p.kurikaeshi_moji_shori) == Some(true));
+        put(toggle_ref("kurikaeshiMojiShori"), has, repeat, tl!("Kurikaeshi Moji Shori"));
         let kinsoku_type = shared_para(app, |p| p.kinsoku_type);
-        for (_, t, key) in kinsoku_types() {
-            put(set_ref("kinsokuType", key), has, Some(kinsoku_type == Some(t)));
+        for (label, t, key) in kinsoku_types() {
+            put(set_ref("kinsokuType", key), has, Some(kinsoku_type == Some(t)), label);
         }
         // Inseparable pairs stay on one line; only with a kinsoku set.
         let (kinsoku_on, bunri) = bunri_kinshi_item(app);
-        put(toggle_ref("bunriKinshi"), has && kinsoku_on, Some(bunri));
-        put(toggle_ref("koreanLineBreakAnywhere"), has, Some(shared_para(app, |p| p.korean_line_break_anywhere) == Some(true)));
+        put(toggle_ref("bunriKinshi"), has && kinsoku_on, Some(bunri), tl!("Bunri-Kinshi"));
+        let anywhere = Some(shared_para(app, |p| p.korean_line_break_anywhere) == Some(true));
+        put(toggle_ref("koreanLineBreakAnywhere"), has, anywhere, tl!("Korean Line Break Anywhere"));
     }
     let composer = shared_composer(app);
-    for (_, c) in composers() {
-        put(set_ref("composer", composer_id(c)), has, Some(composer == Some(c)));
+    for (label, c) in composers() {
+        put(set_ref("composer", composer_id(c)), has, Some(composer == Some(c)), label);
     }
-    put(reset_ref(), has, None);
+    put(reset_ref(), has, None, tl!("Reset Panel"));
 }
 
 /// Runs a `ui.paragraph.*` command; `None` for any other id.
@@ -1108,7 +1169,10 @@ fn toggle_korean_line_break_anywhere(app: &mut VectorcraftApp) {
 /// options, Auto direction, Bottom-to-Bottom Leading, the Line-end Punctuation Half Width Mojikumi
 /// Set, Regular burasagari, the Hard kinsoku set, Push Out Only, the Every-line Composer, Bunri-Kinshi,
 /// Kurikaeshi Moji Shori, Roman Hanging Punctuation and Korean Line Break Anywhere off, no kashidas and no tab stops, as one undo
-/// step named Reset Panel (inside an undo group that is already open, as part of its step).
+/// step named Reset Panel (inside an undo group that is already open, as part of its step). With
+/// Keep Point Type in Place When Changing Alignment on, the change to Auto alignment moves no point
+/// type; the other formatting that goes, such as the direction, indents, a list marker or tab
+/// stops, moves the text as it does with the preference off.
 fn reset_panel(app: &mut VectorcraftApp) {
     let h = HyphenationOptions::default();
     let j = vectorcraft_doc::JustificationOptions::default();
@@ -1118,7 +1182,6 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
     }
-    para_cmd(app, "text.setStyle", json!({"justify": "auto"}));
     format(
         app,
         json!({
@@ -1128,11 +1191,14 @@ fn reset_panel(app: &mut VectorcraftApp) {
             "wordSpacing": j.word_spacing, "letterSpacing": j.letter_spacing, "glyphScaling": j.glyph_scaling,
             "autoLeading": j.auto_leading, "singleWordJustification": "fullJustify",
             "direction": "auto", "leadingModel": "romanBaseline", "mojikumi": "lineEndHalf", "burasagari": "standard", "kinsoku": "hard",
+            "mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset",
             "kinsokuType": "pushOutOnly", "composer": "everyLine", "romanHangingPunctuation": false, "koreanLineBreakAnywhere": false,
             "bunriKinshi": false, "kurikaeshiMojiShori": false
         }),
     );
     para_cmd(app, "text.tabs.clear", json!({}));
+    // Last: Auto alignment follows the direction and the lines as the reset leaves them.
+    set_justify(app, "auto");
     // Closes the active document's undo group only, so an undo group open in another document
     // stays open.
     if !open && let Some(st) = app.session.active_mut() {

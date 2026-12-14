@@ -1,19 +1,19 @@
 //! Pathfinder panel (`object.pathfinder.*`) and Object → Path commands backed by
-//! `vectorcraft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
+//! `craft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
 //! Clean Up and Divide Objects Below.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, SubPath};
+use craft_pathops as po;
+use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{AnchorRef, Appearance, Document, Node, NodeId, NodeKind, SegmentRef, TextObject};
-use vectorcraft_geom::{FillRule, PathData, SubPath};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{BoolOp, PathfinderOp};
+use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 
-use super::edit::selected_roots;
+use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clean Up…",
             ["Object", "Path"],
             None,
-            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true} → {removed}",
+            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true, hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers, objects at 0% opacity and their members, and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
             has_doc,
             clean_up
         ),
@@ -218,12 +218,12 @@ pub(crate) fn len_param(p: &Value, key: &str) -> Option<f64> {
     }
 }
 
-/// The number `p` gives `cmd` for `key`, or `None` when `p` leaves it out or gives null. A string
-/// counts only when all of it is a number (`"20"`). Any other value, such as `true`, `"wide"` or
-/// `"20abc"`, is an error: "`{key}` must be a number, not {v}".
+/// The number `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only when
+/// all of it is a number (`"20"`). Any other value, such as null, `true`, `"wide"` or `"20abc"`, is
+/// an error: "`{key}` must be a number, not {v}".
 pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, key) {
+        None => Ok(None),
         Some(v) => match v {
             Value::String(s) => whole_number(s),
             _ => num_param(p, key),
@@ -233,12 +233,12 @@ pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64
     }
 }
 
-/// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out or gives null. A string
-/// counts only when all of it is a length that [`vectorcraft_doc::Unit::parse`] reads (`"5 mm"`) or a
-/// number. Any other value, such as `"20abc"`, is an error, as [`number_given`] gives it.
+/// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only
+/// when all of it is a length that [`vectorcraft_doc::Unit::parse`] reads (`"5 mm"`) or a number. Any
+/// other value, such as null or `"20abc"`, is an error, as [`number_given`] gives it.
 pub(crate) fn length_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, key) {
+        None => Ok(None),
         Some(v) => match v {
             Value::String(s) => vectorcraft_doc::Unit::Points.parse(s).filter(|v| v.is_finite()).or_else(|| whole_number(s)),
             _ => num_param(p, key),
@@ -364,6 +364,22 @@ fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
     }
 }
 
+/// Calls `f` with each leaf shape of [`leaves`] that is shown: a hidden object, and everything
+/// inside a hidden group, is skipped.
+fn each_shown_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    if !n.visible {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for c in children {
+                each_shown_leaf(c, f);
+            }
+        }
+        _ => each_leaf(n, f),
+    }
+}
+
 /// [`leaves`] as a Pathfinder operation takes them: a compound shape is one shape, the area it
 /// draws painted as it is, with the symbol instances among its members as their symbols' art from
 /// `d` (its members as they are past a live Pathfinder's budget).
@@ -459,7 +475,7 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
         // line crosses between two samples, can be missed.
         let step = (within.width().min(within.height()) / 16.0).max(precision);
         let outline = clip.path.to_bezpath();
-        let outside = |q| !vectorcraft_geom::hit::fill_contains(&outline, clip.rule, q);
+        let outside = |q| !craft_geom::hit::fill_contains(&outline, clip.rule, q);
         match super::draw2::erase_outline(&open, step, &outside) {
             Some(pieces) => subs.extend(pieces.into_iter().flat_map(|p| p.subpaths)),
             None => subs.extend(open.subpaths),
@@ -707,7 +723,13 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
     Ok(options)
 }
 
+/// Runs `op` on the selection. A step that shares the name of the operation's Pathfinder effect
+/// (Outline, Divide, Minus Back…) keeps that effect's id, so History names it as the effect.
 fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
+    s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
+}
+
+fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let roots = selected_roots(s)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
@@ -823,7 +845,8 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
-        let mut results = po::pathfinder_with(op, &shapes, options.precision);
+        let mut results = po::try_pathfinder_with(op, &shapes, options.precision)
+            .map_err(|e| EngineError::Other(format!("{label}: {e} to cut with the open paths; select fewer paths")))?;
         if options.remove_unpainted && matches!(op, PathfinderOp::Divide | PathfinderOp::Outline) {
             // Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork: the pieces
             // of objects with no fill (or only hidden ones) go.
@@ -898,7 +921,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 // ---------- Trap ----------
 
 /// Pathfinder panel › Trap ([`vectorcraft_render::effects::trap`]): the traps between the selected
-/// objects' leaf shapes, as one group of overprinting paths above the topmost selected object.
+/// objects' shown leaf shapes (hidden ones do not print), as one group of overprinting paths above the topmost selected object.
 fn trap(s: &mut Session, p: &Value) -> Result<Value> {
     use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, trap_appearance, try_traps};
     const ID: &str = "object.pathfinder.trap";
@@ -930,7 +953,7 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sources = vec![];
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
-            each_leaf(n, &mut |l| {
+            each_shown_leaf(n, &mut |l| {
                 if let Some((path, rule)) = node_path(l) {
                     sources.push(TrapSource { path, rule, fill: style_of(l).appearance.fill_paint() });
                 }
@@ -1145,6 +1168,59 @@ pub(crate) fn ordered_map<T: Sync, R: Send>(
 /// Can Outline Stroke turn `st` into filled art?
 pub(crate) fn outlinable(st: &StrokeLayer) -> bool {
     st.visible && !st.paint.is_none() && st.width > 0.0
+}
+
+/// Whether any segment can paint a butt-capped stroke. Check only used control points:
+/// coincident endpoints can still describe a curve, but unused open-end handles cannot.
+fn may_paint_butt_stroke(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().any(|sp| {
+            (0..sp.segment_count()).any(|i| {
+                let c = sp.segment(i);
+                c.p0 != c.p3 || c.p0 != c.p1 || c.p0 != c.p2
+            })
+        }),
+        NodeKind::Compound { children, .. } => children.iter().any(|c| may_paint_butt_stroke(c)),
+        _ => false,
+    }
+}
+
+/// Does Outline Stroke have a stroke to turn into art under `n`, outside the dimension subtrees
+/// the command will keep? Guides, clipping paths and type are not outlined.
+fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
+    if kept.contains(&n.id) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let geometry = std::cell::LazyCell::new(|| may_paint_butt_stroke(n));
+            n.appearance.items.iter().any(|i| {
+                let AppearanceItem::Stroke(st) = i else { return false };
+                // Brushes, arrowheads, profiles and geometry effects can make a point paint.
+                outlinable(st)
+                    && (st.cap != vectorcraft_doc::LineCap::Butt
+                        || st.brush.is_some()
+                        || st.start_arrow.is_some()
+                        || st.end_arrow.is_some()
+                        || st.profile.is_some()
+                        || vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+                        || vectorcraft_render::effects::has_geometry(&st.effects)
+                        || *geometry)
+            })
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| has_outlinable_stroke(c, kept)),
+        _ => false,
+    }
+}
+
+/// Does `object.path.outlineStroke` have a stroke to outline in `st`'s selection? It acts on the
+/// selection's roots (a compound path's member stands for its compound, which holds the
+/// appearance), excluding the linked dimensions that the command lifts while outlining their art.
+pub fn can_outline_stroke(st: &crate::DocState) -> bool {
+    let roots = selection_roots(st);
+    let kept = super::dimension::with_their_art(&st.doc, &roots);
+    roots.into_iter().filter_map(|id| st.doc.node(id)).any(|n| has_outlinable_stroke(n, &kept))
 }
 
 /// `n` with `opacity` and `blend` applied: set on it when it has none of its own, else on a
@@ -1419,15 +1495,16 @@ fn path_ids(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 type PartSelection = Option<(BTreeSet<AnchorRef>, Option<BTreeSet<SegmentRef>>)>;
 
 /// Replace each path under `roots` ([`path_ids`]) by what `f` makes of it, given its
-/// direct-selected anchors and picked segments (none when it is selected whole): → (their ids, how
-/// many anchors they have before and after). A path that `f` would empty or returns unchanged is
-/// left as it is, with its live shape and its direct selection; a replaced path loses its live
-/// shape and has the direct selection `f` gives it.
+/// direct-selected anchors and picked segments (none when it is selected whole) and its key anchor:
+/// → (their ids, how many anchors they have before and after). A path that `f` would empty or
+/// returns unchanged is left as it is, with its live shape and its direct selection; a replaced
+/// path loses its live shape and has the direct selection `f` gives it, and the key anchor `f`
+/// gives it: where the key anchor's point is in the new path, or `None` when that point is gone.
 fn edit_paths(
     s: &mut Session,
     roots: &[NodeId],
     label: &str,
-    f: impl Fn(&PathData, Option<&BTreeSet<AnchorRef>>, Option<&BTreeSet<SegmentRef>>) -> (PathData, PartSelection),
+    f: impl Fn(&PathData, Option<&BTreeSet<AnchorRef>>, Option<&BTreeSet<SegmentRef>>, Option<AnchorRef>) -> (PathData, PartSelection, Option<AnchorRef>),
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let st = s.doc()?;
     let (d, sel) = (&st.doc, &st.selection);
@@ -1439,23 +1516,25 @@ fn edit_paths(
     for id in &ids {
         let Some(NodeKind::Path { path, .. }) = d.node(*id).map(|n| &n.kind) else { continue };
         before += path.anchor_count();
-        let (np, part) = f(path, sel.anchors.get(id), sel.segments.get(id));
+        let key = sel.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
+        let (np, part, key) = f(path, sel.anchors.get(id), sel.segments.get(id), key);
         if (np.is_empty() && !path.is_empty()) || np == *path {
             after += path.anchor_count();
             continue;
         }
         after += np.anchor_count();
-        changed.push((*id, np, part));
+        changed.push((*id, np, part, key));
     }
     // When no path changes, the document and its undo history stay as they are.
     if !changed.is_empty() {
         s.edit(label, |d, sel| {
-            for (id, np, part) in changed {
+            for (id, np, part, key) in changed {
                 if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
                     // Refit and subdivision change what the old component indexes refer to: the
                     // path is selected whole, or with the part `f` says.
                     sel.anchors.remove(&id);
                     sel.segments.remove(&id);
+                    sel.renumber_key_anchor(id, |_| key);
                     if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
                         sel.anchors.insert(id, anchors);
                         if let Some(segments) = segments {
@@ -1509,6 +1588,12 @@ pub fn auto_simplify_level(s: &Session) -> Result<f64> {
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.simplify";
     let (auto, given_level, given_tolerance) = (switch_or(p, "auto", false, C)?, number_given(p, "level", C)?, length_given(p, "tolerance", C)?);
+    if given_tolerance.is_some_and(|t| t < 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
+        return Err(bad(C, "`level` must be from 0 to 100"));
+    }
     let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
@@ -1525,12 +1610,15 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     // A path with segments direct-selected simplifies only their runs, and keeps those runs (and the
     // other anchors it had selected) direct-selected.
     let roots = selected_roots(s)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Simplify", |path, anchors, segments| {
+    let (ids, before, after) = edit_paths(s, &roots, "Simplify", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !whole) else {
-            return (po::simplify_with(path, &opts), None);
+            let Some(key) = key else { return (po::simplify_with(path, &opts), None, None) };
+            let fit = po::simplify_with_origin(path, &opts);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
         let part = po::simplify_part(path, &picked, &opts);
-        refitted_part(part, anchors, segments)
+        refitted_part(path, part, anchors, segments, key)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after });
     if let Some(l) = level {
@@ -1541,19 +1629,22 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A path with only the runs of `part` refitted, and what stays direct-selected: the anchors it had
 /// selected that are still there, and the refitted runs (their anchors, and their segments when
-/// segments were selected).
+/// segments were selected), and where the key anchor `key` went (`None` when it is gone).
 fn refitted_part(
+    original: &PathData,
     part: po::SimplifiedPart,
     anchors: Option<&BTreeSet<AnchorRef>>,
     segments: Option<&BTreeSet<SegmentRef>>,
-) -> (PathData, PartSelection) {
+    key: Option<AnchorRef>,
+) -> (PathData, PartSelection, Option<AnchorRef>) {
     let mut kept: BTreeSet<AnchorRef> = anchors.into_iter().flatten().filter_map(|a| part.anchors.get(a).copied()).collect();
     for &(si, i) in &part.segments {
         let m = part.path.subpaths.get(si).map_or(1, |sp| sp.anchors.len().max(1));
         kept.extend([(si, i), (si, (i + 1) % m)]);
     }
     let segs = segments.map(|_| part.segments.clone());
-    (part.path, Some((kept, segs)))
+    let key = key.and_then(|r| po::refitted_key_anchor_where(original, &part, r, |mapped| kept.contains(&mapped)));
+    (part.path, Some((kept, segs)), key)
 }
 
 /// Object › Path › Smooth (`object.path.smooth`): [`po::smooth_level`] on each path under the
@@ -1566,18 +1657,28 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let level = if switch_or(p, "auto", false, C)? { po::SMOOTH_AUTO_LEVEL } else { level };
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = checked_ids_or_selection(s, p, C)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments| {
+    let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !given) else {
-            return (po::smooth_level(path, level), None);
+            let Some(key) = key else { return (po::smooth_level(path, level), None, None) };
+            let fit = po::smooth_level_with_origin(path, level);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
-        refitted_part(po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments)
+        refitted_part(path, po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments, key)
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after, "level": level }))
 }
 
 fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Add Anchor Points", |path, _, _| (po::add_anchor_points(path), None))?;
+    let (ids, before, after) = edit_paths(s, &roots, "Add Anchor Points", |path, _, _, key| {
+        // Each anchor k of a subpath with segments goes to 2k, with the new one of segment k after it.
+        let key = key.and_then(|(si, k)| {
+            let sp = path.subpaths.get(si).filter(|sp| k < sp.anchors.len())?;
+            Some((si, if sp.segment_count() == 0 { k } else { 2 * k }))
+        });
+        (po::add_anchor_points(path), None, key)
+    })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after }))
 }
 
@@ -1621,7 +1722,7 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
     let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
     let (rows, cols) = (rows as usize, cols as usize);
-    let cells = po::split_into_grid(vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
+    let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
     if cells.is_empty() {
         return Err(too_small());
     }
@@ -1662,19 +1763,164 @@ fn is_painted(a: &Appearance) -> bool {
     })
 }
 
+/// Hairline Slivers' width by default, in points: 0.03 mm, VectorCraft's own value.
+pub const HAIRLINE_SLIVER_WIDTH: f64 = 0.03 * 72.0 / 25.4;
+/// The widths Hairline Slivers takes, in points.
+pub const HAIRLINE_SLIVER_WIDTH_RANGE: std::ops::RangeInclusive<f64> = 0.001..=3.0;
+
+/// The Hairline Slivers width `p` gives as `key` (by default [`HAIRLINE_SLIVER_WIDTH`]; a string
+/// with a unit reads too): an error when it is not a distance in [`HAIRLINE_SLIVER_WIDTH_RANGE`].
+pub(crate) fn sliver_width(p: &Value, key: &str, cmd: &str) -> Result<f64> {
+    let w = length_given(p, key, cmd)?.unwrap_or(HAIRLINE_SLIVER_WIDTH);
+    if !HAIRLINE_SLIVER_WIDTH_RANGE.contains(&w) {
+        let (lo, hi) = (HAIRLINE_SLIVER_WIDTH_RANGE.start(), HAIRLINE_SLIVER_WIDTH_RANGE.end());
+        return Err(bad(cmd, format!("`{key}` must be from {lo} to {hi} pt")));
+    }
+    Ok(w)
+}
+
+/// Hairline Slivers: is `n` a path or compound path (not a guide or clipping path) whose subpaths
+/// are all closed, with a visible fill, no visible stroke and no effect (on the object or on a fill or stroke),
+/// whose fill no circle `width` across fits inside? A compound path is measured as one fill.
+/// `None` when the fill can't be measured with what is left of `budget` ([`po::thinner_than_within`]).
+/// A hidden member of a compound path is measured too, since the compound path paints it.
+fn is_hairline_sliver(n: &Node, width: f64, budget: &mut po::ThicknessBudget) -> Option<bool> {
+    // A shape with no fill that paints is left to Unpainted Objects.
+    if !n.appearance.has_drawn_fill() || draws_beyond_its_fill(&n.appearance) {
+        return Some(false);
+    }
+    let (subpaths, rule): (Vec<&SubPath>, FillRule) = match &n.kind {
+        NodeKind::Path { path, rule, guide: false, clipping: false, .. } => (path.subpaths.iter().collect(), *rule),
+        NodeKind::Compound { children, rule } => {
+            let mut all = vec![];
+            for c in children {
+                let NodeKind::Path { path, guide: false, .. } = &c.kind else { return Some(false) };
+                all.extend(path.subpaths.iter());
+            }
+            (all, *rule)
+        }
+        _ => return Some(false),
+    };
+    // Paths of one anchor are stray points, and open paths are lines.
+    if subpaths.is_empty() || subpaths.iter().any(|sp| !sp.closed || sp.anchors.len() < 2) {
+        return Some(false);
+    }
+    po::thinner_than_within(&PathData::new(subpaths.into_iter().cloned().collect()), rule, width, budget)
+}
+
+/// Does `a` paint anything beyond the fill of the geometry it is on: a stroke that draws, or an
+/// effect on the object or on one of its fills and strokes?
+fn draws_beyond_its_fill(a: &Appearance) -> bool {
+    a.has_drawn_stroke() || !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())
+}
+
+/// A group that stands for live or generated art (Live Paint, a graph, a dimension, a flare, a
+/// tracing result, objects on a path, a compound shape, type's glyph outlines, the pieces a clipping
+/// path paints and the like), as Artwork Cleanup's checks find most of them: Hairline Slivers
+/// leaves its members alone.
+fn holds_generated_art(n: &Node) -> bool {
+    let e = n.extras();
+    vectorcraft_tools::builder::is_live_paint(n)
+        || e.type_outlines
+        || e.clip_pieces
+        || e.graph.is_some()
+        || e.shaper.is_some()
+        || e.dimension.is_some()
+        || e.flare.is_some()
+        || e.trace.is_some()
+        || e.objects_on_path.is_some()
+        || e.live_paint_gaps.is_some()
+        || e.compound_shape
+}
+
+/// The objects Hairline Slivers finds in `d` for `width`.
+pub(crate) struct Slivers {
+    pub ids: Vec<NodeId>,
+    /// Closed paths and compound paths whose fill couldn't be measured, which are left as they are.
+    pub unmeasured: Vec<NodeId>,
+}
+
+/// The status-bar warning for `count` shapes Hairline Slivers couldn't measure, when there are any.
+pub(crate) fn unmeasured_warning(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "Hairline Slivers: {count} shapes could not be measured (too complex, or past the limit of work for one run) and were left as they are"
+        )
+    })
+}
+
+/// The hairline slivers ([`is_hairline_sliver`]) among the visible, unlocked objects of `d` (not
+/// those on a locked artboard or in a template layer) for which `within` holds, in the layers and
+/// groups of the whole document. A compound path counts as one object. The clipping paths of groups
+/// and layers (and all of a clipping group used as one), the members of live and generated art,
+/// objects at 0 % opacity and everything in a group or layer at 0 %, and the members of groups and
+/// layers whose own stroke or effect paints them are left out.
+pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId) -> bool) -> Slivers {
+    struct Walk<'a> {
+        width: f64,
+        locks: LockedArtboards<'a>,
+        within: &'a dyn Fn(NodeId) -> bool,
+        // One budget for the whole document, so that thousands of shapes that need a search take
+        // a bounded time; the shapes after it runs out count as unmeasured.
+        budget: po::ThicknessBudget,
+        out: Vec<(NodeId, Option<bool>)>,
+    }
+    fn visit(n: &Node, clip_path: bool, w: &mut Walk<'_>) {
+        // An object at 0 % opacity, or anything in a group or layer at 0 %, paints nothing.
+        if !n.visible || n.locked || n.is_template() || clip_path || n.opacity <= 0.0 {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                if holds_generated_art(n) || draws_beyond_its_fill(&n.appearance) {
+                    return;
+                }
+                let clips = n.clips();
+                for (i, c) in children.iter().enumerate() {
+                    visit(c, clips && i == 0, w);
+                }
+            }
+            // Art on a locked artboard, or outside `within`, is left out before it is measured.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !w.locks.holds_id(n.id) && (w.within)(n.id) => {
+                match is_hairline_sliver(n, w.width, &mut w.budget) {
+                    Some(false) => {}
+                    found => w.out.push((n.id, found)),
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut w = Walk { width, locks: d.locked_artboards(), within, budget: po::ThicknessBudget::document(), out: vec![] };
+    for l in &d.layers {
+        visit(l, false, &mut w);
+    }
+    let mut found = w.out;
+    let editable = d.editable();
+    found.retain(|(id, _)| editable(*id));
+    let (sure, unsure): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, f)| f.is_some());
+    Slivers { ids: sure.into_iter().map(|(id, _)| id).collect(), unmeasured: unsure.into_iter().map(|(id, _)| id).collect() }
+}
+
 fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.cleanUp";
     let stray = switch_or(p, "strayPoints", true, C)?;
     let unpainted = switch_or(p, "unpaintedObjects", true, C)?;
     let empty_text = switch_or(p, "emptyTextPaths", true, C)?;
-    let found = {
+    let slivers = switch_or(p, "hairlineSlivers", false, C)?;
+    let width = sliver_width(p, "sliverWidth", C)?;
+    let (found, warning) = {
         let d = &s.doc()?.doc;
         let mut v = vec![];
         fn visit(n: &Node, parent_compound: bool, parent_clip: bool, first: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
             let (stray, unpainted, empty_text) = opts;
+            // The clipping path of a group or layer stays as it is, whatever kind of object it is,
+            // and so does everything a group or compound path used as one holds.
+            if parent_clip && first {
+                return;
+            }
             match &n.kind {
                 NodeKind::Path { path, clipping, guide, .. } => {
-                    if *guide || *clipping || (parent_clip && first) {
+                    if *guide || *clipping {
                         return;
                     }
                     if (stray && path.anchor_count() <= 1) || (unpainted && !parent_compound && !is_painted(&n.appearance)) {
@@ -1682,7 +1928,7 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 NodeKind::Compound { children, .. } => {
-                    if unpainted && !(parent_clip && first) && !is_painted(&n.appearance) {
+                    if unpainted && !is_painted(&n.appearance) {
                         v.push(n.id);
                         return;
                     }
@@ -1691,14 +1937,10 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 NodeKind::Text(t) if empty_text && t.plain_text().trim().is_empty() => v.push(n.id),
-                NodeKind::Layer { children, .. } => {
-                    for c in children {
-                        visit(c, false, false, false, v, opts);
-                    }
-                }
-                NodeKind::Group { children, clip } => {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                    let clips = n.clips();
                     for (i, c) in children.iter().enumerate() {
-                        visit(c, false, *clip, i == 0, v, opts);
+                        visit(c, false, clips, i == 0, v, opts);
                     }
                 }
                 _ => {}
@@ -1709,10 +1951,22 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let editable = d.editable();
         v.retain(|id| editable(*id));
-        v
+        let mut warning = None;
+        if slivers {
+            let found = hairline_slivers(d, width, &|_| true);
+            let listed: BTreeSet<NodeId> = v.iter().copied().collect();
+            // A shape another option removes isn't left as it is.
+            warning = unmeasured_warning(found.unmeasured.iter().filter(|id| !listed.contains(id)).count());
+            v.extend(found.ids.into_iter().filter(|id| !listed.contains(id)));
+        }
+        (v, warning)
+    };
+    let reply = |removed: usize| match &warning {
+        Some(w) => json!({ "removed": removed, "warning": w }),
+        None => json!({ "removed": removed }),
     };
     if found.is_empty() {
-        return Ok(json!({ "removed": 0 }));
+        return Ok(reply(0));
     }
     s.edit("Clean Up", |d, _| {
         let mut gone = Beside::replacing(d, &found);
@@ -1723,7 +1977,7 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
         }
         gone.finish(d)
     })?;
-    Ok(json!({ "removed": found.len() }))
+    Ok(reply(found.len()))
 }
 
 // ---------- Divide Objects Below ----------

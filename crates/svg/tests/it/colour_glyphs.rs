@@ -1,9 +1,9 @@
 //! Colour bitmap glyphs (emoji): outlined text writes their images; live text leaves them to the
 //! viewer, and embedded fonts don't carry them.
 
+use craft_geom::Point;
 use skrifa::raw::TableProvider;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_svg::{ExportOptions, export_full};
 use vectorcraft_testkit::format::base64_decode;
 use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};

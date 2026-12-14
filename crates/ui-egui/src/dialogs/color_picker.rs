@@ -3,11 +3,13 @@
 //! as one undo step through `paint.setFill` / `paint.setStroke` and makes the colour the Color
 //! Guide's base colour; Cancel puts the art back. Opened for an artboard (Properties › Artboards ›
 //! Fill), it shows the colour on the artboard's paper and OK keeps it through
-//! `artboard.setProps {index, color}`. Preview and OK require the opening document to be active.
+//! `artboard.setProps {index, color}`. For the fill, the stroke and an artboard, preview and OK
+//! require the opening document to be active and not reverted since the picker opened.
 //!
 //! A command dialog's colour row raises a `ColorRequest`; [`pump`] opens a picker over that dialog
 //! and answers the row with its OK. Every picker has the Color Swatches view; one over Recolor
-//! Artwork shows the library that Limit to Library limits to. The OK for a Save for Web colour table cell shifts the cell's
+//! Artwork shows the library that Limit to Library limits to and the document's swatches as they
+//! were before its preview, and its OK on a global or spot swatch gives the row that swatch. The OK for a Save for Web colour table cell shifts the cell's
 //! colour in the table instead ([`super::save_for_web::take_palette_pick`]).
 //!
 //! Fields agents set with `ui.dialog.set`: the framework picker's (`color`, `mode`, `webColors`,
@@ -18,34 +20,47 @@ use std::sync::Arc;
 
 use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
-use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickerLibrary, PickerSwatches};
-use craft::theme::Srgba;
+use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
+use craft::theme::{ModelValues, Srgba};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::ColorMode;
+use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_color::{Color, GradientStop, Paint};
+use vectorcraft_doc::{ColorMode, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
+use vectorcraft_engine::script::DialogAnswer;
+use vectorcraft_engine::swatch_state::SwatchEdit;
+use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values};
+use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
-use crate::panels::{color_json, srgba};
+use crate::panels::{color_json, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
 
 /// What a picker's OK writes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
-    /// The fill proxy.
-    Fill,
-    /// The stroke proxy.
-    Stroke,
+    /// The fill proxy of the document it opened in (`None` with no document open).
+    Fill { document: Option<u64>, reverts: u64 },
+    /// The stroke proxy of the document it opened in (`None` with no document open).
+    Stroke { document: Option<u64>, reverts: u64 },
+    /// The active stop of the gradient in the fill or stroke proxy; `defaults_only`: the gradient is
+    /// the default for new art, and no object changes.
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, defaults_only: bool, index: usize },
+    /// The active point of the freeform gradient in the fill or stroke proxy.
+    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
     /// The background colour of this artboard.
     Artboard { document: u64, reverts: u64, index: usize },
     /// A colour row `key` of the open dialog `parent`.
     Answer { parent: DialogId, key: String },
+    /// The answer to a running script's `app.showColorPicker`, which opened it on `color`; `cmyk`:
+    /// the run's active document is in CMYK; `profiles`: the RGB and CMYK profiles that document is
+    /// assigned, which the pick converts through.
+    Script { color: Color, cmyk: bool, profiles: (Option<String>, Option<String>) },
 }
 
 impl Target {
@@ -54,12 +69,36 @@ impl Target {
     }
 
     fn document_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
-        let Self::Artboard { document, reverts, .. } = self else { return None };
-        match app.session.active() {
-            Some(st) if st.uid == *document && st.reverts == *reverts => None,
-            Some(st) if st.uid == *document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
+        let (document, reverts) = match self {
+            Self::Fill { document, reverts }
+            | Self::Stroke { document, reverts }
+            | Self::GradientStop { document, reverts, .. }
+            | Self::FreeformPoint { document, reverts, .. } => (*document, *reverts),
+            Self::Artboard { document, reverts, .. } => (Some(*document), *reverts),
+            // A script's picker answers the run whichever document is active.
+            Self::Answer { .. } | Self::Script { .. } => return None,
+        };
+        match (app.session.active(), document) {
+            (None, None) => None,
+            (Some(st), Some(document)) if st.uid == document && st.reverts == reverts => None,
+            (Some(st), Some(document)) if st.uid == document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
             _ => Some(tl!("The active document changed while the Color Picker was open")),
         }
+    }
+
+    /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
+    /// and row it opened on (the selection changed, or a row was removed or reordered so another
+    /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
+    /// for one opened on the default for new art when art comes behind the proxy.
+    fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        let (stroke, owner, defaults_only) = match self {
+            Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
+            Self::FreeformPoint { stroke, owner, .. } => (*stroke, *owner, false),
+            _ => return None,
+        };
+        let current_owner = app.session.proxy_source_id(stroke);
+        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+            .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
 
@@ -71,10 +110,122 @@ pub(crate) struct Open {
     pub target: Target,
     /// The colour it opened with.
     pub start: Srgba,
-    /// OK with `start` unchanged leaves the target as it is (an artboard opened without a `color`).
-    pub keep: bool,
+    /// What OK does with `start` unchanged.
+    pub unchanged: Unchanged,
+    /// The removal that detached the original, cleared only by its exact history inverse.
+    swatch_deleted: Option<u64>,
+    /// The row's opening model values, so clipped display colors do not hide native edits.
+    pub start_model: Option<ModelValues>,
     /// The live preview of its colour on the target.
     pub preview: LivePreview,
+    /// What its Color Swatches view listed when it opened, over Recolor Artwork; empty otherwise.
+    pub view: ViewSwatches,
+    /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
+    /// otherwise. OK answers nothing when the row at its key no longer matches.
+    pub row: Option<Value>,
+}
+
+/// What a picker's OK does when the color is still the one it opened with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Unchanged {
+    /// It writes the color: the opener gave one, or the target has no color of its own.
+    Write,
+    /// It leaves the artboard, gradient stop or freeform point, which had this color, as it is.
+    Keep(Color),
+    /// It keeps the fill or stroke at this solid paint, with its swatch link, tint and color model.
+    Paint(Paint),
+}
+
+impl Unchanged {
+    /// The color of the target as the picker opened, when OK keeps it.
+    fn color(&self) -> Option<Color> {
+        match self {
+            Self::Write => None,
+            Self::Keep(color) => Some(*color),
+            Self::Paint(paint) => paint.color(),
+        }
+    }
+}
+
+impl Open {
+    /// Whether OK on `picked` keeps what the target held when the picker opened. CMYK, gray and Lab
+    /// values that differ from the target's own are a change, also when they show the same color.
+    fn keeps(&self, picked: &PickedColor) -> bool {
+        self.unchanged.color().is_some_and(|opened| {
+            let typed = picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "gray" | "lab"));
+            picked.color == self.start && typed.is_none_or(|v| *v == model_values(&opened))
+        })
+    }
+
+    /// Whether the target still holds what it held when the picker opened.
+    fn target_unchanged(&self, app: &VectorcraftApp) -> bool {
+        match (&self.unchanged, &self.target) {
+            (Unchanged::Write, _) => false,
+            (Unchanged::Paint(paint), target) => {
+                let stroke = matches!(target, Target::Stroke { .. });
+                let (fill, line) = app.session.proxy_paints();
+                let shown = if stroke { line } else { fill };
+                ((self.swatch_deleted.is_none() && shown == *paint) || shown == current_paint(app, paint, self.swatch_deleted.is_some()))
+                    && app.session.proxy_shows_all(stroke)
+            }
+            (Unchanged::Keep(color), Target::Artboard { index, .. }) => app
+                .session
+                .active()
+                .and_then(|st| st.doc.artboards.get(*index))
+                .is_some_and(|artboard| artboard.color.unwrap_or(Color::WHITE) == *color),
+            (Unchanged::Keep(color), target) => {
+                let stroke = match target {
+                    Target::GradientStop { stroke, .. } | Target::FreeformPoint { stroke, .. } => *stroke,
+                    _ => matches!(target, Target::Stroke { .. }),
+                };
+                let (now, _, unchanged) = proxy_target(app, stroke, None);
+                now == *target && unchanged == Unchanged::Keep(*color)
+            }
+        }
+    }
+}
+
+/// Forward committed swatch changes before either dialog consumes a picker answer. Only the
+/// link changes: the captured color still decides whether the user changed the opening color.
+pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
+    let (changes, lost) = app.session.take_swatch_notifications();
+    if lost {
+        for open in &mut app.color_dialogs.pickers {
+            if let Unchanged::Paint(paint) = &mut open.unchanged
+                && let Some(color) = paint.color()
+            {
+                *paint = Paint::solid(color);
+                open.swatch_deleted = None;
+            }
+        }
+        super::gradient_stop::forget_swatch_pick(app);
+    }
+    for change in changes {
+        let uid = change.document;
+        for open in &mut app.color_dialogs.pickers {
+            if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
+                && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
+            {
+                match &change.edit {
+                    SwatchEdit::Rename { from, to } if open.swatch_deleted.is_none() && name == from => name.clone_from(to),
+                    SwatchEdit::Presence { name: removed, token, present: false } if open.swatch_deleted.is_none() && name == removed => {
+                        open.swatch_deleted = Some(*token);
+                    }
+                    SwatchEdit::Presence { name: restored, token, present: true } if open.swatch_deleted == Some(*token) => {
+                        name.clone_from(restored);
+                        open.swatch_deleted = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The gradient popover intentionally falls back after a history restore.
+        if !change.history
+            && let SwatchEdit::Rename { from, to } = change.edit
+        {
+            super::gradient_stop::follow_swatch_rename(app, uid, &from, &to);
+        }
+    }
 }
 
 /// The records of the colour area's open dialogs: one holder, so the app has one field for them.
@@ -87,22 +238,53 @@ pub(crate) struct ColorDialogs {
     pub pickers: Vec<Open>,
 }
 
-/// The colour the proxy shows (a gradient's first stop; the last colour for None and patterns).
-fn proxy_color(app: &VectorcraftApp, stroke: bool) -> Color {
-    let (f, s) = crate::panels::current_paints(app);
-    match if stroke { s } else { f } {
-        Paint::Solid { color, .. } => color,
-        Paint::Gradient(g) => g.gradient.stops.first().map_or(app.session.last_solid, |s| s.color),
-        Paint::None | Paint::Pattern { .. } => app.session.last_solid,
+/// The proxy shows the default for new art when the active tool paints with its color.
+/// Otherwise, a proxy without an owner shows the default unless it shows a symbol instance's object.
+fn gradient_defaults_only(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> bool {
+    if app.session.tool_paints(stroke) {
+        return true;
     }
+    owner.is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some())
 }
 
-/// The colour a pick stands for in the document: its own model values when it has them (CMYK inks,
-/// Lab outside sRGB), else the display sRGB in the working RGB space.
-fn color_of(picked: &PickedColor) -> Color {
-    match &picked.model {
-        Some(values) => color_of_values(values),
-        None => screen_color::sampled(&cms::active(), [picked.color.r, picked.color.g, picked.color.b]),
+/// What the fill or stroke proxy opens on, its starting color, and what OK does with that color
+/// unchanged: when the proxy holds a gradient, the active stop (or freeform point) so picking a
+/// color edits that stop instead of replacing the gradient with a solid color. `paint` stands for
+/// the proxy's paint (the fill of the selected characters). A freeform gradient on no object
+/// (the default for new art) has stops to edit and no points.
+fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Target, Color, Unchanged) {
+    let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
+    let paint = paint.unwrap_or_else(|| {
+        let (f, s) = crate::panels::current_paints(app);
+        if stroke { s } else { f }
+    });
+    let fallback = if stroke { Target::Stroke { document, reverts } } else { Target::Fill { document, reverts } };
+    // The selected stop or point is one of the active proxy's gradient.
+    let in_front = stroke != app.session.fill_active;
+    let owner = app.session.proxy_source_id(stroke);
+    let defaults_only = gradient_defaults_only(app, stroke, owner);
+    match paint {
+        Paint::Solid { color, .. } => (fallback, color, Unchanged::Paint(paint)),
+        Paint::Gradient(g) if !defaults_only && crate::panels::gradient::proxy_edits_points(app, &g, stroke) => {
+            let f = crate::panels::gradient::shown_points(&g);
+            if !f.points.is_empty() {
+                let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
+                let color = f.points[index].color;
+                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, color, Unchanged::Keep(color));
+            }
+            let color = app.session.last_solid;
+            (fallback, color, Unchanged::Keep(color))
+        }
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
+            let index = app.session.selected_stop().filter(|_| in_front).unwrap_or(0).min(g.gradient.stops.len() - 1);
+            let color = g.gradient.stops[index].color;
+            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, Unchanged::Keep(color))
+        }
+        Paint::Gradient(_) => {
+            let color = app.session.last_solid;
+            (fallback, color, Unchanged::Keep(color))
+        }
+        Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, Unchanged::Write),
     }
 }
 
@@ -121,23 +303,91 @@ pub(crate) fn open_picker(app: &VectorcraftApp) -> Option<DialogId> {
 /// The document's swatches and the swatch libraries as the picker's Color Swatches view: solid
 /// colours only, tints as their colour.
 pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
-    let solid = |swatches: &[vectorcraft_color::Swatch]| -> Vec<(Label, Srgba)> {
-        swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect()
+    swatch_view_of(app, false).0
+}
+
+/// [`swatch_view`], with the document's swatches as they were before the preview when
+/// `before_preview` (over Recolor Artwork, whose `recolor.apply` reads them so), and the libraries
+/// it lists, which a pick's place in the view is read against.
+fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
+    let listed = view_libraries(app, before_preview);
+    let libraries = listed
+        .iter()
+        .map(|(_, name, swatches)| {
+            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect();
+            PickerLibrary::new(name.clone(), cells)
+        })
+        .collect();
+    let kept = listed.into_iter().map(|(key, _, swatches)| (key, swatches)).collect();
+    (PickerSwatches::new(libraries, tl!("Open a document to see its swatches.")), kept)
+}
+
+/// The libraries a picker's Color Swatches view lists, as it opened: each with its Limit to Library
+/// key and its colour swatches, one for one with the view's cells.
+pub(crate) type ViewSwatches = Vec<(String, Vec<vectorcraft_color::Swatch>)>;
+
+/// The libraries of [`swatch_view_of`] in its order, each with its Limit to Library key, its name
+/// and its colour swatches (the swatches the view lists, one for one).
+fn view_libraries(app: &VectorcraftApp, before_preview: bool) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
+    let solid = |swatches: &mut dyn Iterator<Item = &vectorcraft_color::Swatch>| -> Vec<vectorcraft_color::Swatch> {
+        swatches.filter(|s| s.paint.color().is_some()).cloned().collect()
     };
-    let mut libraries = Vec::new();
-    if let Some(st) = app.session.active() {
-        let all: Vec<_> = st.doc.swatches.iter().chain(st.doc.swatch_groups.iter().flat_map(|g| g.swatches.iter())).cloned().collect();
-        libraries.push(PickerLibrary::new(Label::from(DOCUMENT_SWATCHES), solid(&all)));
-    } else {
-        libraries.push(PickerLibrary::new(Label::from(DOCUMENT_SWATCHES), Vec::new()));
-    }
+    let doc = app.session.active().map(|st| match &st.interaction {
+        Some(it) if before_preview => &it.doc,
+        _ => &st.doc,
+    });
+    let mut libraries = vec![(
+        swatchlib::DOCUMENT_SWATCHES.to_string(),
+        Label::from(DOCUMENT_SWATCHES),
+        doc.map(|doc| solid(&mut doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| g.swatches.iter())))).unwrap_or_default(),
+    )];
     for lib in colour_libraries(app) {
         let swatches = swatchlib::library(&app.session, &lib.id)
-            .map(|(_, l)| solid(&l.swatches.iter().chain(l.groups.iter().flat_map(|g| g.swatches.iter())).cloned().collect::<Vec<_>>()))
+            .map(|(_, l)| solid(&mut l.swatches.iter().chain(l.groups.iter().flat_map(|g| g.swatches.iter()))))
             .unwrap_or_default();
-        libraries.push(PickerLibrary::new(Label::from(lib.name.clone()), swatches));
+        libraries.push((lib.id.clone(), Label::from(lib.name.clone()), swatches));
     }
-    PickerSwatches::new(libraries, tl!("Open a document to see its swatches."))
+    libraries
+}
+
+/// The swatch a Color Picker over Recolor Artwork answered with: `Some((swatch, color))` for a
+/// global or spot swatch that is not a tint of another one (`{name, library}` and its colour, in its
+/// own model), `None` for another swatch; outer `None` when the view has no such swatch. `view` is
+/// what the picker's view listed when it opened.
+fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<Option<(Value, Color)>> {
+    let (key, swatches) = view.get(picked.library)?;
+    let s = swatches.get(picked.index)?;
+    let keeps = (s.global || s.spot) && matches!(s.paint, Paint::Solid { swatch: None, .. });
+    let color = s.paint.color()?;
+    if keeps
+        && swatches[..picked.index].iter().any(|w| {
+            w.name == s.name
+                && matches!(w.paint, Paint::Solid { swatch: None, .. })
+                && w.paint.color().is_some_and(|c| ColorKey::of(&c) == ColorKey::of(&color))
+        })
+    {
+        app.status(tl!("The swatch could not be kept because another swatch has its name and color."));
+        return Some(None);
+    }
+    Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
+}
+
+/// Where the first swatch `name` of library `key` with colour `c` (compared as colour keys, as
+/// `recolor.apply` finds it) stands in `view`, for a picker reopened over a Recolor Artwork row
+/// that has it.
+fn view_place(app: &VectorcraftApp, view: &ViewSwatches, name: &str, key: &str, c: &Color) -> Option<PickedSwatch> {
+    let key = if key == swatchlib::DOCUMENT_SWATCHES { key.to_string() } else { swatchlib::library(&app.session, key)?.0.id };
+    view.iter().enumerate().find_map(|(li, (k, swatches))| {
+        if k != &key {
+            return None;
+        }
+        let fits = |s: &vectorcraft_color::Swatch| {
+            s.name == name
+                && matches!(s.paint, Paint::Solid { swatch: None, .. })
+                && s.paint.color().is_some_and(|w| ColorKey::of(&w) == ColorKey::of(c))
+        };
+        swatches.iter().position(fits).map(|i| PickedSwatch::new(li, i))
+    })
 }
 
 /// The index in [`swatch_view`]'s libraries of the library a Limit to Library key names
@@ -149,17 +399,46 @@ fn library_index(app: &VectorcraftApp, limit: &str) -> Option<usize> {
     colour_libraries(app).iter().position(|lib| lib.id == limit).map(|i| i + 1)
 }
 
-/// The working CMYK profile as the picker's CMYK converter, so its CMYK fields follow the document's
+/// The CMYK profile of `inks` as the picker's CMYK converter, so its CMYK fields follow the document's
 /// inks; `None` (the picker's built-in coated CMYK) when the profile can't link to sRGB.
-fn working_cmyk() -> Option<CmykConverter> {
-    let bytes = cms::icc_bytes(&cms::active().settings().cmyk).ok()?;
+fn working_cmyk(inks: &cms::Cms) -> Option<CmykConverter> {
+    let bytes = cms::icc_bytes(&inks.settings().cmyk).ok()?;
     CmykConverter::new(Arc::new(Profile::parse(&bytes).ok()?)).ok()
+}
+
+/// The color a script's picker gives for `picked` in the script's document assigned `profiles`
+/// (`cmyk`: a CMYK document), which separates through that document's CMYK profile. A pick in
+/// display sRGB (a hex value, a sample, HSB) is that sRGB color in the document's RGB space; RGB
+/// values typed into the picker are in the active RGB space, and convert from it to the document's
+/// RGB space when the two differ. CMYK, gray and Lab values stay as they are.
+fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Option<String>)) -> Color {
+    let shown = cms::active();
+    let own = cms::for_document(profiles.0.as_deref(), profiles.1.as_deref());
+    let c = match picked.model.as_ref().map(|v| v.model) {
+        None | Some("hsb") => screen_color::sampled(&own, [picked.color.r, picked.color.g, picked.color.b]),
+        Some(_) => {
+            let c = picked_color(picked);
+            if matches!(c, Color::Rgb { .. }) && shown.settings().rgb != own.settings().rgb {
+                shown.convert_into(&own, &c, own.settings().intent)
+            } else {
+                c
+            }
+        }
+    };
+    cms::with_active(own, || in_model(cmyk, c))
 }
 
 /// `ui.colorPicker {stroke?, artboard?, color?}`: open the picker for the fill (or stroke) proxy,
 /// or for artboard `artboard`'s background color, starting from `color`, else the proxy's color
 /// or the artboard's color (white when it has none).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_on(app, p, None)
+}
+
+/// [`open`], with `paint` in place of the fill (or stroke) proxy's paint: the selected characters'.
+pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>) -> Result<Value, String> {
+    // Queued session edits predate this picker and belong only to dialogs already open.
+    follow_swatch_renames(app);
     let stroke = p.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active);
     let artboard = match p.get("artboard") {
         None | Some(Value::Null) => None,
@@ -173,38 +452,31 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             Some(found.ok_or("no such artboard")?)
         }
     };
-    let color = match (p.get("color"), artboard) {
-        (Some(v), _) => color_value(v).ok_or_else(|| format!("bad color {v}"))?,
-        (None, Some((_, _, _, c))) => c,
-        (None, None) => proxy_color(app, stroke),
+    let (target, default_color, unchanged) = match artboard {
+        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c, Unchanged::Keep(c)),
+        None => proxy_target(app, stroke, paint),
+    };
+    let color = match p.get("color") {
+        Some(v) => color_value(v).ok_or_else(|| format!("bad color {v}"))?,
+        None => default_color,
     };
     let dialogs = app.dialogs().ok_or("no window")?;
-    let start = srgba(&color);
-    let mut dialog = ColorPickerDialog::new(
-        match (artboard, stroke) {
-            (Some(_), _) => "artboard",
-            (None, true) => "stroke",
-            (None, false) => "fill",
-        },
-        tl!("Color Picker"),
-        start,
-    )
-    .eyedropper(true)
-    .add_to_swatches(false)
-    .gamut(gamut(app))
-    .working_rgb(WorkingRgb)
-    .swatch_view(swatch_view(app));
-    if app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk)
-        && let Some(converter) = working_cmyk()
-    {
-        dialog = dialog.cmyk(&converter);
-    }
-    if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
-        dialog = dialog.kept(model_values(&color));
-    }
+    let key = match (artboard, stroke) {
+        (Some(_), _) => "artboard",
+        (None, true) => "stroke",
+        (None, false) => "fill",
+    };
+    let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+    let mut dialog = picker(app, key, &color, cmyk, None);
+    let start = opened_on(&dialog, &color);
     // The host replaces a picker only for the same document and artboard.
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
+    }
+    // The wheel and a middle drag still move the canvas under the picker. Presses on it stay blocked: the app does not
+    // take the picker's canvas eyedropper request.
+    if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
+        dialog = dialog.canvas(canvas).canvas_samples(false);
     }
     let id = dialogs.with(|h| h.open(dialog));
     // A picker the open replaced leaves its preview behind: end it.
@@ -214,32 +486,213 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             let _ = app.session.cancel_interaction();
         }
     }
-    let target = match artboard {
-        Some((document, reverts, index, _)) => Target::Artboard { document, reverts, index },
-        None if stroke => Target::Stroke,
-        None => Target::Fill,
-    };
-    // OK with the artboard's color (or the white that stands in for none) unchanged keeps the artboard as it is.
-    let keep = artboard.is_some() && p.get("color").is_none();
-    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default() });
+    // A color the opener gave is written also when it is left as it is.
+    let unchanged = if p.get("color").is_some() { Unchanged::Write } else { unchanged };
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        swatch_deleted: None,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
     Ok(Value::Null)
+}
+
+/// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
+/// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
+/// document the picker edits when that is not the front document; it shows a CMYK color, tests the
+/// gamut and fills the CMYK fields through them. `None`: the active profiles.
+/// A CMYK color shows its inks in the CMYK fields in an RGB document too, through the CMYK profile of `inks` when
+/// given, else the active one (the built-in coated CMYK when that profile has no converter).
+fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
+    let converter = fields_cmyk(color, cmyk, inks);
+    let dialog = ColorPickerDialog::new(key, tl!("Color Picker"), opening_srgba(color, converter.as_ref(), inks))
+        .eyedropper(true)
+        .add_to_swatches(false)
+        .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
+        .working_rgb(WorkingRgb)
+        .swatch_view(swatch_view(app));
+    in_own_model(dialog, color, converter.as_ref())
+}
+
+/// The converter a picker's CMYK fields show `color` through: the CMYK profile of `inks` whenever given, else the
+/// active one with `cmyk` (a CMYK document) or a CMYK `color`. `None`: the picker's built-in coated CMYK, also when the
+/// profile has no converter.
+fn fields_cmyk(color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<CmykConverter> {
+    picker_cmyk(cmyk || matches!(color, Color::Cmyk { .. }), inks).and_then(|cms| working_cmyk(&cms))
+}
+
+/// `dialog` with its CMYK fields converting through `converter`, and with a CMYK or Lab `color`'s own values in its
+/// fields, so they show the inks or Lab values as stored rather than what the sRGB color converts back to.
+fn in_own_model(mut dialog: ColorPickerDialog, color: &Color, converter: Option<&CmykConverter>) -> ColorPickerDialog {
+    if let Some(converter) = converter {
+        dialog = dialog.cmyk(converter);
+    }
+    if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
+        dialog = dialog.kept(model_values(color));
+    }
+    dialog
+}
+
+/// The display sRGB a picker opens `color` on. A CMYK color is its inks through `converter`, the picker's own CMYK
+/// fields' converter (the built-in coated CMYK when `None`), so the fields show the inks as stored rather than the inks
+/// that color converts back to; anything else is [`srgba_in`].
+fn opening_srgba(color: &Color, converter: Option<&CmykConverter>, inks: Option<&Arc<cms::Cms>>) -> Srgba {
+    match color {
+        Color::Cmyk { c, m, y, k } => {
+            let converter = match converter {
+                Some(converter) => converter,
+                None => CmykConverter::coated(),
+            };
+            let [r, g, b] = converter.to_srgb([*c, *m, *y, *k]);
+            Srgba::rgb(r, g, b)
+        }
+        _ => srgba_in(color, inks),
+    }
+}
+
+/// The color a picker opened with, which its OK and preview compare against.
+fn opened_on(dialog: &ColorPickerDialog, color: &Color) -> Srgba {
+    dialog.opening().map_or_else(|| srgba(color), |picked| picked.color)
+}
+
+/// The color-management context whose CMYK profile the picker's CMYK fields convert through: `inks`
+/// whenever given, in an RGB document too, else the active profiles in a CMYK document (`cmyk`).
+/// `None`: the picker's built-in coated CMYK.
+fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>> {
+    inks.cloned().or_else(|| cmyk.then(cms::active))
+}
+
+/// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`; `cmyk`:
+/// the run's own active document is in CMYK, which the session does not show between slices;
+/// `profiles`: the RGB and CMYK profiles that document is assigned, which OK converts the pick through. It
+/// previews nothing; its OK and Cancel answer the run ([`finish`]).
+pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool, profiles: (Option<String>, Option<String>)) {
+    let Some(dialogs) = app.dialogs() else { return };
+    // The given colour's own values, so that OK can tell an untouched pick from another model's.
+    // The Only Web Colors setting of earlier pickers is not recalled, so the colour opens as given.
+    let inks = script_inks(&profiles);
+    let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
+    let start = opened_on(&dialog, &color);
+    let id = dialogs.with(|h| h.open(dialog));
+    app.color_dialogs.pickers.retain(|o| o.id != id);
+    let target = Target::Script { color, cmyk, profiles };
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged: Unchanged::Write,
+        swatch_deleted: None,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
+}
+
+/// The color-management context whose CMYK profile a script's picker shows its CMYK fields in: the
+/// script's document assigned `profiles`, which may not be the window's front document.
+fn script_inks(profiles: &(Option<String>, Option<String>)) -> Arc<cms::Cms> {
+    cms::for_document(profiles.0.as_deref(), profiles.1.as_deref())
+}
+
+/// `color` as display sRGB: a CMYK color through the CMYK profile of `inks`, anything else as
+/// [`srgba`] shows it. An RGB color keeps the active RGB profile, which the picker's RGB fields
+/// ([`WorkingRgb`]) read its channel values in.
+fn srgba_in(color: &Color, inks: Option<&Arc<cms::Cms>>) -> Srgba {
+    match (inks, color) {
+        (Some(inks), Color::Cmyk { .. }) => {
+            let [r, g, b] = inks.display_rgb(color);
+            Srgba::rgb(r, g, b)
+        }
+        _ => srgba(color),
+    }
+}
+
+/// The key of the Color Picker a script opens.
+pub(crate) const SCRIPT_KEY: &str = "script";
+
+/// The id of the Color Picker a running script waits at, while it is open or its answer is not
+/// yet given.
+pub(crate) fn script_picker(app: &VectorcraftApp) -> Option<DialogId> {
+    app.color_dialogs.pickers.iter().find(|o| matches!(o.target, Target::Script { .. })).map(|o| o.id)
+}
+
+/// Closes the script's Color Picker once the run no longer waits at it, and drops its answer. A
+/// screen pick the picker started ends with it; a pick another owner started keeps running.
+pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(id) = script_picker(app) else { return };
+    app.color_dialogs.pickers.retain(|o| o.id != id);
+    screen_color::cancel_for(app, ctx, owner(id));
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|h| {
+            h.cancel_by_id(ctx, id);
+            let _ = h.take_by_id::<ColorPickerDialog>(id);
+        });
+    }
+}
+
+/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor
+/// Artwork row changed since the picker opened (OK would then answer nothing). The picker stays open.
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
+    if let (Target::Answer { parent, key }, Some(row)) = (&open.target, &open.row)
+        && super::recolor::row_identity_in(host, *parent, key).as_ref() != Some(row)
+    {
+        return Err(rows_changed());
+    }
+    Ok(())
+}
+
+/// Why a picker's OK answers nothing over Recolor Artwork.
+pub(super) fn rows_changed() -> String {
+    tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
 /// each open picker's colour on the art, hands it the screen picks, and settles the ones that
 /// closed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
-    while let Some((parent, request)) = dialogs.with(|h| h.take_color_request()) {
-        let start = request.color.unwrap_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+    while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
+        // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
+        // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
+        let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+        let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
+            let converter = fields_cmyk(&color, cmyk, None);
+            request.color = Some(opening_srgba(&color, converter.as_ref(), None));
+            (color, converter)
+        });
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
-        let child = ColorPickerDialog::from_request(request)
+        let over_recolor = super::recolor::is_recolor(&dialogs, parent);
+        let (swatches, listed) = swatch_view_of(app, over_recolor);
+        let view = if over_recolor { listed } else { Vec::new() };
+        // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
+        let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
+            .and_then(|(name, lib, to)| view_place(app, &view, &name, &lib, &to))
+            .filter(|p| picked_row_swatch(app, &view, *p).flatten().is_some());
+        let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
-            .swatch_view(swatch_view(app));
+            .swatch_view(swatches);
+        if let Some((color, converter)) = &own {
+            child = in_own_model(child, color, converter.as_ref());
+        }
+        let start = child.opening().map_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, |picked| picked.color);
+        // As for the picker opened on its own, the wheel still moves the canvas; presses on it stay blocked.
+        if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
+            child = child.canvas(canvas).canvas_samples(false);
+        }
+        let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
         // Over Recolor Artwork, the swatches view shows the library that Limit to Library limits to.
         if let Some(i) = library
@@ -247,7 +700,23 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         {
             app.status(e);
         }
-        app.color_dialogs.pickers.push(Open { id, target: Target::Answer { parent, key }, start, keep: false, preview: LivePreview::default() });
+        // A picker set to a layout without the swatches view refuses the mark and keeps the colour. A
+        // swatch of another library than the one Limit to Library limits to is not marked, so the
+        // view keeps showing that library.
+        if let Some(p) = row_swatch.filter(|p| library.is_none_or(|i| p.library == i)) {
+            let _ = dialogs.with(|h| h.get_mut_by_id::<ColorPickerDialog>(id).and_then(|d| d.restore_swatch(p)));
+        }
+        app.color_dialogs.pickers.push(Open {
+            id,
+            target: Target::Answer { parent, key },
+            start,
+            unchanged: Unchanged::Write,
+            swatch_deleted: None,
+            start_model: own.as_ref().map(|(color, _)| model_values(color)),
+            preview: LivePreview::default(),
+            view,
+            row,
+        });
     }
     let busy = app.screen_pick.busy();
     let mut pickers = std::mem::take(&mut app.color_dialogs.pickers);
@@ -262,10 +731,18 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
     let live = dialogs.with(|h| {
         h.get_mut_by_id::<ColorPickerDialog>(open.id).map(|d| {
             d.screen_busy(busy);
+            // A row's opening is settled on the picker's first pass, when it restores Only Web
+            // Colors. Keep native opening values separately so an actual CMYK or Lab edit still applies.
+            if open.row.is_some()
+                && let Some(opening) = d.opening()
+            {
+                open.start = opening.color;
+            }
             (d.current(), d.take_screen_pick())
         })
     });
     let Some((current, gesture)) = live else {
+        screen_color::cancel_for(app, ctx, owner(open.id));
         let result = dialogs.with(|h| h.take_by_id::<ColorPickerDialog>(open.id));
         finish(app, dialogs, open, result);
         return false;
@@ -301,11 +778,55 @@ fn finish(
         return;
     }
     let preview = std::mem::take(&mut open.preview);
+    // A gradient picker whose proxy row changed writes nothing, but its live preview is still rolled
+    // back, as Cancel always does (and as OK does here, since it cannot apply).
+    if let Some(reason) = open.target.paint_row_problem(app) {
+        if matches!(result, Some(DialogResult::Ok(_))) {
+            app.status(reason);
+        }
+        preview.cancel(app);
+        return;
+    }
     match (result, &open.target) {
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
+            // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
+            if open.row.is_some() && super::recolor::row_identity(dialogs, *parent, key) != open.row {
+                app.status(rows_changed());
+                return;
+            }
+            // Native edits can have identical clipped display colors. RGB Reset has no native values
+            // and still returns to the opening row without rebuilding or clamping its color.
+            let native = r.picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "lab"));
+            let unchanged = r.picked.color == open.start && native.is_none_or(|values| Some(*values) == open.start_model);
+            if r.swatch.is_none() && unchanged && super::recolor::is_recolor(dialogs, *parent) {
+                return;
+            }
+            // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
+            if let Some(swatch) = r.swatch.and_then(|p| picked_row_swatch(app, &open.view, p))
+                && super::recolor::is_recolor(dialogs, *parent)
+            {
+                super::recolor::answer_swatch(dialogs, *parent, key, swatch);
+            }
+            // The pump applies the answer later; it drops it when the row changed in between.
+            super::recolor::answer_row(dialogs, *parent, open.row.clone());
+            // CMYK inks or Lab values in the fields reach the row as they stand, not converted through sRGB.
+            if r.picked.model.as_ref().is_some_and(|v| matches!(v.model, "cmyk" | "lab")) {
+                super::recolor::answer_model(dialogs, *parent, key, picked_color(&r.picked));
+            }
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
             }
+        }
+        // OK on the colour it opened with, in the model it opened with, gives that colour back.
+        // Between slices the window's front document sets the active profiles; the pick converts
+        // through the profiles of the script's document instead.
+        (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk, profiles }) => {
+            let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
+            let picked = if untouched { *given } else { script_pick(&r.picked, *cmyk, profiles) };
+            app.session.script_answer(DialogAnswer::ColorPicker(Some(picked)));
+        }
+        (_, Target::Script { .. }) => {
+            app.session.script_answer(DialogAnswer::ColorPicker(None));
         }
         (Some(DialogResult::Ok(r)), _) => {
             if let Err(e) = commit(app, open, preview, &r.picked) {
@@ -316,19 +837,64 @@ fn finish(
     }
 }
 
-/// The command that applies colour `c` to the picker's target, and its params.
-fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
-    match target {
-        Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
-        Target::Stroke => ("paint.setStroke", json!({ "color": color_json(&c) })),
-        Target::Fill | Target::Answer { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+/// Scope a gradient command to the proxy's owning node and appearance row when present.
+fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
+    if let Some((id, item)) = owner {
+        params["ids"] = json!([id.0]);
+        if let Some(item) = item {
+            params["item"] = json!(item);
+        }
     }
 }
 
-/// The picked colour as the document takes it: an RGB colour is CMYK in a CMYK document; CMYK,
-/// grey and Lab colours stay as they are.
+/// Current stops of the gradient targeted by the picker, so edits to other stops while the picker
+/// is open are preserved on preview and OK.
+fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> Option<Vec<GradientStop>> {
+    let paint = owner.and_then(|(id, item)| app.session.active()?.doc.node(id)?.appearance.paint_at(item, !stroke).cloned()).unwrap_or_else(|| {
+        let (f, s) = crate::panels::current_paints(app);
+        if stroke { s } else { f }
+    });
+    match paint {
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => Some(g.gradient.stops),
+        _ => None,
+    }
+}
+
+/// The command that applies colour `c` to the picker's target, and its params.
+fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static str, Value) {
+    match target {
+        Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
+        Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
+        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
+            let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
+            if let Some(s) = updated.get_mut(*index) {
+                s.set_color(c, None);
+            }
+            let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
+            set_owner(&mut params, *owner);
+            if *defaults_only {
+                params["defaultsOnly"] = json!(true);
+            }
+            ("paint.editGradient", params)
+        }
+        Target::FreeformPoint { stroke, owner, index, .. } => {
+            let mut params = json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true });
+            set_owner(&mut params, *owner);
+            ("paint.freeform.setPoint", params)
+        }
+    }
+}
+
+/// The picked colour as the active document takes it ([`in_model`]).
 fn in_document_model(app: &VectorcraftApp, c: Color) -> Color {
-    if matches!(c, Color::Rgb { .. }) && app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk) {
+    in_model(app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk), c)
+}
+
+/// The picked colour as a document takes it: an RGB colour is CMYK in a CMYK document (`cmyk`);
+/// CMYK, grey and Lab colours stay as they are.
+fn in_model(cmyk: bool, c: Color) -> Color {
+    if cmyk && matches!(c, Color::Rgb { .. }) {
         let [cy, m, y, k] = c.to_cmyk_managed(cms::active().settings().intent);
         return Color::cmyk(cy, m, y, k);
     }
@@ -339,11 +905,15 @@ fn in_document_model(app: &VectorcraftApp, c: Color) -> Color {
 /// preview. Nothing previews until the colour first changes, nor without a selection (the colour
 /// then only becomes the default paint, on OK). An artboard shows it with or without a selection.
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
-    // A picker over a command dialog only fills a row; the dialog previews it.
-    if matches!(open.target, Target::Answer { .. }) || !open.target.in_active_document(app) {
+    // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
+    // only answers the script.
+    if matches!(open.target, Target::Answer { .. } | Target::Script { .. } | Target::GradientStop { defaults_only: true, .. })
+        || !open.target.in_active_document(app)
+        || open.target.paint_row_problem(app).is_some()
+    {
         return;
     }
-    let (cmd, params) = paint_command(&open.target, in_document_model(app, color_of(picked)));
+    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, picked_color(picked)));
     let untouched = !app.session.in_interaction() && picked.color == open.start;
     let artboard = matches!(open.target, Target::Artboard { .. });
     let selected = artboard || app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
@@ -352,20 +922,54 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     }
     let label = match open.target {
         Target::Artboard { .. } => "Artboard Options",
-        Target::Stroke => "Stroke Color",
+        Target::Stroke { .. } => "Stroke Color",
+        Target::GradientStop { .. } | Target::FreeformPoint { .. } => "Gradient",
         _ => "Fill Color",
     };
     open.preview.run(app, true, label, cmd, &params);
 }
 
-/// OK: apply the colour to the target, keeping the live preview as one undo step. An untouched
-/// artboard picker with `keep` leaves the artboard as it was.
-fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
-    if open.keep && !app.session.in_interaction() && picked.color == open.start {
-        return Ok(());
+/// The solid `paint` as the document has it now: in its swatch's current color while the document
+/// has the original swatch, else its own color without the link.
+fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
+    if deleted && let Some(color) = paint.color() {
+        return Paint::solid(color);
     }
-    let c = in_document_model(app, color_of(picked));
-    let (cmd, params) = paint_command(&open.target, c);
+    match paint {
+        Paint::Solid { color, swatch: Some(name), tint } => {
+            app.session.active().and_then(|st| st.doc.tint_paint(name, *tint)).unwrap_or_else(|| Paint::solid(*color))
+        }
+        _ => paint.clone(),
+    }
+}
+
+/// OK: apply the color to the target, keeping the live preview as one undo step. With the color
+/// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel.
+fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
+    if open.keeps(picked) {
+        if matches!(open.unchanged, Unchanged::Keep(_)) && !app.session.in_interaction() {
+            return Ok(());
+        }
+        preview.clone().cancel(app);
+        let keeps = open.target_unchanged(app);
+        if let Unchanged::Paint(paint) = &open.unchanged {
+            let paint = current_paint(app, paint, open.swatch_deleted.is_some());
+            // The selection or its paints are not the ones it opened on: they take the whole paint.
+            if !keeps {
+                let cmd = if matches!(open.target, Target::Stroke { .. }) { "paint.setStroke" } else { "paint.setFill" };
+                preview.commit(app, cmd, swatch_paint_params(&paint))?;
+            }
+            if let Some(c) = paint.color() {
+                crate::panels::color_guide::choose_linked_base(app, c, crate::panels::color_guide::paint_link(&paint));
+            }
+            return Ok(());
+        }
+        if keeps {
+            return Ok(());
+        }
+    }
+    let c = in_document_model(app, picked_color(picked));
+    let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;
     // A color picked for the fill or stroke also becomes the Color Guide's base color.
     if !matches!(open.target, Target::Artboard { .. }) {

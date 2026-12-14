@@ -19,27 +19,34 @@ use craft::ui::canvas_controls::TaskBar;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::{Direction, Env};
+use craft::ui::runtime::env::{Direction, Env, WordsOverride, with_env};
 use vectorcraft_tools::quickpen::{self, Stroke as Action};
 
 use super::{Ui, VectorcraftApp, json};
 
 /// The Quick Pen toolbar, while the Quick Pen tool is active, Window › Quick Pen Toolbar is on and
 /// no gesture is under way on the canvas. Selecting the tool turns Window › Quick Pen Toolbar on
-/// ([`VectorcraftApp::try_select_tool`]).
-pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
+/// ([`VectorcraftApp::try_select_tool`]). Returns the toolbar's rect when it showed.
+pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
     if !app.ui.quick_pen_bar || app.session.tool_id() != quickpen::ID {
-        return;
+        return None;
     }
+    let lang = app.ui_language();
+    let words = super::task_bar::bar_words(lang, "Move Toolbar", "Hide Toolbar", "window.quickPenToolbar.pin", "window.quickPenToolbar.reset");
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_quick_pen_bar(app, ui, space))
+}
+
+/// The Quick Pen toolbar of [`quick_pen_bar`], in a scope with the toolbar's words.
+fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
     // PLAN: assumed `super::tool_adapter::in_gesture(app: &VectorcraftApp, ctx: &egui::Context) -> bool` (cv.S3)
     if super::tool_adapter::in_gesture(app, ui.ctx()) {
-        return;
+        return None;
     }
     // A middle-button drag pans the canvas, which hides the toolbar as a tool's drag does.
     if ui.input(|i| i.pointer.middle_down() && i.pointer.press_origin().is_some_and(|p| space.view.rect.contains(p))) {
-        return;
+        return None;
     }
-    let Some(uid) = app.session.active().map(|st| st.uid) else { return };
+    let uid = app.session.active().map(|st| st.uid)?;
     let view = app.view_info();
     let end = app.session.tool_drawing_end(view);
     let flip = app.session.tool_claims_key(vectorcraft_tools::ToolKey::Letter('c'), view);
@@ -55,6 +62,7 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
     // The framework flips the side across; up or down is chosen here, as the framework's flip would line the
     // bar up with the gapped point instead of a gap off the other side of the end.
     let height_id = egui::Id::unique("quick-pen-bar-height");
+    let area = super::bar_area(app, ui, space.view.rect);
     let (anchor, side, align) = match end {
         Some((p, dir)) => {
             let at = space.view.to_screen(p);
@@ -65,7 +73,6 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
             // With the bar's height from the last pass, that side gives way where it runs off the canvas and the
             // other fits or runs off by less, as in production.
             if let Some(height) = ui.ctx().data(|d| d.get_temp::<f32>(height_id)) {
-                let area = space.view.rect;
                 let over = |down: bool| {
                     let top = if down { at.y + gap } else { at.y - gap - height };
                     (area.top() - top).max(0.0) + (top + height - area.bottom()).max(0.0)
@@ -77,7 +84,11 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
             let off = space.view.to_doc(at + egui::vec2(0.0, if down { gap } else { -gap }));
             (vec![off], if right != rtl { Side::End } else { Side::Start }, if down { Align::Start } else { Align::End })
         }
-        None => (vec![space.view.to_doc(space.view.rect.center_bottom())], Side::Above, Align::Center),
+        // Centered across the canvas, a gap above the horizontal scroll bar.
+        None => {
+            let bottom = super::clear_of_scroll_bars(app, ui, space.view.rect).bottom();
+            (vec![space.view.to_doc(egui::pos2(space.view.rect.center().x, bottom))], Side::Above, Align::Center)
+        }
     };
     let mut bar = TaskBar::new(tl!("Quick Pen"), &anchor, Bind::bound(&mut local)).side(side, align);
     if let Some((p, _)) = end {
@@ -89,7 +100,7 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
         Entry::new(Action::SharpArc, tl!("Sharp Corner Arc")).icon(IconSpec::svg(IconId::new("dc-arc"))),
     ];
     let mut run: Option<(&'static str, serde_json::Value)> = None;
-    let shown = bar.show(ui, space.view.rect, |ui, _| {
+    let shown = bar.show(ui, area, |ui, _| {
         if let Some(action) = Segmented::new(tl!("Action"), Bind::given(current), &entries).show(ui).value() {
             run = Some(("tool.setOption", json!({"key": "action", "value": action.name()})));
         }
@@ -112,4 +123,5 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
     {
         app.ui.status = e;
     }
+    shown.output.rect.is_positive().then_some(shown.output.rect)
 }

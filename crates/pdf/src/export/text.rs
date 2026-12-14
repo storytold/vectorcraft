@@ -1,4 +1,4 @@
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use super::exporter::{GlyphLine, MAX_INLINE_DEPTH, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;

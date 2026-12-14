@@ -8,7 +8,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
@@ -267,25 +266,110 @@ fn declines_and_bad_output_write_nothing_and_warnings_come_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An export a limit stops says which plug-in and which limit stopped it, and what this export had
+/// of that limit: here one that never returns, held to a small instruction budget and to a time
+/// budget that has passed at the first check between two slices. A document larger than the
+/// exporter takes is not handed over, and the error says so rather than that the exporter
+/// stopped. Nothing is written.
+#[test]
+fn an_export_past_a_limit_names_the_plug_in_and_the_limit() {
+    use vectorcraft_plugins::{Limits, Plugin, registry};
+    let dir = tmp_dir("limits");
+    let small_memory = Limits { max_memory_bytes: 1 << 16, ..Limits::default() };
+    let cases = [
+        ("test.stop.fuel", Limits { export_fuel: 1_000_000, ..Limits::default() }, "stopped at its instruction budget ("),
+        ("test.stop.time", Limits { export_fuel: 1_000_000_000, export_wall_time_ms: 0, ..Limits::default() }, "stopped at its time budget ("),
+        ("test.stop.size", small_memory.clone(), "the document is too large for the exporter"),
+    ];
+    let mut s = session();
+    // A document larger than half the small memory budget, as an exporter that returns it sees it.
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.stop.echo", r#"["tle"]"#, "{}"), Echo::Input));
+    let handed = |s: &mut Session| exported(&s.execute("document.export", &json!({"format": "plugin.test.stop.echo"})).unwrap()).len();
+    while handed(&mut s) <= small_memory.max_memory_bytes / 2 {
+        for _ in 0..20 {
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+        }
+    }
+    s.execute("plugin.remove", &json!({"id": "test.stop.echo"})).unwrap();
+    for (id, limits, why) in &cases {
+        let wasm = wat::parse_str(tpl::module(&tpl::exporter(id, r#"["tlm"]"#, "{}"), "(loop $l (br $l)) (i64.const 0)", "", 1)).unwrap();
+        registry::install(Plugin::load(&wasm, limits.clone()).unwrap()).unwrap();
+        let path = dir.join(format!("{id}.tlm"));
+        let e = s.execute("document.export", &json!({"path": path_of(&path), "format": format!("plugin.{id}")})).unwrap_err().to_string();
+        registry::remove(id);
+        assert!(e.contains(&format!("“Test {id}”")) && e.contains(why) && e.contains("no file was written"), "{id}: {e}");
+        assert!(!path.exists(), "{id}: nothing written");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The parameters count with the document: a document the exporter takes with its default
+/// parameters is too large with a long text parameter, and the error says so rather than that the
+/// exporter stopped at its memory budget.
+#[test]
+fn the_parameters_count_toward_what_an_exporter_takes() {
+    use vectorcraft_plugins::{Limits, Plugin, manifest::MAX_TEXT, registry};
+    let dir = tmp_dir("limits-params");
+    let limits = Limits { max_memory_bytes: 1 << 16, export_fuel: 1_000_000, ..Limits::default() };
+    let half = limits.max_memory_bytes / 2;
+    let mut s = session();
+    // A document that leaves less room than a long text parameter takes, and more than the default.
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.params.echo", r#"["tpe"]"#, "{}"), Echo::Input));
+    let handed = |s: &mut Session| exported(&s.execute("document.export", &json!({"format": "plugin.test.params.echo"})).unwrap()).len();
+    while handed(&mut s) + MAX_TEXT * 3 / 4 <= half {
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    }
+    let room = half - handed(&mut s);
+    s.execute("plugin.remove", &json!({"id": "test.params.echo"})).unwrap();
+    assert!(room > MAX_TEXT / 8 && room < MAX_TEXT, "room left for the parameters: {room}");
+    let id = "test.params.size";
+    let params = format!(r#"{{"note":{{"type":"string","maxLength":{MAX_TEXT},"default":""}}}}"#);
+    let wasm = wat::parse_str(tpl::module(&tpl::exporter(id, r#"["tps"]"#, &params), "(loop $l (br $l)) (i64.const 0)", "", 1)).unwrap();
+    registry::install(Plugin::load(&wasm, limits).unwrap()).unwrap();
+    let export = |s: &mut Session, note: &str| {
+        let path = dir.join(format!("{}.tps", note.len()));
+        let e = s
+            .execute("document.export", &json!({"path": path_of(&path), "format": format!("plugin.{id}"), "params": {"note": note}}))
+            .unwrap_err()
+            .to_string();
+        assert!(!path.exists(), "nothing written: {e}");
+        e
+    };
+    let fits = export(&mut s, "");
+    let over = export(&mut s, &"x".repeat(MAX_TEXT));
+    registry::remove(id);
+    // With a short note the exporter is handed the document (here it then runs out of its own memory).
+    assert!(!fits.contains("too large"), "the document fits with a short note: {fits}");
+    assert!(over.contains("the document is too large for the exporter") && over.contains("no file was written"), "{over}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Background Export's Cancel stops an exporter between two slices of its budget: here one that
-/// never returns, cancelled from another thread once it is running.
+/// never returns after it reports its first step, cancelled when that report arrives, so the cancel
+/// lands while it is running.
 #[test]
 fn a_cancelled_export_stops_the_exporter() {
     let mut s = session();
-    install(&mut s, &tpl::module(&tpl::exporter("test.spins", r#"["tss"]"#, "{}"), "(loop $l (br $l)) (i64.const 0)", "", 1));
+    let manifest = r#"{"id":"test.spins","name":"Test test.spins","version":"1","kind":"exporter","api":2,"extensions":["tss"],"params":{},"permissions":["doc.read","export.write","progress"]}"#;
+    let spins = "(call $vc_progress (i64.const 1) (i64.const 7)) (loop $l (br $l))";
+    let wasm = wat::parse_str(tpl::reporting(manifest, spins, r#"{"dataBase64":""}"#)).unwrap();
+    let grant = json!(["doc.read", "export.write", "progress"]);
+    s.allow_plugin_grants_from_requests();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
     let token = vectorcraft_doc::cancel::CancelToken::new();
-    let cancel = token.clone();
-    let wait = Duration::from_millis(300);
-    let canceller = std::thread::spawn(move || {
-        std::thread::sleep(wait);
-        cancel.cancel();
-    });
-    let t = Instant::now();
-    let r = vectorcraft_doc::cancel::scope(&token, None, || s.execute("document.export", &json!({"format": "plugin.test.spins"})));
-    let took = t.elapsed();
-    canceller.join().unwrap();
+    let reports = std::rc::Rc::new(std::cell::Cell::new(0));
+    let sink: vectorcraft_doc::cancel::ProgressSink = {
+        let (token, reports) = (token.clone(), reports.clone());
+        std::rc::Rc::new(move |done, total, _| {
+            if (done, total) == (1, 7) {
+                reports.set(reports.get() + 1);
+                token.cancel();
+            }
+        })
+    };
+    let r = vectorcraft_doc::cancel::scope(&token, Some(sink), || s.execute("document.export", &json!({"format": "plugin.test.spins"})));
     assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
-    assert!(took >= wait && took < Duration::from_secs(10), "stopped while running, not before: {took:?}");
+    assert_eq!(reports.get(), 1, "cancelled once the exporter was running, not before");
 }
 
 /// Every string in `v`, at any depth.

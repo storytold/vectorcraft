@@ -11,6 +11,7 @@ use vectorcraft_plugins::wat as tpl;
 use super::tests_export::fields;
 use super::tests_plugin_export::top;
 use crate::VectorcraftApp;
+use crate::i18n::LangExt as _;
 
 /// A filter whose parameters use every presentation key.
 fn manifest(id: &str) -> String {
@@ -33,9 +34,14 @@ type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
 
 /// The dialog of plug-in `id` in a window running whole app frames.
 fn harness(id: &str) -> Harness {
+    harness_of(id, &manifest(id))
+}
+
+/// The dialog of plug-in `id`, installed from `manifest`, in a window running whole app frames.
+fn harness_of(id: &str, manifest: &str) -> Harness {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let wasm = wat::parse_str(tpl::module(&manifest(id), tpl::ECHO, "", 1)).unwrap();
+    let wasm = wat::parse_str(tpl::module(manifest, tpl::ECHO, "", 1)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
     let mut fonts = false;
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 800.0)).build_ui_state(
@@ -154,4 +160,164 @@ fn the_help_button_opens_the_parameter_s_page() {
     h.state_mut().ui.answering_control = false;
     assert!(opened(&h).is_empty(), "nothing opened for automation");
     remove(&mut h, id);
+}
+
+/// A row of a plug-in's dialog as shown: its key, its label and its choices' (value, label) pairs.
+type ShownRow = (String, String, Vec<(String, String)>);
+
+/// A plug-in's dialog shows the text its manifest's `translations` give in the UI language (the
+/// heading, a label, a group heading and a choice's label) and its own text in any other language;
+/// the choice still passes its value. Plug-in text with a right-to-left override is shown escaped.
+#[test]
+fn plugin_dialogs_show_the_plugins_text_in_the_ui_language() {
+    let id = "test.dialogs.translated";
+    // The override as a JSON escape in the manifest.
+    let rlo = format!("\\u{:04X}", 0x202E);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Tidy","kind":"filter","params":{{
+            "mode":{{"type":"choice","options":["soft","hard"],"label":"Mode","group":"Shape","help":"How hard."}},
+            "flip":{{"type":"bool","label":"Flip{rlo}txt"}}}},
+            "commands":[{{"id":"grow","label":"Grow","params":{{"by":{{"type":"number","min":0,"max":10,"default":2,"label":"By"}}}}}}],
+            "translations":{{"de":{{"name":"Aufräumen","params":{{"mode":{{"label":"Modus","options":{{"soft":"Weich"}}}}}},
+                "groups":{{"Shape":"Form"}},"commands":{{"grow":{{"label":"Wachsen","params":{{"by":{{"label":"Um"}}}}}}}}}}}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    let installed = vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    // The rows' labels, section headings and choice labels in `lang`, as (key, label, choices).
+    let shown = |lang: &str, m: &vectorcraft_plugins::Manifest| {
+        crate::i18n::set_current(crate::i18n::Lang::from_code(lang).expect("language registered"));
+        let rows = super::form::plugin_params(m, &Map::new());
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        rows.iter()
+            .map(|p| {
+                let choices: Vec<(String, String)> = match &p.kind {
+                    craft::ui::patterns::form_dialogs::ParamKind::Choice { options, .. } => {
+                        options.iter().map(|(v, l)| (v.clone(), l.as_str().to_string())).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                (p.key.clone(), p.label.as_str().to_string(), choices)
+            })
+            .collect::<Vec<_>>()
+    };
+    let label = |rows: &[ShownRow], key: &str| rows.iter().find(|r| r.0 == key).map(|r| r.1.clone()).unwrap_or_else(|| panic!("no row for {key}"));
+    let sections = |rows: &[ShownRow]| rows.iter().filter(|r| r.0.starts_with("section:")).map(|r| r.1.clone()).collect::<Vec<_>>();
+    let choices = |rows: &[ShownRow]| rows.iter().find(|r| r.0 == "mode").map(|r| r.2.clone()).unwrap_or_default();
+    let m = installed.manifest();
+    let (de, en) = (shown("de", m), shown("en", m));
+    assert_eq!((label(&de, "mode"), sections(&de)), ("Modus".to_string(), vec!["Form".to_string()]));
+    assert_eq!(choices(&de), [("soft".to_string(), "Weich".to_string()), ("hard".to_string(), "hard".to_string())], "values stay");
+    assert_eq!((label(&en, "mode"), sections(&en)), ("Mode".to_string(), vec!["Shape".to_string()]));
+    assert_eq!(choices(&en), [("soft".to_string(), "soft".to_string()), ("hard".to_string(), "hard".to_string())]);
+    assert_eq!(label(&de, "flip"), "Flip\\u{202E}txt");
+    assert!(!de.iter().chain(&en).any(|r| r.1.contains('\u{202E}')), "the override is never shown as one");
+    // The heading follows the language it is drawn in, for the filter and for its command.
+    let command = format!("plugin.{id}.grow");
+    let heading = |lang: &str, command: Option<&str>, gone: &str| {
+        crate::i18n::set_current(crate::i18n::Lang::from_code(lang).unwrap());
+        let shown = super::plugin::heading(id, command, gone);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        shown
+    };
+    assert_eq!((heading("de", None, "Tidy"), heading("en", None, "Tidy")), ("Aufräumen".to_string(), "Tidy".to_string()));
+    assert_eq!((heading("de", Some(&command), "Grow"), heading("fr", Some(&command), "Grow")), ("Wachsen".to_string(), "Grow".to_string()));
+    let grow = m.for_command(m.command("grow").unwrap());
+    assert_eq!(label(&shown("de", &grow), "by"), "Um");
+    vectorcraft_plugins::registry::remove(id);
+    assert_eq!(heading("de", None, "Tidy"), "Tidy", "the manifest's own name once the plug-in is gone");
+}
+
+/// A change of the UI language while a plug-in's dialog is open shows its rows in the new
+/// language, and the values set before stay.
+#[test]
+fn an_open_plugin_dialog_follows_a_change_of_language() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    let id = "test.ui.fields.relabel";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Relabel","version":"1","kind":"filter","params":{{
+        "size":{{"type":"number","min":1,"max":9,"default":3,"label":"Size"}}}},
+        "translations":{{"de":{{"params":{{"size":{{"label":"Größe"}}}}}}}}}}"#
+    );
+    let mut h = harness_of(id, &manifest);
+    let labels = |h: &Harness| {
+        let dialog = h.get_by_role(egui::accesskit::Role::Dialog);
+        (dialog.query_all_by_label_contains("Size").count() > 0, dialog.query_all_by_label_contains("Größe").count() > 0)
+    };
+    assert_eq!(labels(&h), (true, false));
+    set(&mut h, "size", json!(7)).unwrap();
+    h.state_mut().session.prefs.interface_language = "de".into();
+    h.run_steps(2);
+    let shown = labels(&h);
+    let rows = super::form::plugin_params(vectorcraft_plugins::registry::get(id).unwrap().manifest(), &Map::new());
+    let dialogs = h.state().dialogs().unwrap();
+    let values = dialogs.with(|host| host.get::<HostedParamDialog>().map(|d| super::form::json_of(&rows, d.fields())));
+    h.state_mut().session.prefs.interface_language = "en".into();
+    h.run_steps(2);
+    remove(&mut h, id);
+    assert_eq!(shown, (false, true), "the label in German");
+    assert_eq!(values.unwrap()["size"].as_f64(), Some(7.0), "the value set before");
+}
+
+/// The width of every path in the active document together, in points.
+fn paths_width(app: &VectorcraftApp) -> Option<f64> {
+    let doc = &app.session.doc().ok()?.doc;
+    let mut ids = Vec::new();
+    doc.walk(|n| {
+        if n.path_data().is_some() {
+            ids.push(n.id);
+        }
+    });
+    doc.bounds_of(&ids, false).map(|r| r.x1 - r.x0)
+}
+
+/// Values typed and clicked in a plug-in's dialog reach the plug-in: a check box shows the row
+/// whose `visibleWhen` it meets, the number typed there previews on the canvas, and OK runs the
+/// filter with it as one undo step.
+#[test]
+fn typed_plugin_values_show_rows_and_reach_the_preview_and_the_run() {
+    use crate::tests::panel_harness::Panel;
+    let id = "test.ui.fields.typed";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Typed Values","version":"1","kind":"filter","params":{{
+        "grow":{{"type":"bool","default":false,"label":"Grow"}},
+        "n":{{"type":"int","min":0,"max":10,"default":3,"label":"Count","visibleWhen":{{"grow":[true]}}}}}}}}"#
+    );
+    // A 30 pt wide triangle when the filter is given `n` 7, a 50 pt square otherwise.
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+    let square = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[50,0]},{"p":[50,50]},{"p":[0,50]}]}]}}]}"#;
+    let wasm = wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""n":7"#, triangle, square)).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("Count"), "Count is hidden while Grow is off");
+    panel.click("Grow");
+    panel.frame();
+    assert_eq!(fields(&panel.app())["grow"], json!(true), "the click reaches the dialog's values");
+    assert!(panel.shows("Count"), "checking Grow shows Count");
+    panel.click("Count");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("7");
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    let typed = fields(&panel.app())["n"].clone();
+    let previewed = paths_width(&panel.app());
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    let (closed, steps, ran) = {
+        let app = panel.app();
+        (!app.any_dialog_open(), app.session.doc().unwrap().history.undo.len(), paths_width(&app))
+    };
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+    assert_eq!(typed.as_f64(), Some(7.0), "the typed count reaches the dialog's values");
+    assert_eq!(previewed, Some(30.0), "the typed count previewed");
+    assert!(closed, "OK closed the dialog");
+    assert_eq!(steps, undo + 1, "one undo step");
+    assert_eq!(ran, Some(30.0), "the filter ran with the typed count");
 }

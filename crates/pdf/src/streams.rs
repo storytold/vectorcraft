@@ -208,8 +208,12 @@ fn budget(dict: &Dict<'_>) -> usize {
 /// [`budget`] and `keep` doesn't ask for it, or when an image codec or damaged data comes first
 /// (an image's own decoder knows its size).
 fn decode(data: &[u8], dict: &Dict<'_>, keep: bool) -> Result<Option<Vec<u8>>, TooBig> {
+    decode_up_to(data, dict, keep, budget(dict))
+}
+
+/// [`decode`] up to `max` bytes instead of the stream's [`budget`].
+fn decode_up_to(data: &[u8], dict: &Dict<'_>, keep: bool, max: usize) -> Result<Option<Vec<u8>>, TooBig> {
     let filters = filters(dict);
-    let max = budget(dict);
     if !keep && most_after(data.len(), &filters) <= max as u128 {
         return Ok(None);
     }
@@ -292,6 +296,48 @@ fn refused_data(stream: &Stream<'_>, inside: bool) -> Option<Refusal> {
     }
 }
 
+/// The most the native document a PDF carries ([`crate::editing`]) may decode to: the bytes of
+/// [`image_limits`] for this build, and no more than its `Params` `Size` can state (a 32-bit
+/// integer as the writer writes it).
+pub(crate) const MAX_EDITING_DECODED: usize = if MAX_IMAGE_DECODED < i32::MAX as usize { MAX_IMAGE_DECODED } else { i32::MAX as usize };
+
+/// The most the editing data with stream dictionary `dict` may decode to: the size its `Params`
+/// declare, at least [`MAX_DECODED`] and at most [`MAX_EDITING_DECODED`], or that most when it
+/// declares none (or a size that isn't a whole number of bytes).
+fn editing_budget(dict: &Dict<'_>) -> usize {
+    let size = dict.get::<Dict<'_>>(b"Params").and_then(|p| p.get::<usize>(b"Size"));
+    size.map_or(MAX_EDITING_DECODED, |s| s.clamp(MAX_DECODED, MAX_EDITING_DECODED))
+}
+
+/// [`refused`] for the stream holding the editing data. Only [`editing_decoded`] decodes it, within
+/// its [`editing_budget`], so its size alone doesn't refuse the file: the pages still open when
+/// it is too large to read. A stream that may be content is looked at as [`refused`] looks at any.
+pub(crate) fn editing_refused(stream: &Stream<'_>) -> Option<Refusal> {
+    let dict = stream.dict();
+    if maybe_content(dict) {
+        return refused(stream);
+    }
+    params(dict).iter().any(bad_predictor).then_some(Refusal { why: Refused::Parameters, inline_image: false })
+}
+
+/// The editing data in `stream`, decoded within its [`editing_budget`]: `None` past it. Data with
+/// no filters is the file's own bytes and comes back whole, as [`decode`] takes it for any stream.
+/// Data with decode parameters (a predictor, or `EarlyChange` for one filter of several), a filter
+/// this doesn't read, and damaged data are left to the reader's own decoding, within its ordinary
+/// limit.
+pub(crate) fn editing_decoded(stream: &Stream<'_>) -> Option<Vec<u8>> {
+    let dict = stream.dict();
+    let reader = || stream.decoded().ok().map(Cow::into_owned);
+    if maybe_content(dict) || [&b"DecodeParms"[..], b"DP"].iter().any(|k| dict.contains_key(k)) {
+        return reader();
+    }
+    match decode_up_to(&stream.raw_data(), dict, true, editing_budget(dict)) {
+        Ok(Some(data)) => Some(data),
+        Ok(None) => reader(),
+        Err(TooBig) => None,
+    }
+}
+
 /// Would the reader fail on a stream it decodes while it opens `pdf`, before anything else can
 /// look at it: an object stream or a cross-reference stream (read here from the file's text)?
 /// Their decode parameters must be in their dictionary, as the reader can't be asked for others
@@ -321,6 +367,21 @@ pub(crate) fn unsafe_file_streams(pdf: &[u8]) -> bool {
 /// A stream the reader would fail on, or a file that spent the scan's budget.
 struct Unsafe;
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`unsafe_file_streams`] has looked at on this thread, counted each time one is
+    /// looked at, charged to its budget or not: the scan's work.
+    static SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `bytes` the scan looked at in [`SCANNED`]; nothing outside tests.
+fn scanned(bytes: usize) {
+    #[cfg(test)]
+    SCANNED.set(SCANNED.get().saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX)));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
 /// The most bytes a dictionary read from inside a string, comment or stream data may span past
 /// the last `<<` in it, as far as the scan looked back from a `stream` keyword before.
 const MAX_SKIPPED_DICT: usize = 1 << 16;
@@ -335,7 +396,9 @@ fn white(b: u8) -> bool {
 
 /// Where `what` is first found in `pdf` at or after `from`.
 fn find(pdf: &[u8], from: usize, what: &[u8]) -> Option<usize> {
-    pdf.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at)
+    let found = pdf.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at);
+    scanned(found.map_or(pdf.len().saturating_sub(from), |at| at + what.len() - from));
+    found
 }
 
 /// Past the literal string opening at `at` (a `(`), as the reader reads it: parentheses nest and
@@ -349,6 +412,7 @@ fn string_end(pdf: &[u8], at: usize, limit: usize) -> Result<usize, usize> {
             b')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
+                    scanned(i + 1 - at);
                     return Ok(i + 1);
                 }
             }
@@ -356,6 +420,7 @@ fn string_end(pdf: &[u8], at: usize, limit: usize) -> Result<usize, usize> {
         }
         i += 1;
     }
+    scanned(i.min(limit).saturating_sub(at));
     Err(i.min(limit))
 }
 
@@ -366,7 +431,9 @@ const NEAR_STRING: usize = 64;
 /// Is the byte at `at` escaped, a `\` before it that isn't escaped itself? Reading a string from
 /// any `(` before it sees the same, as the run of `\` before it lies after that `(`.
 fn escaped(pdf: &[u8], at: usize) -> bool {
-    pdf.get(..at).unwrap_or_default().iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
+    let run = pdf.get(..at).unwrap_or_default().iter().rev().take_while(|b| **b == b'\\').count();
+    scanned(run + 1);
+    run % 2 == 1
 }
 
 /// Where the literal strings read from the file's `(` end, for those ending more than
@@ -386,6 +453,7 @@ impl StringEnds {
     /// file built for it nests strings so deep).
     fn of(pdf: &[u8]) -> Option<StringEnds> {
         let most = pdf.len() / 16 + 1024;
+        scanned(pdf.len().saturating_mul(3));
         // What the byte at `i` adds to the count: an escaped `(` adds nothing but is one too.
         let step = |i: usize| match pdf.get(i) {
             Some(b'(') => Some(i64::from(!escaped(pdf, i))),
@@ -445,12 +513,15 @@ fn hex_end(pdf: &[u8], at: usize, limit: usize) -> Result<usize, usize> {
     while pdf.get(i).is_some_and(|b| i < limit && (b.is_ascii_hexdigit() || white(*b))) {
         i += 1;
     }
+    scanned(i - at);
     if i < limit && pdf.get(i) == Some(&b'>') { Ok(i + 1) } else { Err(i.min(limit)) }
 }
 
 /// The end of the comment starting at `at` (a `%`): its end of line, not included.
 fn comment_end(pdf: &[u8], at: usize) -> usize {
-    pdf.get(at..).and_then(|rest| rest.iter().position(|b| matches!(b, b'\n' | b'\r'))).map_or(pdf.len(), |n| at + n)
+    let end = pdf.get(at..).and_then(|rest| rest.iter().position(|b| matches!(b, b'\n' | b'\r'))).map_or(pdf.len(), |n| at + n);
+    scanned(end.saturating_sub(at));
+    end
 }
 
 /// Can the reader start a dictionary at the `<<` at `at`? Its repair scan tries one at the start
@@ -482,6 +553,7 @@ struct FileScan<'a> {
 
 impl FileScan<'_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Unsafe> {
+        scanned(bytes);
         self.budget = self.budget.checked_sub(bytes).ok_or(Unsafe)?;
         Ok(())
     }
@@ -494,6 +566,7 @@ impl FileScan<'_> {
         let mut closed: Option<(usize, usize)> = None;
         let mut i = 0;
         while let Some(&b) = pdf.get(i) {
+            scanned(1);
             if white(b) {
                 i += 1;
                 continue;
@@ -747,6 +820,19 @@ mod tests {
     }
 
     #[test]
+    fn the_editing_budget_is_the_declared_size_within_its_bounds() {
+        let size = MAX_DECODED + 5;
+        assert_eq!(editing_budget(&dict(&format!("<< /Params << /Size {size} >> >>"))), size);
+        // Less than the ordinary limit, or more than the most: held to those.
+        assert_eq!(editing_budget(&dict("<< /Params << /Size 10 >> >>")), MAX_DECODED);
+        assert_eq!(editing_budget(&dict(&format!("<< /Params << /Size {} >> >>", MAX_EDITING_DECODED as u64 + 1))), MAX_EDITING_DECODED);
+        // No size, or one that isn't a byte count: the most.
+        for none in ["<< >>", "<< /Params << >> >>", "<< /Params 5 >>", "<< /Params << /Size -1 >> >>", "<< /Params << /Size /Big >> >>"] {
+            assert_eq!(editing_budget(&dict(none)), MAX_EDITING_DECODED, "{none}");
+        }
+    }
+
+    #[test]
     fn the_decoders_read_what_the_specification_writes() {
         assert_eq!(hex(b"48 65 6c6C6\n>junk"), b"Hell`");
         assert_eq!(base85(b"87cURD]i,\"Ebo80~>", usize::MAX), b"Hello World!");
@@ -893,10 +979,12 @@ mod tests {
         let rgb = image_pdf("/Width 4 /Height 2 /ColorSpace /DeviceRGB", &flat(&[200, 180, 150].repeat(4), 2), None);
         assert_eq!(stored_image(&crate::import(&rgb).unwrap()), (4, 2, image::ExtendedColorType::Rgb8));
         let gray = image_pdf("/Width 4 /Height 2 /ColorSpace /DeviceGray", &flat(&[120; 4], 2), None);
-        assert_eq!(stored_image(&crate::import(&gray).unwrap()), (4, 2, image::ExtendedColorType::Rgb8));
+        assert_eq!(stored_image(&crate::import(&gray).unwrap()), (4, 2, image::ExtendedColorType::L8));
         let mask = ("/Width 4 /Height 2 /ColorSpace /DeviceGray", &flat(&[0, 85, 170, 255], 2)[..]);
         let masked = image_pdf("/Width 4 /Height 2 /ColorSpace /DeviceRGB", &flat(&[200, 180, 150].repeat(4), 2), Some(mask));
         assert_eq!(stored_image(&crate::import(&masked).unwrap()), (4, 2, image::ExtendedColorType::Rgba8));
+        let masked_gray = image_pdf("/Width 4 /Height 2 /ColorSpace /DeviceGray", &flat(&[120; 4], 2), Some(mask));
+        assert_eq!(stored_image(&crate::import(&masked_gray).unwrap()), (4, 2, image::ExtendedColorType::La8));
     }
 
     #[test]
@@ -935,16 +1023,27 @@ mod tests {
         assert!(unsafe_file_streams(&[fine.as_slice(), b"<< >>stream x endstream", &bad].concat()));
     }
 
+    /// The most bytes the scan may look at for each byte of the file it scans: a scan that reads
+    /// some text again for each of many places in it looks at far more.
+    const MOST_SCANNED_PER_BYTE: u64 = 32;
+
+    /// [`unsafe_file_streams`] of `pdf`, and the bytes it looked at for each byte of `pdf`,
+    /// rounded up.
+    fn scan(pdf: &[u8]) -> (bool, u64) {
+        let before = SCANNED.get();
+        let refused = unsafe_file_streams(pdf);
+        (refused, (SCANNED.get() - before).div_ceil(u64::try_from(pdf.len().max(1)).unwrap()))
+    }
+
     #[test]
     fn a_file_dense_with_stream_keywords_is_scanned_in_linear_time() {
         // #3586: each `stream` keyword walked back up to 64 KiB, through every dictionary before
-        // it, so 1 MiB of keywords took minutes. Now the whole scan takes milliseconds.
+        // it, so 1 MiB of keywords took minutes. Now each byte is looked at a few times.
         for unit in [&b"<</A <</B 1>> >>stream"[..], b">>stream", b"<</Type/XRef>>stream"] {
             let pdf = unit.repeat((1 << 20) / unit.len());
-            let t = std::time::Instant::now();
-            assert!(!unsafe_file_streams(&pdf));
-            let took = t.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{} took {took:?}", String::from_utf8_lossy(unit));
+            let (refused, per_byte) = scan(&pdf);
+            assert!(!refused);
+            assert!(per_byte <= MOST_SCANNED_PER_BYTE, "{} looked at {per_byte} bytes a byte", String::from_utf8_lossy(unit));
         }
     }
 
@@ -997,6 +1096,19 @@ mod tests {
     }
 
     #[test]
+    fn a_hex_string_broken_by_a_non_hex_byte_hides_no_stream_after_it() {
+        // A `<` followed by hex digits and then a byte that is neither a hex digit nor white space
+        // is no hex string: the scan goes on from the next byte instead of skipping to a `>`.
+        let bad = b"<< /Type /XRef /DecodeParms 9 0 R >> stream\nx\nendstream";
+        for lead in [&b"<4G "[..], b"<41 4z ", b"<\x00 "] {
+            let pdf = [lead, &bad[..]].concat();
+            assert!(unsafe_file_streams(&pdf), "{}", String::from_utf8_lossy(&pdf));
+        }
+        // A hex string that ends is skipped, and the stream after it is still read.
+        assert!(unsafe_file_streams(&[&b"<41 42> "[..], &bad[..]].concat()));
+    }
+
+    #[test]
     fn a_run_of_lt_in_an_image_a_string_or_a_comment_opens() {
         // #3924 review: every `<<` in a run of `<` (an image's flat area of grey 60) was read as a
         // dictionary to past the run, so 1 MiB of it spent the budget and the file was refused.
@@ -1008,10 +1120,9 @@ mod tests {
             ("string", [&b"%PDF-1.7\n2 0 obj ("[..], &run[..], b") endobj\n"].concat()),
             ("comment", [&b"%PDF-1.7\n% "[..], &run[..], b"\n"].concat()),
         ] {
-            let t = std::time::Instant::now();
-            assert!(!unsafe_file_streams(&pdf), "{what}");
-            let took = t.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{what} took {took:?}");
+            let (refused, per_byte) = scan(&pdf);
+            assert!(!refused, "{what}");
+            assert!(per_byte <= MOST_SCANNED_PER_BYTE, "{what} looked at {per_byte} bytes a byte");
         }
     }
 
@@ -1028,10 +1139,9 @@ mod tests {
             (" <<( then noise", [&b" <<(".repeat(1 << 16)[..], &noise].concat()),
         ] {
             let pdf = [format!("1 0 obj << /Length {} >> stream\n", data.len()).as_bytes(), &data[..], b"\nendstream endobj\n"].concat();
-            let t = std::time::Instant::now();
-            assert!(!unsafe_file_streams(&pdf), "{what}");
-            let took = t.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{what} took {took:?}");
+            let (refused, per_byte) = scan(&pdf);
+            assert!(!refused, "{what}");
+            assert!(per_byte <= MOST_SCANNED_PER_BYTE, "{what} looked at {per_byte} bytes a byte");
         }
     }
 
@@ -1041,20 +1151,17 @@ mod tests {
         // its own, within a budget for the whole file.
         for unit in [&b"<<("[..], b"(<<", b"%<<\n", b"<</A (<</B 1>>stream) >>stream\n", b"<"] {
             let pdf = unit.repeat((1 << 20) / unit.len());
-            let t = std::time::Instant::now();
-            unsafe_file_streams(&pdf);
-            let took = t.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{} took {took:?}", String::from_utf8_lossy(unit));
+            let (_, per_byte) = scan(&pdf);
+            assert!(per_byte <= MOST_SCANNED_PER_BYTE, "{} looked at {per_byte} bytes a byte", String::from_utf8_lossy(unit));
         }
         // An image's flat area of a colour whose bytes are `<<` and white space, `(` or `%` (a
         // reader may start at each `<<` after white space): read about once, and it opens.
         for pixel in [&b" <<"[..], b"<<(", b"<<%", b" <<%", b"\0<<\0"] {
             let data = pixel.repeat((1 << 20) / pixel.len());
             let pdf = [format!("1 0 obj << /Length {} >> stream\n", data.len()).as_bytes(), &data[..], b"\nendstream endobj\n"].concat();
-            let t = std::time::Instant::now();
-            assert!(!unsafe_file_streams(&pdf), "{}", String::from_utf8_lossy(pixel));
-            let took = t.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{} took {took:?}", String::from_utf8_lossy(pixel));
+            let (refused, per_byte) = scan(&pdf);
+            assert!(!refused, "{}", String::from_utf8_lossy(pixel));
+            assert!(per_byte <= MOST_SCANNED_PER_BYTE, "{} looked at {per_byte} bytes a byte", String::from_utf8_lossy(pixel));
         }
     }
 }

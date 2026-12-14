@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
@@ -15,13 +15,15 @@ use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, 
 use super::{err, source};
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
-/// layers) and the DXF ones are ignored by other formats.
+/// layers) and the DXF and SVG options are ignored by other formats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadOptions {
     /// 1-based pages to import, such as `"2-3, 5"`; `None` = every page.
     pub pages: Option<String>,
     /// The box each page's artboard (or placed frame) gets.
     pub crop: CropTo,
+    /// Whether the options explicitly request the crop box.
+    pub explicit_crop_box: bool,
     /// The password of an encrypted PDF.
     pub password: Option<String>,
     /// The colour mode the document opens in, its colours converted as Document Color Mode does
@@ -31,6 +33,10 @@ pub struct LoadOptions {
     pub grays: Grays,
     /// What a PDF's text becomes.
     pub text_as: TextAs,
+    /// What a PDF's text becomes when the params give no `textAs` (`textAsDefault`): it applies to a
+    /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
+    /// document and whose pages don't open as links ([`Self::text_as_for`]).
+    pub text_as_default: Option<TextAs>,
     /// A PDF's optional content groups become layers (else one layer per page, without the art
     /// that is off), and a PSD or PSB file's layers become layers (else its merged image opens).
     pub layers: bool,
@@ -40,6 +46,8 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// Sizing of SVG art read through the standard SVG parser.
+    pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
     /// layers, hidden objects and the art outside its artboards); else only what its page or PDF
     /// part prints comes in.
@@ -60,6 +68,9 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
+    /// found from its folder.
+    pub path: Option<String>,
 }
 
 impl Default for LoadOptions {
@@ -67,20 +78,24 @@ impl Default for LoadOptions {
         Self {
             pages: None,
             crop: CropTo::default(),
+            explicit_crop_box: false,
             password: None,
             color_mode: None,
             grays: Grays::default(),
             text_as: TextAs::default(),
+            text_as_default: None,
             layers: true,
             hidden_layers: false,
             import_slices: true,
             dxf: Default::default(),
+            svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
             legacy_names: vectorcraft_eps::NameEncoding::default(),
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            path: None,
         }
     }
 }
@@ -88,10 +103,11 @@ impl Default for LoadOptions {
 impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
-    /// `textAs` (`text` | `outlines`), `layers` (true | false), `hiddenLayers` (true | false),
+    /// `textAs` (`text` | `outlines`), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
+    /// is given), `layers` (true | false), `hiddenLayers` (true | false),
     /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
-    /// false) and `dxf` (the DXF import options).
+    /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
         let pages = match p.get("pages").filter(|v| !v.is_null()).or_else(|| p.get("page").filter(|v| !v.is_null())) {
             None => None,
@@ -110,7 +126,16 @@ impl LoadOptions {
             Some(m) => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
         };
         let grays = Grays::param(cmd, p)?;
-        let text_as = choice(cmd, "textAs", text_param(p, "textAs", cmd)?)?;
+        let given_text_as = text_param(p, "textAs", cmd)?;
+        let text_as = choice(cmd, "textAs", given_text_as)?;
+        // Checked even when `textAs` sets it aside.
+        let text_as_default = match text_param(p, "textAsDefault", cmd)? {
+            Some(id) => {
+                let t: TextAs = choice(cmd, "textAsDefault", Some(id))?;
+                given_text_as.is_none().then_some(t)
+            }
+            None => None,
+        };
         let layers = match p.get("layers").filter(|v| !v.is_null()) {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "layers must be true or false"))?,
@@ -140,6 +165,12 @@ impl LoadOptions {
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
+        use vectorcraft_svg::ImportSizing;
+        let svg_sizing = match text_param(p, "svgSizing", cmd)?.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("legacy") => ImportSizing::Legacy,
+            Some("standard") => ImportSizing::Standard,
+            Some(_) => return Err(bad(cmd, "svgSizing must be legacy or standard")),
+        };
         let embedded_fonts = match p.get("embeddedFonts").filter(|v| !v.is_null()) {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "embeddedFonts must be true or false"))?,
@@ -147,14 +178,17 @@ impl LoadOptions {
         Ok(Self {
             pages,
             crop,
+            explicit_crop_box: crop == CropTo::Crop && crop_to.or(crop_alias).is_some(),
             password,
             color_mode,
             grays,
             text_as,
+            text_as_default,
             layers,
             hidden_layers,
             import_slices,
             dxf,
+            svg_sizing,
             editing_data,
             trust_editing_data,
             embedded_fonts,
@@ -162,25 +196,44 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            path: None,
         })
+    }
+
+    /// What the text of a file of format `format` (a [`super::Format`] id) becomes: `textAs`, or,
+    /// when the params gave none, `textAsDefault` for a PDF that carries neither an editor's copy of
+    /// its art nor a VectorCraft document (`editor_copy`: Outlines would open it from its PDF content
+    /// instead) and whose pages don't open as links (a linked page shows the file's own text). A `.ai`
+    /// or `.ait` file reads `textAs` only.
+    pub fn text_as_for(&self, format: &str, editor_copy: bool) -> TextAs {
+        match self.text_as_default {
+            Some(t) if format == "pdf" && !editor_copy && !self.link_pages => t,
+            _ => self.text_as,
+        }
     }
 
     /// Does the document read only part of the file, or read it differently (a page range, another
     /// box, a password, without its hidden layers, without the VectorCraft document it carries, its
     /// pages linked)? Writing it back would lose the rest, so Save doesn't (it asks for a name).
     pub fn is_partial(&self) -> bool {
-        self.pages.is_some() || self.crop != CropTo::default() || self.password.is_some() || !self.layers || !self.native || self.link_pages
+        self.pages.is_some()
+            || self.crop != CropTo::default()
+            || self.explicit_crop_box
+            || self.password.is_some()
+            || !self.layers
+            || !self.native
+            || self.link_pages
     }
 
-    /// The PDF import options: `pages` resolved against the file's page count. A PDF-compatible
-    /// `.ai`, or a PDF saved with its editing data, asked for its crop box opens on its trim boxes,
-    /// its editor's artboards, with the bleed round them (its crop box takes the bleed in).
+    /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
+    /// `.ai` with Illustrator private data opens on its trim boxes by default,
+    /// with the bleed around them. An explicit crop-box request uses its crop box.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = self.crop == CropTo::Crop && opened.has_illustrator_data();
+        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
             crop: if is_ai { CropTo::Trim } else { self.crop },
@@ -192,6 +245,12 @@ impl LoadOptions {
             ..Default::default()
         })
     }
+}
+
+/// Does the PDF `opened` carry an editor's copy of its art or a VectorCraft document? Its text then
+/// follows `textAs` only, not `textAsDefault` ([`LoadOptions::text_as_for`]).
+pub fn carries_copy(opened: &vectorcraft_pdf::Opened) -> bool {
+    opened.has_illustrator_data() || opened.has_editing_file()
 }
 
 /// The option of `T` named `id` (any case), for param `key`; not given: the default.
@@ -253,7 +312,7 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// `.ait`) `name`, read from `path`, as a document holding one placed document per page, linked to
 /// that page of the file as File › Place with Link places one ([`document::source`]). Each page
 /// gets an artboard of its `o.crop` box (its art's bounds for `bounding`, a blank page's crop box;
-/// a PDF-compatible `.ai` asked for its crop box gets its trim box, as it opens), in a row from the
+/// a PDF-compatible `.ai` that names no box gets its trim box, as it opens), in a row from the
 /// left with the gap a PDF's artboards open with, and a layer named after the page. On its trim box,
 /// a page shows its bleed box round the artboard, and the document's bleed is the pages' bleed (the
 /// widest on each side); the artboards are then the gap apart plus the bleed on both sides. The document opens
@@ -279,14 +338,18 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     }
     // The file is read once: every page is read from it.
     let opened = vectorcraft_pdf::open_pdf(bytes, None).map_err(err)?;
+    if super::load::editing_only_attachment(&opened).is_some() {
+        return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
+    }
     let count = opened.page_count();
     let picked = match &o.pages {
         None => (0..count).collect(),
         Some(range) => parse_range(range, count).map_err(|e| err(format!("pages: {e}")))?,
     };
     let bounding = o.crop == CropTo::Bounding;
-    // A PDF-compatible `.ai` asked for its crop box opens on its trim boxes ([`LoadOptions::import_options`]).
-    let crop = if o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
+    // an explicit crop-box request keeps its crop boxes.
+    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();
@@ -388,7 +451,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => return Err(err(e)),
     };
     let info = opened.info();
-    let r4 = |r: vectorcraft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+    let r4 = |r: craft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
     let pages: Vec<Value> = info
         .pages
         .iter()

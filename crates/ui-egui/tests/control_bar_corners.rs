@@ -114,11 +114,11 @@ impl Frames {
     }
 }
 
-fn node_path(app: &VectorcraftApp, id: NodeId) -> vectorcraft_geom::PathData {
+fn node_path(app: &VectorcraftApp, id: NodeId) -> craft_geom::PathData {
     app.session.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 
-fn corner_state(app: &VectorcraftApp, id: NodeId) -> (vectorcraft_geom::PathData, serde_json::Value, vectorcraft_doc::Selection, usize) {
+fn corner_state(app: &VectorcraftApp, id: NodeId) -> (craft_geom::PathData, serde_json::Value, vectorcraft_doc::Selection, usize) {
     let state = app.session.doc().unwrap();
     let node = state.doc.node(id).unwrap();
     (node.path_data().unwrap().clone(), serde_json::to_value(node.live_shape()).unwrap(), state.selection.clone(), state.history.undo.len())
@@ -187,10 +187,10 @@ fn corner_radius_typing_edits_only_the_selected_corner_and_undo_restores_it() {
     let corners = vectorcraft_doc::LiveCorners::of(node).unwrap();
     assert_eq!(&*corners.base, &base, "the uncut outline does not move");
     assert!(close(corners.radius(1), 6.0));
-    assert_eq!(corners.kind(1), vectorcraft_geom::shapes::CornerKind::Chamfer);
+    assert_eq!(corners.kind(1), craft_geom::shapes::CornerKind::Chamfer);
     for corner in [0, 2, 3] {
         assert_eq!(corners.radius(corner), 0.0);
-        assert_eq!(corners.kind(corner), vectorcraft_geom::shapes::CornerKind::Round);
+        assert_eq!(corners.kind(corner), craft_geom::shapes::CornerKind::Round);
     }
     let logical = std::collections::BTreeSet::from([1]);
     assert_eq!(state.selection.objects, vec![id]);

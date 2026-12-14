@@ -5,13 +5,15 @@
 //! Fields: `tones` (the effect's, always [`MAX_TONES`] while the dialog is open, the ones after
 //! the first off), `skipSpot`, and `__tone`, the tone whose curve shows.
 
+use craft::behavior::ColumnWidth;
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, RowAlign, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Picture;
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::empty_cell;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::pickers::Select;
@@ -32,6 +34,9 @@ const INVERSE: &str = "0,100 100,0";
 
 /// The dialog-only field that holds the tone whose curve shows.
 const TONE: &str = "__tone";
+
+/// A tone row's columns: its switch, color chip, swatch and hex value, each as wide as its widest cell.
+const TONE_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
 
 /// A tone's colour (black when it has none that reads).
 fn tone_color(tone: &Value) -> Color {
@@ -78,7 +83,7 @@ pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     ]
 }
 
-/// A row per tone; an edit writes the tones back.
+/// A row of cells per tone, so each control stands under the one above it; an edit writes the tones back.
 fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)]) -> Response {
     let mut tones = tones(fields);
     let labels = tone_labels();
@@ -86,7 +91,7 @@ fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)
     let mut entries = vec![Entry::new(0usize, tl!("Process Color"))];
     entries.extend(swatches.iter().enumerate().map(|(k, (name, _))| Entry::new(k + 1, name.clone())));
     let mut changed = false;
-    let shown = Stack::new().fill_width().show(ui, |ui, _| {
+    let shown = Grid::new(&TONE_COLUMNS).show(ui, |ui, _| {
         for (i, tone) in tones.iter_mut().enumerate().take(MAX_TONES) {
             changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries);
         }
@@ -97,8 +102,8 @@ fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color)
     shown.output
 }
 
-/// Tone `i`'s (named `name`) switch, colour chip, swatch (or Process Color) and, as a process colour,
-/// its hex value. Returns whether it edited `tone`.
+/// Tone `i`'s (named `name`) cells of [`TONE_COLUMNS`]: its switch, color chip, swatch (or Process Color) and, as a
+/// process color, its hex value. Returns whether it edited `tone`.
 fn tone_row(ui: &mut Ui, (i, name): (usize, &'static str), tone: &mut Value, swatches: &[(String, Color)], entries: &[Entry<usize>]) -> bool {
     let color = tone_color(tone);
     let active = tone.get("active").and_then(Value::as_bool).unwrap_or(true);
@@ -107,22 +112,22 @@ fn tone_row(ui: &mut Ui, (i, name): (usize, &'static str), tone: &mut Value, swa
     let chip = c32(&color);
     let hex = Rgba::from_hex(&format!("#{}", color.to_hex().trim_start_matches('#'))).unwrap_or(Rgba::BLACK);
     let (mut set_active, mut set_pick, mut set_hex) = (None, None, None);
-    Row::new().align(RowAlign::Center).show(ui, |ui, _| {
-        if let Some(on) = Checkbox::new(Bind::given(active)).label(name).id_salt(("tone-on", i)).show(ui).value() {
-            set_active = Some(*on);
-        }
-        Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| cx.data_shapes([egui::Shape::rect_filled(rect, 0.0, chip)])).show(ui);
-        if let Some(k) = Select::new(name, Bind::given(picked), entries).id_salt(("tone-swatch", i)).show(ui).value() {
-            set_pick = Some(*k);
-        }
-        if picked == 0 {
-            Field::new(name).side(HexField::hash_label()).id_salt(("tone-hex", i)).show(ui, |ui, _| {
-                if let Some(c) = HexField::hex(name, Bind::given(hex)).id_salt(("tone-hex-digits", i)).show(ui).value() {
-                    set_hex = Some(c.to_hex());
-                }
-            });
-        }
-    });
+    if let Some(on) = Checkbox::new(Bind::given(active)).label(name).id_salt(("tone-on", i)).show(ui).value() {
+        set_active = Some(*on);
+    }
+    Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| cx.data_shapes([egui::Shape::rect_filled(rect, 0.0, chip)])).show(ui);
+    if let Some(k) = Select::new(name, Bind::given(picked), entries).id_salt(("tone-swatch", i)).show(ui).events.committed() {
+        set_pick = Some(*k);
+    }
+    if picked == 0 {
+        Field::new(name).side(HexField::hash_label()).id_salt(("tone-hex", i)).show(ui, |ui, _| {
+            if let Some(c) = HexField::hex(name, Bind::given(hex)).id_salt(("tone-hex-digits", i)).show(ui).value() {
+                set_hex = Some(c.to_hex());
+            }
+        });
+    } else {
+        empty_cell(ui);
+    }
     let changed = set_active.is_some() || set_pick.is_some() || set_hex.is_some();
     let Some(t) = tone.as_object_mut() else { return false };
     if let Some(on) = set_active {
@@ -156,7 +161,7 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
     let (mut set_tone, mut set_curve) = (None, None);
     let shown = Stack::new().fill_width().show(ui, |ui, _| {
         Field::new(tl!("Curve")).show(ui, |ui, _| {
-            if let Some(i) = Select::new(tl!("Curve"), Bind::given(picked), &entries).id_salt("curve-tone").show(ui).value() {
+            if let Some(i) = Select::new(tl!("Curve"), Bind::given(picked), &entries).id_salt("curve-tone").show(ui).events.committed() {
                 set_tone = Some(*i);
             }
         });
@@ -180,4 +185,148 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
         fields.set("tones", FieldValue::Json(Value::Array(tones)));
     }
     shown.output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VectorcraftApp;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
+    use vectorcraft_effects::addons::duotone::DUOTONE;
+
+    fn panel(color: Value) -> (Panel, NodeId) {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let id = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        app.run("swatch.new", json!({"name": "Ink", "color": "#e07020", "spot": true})).unwrap();
+        app.run(
+            "effect.apply",
+            json!({"effect": DUOTONE, "item": null, "params": {"tones": [
+                {"color": color, "curve": LINEAR, "active": true},
+                {"color": "#654321", "curve": INVERSE, "active": false}
+            ]}}),
+        )
+        .unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        (panel, id)
+    }
+
+    fn fields(app: &VectorcraftApp) -> Value {
+        let id = app.effect_dialogs.effect.as_ref().unwrap().id;
+        super::super::tests_warp::json_fields(app, id)
+    }
+
+    fn open(panel: &mut Panel) {
+        panel.app().run("effect.dialog", json!({"effect": DUOTONE, "index": 0, "item": null})).unwrap();
+        panel.frame();
+    }
+
+    #[test]
+    fn canceled_swatch_and_curve_choices_preserve_the_process_tone() {
+        for commit in [false, true] {
+            let (mut panel, id) = panel(json!("#123456"));
+            let original = panel.app().session.active().unwrap().doc.clone();
+            let undo = panel.app().session.active().unwrap().history.undo.len();
+            open(&mut panel);
+            let opening = fields(&panel.app());
+            let tones = fields(&panel.app())["tones"].clone();
+            panel.click_role("Tone 1", Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(fields(&panel.app())["tones"], tones, "canceled swatch navigation preserves the original process color");
+            panel.click_role("Curve", Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(fields(&panel.app())[TONE], opening[TONE], "the curve remains on Tone 1 without adding a field");
+            assert_eq!(fields(&panel.app())["tones"], tones);
+            if commit {
+                panel.click_role("Tone 1", Role::COMBO_BOX);
+                panel.click_role("Ink", Role::LIST_BOX_OPTION);
+                panel.click_role("Curve", Role::COMBO_BOX);
+                panel.key(Key::ArrowDown, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                assert_eq!(fields(&panel.app())[TONE], 1);
+            }
+            panel.click("OK");
+            panel.frame();
+            assert!(panel.app().effect_dialogs.effect.is_none());
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + usize::from(commit));
+            if commit {
+                {
+                    let app = panel.app();
+                    let effect = &app.session.active().unwrap().doc.node(id).unwrap().appearance.effects[0];
+                    assert_eq!(effect.params["tones"][0]["swatch"], "Ink");
+                    assert_eq!(tone_color(&effect.params["tones"][0]), Color::from_hex("#e07020").unwrap());
+                }
+                panel.app().run("edit.undo", json!({})).unwrap();
+            }
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+        }
+    }
+
+    /// The tone rows' menus start at one x and their hex fields at another, whatever the widths of the tones' names. A
+    /// tone with a swatch has no hex field and leaves the others where they are.
+    #[test]
+    fn tone_controls_stand_in_columns() {
+        let (mut panel, _) = panel(json!("#123456"));
+        open(&mut panel);
+        panel.frame();
+        let aligned = |panel: &Panel, role: Role, names: &[&str]| {
+            let lefts: Vec<(&str, f32)> = names.iter().map(|name| (*name, panel.rect_role(name, role).left())).collect();
+            let (first, x) = lefts[0];
+            for (name, left) in &lefts {
+                assert!((left - x).abs() < 0.5, "{name}'s {role:?} starts at x {left}, {first}'s at x {x}");
+            }
+        };
+        let names = tone_labels();
+        aligned(&panel, Role::COMBO_BOX, &names);
+        aligned(&panel, Role::TEXT_INPUT, &names);
+        panel.click_role("Tone 2", Role::COMBO_BOX);
+        panel.click_role("Ink", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(fields(&panel.app())["tones"][1]["swatch"], "Ink");
+        aligned(&panel, Role::COMBO_BOX, &names);
+        aligned(&panel, Role::TEXT_INPUT, &["Tone 1", "Tone 3", "Tone 4"]);
+    }
+
+    #[test]
+    fn hex_escape_discards_the_modal_preview_for_each_color_representation() {
+        for color in [json!("#123456"), json!(Color::rgb(0.1, 0.2, 0.3)), json!(Color::cmyk(0.1, 0.2, 0.3, 0.4))] {
+            let (mut panel, id) = panel(color);
+            let original = panel.app().session.active().unwrap().doc.clone();
+            let undo = panel.app().session.active().unwrap().history.undo.len();
+            open(&mut panel);
+            let opening = fields(&panel.app());
+            let live = panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.effects[0].params.clone();
+            panel.click_role("Tone 1", Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("abcdef");
+            assert_ne!(fields(&panel.app()), opening, "the typed hex changes the color preview");
+            assert_eq!(tone_color(&fields(&panel.app())["tones"][0]), Color::from_hex("#abcdef").unwrap());
+            {
+                let app = panel.app();
+                let effect = &app.session.active().unwrap().doc.node(id).unwrap().appearance.effects[0];
+                assert_ne!(effect.params, live, "the effect previews the typed color");
+            }
+            panel.key(Key::Escape, Modifiers::NONE);
+            assert!(panel.app().effect_dialogs.effect.is_none(), "Escape discards the modal dialog");
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+            open(&mut panel);
+            panel.click_role("Tone 1", Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("abcdef");
+            panel.key(Key::Tab, Modifiers::NONE);
+            assert_eq!(tone_color(&fields(&panel.app())["tones"][0]), Color::from_hex("#abcdef").unwrap());
+            panel.click("OK");
+            panel.frame();
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+            panel.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+        }
+    }
 }

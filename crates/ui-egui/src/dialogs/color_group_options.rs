@@ -47,7 +47,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     fields.set("name", g.name.as_str());
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
     let rows = vec![Param::new("name", field_label(tl!("Name:")), ParamKind::text(""))];
-    let dialog = hosted(&ctx, KIND, tl!("Color Group Options"), fields, rows, false);
+    let dialog = hosted(&ctx, KIND, tl!("Color Group Options"), fields, rows, false, None);
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         // A different document, a revert, or a different group closes the draft without renaming.
         if !same_group(app, &identity) {

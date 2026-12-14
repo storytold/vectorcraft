@@ -17,9 +17,9 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, BezPath, CubicBez, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{Affine, Anchor, BezPath, CubicBez, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
 
 use crate::appearance::{Appearance, AppearanceItem, FillLayer};
 use crate::node::{ImageObject, Node, NodeId, NodeKind};
@@ -54,8 +54,8 @@ pub use blend_spec::{BlendDefaults, BlendEase, BlendEaseType, BlendOrientation, 
 use blend_spec::{blend_color_shift, blend_ramp};
 pub use envelope::{
     EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
-    envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_of,
-    envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
+    envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
+    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
 };
 pub use expand::{
     Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, expand_deep, expand_deep_hooks, expand_live, expand_live_hooks, expand_live_with,
@@ -98,13 +98,13 @@ mod tests {
     fn map_smooth_within_keeps_handles_far_from_the_origin() {
         for at in [0.0, 1e13] {
             let o = Point::new(at, at);
-            let curve = PathData::single(vectorcraft_geom::SubPath::new(
+            let curve = PathData::single(craft_geom::SubPath::new(
                 vec![
-                    vectorcraft_geom::Anchor::with_handles(o, o, o + vectorcraft_geom::Vec2::new(0.2, 0.0)),
-                    vectorcraft_geom::Anchor::with_handles(
-                        o + vectorcraft_geom::Vec2::new(1.0, 0.5),
-                        o + vectorcraft_geom::Vec2::new(0.8, 0.5),
-                        o + vectorcraft_geom::Vec2::new(1.0, 0.5),
+                    craft_geom::Anchor::with_handles(o, o, o + craft_geom::Vec2::new(0.2, 0.0)),
+                    craft_geom::Anchor::with_handles(
+                        o + craft_geom::Vec2::new(1.0, 0.5),
+                        o + craft_geom::Vec2::new(0.8, 0.5),
+                        o + craft_geom::Vec2::new(1.0, 0.5),
                     ),
                 ],
                 false,
@@ -119,7 +119,7 @@ mod tests {
     /// down to one a segment, and matches the plain map where the budget leaves room.
     #[test]
     fn map_nonlinear_within_keeps_to_its_anchor_budget() {
-        let square = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
         let f = |p: Point| Point::new(p.x + (p.y / 10.0).sin(), p.y);
         let full = map_nonlinear(&square, 1.0, f);
         assert_eq!(full.anchor_count(), 4 * 64);
@@ -353,7 +353,7 @@ mod tests {
         assert!(text.contains(r#""version":1"#), "{text}");
         assert_eq!(serde_json::from_str::<EnvelopeKind>(&text).unwrap(), new);
     }
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn rect_node(x: f64, y: f64, w: f64, h: f64, c: Color) -> Arc<Node> {
         Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x, y, x + w, y + h)), Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
@@ -889,7 +889,7 @@ mod tests {
         let big = mesh(150).quads(64);
         assert!(big.len() <= GradientMesh::MAX_QUADS && big.len() >= 22_500, "{} quads", big.len());
         // More patches than the budget has quads is malformed, as a point count that doesn't fit is.
-        let point = MeshPoint { p: Point::ZERO, color: Color::rgb(0.0, 0.0, 0.0), opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = MeshPoint::new(Point::ZERO, Color::rgb(0.0, 0.0, 0.0), 1.0, [Vec2::ZERO; 4]);
         let huge = GradientMesh { rows: 2000, cols: 2000, points: vec![point; 2001 * 2001] };
         assert!(!huge.is_valid());
         assert!(huge.quads(1).is_empty());
@@ -929,7 +929,7 @@ mod tests {
     /// frame. A native file writes it only when it isn't zero.
     #[test]
     fn an_envelope_maps_from_its_box_with_its_margins() {
-        let rect = Node::path(NodeId(2), vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 110.0, 70.0)), crate::Appearance::default_art());
+        let rect = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 110.0, 70.0)), crate::Appearance::default_art());
         let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
         let content = [Arc::new(rect)];
         let src = |content: &[Arc<Node>], frame: Affine, options: EnvelopeOptions| EnvelopeMap::new(content, &kind, frame, options).unwrap().src();
@@ -944,7 +944,7 @@ mod tests {
             assert_eq!(src(&content, Affine::IDENTITY, EnvelopeOptions { bounds_margin: [bad, 0.25, 0.0625, 0.5], ..on }), geometric);
         }
         // A finite share of a box too wide to grow leaves the box as it is.
-        let wide = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), crate::Appearance::default_art());
+        let wide = Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), crate::Appearance::default_art());
         let wide = [Arc::new(wide)];
         let huge = EnvelopeOptions { bounds_margin: [0.0, 0.0, f32::MAX, 0.0], ..on };
         assert_eq!(src(&wide, Affine::IDENTITY, huge), src(&wide, Affine::IDENTITY, EnvelopeOptions::NEW));
@@ -975,6 +975,16 @@ mod tests {
         assert_eq!(margin(&turned, frame).map(|m| (m * 1000.0).round()), before.map(|m| (m * 1000.0).round()));
         // Margins an `f32` can't hold are none.
         assert_eq!(envelope_stroke_margin(Rect::new(-5e41, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 100.0, 100.0)), None);
+        // A straight line along an axis has margins across it, as shares of its length, and maps
+        // from its box with them; a point has none.
+        let line = Node::path(NodeId(4), craft_geom::shapes::line(Point::new(10.0, 20.0), Point::new(110.0, 20.0)), crate::Appearance::default_art());
+        let line = [Arc::new(line)];
+        let stroked_line = Rect::new(10.0, 15.0, 110.0, 25.0);
+        let across = envelope_stroke_margin(stroked_line, Rect::new(10.0, 20.0, 110.0, 20.0)).unwrap();
+        assert!(across[0] > 0.0 && across[1] > 0.0 && across[2] == 0.0 && across[3] == 0.0, "{across:?}");
+        let from = src(&line, Affine::IDENTITY, EnvelopeOptions { bounds_margin: across, ..on });
+        assert!((from.y0 - 15.0).abs() + (from.y1 - 25.0).abs() + (from.x0 - 10.0).abs() + (from.x1 - 110.0).abs() < 1e-4, "{from:?}");
+        assert_eq!(envelope_stroke_margin(stroked_line, Rect::new(60.0, 20.0, 60.0, 20.0)), None);
 
         assert!(serde_json::to_value(EnvelopeOptions::default()).unwrap().get("boundsMargin").is_none());
         let saved = serde_json::to_value(on).unwrap();
@@ -1039,10 +1049,10 @@ mod tests {
     /// The polylines of `bp` flattened to 0.01 pt.
     fn flattened(bp: &BezPath) -> Vec<Vec<Point>> {
         let mut out: Vec<Vec<Point>> = vec![];
-        vectorcraft_geom::kurbo::flatten(bp.iter(), 0.01, |el| match el {
-            vectorcraft_geom::PathEl::MoveTo(p) => out.push(vec![p]),
-            vectorcraft_geom::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|v| v.push(p)),
-            vectorcraft_geom::PathEl::ClosePath => out.last_mut().into_iter().for_each(|v| v.push(v[0])),
+        craft_geom::kurbo::flatten(bp.iter(), 0.01, |el| match el {
+            craft_geom::PathEl::MoveTo(p) => out.push(vec![p]),
+            craft_geom::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|v| v.push(p)),
+            craft_geom::PathEl::ClosePath => out.last_mut().into_iter().for_each(|v| v.push(v[0])),
             _ => {}
         });
         out
@@ -1289,11 +1299,118 @@ mod tests {
         assert_eq!(m.points[m.idx(1, 1)].color.to_hex(), "#ffffff");
     }
 
+    /// A mesh of a swatch's tint keeps the link: the highlight lightens it to a lighter tint, a new
+    /// line's points and the flat pieces take the tint between their corners, and a corner linked
+    /// to another swatch (unlike a paper white one) leaves them unlinked.
+    #[test]
+    fn a_mesh_of_a_swatch_tint_keeps_its_link() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let linked = |name: &str, tint: f32| Paint::Solid { color: ink.tinted(tint), swatch: Some(name.into()), tint };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mesh = |n, app| GradientMesh::for_path_painted(&square, n, n, &linked("Spot", 0.4), app, 50.0).unwrap();
+        let m = mesh(2, MeshAppearance::ToCenter);
+        assert_eq!(m.points[0].paint(), linked("Spot", 0.4));
+        let centre = &m.points[m.idx(1, 1)];
+        assert_eq!(centre.swatch.as_deref(), Some("Spot"));
+        assert!((centre.tint - 0.2).abs() < 1e-6, "{}", centre.tint);
+
+        let mut m = mesh(1, MeshAppearance::Flat);
+        m.points[1].set_paint(&linked("Spot", 0.8));
+        m.points[3].set_paint(&Paint::solid(Color::WHITE));
+        let halfway = |m: &GradientMesh| match m.paint_at(0, 0, 0.5, 0.5).0 {
+            Paint::Solid { swatch, tint, .. } => (swatch, tint),
+            p => panic!("{p:?}"),
+        };
+        let (swatch, tint) = halfway(&m);
+        assert_eq!(swatch.as_deref(), Some("Spot"));
+        assert!((tint - 0.4).abs() < 1e-6, "{tint}");
+        let mut split = m.clone();
+        let i = split.add_lines_at(Point::new(50.0, 50.0), 0.0).unwrap();
+        assert_eq!(split.points[i].swatch.as_deref(), Some("Spot"));
+        assert!((split.points[i].tint - 0.4).abs() < 1e-6, "{}", split.points[i].tint);
+        for n in [1, 4] {
+            assert!(m.pieces(n).iter().all(|q| matches!(&q.paint, Paint::Solid { swatch: Some(s), .. } if s == "Spot")), "{n}");
+        }
+
+        // A Lab swatch's tints mix in Lab.
+        let lab = Color::Lab { l: 60.0, a: 40.0, b: -20.0 };
+        let mut l = mesh(1, MeshAppearance::Flat);
+        for (q, tint) in l.points.iter_mut().zip([1.0, 0.0, 0.5, 0.5]) {
+            q.set_paint(&Paint::Solid { color: lab.tinted(tint), swatch: Some("Lab".into()), tint });
+        }
+        let (color, _) = l.color_at(0, 0, 0.5, 0.5);
+        let Paint::Solid { color: mixed @ Color::Lab { l, a, b }, tint, .. } = l.paint_at(0, 0, 0.5, 0.5).0 else { panic!("mixed out of Lab") };
+        assert_eq!(color, mixed);
+        assert!((l - 80.0).abs() < 1e-3 && (a - 20.0).abs() < 1e-3 && (b + 10.0).abs() < 1e-3 && (tint - 0.5).abs() < 1e-6, "{l} {a} {b} {tint}");
+
+        m.points[2].set_paint(&linked("Other", 1.0));
+        assert_eq!(halfway(&m), (None, 1.0));
+    }
+
+    /// White ink still has a printable tint ramp, even though its preview is uniform.
+    #[test]
+    fn mesh_pieces_keep_a_white_inks_tint_ramp() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let linked = |tint| Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("White ink".into()), tint };
+        let mut m = GradientMesh::for_path_painted(&square, 1, 1, &linked(0.5), MeshAppearance::Flat, 0.0).unwrap();
+        assert_eq!(m.pieces(8).len(), 1, "uniform ink can join");
+        for (p, tint) in m.points.iter_mut().zip([0.0, 1.0, 0.0, 1.0]) {
+            p.set_paint(&linked(tint));
+        }
+        let pieces = m.pieces(8);
+        let tints: Vec<_> = pieces
+            .iter()
+            .map(|p| match &p.paint {
+                Paint::Solid { swatch: Some(name), tint, .. } if name == "White ink" => *tint,
+                p => panic!("lost ink: {p:?}"),
+            })
+            .collect();
+        assert!(tints.iter().any(|t| *t < 0.2) && tints.iter().any(|t| *t > 0.8), "{tints:?}");
+        m.points.pop();
+        assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
+    }
+
+    /// Ink-loss provenance belongs to each patch, follows geometry, and is never saved.
+    #[test]
+    fn mesh_piece_ink_sources_follow_their_patch_only_during_export() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 3, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for r in 0..=1 {
+            let i = m.idx(r, 3);
+            m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some("Ink".into()), tint: 1.0 });
+        }
+        let plain = mesh_quad_nodes(&m, 8);
+        assert!(!plain.is_empty());
+        assert!(plain.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
+        let tracked = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        let uses_ink = |n: &Node| n.extras().mesh_ink_sources.as_ref().is_some_and(|s| s.iter().any(|(_, name)| name.as_deref() == Some("Ink")));
+        assert!(tracked.iter().any(uses_ink));
+        let process: Vec<_> = tracked.iter().filter(|n| n.geometric_bounds().unwrap().x1 <= 200.0).collect();
+        assert!(!process.is_empty());
+        assert!(process.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "unlinked patches have no other patch's ink");
+        let mut piece = tracked.iter().find(|n| uses_ink(n)).unwrap().clone();
+        piece.transform(Affine::translate((50.0, 0.0)), false);
+        assert!(uses_ink(&piece), "geometry keeps the diagnostic source");
+        let saved = serde_json::to_value(&piece).unwrap();
+        assert!(saved.get("mesh_ink_sources").is_none(), "diagnostic sources are not written");
+        let back: Node = serde_json::from_value(saved).unwrap();
+        assert!(!uses_ink(&back), "saved art has no export diagnostics");
+        for p in &mut m.points {
+            p.tint = 0.0;
+        }
+        let zero = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        assert!(!zero.is_empty());
+        assert!(zero.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "zero tint loses no ink");
+        m.points.pop();
+        assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
     fn mesh_lines_of_a_malformed_mesh_stay() {
-        let point = |i: u32| MeshPoint { p: Point::new(f64::from(i), 0.0), color: Color::BLACK, opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = |i: u32| MeshPoint::new(Point::new(f64::from(i), 0.0), Color::BLACK, 1.0, [Vec2::ZERO; 4]);
         // An interior row's point and an interior column's point, each with 3 of the 6 points.
         for (rows, cols, index) in [(2, 1, 2), (1, 2, 1)] {
             let mut m = GradientMesh { rows, cols, points: (0..3).map(point).collect() };

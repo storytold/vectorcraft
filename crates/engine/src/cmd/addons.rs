@@ -16,6 +16,10 @@ mod shapes;
 mod typetools;
 mod units;
 
+pub(crate) use color::screen_marks::{
+    LAYER_NAME as SCREEN_MARKS_LAYER, adopt_layer as adopt_screen_marks_layer, copied_owners as screen_marks_copied, layer_id as screen_marks_layer,
+    managed_owners as screen_marks_owners, owned_by as screen_marks_of, release as release_screen_marks, retag as retag_screen_marks,
+};
 pub(crate) use image::{DecodedImages, refresh_color_masks};
 pub use packaging::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub(crate) use packaging::{role_swatch_edited, role_swatches_merged};

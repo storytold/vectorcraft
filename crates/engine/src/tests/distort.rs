@@ -1,7 +1,7 @@
 //! Width points, Liquify, Puppet Warp and Perspective Grid commands and tools.
 
+use craft_geom::{PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
-use vectorcraft_geom::{PathData, Point, Rect, Shape};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -208,7 +208,7 @@ fn width_commands_that_change_nothing_record_no_undo_step() {
 
 /// Width Point refuses an `adjustAdjoining` given as text or as another value that is not true or
 /// false, for a new point and for a point given by its index: the profile and the undo history stay
-/// as they were. Null is read as the key left out, and the points either side keep their widths.
+/// as they were; so does a null. Left out, the points either side keep their widths.
 #[test]
 fn width_point_set_refuses_adjust_adjoining_given_as_text() {
     let mut s = session();
@@ -222,7 +222,10 @@ fn width_point_set_refuses_adjust_adjoining_given_as_text() {
         refuses_non_boolean(&mut s, "stroke.widthPoint.set", &moved, "adjustAdjoining");
         assert_eq!((profile(&s, id), undo_len(&s)), before, "{v}");
     }
-    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 4, "right": 4, "adjustAdjoining": null})).unwrap();
+    let null = json!({"id": id.0, "t": 0.25, "left": 4, "right": 4, "adjustAdjoining": null});
+    refuses_non_boolean(&mut s, "stroke.widthPoint.set", &null, "adjustAdjoining");
+    assert_eq!((profile(&s, id), undo_len(&s)), before);
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 4, "right": 4})).unwrap();
     assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 1.0, 1.0), (0.25, 0.8, 0.8), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)]);
 }
 
@@ -330,8 +333,7 @@ fn refuses_non_number(s: &mut Session, cmd: &str, p: &serde_json::Value, key: &s
 
 /// Liquify refuses a brush size, angle, intensity, detail, simplify, rate, complexity or wrinkle
 /// amount given as text or as another value that is not a number, with the tool that uses the key and
-/// with one that does not: the path and the undo history stay as they were. Null is read as the key
-/// left out.
+/// with one that does not: the path and the undo history stay as they were; so does a null.
 #[test]
 fn liquify_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -364,7 +366,11 @@ fn liquify_refuses_a_number_given_as_text() {
     }
     let mut p = warp_params();
     p["diameter"] = json!(null);
-    p["intensity"] = json!(null);
+    refuses_non_number(&mut s, "object.liquify", &p, "diameter");
+    assert_eq!((path(&s, a), undo_len(&s)), before, "{p}");
+    let mut p = warp_params();
+    p.as_object_mut().unwrap().remove("diameter");
+    p.as_object_mut().unwrap().remove("intensity");
     assert_eq!(s.execute("object.liquify", &p).unwrap()["ids"], json!([a.0]));
     assert_eq!(undo_len(&s), before.1 + 1);
 }
@@ -388,7 +394,7 @@ fn liquify_that_reshapes_no_path_records_no_undo_step() {
 
 /// Liquify refuses a `usePressure`, `simplifyOn`, `affectAnchors`, `affectIn` or `affectOut` given as
 /// text or as another value that is not true or false, whichever tool it is given with: the path and
-/// the undo history stay as they were. Null is read as the key left out.
+/// the undo history stay as they were; so does a null.
 #[test]
 fn liquify_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -407,7 +413,8 @@ fn liquify_refuses_a_boolean_given_as_text() {
     assert_eq!((path(&s, a), undo_len(&s)), before, "nothing changed");
     let mut p = warp_params();
     p["usePressure"] = json!(null);
-    p["simplifyOn"] = json!(null);
+    refuses_non_boolean(&mut s, "object.liquify", &p, "usePressure");
+    let p = warp_params();
     assert_eq!(s.execute("object.liquify", &p).unwrap()["ids"], json!([a.0]));
     assert_eq!(undo_len(&s), before.1 + 1);
 }
@@ -443,7 +450,7 @@ fn puppet_warp_satisfies_pins_and_keeps_area() {
 
 /// Puppet Warp and Puppet Warp Pins refuse an `expand` given as text or as another value that is not
 /// a number, and Puppet Warp refuses an angle that is not a number or null, such as "90": the art and
-/// the undo history stay as they were. A null `expand` is read as the key left out.
+/// the undo history stay as they were; so does a null `expand`.
 #[test]
 fn puppet_warp_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -456,6 +463,7 @@ fn puppet_warp_refuses_a_number_given_as_text() {
     };
     refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!("5")), "expand");
     refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!([5])), "expand");
+    refuses_non_number(&mut s, "object.puppetWarp", &with("expand", json!(null)), "expand");
     refuses_non_number(&mut s, "object.puppetWarp.pins", &json!({"id": a.0, "expand": "5"}), "expand");
     for angles in [json!(["90", null]), json!([null, true])] {
         let r = s.execute("object.puppetWarp", &with("angles", angles.clone()));
@@ -463,7 +471,7 @@ fn puppet_warp_refuses_a_number_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{angles}: {r:?}");
     }
     assert_eq!((path(&s, a), undo_len(&s)), before);
-    s.execute("object.puppetWarp", &with("expand", json!(null))).unwrap();
+    s.execute("object.puppetWarp", &json!({"id": a.0, "pins": [[120, 150], [380, 150]], "moved": [[120, 150], [370, 90]]})).unwrap();
     assert_eq!(undo_len(&s), before.1 + 1);
 }
 
@@ -527,18 +535,20 @@ fn puppet_warp_that_moves_nothing_records_no_undo_step() {
 }
 
 /// Puppet Warp refuses a `rest` given as text or as another value that is not true or false: the art
-/// and the undo history stay as they were. Null is read as the key left out.
+/// and the undo history stay as they were; so does a null.
 #[test]
 fn puppet_warp_refuses_rest_given_as_text() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 300.0, 100.0);
     let before = (path(&s, a), undo_len(&s));
     let warp = |rest| json!({"id": a.0, "pins": [[120, 150], [250, 150], [380, 150]], "moved": [[120, 150], [250, 150], [370, 90]], "rest": rest});
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         refuses_non_boolean(&mut s, "object.puppetWarp", &warp(v), "rest");
     }
     assert_eq!((path(&s, a), undo_len(&s)), before, "nothing changed");
-    s.execute("object.puppetWarp", &warp(json!(null))).unwrap();
+    let mut p = warp(json!(false));
+    p.as_object_mut().unwrap().remove("rest");
+    s.execute("object.puppetWarp", &p).unwrap();
     assert_eq!(undo_len(&s), before.1 + 1);
     assert!(path(&s, a).bounds().unwrap().y0 < 80.0);
 }
@@ -634,15 +644,149 @@ fn attach_projects_onto_the_plane_and_releases() {
     for v in &q {
         assert!(xs.iter().filter(|x| (*x - v.x).abs() < 1e-6).count() == 2 && ys.iter().filter(|y| (*y - v.y).abs() < 1e-6).count() == 2, "{q:?}");
     }
-    // The dragged corners are kept.
+    // The top-left corner stays, and the square stays a square on the plane.
     assert!(p.anchors().any(|(_, _, an)| close(an.p, Point::new(450.0, 300.0), 1e-6)));
-    assert!(p.anchors().any(|(_, _, an)| close(an.p, Point::new(550.0, 400.0), 1e-6)));
+    let span = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min);
+    assert!((span(&xs) - span(&ys)).abs() < 1e-6 * span(&xs), "{q:?}");
     s.execute("perspective.release", &json!({"ids": [a.0]})).unwrap();
     assert_eq!(grid(&s).attached_plane(a), None);
     assert_eq!(path(&s, a), p);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, a).bounds().unwrap(), Rect::new(450.0, 300.0, 550.0, 400.0));
+}
+
+/// The plane-space bounds of the anchors of every path in `id`, on `plane`.
+fn plane_bounds_of(s: &Session, id: NodeId, plane: Plane) -> Rect {
+    let g = grid(s);
+    let mut pts = vec![];
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |c| {
+        if let Some(p) = c.path_data() {
+            pts.extend(p.anchors().map(|(_, _, an)| g.to_plane(plane, an.p).unwrap()));
+        }
+    });
+    pts.iter().fold(Rect::from_points(pts[0], pts[0]), |r, p| r.union_pt(*p))
+}
+
+/// A wide, short box keeps its proportions on each plane: its top stays above its bottom, its left
+/// stays left of its right, and its top-left corner stays where it is.
+#[test]
+fn attach_keeps_a_wide_boxs_proportions_and_orientation_on_every_plane() {
+    for plane in [Plane::Left, Plane::Right, Plane::Ground] {
+        let mut s = session();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        let g = grid(&s);
+        let d = g.domain(plane);
+        let tl = g.to_page(plane, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+        let a = rect(&mut s, tl.x, tl.y, 200.0, 30.0);
+        let flat: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+        let at = |pt: Point| flat.iter().position(|p| close(*p, pt, 1e-9)).unwrap();
+        let (i_tl, i_tr, i_bl) = (at(tl), at(tl + craft_geom::Vec2::new(200.0, 0.0)), at(tl + craft_geom::Vec2::new(0.0, 30.0)));
+        s.execute("perspective.attach", &json!({"ids": [a.0], "plane": plane.id()})).unwrap();
+        let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+        assert!(close(after[i_tl], tl, 1e-6), "{plane:?}: the top-left corner stays: {:?} → {:?}", tl, after[i_tl]);
+        assert!(after[i_tl].y < after[i_bl].y, "{plane:?}: the top stays above the bottom: {after:?}");
+        assert!(after[i_tl].x < after[i_tr].x, "{plane:?}: the left stays left of the right: {after:?}");
+        let b = plane_bounds_of(&s, a, plane);
+        assert!((b.width() / b.height() - 200.0 / 30.0).abs() < 1e-6, "{plane:?}: proportions {b:?}");
+    }
+}
+
+/// Outlined type attached to a side plane keeps its glyphs in reading order, upright, and the
+/// group's proportions.
+#[test]
+fn attach_keeps_outlined_type_upright_and_in_order() {
+    for plane in [Plane::Left, Plane::Right] {
+        let mut s = session();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        let g = grid(&s);
+        let d = g.domain(plane);
+        let at = g.to_page(plane, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+        let t = s.execute("text.create", &json!({"x": at.x, "y": at.y, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        let group = NodeId(s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let anchors = |s: &Session| -> Vec<Point> {
+            let mut pts = vec![];
+            s.doc().unwrap().doc.node(group).unwrap().children().unwrap()[0].walk(&mut |c| {
+                if let Some(p) = c.path_data() {
+                    pts.extend(p.anchors().map(|(_, _, an)| an.p));
+                }
+            });
+            pts
+        };
+        let flat = s.doc().unwrap().doc.node(group).unwrap().geometric_bounds().unwrap();
+        let flat_h = anchors(&s);
+        let top = (0..flat_h.len()).min_by(|i, j| flat_h[*i].y.total_cmp(&flat_h[*j].y)).unwrap();
+        let bottom = (0..flat_h.len()).max_by(|i, j| flat_h[*i].y.total_cmp(&flat_h[*j].y)).unwrap();
+        s.execute("perspective.attach", &json!({"ids": [group.0], "plane": plane.id()})).unwrap();
+        let n = s.doc().unwrap().doc.node(group).unwrap().clone();
+        let centres: Vec<Point> = n.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().center()).collect();
+        assert_eq!(centres.len(), 5);
+        assert!(centres.windows(2).all(|w| w[0].x < w[1].x), "{plane:?}: glyphs in reading order: {centres:?}");
+        // Upright and not squashed: the H's top stays above its bottom by more than half its height.
+        let h = anchors(&s);
+        assert!(h[bottom].y - h[top].y > 0.5 * (flat_h[bottom].y - flat_h[top].y), "{plane:?}: {:?} above {:?}", h[top], h[bottom]);
+        let b = plane_bounds_of(&s, group, plane);
+        assert!((b.width() / b.height() - flat.width() / flat.height()).abs() < 1e-6, "{plane:?}: proportions {b:?} vs {flat:?}");
+    }
+}
+
+/// Attaching an object that is already on the plane leaves it where it is, at its own depth, and
+/// records no undo step while the document holds the grid; a selection that mixes it with a loose
+/// object attaches only the loose one.
+#[test]
+fn attach_leaves_an_object_already_on_the_plane_in_place() {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let a = rect(&mut s, 450.0, 300.0, 100.0, 40.0);
+    s.execute("perspective.attach", &json!({"ids": [a.0], "plane": "right"})).unwrap();
+    // Off the plane's own depth: moved perpendicular to it.
+    s.execute("perspective.move", &json!({"ids": [a.0], "from": [480.0, 330.0], "to": [470.0, 320.0], "perpendicular": true})).unwrap();
+    let attachment = |s: &Session| grid(s).attachment_of(&s.doc().unwrap().doc, a).unwrap();
+    let (placed, at) = (path(&s, a), attachment(&s));
+    assert_ne!(at.1, 0.0, "the object sits off the plane");
+    let n = undo_len(&s);
+    s.execute("perspective.attach", &json!({"ids": [a.0], "plane": "right"})).unwrap();
+    assert_eq!((path(&s, a), attachment(&s)), (placed.clone(), at));
+    assert_eq!(undo_len(&s), n, "nothing changed, so no undo step");
+    let b = rect(&mut s, 480.0, 420.0, 60.0, 20.0);
+    let n = undo_len(&s);
+    s.execute("perspective.attach", &json!({"ids": [a.0, b.0], "plane": "right"})).unwrap();
+    assert_eq!((path(&s, a), attachment(&s)), (placed, at));
+    assert_eq!(grid(&s).attached_plane(b), Some(Plane::Right));
+    assert_eq!(undo_len(&s), n + 1);
+}
+
+/// A loose object that a perspective move attaches first keeps its proportions and stays upright,
+/// as Attach to Active Plane places it.
+#[test]
+fn perspective_move_attaches_a_loose_wide_box_in_proportion() {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    s.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
+    let g = grid(&s);
+    let d = g.domain(Plane::Left);
+    let tl = g.to_page(Plane::Left, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+    let a = rect(&mut s, tl.x, tl.y, 200.0, 30.0);
+    let flat: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+    let i_tl = flat.iter().position(|p| close(*p, tl, 1e-9)).unwrap();
+    let i_bl = flat.iter().position(|p| close(*p, tl + craft_geom::Vec2::new(0.0, 30.0), 1e-9)).unwrap();
+    s.execute("perspective.move", &json!({"ids": [a.0], "plane": "left", "from": [tl.x, tl.y], "to": [tl.x - 5.0, tl.y]})).unwrap();
+    assert_eq!(grid(&s).attached_plane(a), Some(Plane::Left));
+    let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+    assert!(after[i_tl].y < after[i_bl].y, "the top stays above the bottom: {after:?}");
+    let b = plane_bounds_of(&s, a, Plane::Left);
+    assert!((b.width() / b.height() - 200.0 / 30.0).abs() < 1e-6, "proportions {b:?}");
+    // The move still applies: the same as attaching the box first and then moving it.
+    let mut t = session();
+    t.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    t.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
+    let c = rect(&mut t, tl.x, tl.y, 200.0, 30.0);
+    t.execute("perspective.attach", &json!({"ids": [c.0], "plane": "left"})).unwrap();
+    let attached_only = path(&t, c);
+    t.execute("perspective.move", &json!({"ids": [c.0], "from": [tl.x, tl.y], "to": [tl.x - 5.0, tl.y]})).unwrap();
+    assert_ne!(path(&t, c), attached_only, "the move moves the box");
+    assert_eq!(path(&s, a), path(&t, c));
 }
 
 #[test]
@@ -689,8 +833,7 @@ fn rectangle_tool_draws_in_perspective_on_the_active_plane() {
 }
 
 /// Draw in Perspective refuses a `snap` given as text or as another value that is not true or false
-/// before it draws: no shape is made and the undo history stays as it was. Null is read as the key
-/// left out.
+/// before it draws, null included: no shape is made and the undo history stays as it was.
 #[test]
 fn perspective_draw_refuses_snap_given_as_text() {
     let mut s = session();
@@ -698,11 +841,11 @@ fn perspective_draw_refuses_snap_given_as_text() {
     s.execute("perspective.plane.set", &json!({"plane": "left"})).unwrap();
     let before = (history(&s), s.doc().unwrap().selection.objects.clone());
     let draw = |snap| json!({"command": "shape.rectangle", "params": {"x": 300, "y": 320, "width": 50, "height": 80}, "snap": snap});
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         refuses_non_boolean(&mut s, "perspective.draw", &draw(v), "snap");
     }
     assert_eq!((history(&s), s.doc().unwrap().selection.objects.clone()), before, "nothing drawn");
-    let r = s.execute("perspective.draw", &draw(json!(null))).unwrap();
+    let r = s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": {"x": 300, "y": 320, "width": 50, "height": 80}})).unwrap();
     assert_eq!((r["plane"].clone(), history(&s).0), (json!("left"), before.0.0 + 1));
 }
 
@@ -716,15 +859,15 @@ fn perspective_selection_moves_within_the_plane() {
     s.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
     let g = grid(&s);
     let before: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| g.to_plane(Plane::Right, an.p).unwrap()).collect();
-    let centre = before.iter().fold(vectorcraft_geom::Vec2::ZERO, |a, p| a + p.to_vec2()) / before.len() as f64;
+    let centre = before.iter().fold(craft_geom::Vec2::ZERO, |a, p| a + p.to_vec2()) / before.len() as f64;
     let from = g.to_page(Plane::Right, centre.to_point()).unwrap();
-    let to = g.to_page(Plane::Right, (centre + vectorcraft_geom::Vec2::new(40.0, 20.0)).to_point()).unwrap();
+    let to = g.to_page(Plane::Right, (centre + craft_geom::Vec2::new(40.0, 20.0)).to_point()).unwrap();
     let n = undo_len(&s);
     gesture(&mut s, "perspectiveSelection", &[(from.x, from.y), (to.x, to.y), (to.x, to.y)], Mods::default());
     assert_eq!(undo_len(&s), n + 1);
     let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| g.to_plane(Plane::Right, an.p).unwrap()).collect();
     for (b, c) in before.iter().zip(&after) {
-        assert!((*c - *b - vectorcraft_geom::Vec2::new(40.0, 20.0)).hypot() < 1e-6, "{b:?} → {c:?}");
+        assert!((*c - *b - craft_geom::Vec2::new(40.0, 20.0)).hypot() < 1e-6, "{b:?} → {c:?}");
     }
 }
 
@@ -741,7 +884,7 @@ fn perspective_move_attaches_loose_objects_to_the_given_plane() {
 /// Transform in Perspective refuses a `depth`, Nudge in Perspective refuses a `dx` or `dy`, and Move Plane
 /// refuses an `offset` or `by` given as text or as another value that is not a number, such as "10". Draw in
 /// Perspective refuses an `at` that is not two numbers. The object, the grid and the undo history stay as they
-/// were. A null `depth` or `at` is read as the key left out.
+/// were; so does a null `depth`. A null `at` is read as the key left out.
 #[test]
 fn perspective_commands_refuse_a_number_given_as_text() {
     let mut s = session();
@@ -758,6 +901,7 @@ fn perspective_commands_refuse_a_number_given_as_text() {
         ("perspective.plane.move", json!({"plane": "right", "offset": "10"}), "offset"),
         ("perspective.plane.move", json!({"plane": "right", "offset": "10", "by": 5}), "offset"),
         ("perspective.plane.move", json!({"plane": "right", "by": true}), "by"),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 10, 0], "depth": null}), "depth"),
     ];
     for (c, p, key) in calls {
         refuses_non_number(&mut s, c, &p, key);
@@ -769,7 +913,7 @@ fn perspective_commands_refuse_a_number_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`at` must be [x, y]"), "at {at}: {r:?}");
         assert_eq!((path(&s, a), grid(&s).definition_json(), undo_len(&s)), before, "at {at}");
     }
-    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0], "depth": null})).unwrap();
+    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0]})).unwrap();
     assert_eq!(undo_len(&s), before.2 + 1);
     s.execute("perspective.draw", &draw(json!(null))).unwrap();
     assert_eq!(undo_len(&s), before.2 + 2);
@@ -813,8 +957,8 @@ fn perspective_grid_commands_that_change_nothing_record_no_undo_step() {
 
 /// Define Perspective Grid refuses a `reproject`, and Show Perspective Grid a `visible`, given as text
 /// or as another value that is not true or false: the grid, the object on it and the undo history
-/// stay as they were. A null `reproject` leaves the object where it is, and a null `visible` toggles
-/// the grid, as the keys left out do.
+/// stay as they were; so does a null `reproject`. Left out, `reproject` leaves the object where it
+/// is, and a null `visible` toggles the grid, as the key left out does.
 #[test]
 fn perspective_grid_commands_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -828,16 +972,19 @@ fn perspective_grid_commands_refuse_a_boolean_given_as_text() {
         refuses_non_boolean(&mut s, "perspective.grid.show", &json!({"visible": v}), "visible");
         assert_eq!(state(&s), before, "{v}");
     }
-    s.execute("perspective.grid.set", &json!({"horizon": 250, "reproject": null})).unwrap();
+    refuses_non_boolean(&mut s, "perspective.grid.set", &json!({"horizon": 250, "reproject": null}), "reproject");
+    assert_eq!(state(&s), before);
+    s.execute("perspective.grid.set", &json!({"horizon": 250})).unwrap();
     assert_eq!((grid(&s).horizon, path(&s, a)), (250.0, before.2));
     assert_eq!(s.execute("perspective.grid.show", &json!({"visible": null})).unwrap(), json!({"visible": !before.1}));
 }
 
 /// For an object in perspective, Move in Perspective by 0 (along its plane or its normal),
 /// Transform in Perspective by the identity, Transform Again after each, and a Perspective Selection
-/// drag that ends where it started record no undo step. So do a Move by 0 and a 1 pt Nudge that
-/// Snap to Grid takes back to the gridlines the object's edges are on, and Transform Again after
-/// each. With Copy, the identity copies the object in one undo step.
+/// drag that ends where it started record no undo step. So do a Move by 0 of an object Snap to Grid
+/// keeps on the gridlines its edges are on, and Transform Again after it. With Copy, the identity
+/// copies the object in one undo step. (A Nudge in Perspective isn't snapped: it moves by its step,
+/// see `arrow_keys_nudge_in_perspective_by_the_step_with_snap_to_grid`.)
 #[test]
 fn perspective_moves_that_move_nothing_record_no_undo_step() {
     let mut s = session();
@@ -869,24 +1016,19 @@ fn perspective_moves_that_move_nothing_record_no_undo_step() {
     assert_eq!(s.journal.last().unwrap().0, "perspective.move");
     let (undo, redo, _) = history(&s);
     assert_eq!(((undo, redo), path(&s, a)), ((before.0, before.1), shape.clone()), "a drag back to its start");
-    // Snap to Grid takes a move that ends 0.3 pt past a gridline crossing onto the crossing. Then it
-    // takes a move by 0 and a 1 pt nudge back there, and Transform Again after each moves nothing.
+    // Snap to Grid takes a move that ends 0.3 pt past a gridline crossing onto the crossing. Then a
+    // move by 0 there, and Transform Again after it, moves nothing.
     s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
     let g = grid(&s);
     let (_, _, b) = g.plane_bounds(&s.doc().unwrap().doc, &[a]).unwrap();
     let past = |v: f64| (v / g.cell).ceil() * g.cell + 0.3 - v;
-    let (c, dv) = (b.center(), vectorcraft_geom::Vec2::new(past(b.x0), past(b.y0)));
+    let (c, dv) = (b.center(), craft_geom::Vec2::new(past(b.x0), past(b.y0)));
     let (from, to) = (g.to_page(Plane::Right, c).unwrap(), g.to_page(Plane::Right, c + dv).unwrap());
     s.execute("perspective.move", &json!({"from": [from.x, from.y], "to": [to.x, to.y]})).unwrap();
     with_a_step_to_redo(&mut s);
     let before = history(&s);
     let on_grid = path(&s, a);
-    let calls = [
-        ("perspective.move", json!({"from": [to.x, to.y], "to": [to.x, to.y]})),
-        ("object.transformAgain", json!({})),
-        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
-        ("object.transformAgain", json!({})),
-    ];
+    let calls = [("perspective.move", json!({"from": [to.x, to.y], "to": [to.x, to.y]})), ("object.transformAgain", json!({}))];
     for (c, p) in calls {
         assert_eq!(s.execute(c, &p).unwrap(), json!({"ids": [a.0]}), "{c} {p}");
         assert_eq!((history(&s), path(&s, a)), (before, on_grid.clone()), "{c} {p}");
@@ -898,9 +1040,9 @@ fn perspective_moves_that_move_nothing_record_no_undo_step() {
 }
 
 /// Move in Perspective refuses a `copy`, `perpendicular` or `snap`, Transform in Perspective a `copy`,
-/// and Nudge in Perspective a `big` or `copy`, given as text or as another value that is not true or
-/// false: the object stays where it is, nothing is copied, and the undo history stays as it was. Null
-/// is read as the key left out.
+/// and Nudge in Perspective a `big`, `fine` or `copy`, given as text or as another value that is not true or
+/// false, null included: the object stays where it is, nothing is copied, and the undo history stays
+/// as it was.
 #[test]
 fn perspective_moves_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -911,20 +1053,20 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
     let state = |s: &Session| (path(s, a), history(s), s.doc().unwrap().selection.objects.clone());
     let before = state(&s);
     let (from, to) = (json!([480, 410]), json!([500, 420]));
-    for v in not_booleans() {
+    for v in not_booleans().into_iter().chain([json!(null)]) {
         for key in ["copy", "perpendicular", "snap"] {
             refuses_non_boolean(&mut s, "perspective.move", &json!({"from": from, "to": to, key: v}), key);
         }
         refuses_non_boolean(&mut s, "perspective.transform", &json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": v}), "copy");
-        for key in ["big", "copy"] {
+        for key in ["big", "fine", "copy"] {
             refuses_non_boolean(&mut s, "perspective.nudge", &json!({"dx": 1, "dy": 0, key: v}), key);
         }
         assert_eq!(state(&s), before, "{v}");
     }
     let calls = [
-        ("perspective.move", json!({"from": from, "to": to, "copy": null, "perpendicular": null, "snap": null})),
-        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": null})),
-        ("perspective.nudge", json!({"dx": 1, "dy": 0, "big": null, "copy": null})),
+        ("perspective.move", json!({"from": from, "to": to})),
+        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0]})),
+        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
     ];
     for (i, (c, p)) in calls.into_iter().enumerate() {
         assert_eq!(s.execute(c, &p).unwrap(), json!({"ids": [a.0]}), "{c} {p}");

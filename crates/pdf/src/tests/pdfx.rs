@@ -1,11 +1,11 @@
 //! PDF/X-1a, PDF/X-3 and PDF/X-4: each standard's header, output intent, boxes and identification,
 //! and what each refuses (RGB in PDF/X-1a, transparency in PDF/X-1a and PDF/X-3, passwords).
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::cms::{self, GENERIC_CMYK, SRGB};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::*;
 
@@ -120,7 +120,16 @@ fn each_standard_writes_its_header_output_intent_boxes_and_identification() {
         // The metadata agrees with the header; PDF/X-4 names its standard there too.
         let xmp_version = if standard == Standard::PdfX4 { "1.6" } else { "1.3" };
         assert!(t.contains(&format!("<pdf:PDFVersion>{xmp_version}</pdf:PDFVersion>")), "{standard:?}");
-        assert_eq!(t.contains("<pdfxid:GTS_PDFXVersion xmlns:pdfxid=\"http://www.npes.org/pdfx/ns/id/\">PDF/X-4<"), standard == Standard::PdfX4);
+        let xmp = xmp_packet(&r.bytes);
+        let (_, description) = xmp.rsplit_once("<rdf:Description").expect("an XMP description");
+        let (attributes, _) = description.split_once('>').expect("the end of the opening tag");
+        let is_pdfx4 = standard == Standard::PdfX4;
+        // Validators expect the version property to inherit its namespace from the description.
+        assert_eq!(attributes.contains(r#"xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/""#), is_pdfx4, "{standard:?}: {attributes}");
+        assert_eq!(xmp_value(&xmp, "pdfxid:GTS_PDFXVersion"), is_pdfx4.then_some("PDF/X-4"), "{standard:?}");
+        // The edited packet is still well-formed XML: the namespace is declared once.
+        assert_eq!(attributes.matches("xmlns:pdfxid=").count(), usize::from(is_pdfx4), "{standard:?}: {attributes}");
+        assert!(craft_xml::Options::default().strict().parse(xmp.as_bytes()).is_ok(), "{standard:?}: {xmp}");
         assert_eq!(t.contains("<pdf:Trapped>False</pdf:Trapped>"), standard == Standard::PdfX4);
         assert!(!t.contains("/Encrypt"), "{standard:?}");
         // The file reads back.

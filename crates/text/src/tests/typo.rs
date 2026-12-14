@@ -2,9 +2,9 @@
 //! hyphenation, OpenType features, area type options.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -505,6 +505,84 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs[0].style.size, 12.0);
 }
 
+/// Type with `text`, its paragraphs' left indents counting up from `first`.
+fn indented(text: &str, first: f64) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+    let styles = (0..t.paragraph_count()).map(|i| vectorcraft_doc::ParaStyle { left_indent: first + i as f64, ..Default::default() }).collect();
+    t.set_paragraph_styles(styles);
+    t
+}
+
+#[test]
+fn a_pasted_paragraph_keeps_its_attributes_unless_it_joins_text() {
+    let copied = edit::copy_range(&indented("one\ntwo\nthree", 10.0), 0, 13);
+    // The target's text, the bytes replaced, does its last paragraph go on in the next frame, and
+    // the indents then.
+    for (text, at, continues, want) in [
+        ("", 0..0, false, vec![10.0, 11.0, 12.0]),
+        ("", 0..0, true, vec![10.0, 11.0, 1.0]),
+        ("old", 0..3, false, vec![10.0, 11.0, 12.0]),
+        ("old", 3..3, false, vec![1.0, 11.0, 12.0]),
+        ("old", 0..0, false, vec![10.0, 11.0, 1.0]),
+        ("old", 1..2, false, vec![1.0, 11.0, 1.0]),
+        ("a\nb\nc", 0..4, false, vec![10.0, 11.0, 3.0]),
+        ("a\nb\nc", 1..4, false, vec![1.0, 11.0, 3.0]),
+        ("a\n\nb", 2..2, false, vec![1.0, 10.0, 11.0, 12.0, 3.0]),
+    ] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &copied, continues);
+        let got: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+        assert_eq!(got, want, "{text:?} {at:?} {continues}");
+    }
+    // A word keeps its paragraph's attributes only where no other text is in the paragraph.
+    let word = edit::copy_range(&indented("one\ntwo", 10.0), 4, 6);
+    assert_eq!(word.paras.len(), 1);
+    for (text, at, want) in [("ab", 1..1, 1.0), ("ab", 2..2, 1.0), ("", 0..0, 11.0), ("a\nbc", 0..2, 2.0), ("a\nbc", 1..2, 1.0)] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &word, false);
+        assert_eq!(t.para.left_indent, want, "{text:?} at {at:?}");
+    }
+    // The paragraph after a copied line end is not copied with it.
+    let line = edit::copy_range(&indented("one\ntwo", 10.0), 0, 4);
+    let mut t = indented("", 1.0);
+    edit::paste_range(&mut t, 0, 0, &line, false);
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 1.0]);
+}
+
+#[test]
+fn copied_ruby_goes_where_its_text_is_pasted() {
+    let mut source = TextObject::point(Point::ZERO, "x漢字y", CharStyle::default());
+    source.ruby = vec![vectorcraft_doc::RubySpan::new(1, 7, "かんじ")];
+    assert!(edit::copy_range(&source, 4, 8).ruby.is_empty(), "part of the base text takes no reading");
+    let copied = edit::copy_range(&source, 1, 7);
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    t.ruby = vec![
+        vectorcraft_doc::RubySpan::new(0, 1, "before"),
+        vectorcraft_doc::RubySpan::new(1, 3, "over"),
+        vectorcraft_doc::RubySpan::new(3, 4, "after"),
+    ];
+    edit::paste_range(&mut t, 1, 3, &copied, false);
+    assert_eq!(t.plain_text(), "a漢字d");
+    let ruby: Vec<_> = t.ruby.iter().map(|r| (r.start, r.end, r.text.as_str())).collect();
+    assert_eq!(ruby, [(0, 1, "before"), (1, 7, "かんじ"), (7, 8, "after")]);
+}
+
+#[test]
+fn copies_of_a_storys_frames_join_into_one() {
+    let mut all = vectorcraft_doc::TypeFragment::default();
+    // "two" goes on in the second frame; the third starts a paragraph.
+    for (text, first) in [("", 1.0), ("one\ntw", 10.0), ("o\n", 20.0), ("three", 30.0)] {
+        let mut t = indented(text, first);
+        if text == "three" {
+            t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 5, "3")];
+        }
+        all.append(edit::copy_range(&t, 0, usize::MAX));
+    }
+    assert_eq!(all.text(), "one\ntwo\nthree");
+    assert_eq!(all.paras.iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 11.0, 30.0]);
+    assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
+}
+
 /// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
 /// clearing its marked text) keeps the first replaced character's style, not the default one.
 #[test]
@@ -562,8 +640,13 @@ fn caret_up_down_keeps_column() {
     let (top, _) = caret_position(&l, b);
     let down = caret_vertical(&l, b, 1, top.x);
     assert_eq!(l.line_of(down), 3);
+    // The caret lands on the stop of line 3 nearest the column, not on a neighbor.
     let (t2, _) = caret_position(&l, down);
-    assert!((t2.x - top.x).abs() < 12.0, "{} vs {}", t2.x, top.x);
+    let nearest = (l.lines[3].start..=l.lines[3].end)
+        .filter(|&i| COPY.is_char_boundary(i) && l.line_of(i) == 3)
+        .map(|i| (caret_position(&l, i).0.x - top.x).abs())
+        .fold(f64::INFINITY, f64::min);
+    assert!(((t2.x - top.x).abs() - nearest).abs() < 1e-6, "{} vs {} (nearest stop {nearest} away)", t2.x, top.x);
     let up = caret_vertical(&l, down, -1, top.x);
     assert_eq!(up, b);
     assert_eq!(caret_vertical(&l, b, -10, top.x), 0);
@@ -1267,34 +1350,32 @@ fn hyphenation_zone_breaks_before_the_word_with_the_single_line_composer() {
     assert_eq!(line_texts(&every, &layout(db(), &every)), without);
 }
 
-/// The default Hyphenation options keep the line breaks of hyphenated text: the copy twice over
-/// at three widths, ragged and justified, with either composer. The constant is an FNV-1a hash of
-/// each line's end and whether it ends with a hyphen. It changed once since: justified lines
-/// follow the default Justification options (word spacing up to 133%, where the composer used
-/// to stretch spaces to 150%), and the every-line composer no longer gives up on loose lines.
+/// With the default Hyphenation options, ragged and justified, with either composer: "The
+/// language" in a frame that holds "The lan-" breaks as "The lan-" and "guage", only the first
+/// line ends with a hyphen. The 6-letter "garden" (longer than the default 5 letters) breaks the
+/// same way, as "The gar-" and "den".
 #[test]
 fn default_hyphenation_options_keep_the_line_breaks() {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: u64| {
-        for b in v.to_le_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+    let ends_with_hyphen = |l: &TextLayout| -> Vec<bool> {
+        l.lines.iter().map(|li| li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0)).collect()
     };
-    for width in [150.0, 190.0, 240.0] {
-        for justify in [Justify::Left, Justify::JustifyLeft] {
-            for composer in [Composer::SingleLine, Composer::EveryLine] {
-                let mut t = area(&COPY.repeat(2), style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
-                t.para.hyphenate = true;
-                t.para.composer = composer;
-                let l = layout(db(), &t);
-                for li in &l.lines {
-                    let hyphenated = li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0);
-                    mix(li.end as u64 * 2 + u64::from(hyphenated));
-                }
-            }
+    for justify in [Justify::Left, Justify::JustifyLeft] {
+        for composer in [Composer::SingleLine, Composer::EveryLine] {
+            let mut t = the_language("language", composer);
+            t.para.justify = justify;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The lan", "guage"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
+            let w = natural_width("The gar-", 12.0).max(natural_width("garden", 12.0)) + 1.0;
+            assert!(w < natural_width("The garden", 12.0));
+            let mut t = area("The garden", style(12.0), Rect::new(0.0, 0.0, w, 400.0), justify);
+            t.para.hyphenate = true;
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The gar", "den"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
         }
     }
-    assert_eq!(hash, 4_188_642_633_634_327_633);
 }
 
 /// The longest run of consecutive lines of `l` that end with a hyphen.
@@ -1792,7 +1873,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
 /// glyph without its rotation.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
-    let slanted = vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
+    let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
     for on_path in [false, true] {
         for rotation in [0.0, 45.0, 85.0, 90.0, 95.0, -90.0] {
             let at = |shift: f64| {
@@ -1826,7 +1907,9 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
             let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
         }
     }
 }
@@ -1925,25 +2008,24 @@ fn a_ligature_does_not_span_a_change_of_paint() {
 // ---------- performance ----------
 
 #[test]
-fn layout_10k_area_text_is_fast() {
-    let text: String = COPY.chars().cycle().take(10_000).collect();
+fn layout_10k_area_text_takes_work_in_proportion_to_its_length() {
     for (justify, composer) in
         [(Justify::JustifyLeft, Composer::EveryLine), (Justify::Left, Composer::EveryLine), (Justify::Left, Composer::SingleLine)]
     {
-        let mut t = area(&text, style(10.0), Rect::new(0.0, 0.0, 400.0, 20_000.0), justify);
-        t.para.hyphenate = true;
-        t.para.composer = composer;
-        let _ = layout(db(), &t);
-        let n = 5;
-        let start = std::time::Instant::now();
-        for _ in 0..n {
-            let l = layout(db(), &t);
-            assert!(!l.overflow);
-        }
-        let per = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        eprintln!("layout of 10k chars ({justify:?}, {composer:?}, hyphenated): {per:.3} ms");
-        let budget = if cfg!(debug_assertions) { 400.0 } else { 10.0 };
-        assert!(per < budget, "{justify:?} {composer:?}: {per} ms");
+        // The steps (shaping, line breaking, composing) of `chars` characters, hyphenated.
+        let work = |chars: usize| {
+            let text: String = COPY.chars().cycle().take(chars).collect();
+            let mut t = area(&text, style(10.0), Rect::new(0.0, 0.0, 400.0, 20_000.0), justify);
+            t.para.hyphenate = true;
+            t.para.composer = composer;
+            let before = crate::layout::layout_work();
+            assert!(!layout(db(), &t).overflow);
+            crate::layout::layout_work() - before
+        };
+        let (half, whole) = (work(5_000), work(10_000));
+        eprintln!("layout of 10k chars ({justify:?}, {composer:?}, hyphenated): {whole} steps; 5k: {half}");
+        assert!(whole <= half * 5 / 2, "{justify:?} {composer:?}: 5,000 characters: {half} steps; 10,000: {whole}");
+        assert!(whole <= 10_000 * super::MAX_LAYOUT_STEPS_PER_CHAR, "{justify:?} {composer:?}: 10,000 characters: {whole} steps");
     }
 }
 
@@ -2148,4 +2230,65 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
+}
+
+#[test]
+fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    let valid = vectorcraft_doc::RubySpan::new(1, 3, "reading");
+    t.ruby = vec![valid.clone(), vectorcraft_doc::RubySpan::new(0, 2, "partial"), vectorcraft_doc::RubySpan::new(usize::MAX, 0, "invalid")];
+    let fragment = crate::edit::copy_range(&t, 1, 3);
+    assert_eq!(fragment.text(), "bc");
+    assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
+    assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
+}
+
+/// Copying scales the implicit grid, including the stops beyond an explicit stop.
+#[test]
+fn fragment_scaling_keeps_default_tab_positions() {
+    for explicit in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "\tb\tc\td", style(12.0));
+        if explicit {
+            t.para.tabs.push(vectorcraft_doc::TabStop { position: 20.0, align: Default::default(), leader: String::new(), align_on: '.' });
+        }
+        t.xf = Affine::scale(2.0);
+        let f = edit::copy_range(&t, 0, usize::MAX);
+        let shown = t.fragment_to_document(f.clone());
+        let mut pasted = TextObject::point(Point::ZERO, "", style(12.0));
+        pasted.runs = shown.runs.clone();
+        pasted.set_paragraph_styles(shown.paras.clone());
+        let positions = |t: &TextObject| {
+            layout(db(), t).glyphs.iter().filter(|g| g.len > 0 && (g.byte == 1 || g.byte == 3 || g.byte == 5)).map(|g| g.origin.x).collect::<Vec<_>>()
+        };
+        let original = positions(&t);
+        let copied = positions(&pasted);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copied.len(), original.len());
+        for (a, b) in original.iter().zip(&copied) {
+            assert!((a * 2.0 - b).abs() < 1e-6, "{original:?} -> {copied:?}");
+        }
+        // The implicit interval also controls wrapping, not only final tab placement.
+        pasted.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 140.0, 300.0).to_path(0.1)) };
+        let scaled_lines = layout(db(), &pasted).lines.len();
+        pasted.para.default_tab_interval = None;
+        assert!(scaled_lines > layout(db(), &pasted).lines.len(), "the larger implicit grid wraps sooner");
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
 }

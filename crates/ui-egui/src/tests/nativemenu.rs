@@ -195,7 +195,7 @@ impl Mac {
 
     /// Where the document's point (`x`, `y`) is on the screen.
     fn on_canvas(&self, x: f64, y: f64) -> Pos2 {
-        self.app.canvas_view().expect("the canvas was shown").to_screen(vectorcraft_geom::Point::new(x, y))
+        self.app.canvas_view().expect("the canvas was shown").to_screen(craft_geom::Point::new(x, y))
     }
 
     /// The canvas's rectangle on the screen.
@@ -355,10 +355,11 @@ fn a_control_port_cancel_of_a_dialog_preview_reads_the_menus() {
 }
 
 /// OK applies the rotation a dialog previews as one undo step: the menus are read then, with Undo
-/// naming it, and not for the angles previewed before.
+/// naming it, and not for the angles previewed before. Once the dialog's angle field no longer takes
+/// the keys, the menus are sent once more without the text-editing gate.
 #[test]
 fn applying_a_dialog_preview_reads_the_menus() {
-    let (m, (read, synced, closed, after)) = undisturbed(|m| {
+    let (m, (read, synced, applied, closed, after)) = undisturbed(|m| {
         m.rotate_preview();
         let read = m.angles(4);
         let synced = m.fake.synced();
@@ -367,12 +368,21 @@ fn applying_a_dialog_preview_reads_the_menus() {
         // gone two frames later.
         m.frame(vec![]);
         m.frame(vec![]);
+        let applied = m.fake.synced();
+        // The frame after the field gives up the keys sets the gate.
+        for _ in 0..4 {
+            if !m.ctx.egui_wants_keyboard_input() {
+                break;
+            }
+            m.frame(vec![]);
+        }
         m.frame(vec![]);
-        (read, synced, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
+        (read, synced, applied, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
     });
     assert_eq!(read, 0, "the menus weren't read while the dialog previewed the angles");
     assert!(closed);
-    assert_eq!(after, synced + 1, "the menus were read");
+    assert_eq!(applied, synced + 1, "the menus were read");
+    assert_eq!(after, synced + 2, "and sent once more when the gate changed");
     assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Rotate");
 }
 
@@ -389,6 +399,22 @@ fn fonts_that_load_read_the_menus_again() {
     assert!(fonts.into_iter().flatten().any(|data| db.add_font(data) > 0), "one of the test fonts is new to the font database");
     m.frame(vec![]);
     assert!(m.fake.synced() > synced, "the menus were read again");
+}
+
+/// A font used for the first time is in Type › Recent Fonts at the end of the frame that used it.
+#[test]
+fn a_font_used_first_is_listed_the_same_frame() {
+    let mut m = Mac::new(true);
+    m.app.ui.recent_fonts = vec!["Font A".into()];
+    m.frame(vec![]);
+    let lists = |m: &Mac, id: &str| m.fake.last().items().into_iter().any(|it| it.command.id == id);
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font A");
+    assert!(!lists(&m, "type.recentFont2"));
+    // The font is used after the frame's menus were built, and the native menu is brought up to date after it.
+    m.app.ui.recent_fonts.insert(0, "Font B".into());
+    menus::native::sync(&mut m.app, &m.ctx);
+    assert!(lists(&m, "type.recentFont2"), "the new row is listed");
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font B");
 }
 
 /// The font menu previews each font it highlights on the selected type, in one interaction: the
@@ -410,7 +436,7 @@ fn the_font_menu_preview_reads_the_menus_when_it_ends() {
         m.app.run("select.none", json!({})).unwrap();
         m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
         m.frame(vec![]);
-        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()));
+        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()), None);
         assert_eq!(read(m, &shows("Source Serif 4")), 1, "the menus were read as the preview began");
         let between = read(m, &shows("Source Sans 3")) + read(m, &shows("Inter"));
         let ended = read(m, &|app| end_previews(app, &[owner]));
@@ -447,4 +473,42 @@ fn a_key_equivalent_paste_pastes_a_picture_from_another_app() {
         m.frame(vec![]);
         assert_eq!(images(&m), n, "press {n} pastes one picture");
     }
+}
+
+/// AppKit handles a menu shortcut's key-down before winit delivers the matching key-up.
+/// The two must reach the same input batch, even if this frame can have only one pass.
+#[test]
+fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
+    let mut m = Mac::new(true);
+    m.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let id = m.app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let id = vectorcraft_doc::NodeId(id);
+    m.frame(vec![]);
+    for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
+        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
+        modifiers.command = true;
+        modifiers.shift = shift;
+        m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
+        m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");
+        m.frame(vec![]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} was applied once");
+    }
+}
+
+/// Moving or resizing a floating panel's window leaves the menus' state as it was, so the menu bar
+/// isn't built again at every step of the drag; hiding a panel changes it, as the Window menu's
+/// checks follow which panels show.
+#[test]
+fn moving_a_floating_panel_leaves_the_menus_as_they_are() {
+    // The menus' key also hashes the fonts and plug-ins, which tests running alongside change.
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let mut app = app(true);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(100.0, 100.0), 240.0).unwrap();
+    let floated = menus::model::state_key(&app, None);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(160.0, 130.0), 260.0).unwrap();
+    assert_eq!(menus::model::state_key(&app, None), floated, "moved and resized");
+    crate::toolbar::set_shown(&mut app, false);
+    assert_ne!(menus::model::state_key(&app, None), floated, "the toolbar hidden");
 }

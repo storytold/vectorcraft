@@ -2,8 +2,8 @@
 //!
 //! A swatch lives either in `Document::swatches` or in one of `Document::swatch_groups`; every
 //! lookup here covers both. Solid paints and gradient stops link to a global swatch by name, at a
-//! tint (`Paint::Solid.swatch` / `.tint`, `GradientStop.swatch` / `.tint`); a tint swatch is a
-//! swatch whose own paint links to its base that way. [`Document::map_solid_paints`] rewrites
+//! tint (`Paint::Solid.swatch` / `.tint`, `GradientStop.swatch` / `.tint`), and so do gradient
+//! mesh points (`MeshPoint.swatch` / `.tint`); a tint swatch is a swatch whose own paint links to its base that way. [`Document::map_solid_paints`] rewrites
 //! those links (and colours) wherever art and swatches hold them, copying only the nodes that
 //! change; [`Document::map_paints`] replaces whole paints of any kind in the same places.
 
@@ -16,6 +16,23 @@ use vectorcraft_color::{Color, Paint, Swatch, tint_percent};
 
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
+#[cfg(any(test, feature = "swatch-scans"))]
+thread_local! {
+    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
+    /// name on this thread.
+    static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
+/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
+/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
+/// them for a name the document does not hold.
+#[cfg(any(test, feature = "swatch-scans"))]
+#[doc(hidden)]
+pub fn swatch_scans() -> usize {
+    SWATCH_SCANS.with(std::cell::Cell::get)
+}
+
 impl Document {
     /// Every swatch: the ungrouped ones first, then each colour group's in order.
     pub fn swatches_iter(&self) -> impl Iterator<Item = &Swatch> {
@@ -27,7 +44,12 @@ impl Document {
     /// Swatch `name`, the built-in Registration swatch ([`vectorcraft_color::swatch::registration`])
     /// included.
     pub fn swatch(&self, name: &str) -> Option<&Swatch> {
-        self.swatches_iter().find(|s| s.name == name).or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
+        let found = self.swatches_iter().find(|s| {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            s.name == name
+        });
+        found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
@@ -74,7 +96,12 @@ impl Document {
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
     pub fn swatch_name_taken(&self, name: &str) -> bool {
-        self.swatch(name).is_some() || self.swatch_groups.iter().any(|g| g.name == name)
+        self.swatch(name).is_some()
+            || self.swatch_groups.iter().any(|g| {
+                #[cfg(any(test, feature = "swatch-scans"))]
+                SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+                g.name == name
+            })
     }
     /// `base`, or the first of "base 2", "base 3"… no swatch or colour group uses.
     pub fn free_swatch_name(&self, base: &str) -> String {
@@ -117,7 +144,7 @@ impl Document {
     }
 
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
-    /// strokes and text runs) in the art (opacity masks included), symbol definitions, graph
+    /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
     /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
     /// swatches' stops).
@@ -147,8 +174,9 @@ impl Document {
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
     /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind. `f(paint)` gives the paint to put in its place, or `None` to keep
-    /// it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
+    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
+    /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
     pub fn map_paints(&mut self, f: &mut PaintFn) -> usize {
         let mut n = self.map_art_paints(f);
@@ -216,7 +244,7 @@ impl Document {
                 let default_legend = default_legend_fill(m);
                 graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
                 if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&Paint::solid(p.color)));
+                    mesh.points.iter().for_each(|p| f(&p.paint()));
                 }
             })
         };
@@ -233,16 +261,24 @@ impl Document {
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
 /// "R=255 G=128 B=0", "Gray K=40", "L=52 a=70 b=-30").
 pub fn color_name(c: Color) -> String {
+    let values = color_channels(c).into_iter().map(|(channel, value)| format!("{channel}={value}")).collect::<Vec<_>>().join(" ");
+    if matches!(c, Color::Gray { .. }) { format!("Gray {values}") } else { values }
+}
+
+/// The channels of `c` in its own colour model, as [`color_name`] writes them: CMYK and gray in
+/// whole percent, RGB in whole steps of 0..255 and Lab in whole units, each rounded half away from
+/// zero.
+pub fn color_channels(c: Color) -> Vec<(&'static str, f32)> {
     // Clamped first, so a conversion's tiny negative never reads "-0". `clamp` keeps a -0.0, so
     // `+ 0.0` turns it into 0.
     let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() + 0.0;
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() + 0.0;
     match c {
-        Color::Cmyk { c, m, y, k } => format!("C={} M={} Y={} K={}", pct(c), pct(m), pct(y), pct(k)),
-        Color::Rgb { r, g, b } => format!("R={} G={} B={}", byte(r), byte(g), byte(b)),
-        Color::Gray { k } => format!("Gray K={}", pct(k)),
+        Color::Cmyk { c, m, y, k } => vec![("C", pct(c)), ("M", pct(m)), ("Y", pct(y)), ("K", pct(k))],
+        Color::Rgb { r, g, b } => vec![("R", byte(r)), ("G", byte(g)), ("B", byte(b))],
+        Color::Gray { k } => vec![("K", pct(k))],
         // `+ 0.0` turns a rounded -0 into 0.
-        Color::Lab { l, a, b } => format!("L={} a={} b={}", l.round() + 0.0, a.round() + 0.0, b.round() + 0.0),
+        Color::Lab { l, a, b } => vec![("L", l.round() + 0.0), ("a", a.round() + 0.0), ("b", b.round() + 0.0)],
     }
 }
 
@@ -340,7 +376,7 @@ fn map_style_paint(attrs: &mut serde_json::Map<String, serde_json::Value>, key: 
 
 /// Every colour in the subtree of `n` with the swatch it links to: solid fills, strokes, text runs
 /// and gradient stops (with their link), a dynamic symbol instance's own paints
-/// ([`override_paints`]), then mesh points (unlinked), in paint order.
+/// ([`override_paints`]), then mesh points, in paint order.
 pub fn node_colors(n: &Node, f: &mut dyn FnMut(&Color, Option<&str>)) {
     let _ = try_node_colors::<()>(n, &mut |c, s| {
         f(c, s);
@@ -370,7 +406,7 @@ fn try_node_colors<B>(n: &Node, f: &mut dyn FnMut(&Color, Option<&str>) -> Contr
         }
         if let NodeKind::Mesh(mesh) = &m.kind {
             for p in &mesh.points {
-                f(&p.color, None)?;
+                f(&p.color, p.swatch.as_deref())?;
             }
         }
         ControlFlow::Continue(())
@@ -483,6 +519,20 @@ fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
             count += k;
         }
     }
+    // The gradient mesh points linked to a swatch.
+    if let NodeKind::Mesh(mesh) = &n.kind {
+        let linked = mesh.points.iter().enumerate().filter(|(_, p)| p.swatch.is_some());
+        let changes: Vec<(usize, Paint)> =
+            linked.filter_map(|(i, p)| f(&p.paint()).filter(|q| matches!(q, Paint::Solid { .. })).map(|q| (i, q))).collect();
+        if !changes.is_empty()
+            && let NodeKind::Mesh(m) = &mut out.get_or_insert_with(|| n.clone()).kind
+        {
+            count += changes.len();
+            for (i, q) in changes {
+                m.points[i].set_paint(&q);
+            }
+        }
+    }
     // A graph's series and label paints, which its marks and labels take when it is drawn again.
     // The default black legend fill, which is not the legend labels' own, stays black.
     let default_legend = default_legend_fill(n);
@@ -576,8 +626,8 @@ fn map_trees(v: &mut [Arc<Node>], f: &mut PaintFn) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::SwatchGroup;
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
     use crate::Appearance;
@@ -635,6 +685,15 @@ mod tests {
         assert_eq!(color_name(Color::Rgb { r: -0.0, g: 0.5, b: -0.0 }), "R=0 G=128 B=0");
         assert_eq!(color_name(Color::Cmyk { c: -0.0, m: 0.2, y: 0.3, k: -0.0 }), "C=0 M=20 Y=30 K=0");
         assert_eq!(color_name(Color::Gray { k: -0.0 }), "Gray K=0");
+        assert_eq!(color_name(Color::Lab { l: 50.0, a: -0.4, b: -0.0 }), "L=50 a=0 b=0");
+    }
+
+    #[test]
+    fn default_names_round_halves_away_from_zero() {
+        assert_eq!(color_name(Color::Lab { l: 52.5, a: -30.5, b: 0.5 }), "L=53 a=-31 b=1");
+        assert_eq!(color_name(Color::cmyk(0.125, 0.0, 0.0, 0.0)), "C=13 M=0 Y=0 K=0");
+        assert_eq!(color_name(Color::Gray { k: 0.125 }), "Gray K=13");
+        assert_eq!(color_channels(Color::Lab { l: 52.4, a: -30.4, b: 0.0 }), [("L", 52.0), ("a", -30.0), ("b", 0.0)]);
     }
 
     #[test]
@@ -927,7 +986,7 @@ mod tests {
                 }
             }
             if let NodeKind::Mesh(mesh) = &m.kind {
-                mesh.points.iter().for_each(|p| f(&p.color, None));
+                mesh.points.iter().for_each(|p| f(&p.color, p.swatch.as_deref()));
             }
         });
     }
@@ -962,15 +1021,14 @@ mod tests {
             g.stops.truncate(stops);
             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g)))
         };
-        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         let area = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mesh = crate::GradientMesh::for_path_with(&area, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
         let mut empty_mesh = mesh.clone();
         empty_mesh.points.clear();
         let text = |fill: Paint| {
             let style = crate::CharStyle { fill, stroke: Paint::None, ..Default::default() };
-            let mut n =
-                Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(vectorcraft_geom::Point::new(0.0, 0.0), "Hi", style))));
+            let mut n = Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "Hi", style))));
             n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             n
         };
@@ -979,7 +1037,7 @@ mod tests {
                 key: "k".into(),
                 width: 2,
                 height: 2,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,
