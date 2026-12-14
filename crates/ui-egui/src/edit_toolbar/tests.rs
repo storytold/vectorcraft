@@ -180,7 +180,7 @@ fn a_saved_toolbar_without_enclosing_lasso_keeps_its_layout() {
     let mut app = app();
     let id = vectorcraft_tools::addons::enclosing_lasso::ID;
     let saved = ToolbarCategory { name: Some("Select".into()), slots: vec![["lasso", "magicWand"].iter().map(|t| t.to_string()).collect()] };
-    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), advanced: None };
+    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["lasso", "magicWand"]]);
     assert!(slot_of(&app, id).is_none());
@@ -246,7 +246,11 @@ fn a_saved_toolbar_without_polygonal_lasso_keeps_its_layout() {
     };
     for advanced in [false, true] {
         let edits = |saved: Vec<ToolbarCategory>| {
-            if advanced { ToolbarEdits { basic: None, advanced: Some(saved) } } else { ToolbarEdits { basic: Some(saved), advanced: None } }
+            if advanced {
+                ToolbarEdits { advanced: Some(saved), ..Default::default() }
+            } else {
+                ToolbarEdits { basic: Some(saved), ..Default::default() }
+            }
         };
         let mut app = app();
         if advanced {
@@ -342,7 +346,11 @@ fn a_saved_toolbar_without_smart_pen_keeps_its_layout() {
     };
     for advanced in [false, true] {
         let edits = |saved: Vec<ToolbarCategory>| {
-            if advanced { ToolbarEdits { basic: None, advanced: Some(saved) } } else { ToolbarEdits { basic: Some(saved), advanced: None } }
+            if advanced {
+                ToolbarEdits { advanced: Some(saved), ..Default::default() }
+            } else {
+                ToolbarEdits { basic: Some(saved), ..Default::default() }
+            }
         };
         let mut app = app();
         if advanced {
@@ -398,7 +406,7 @@ fn the_commands_add_move_remove_and_reset_tools() {
     assert_eq!(slots(&app)[2], ["slice"]);
     let ellipse = slot_of(&app, "ellipse").unwrap();
     app.run("toolbar.addTool", json!({"tool": "star", "slot": ellipse, "place": "group"})).unwrap();
-    assert_eq!(slots(&app)[ellipse], ["ellipse", "circle", "curvatureCircle", "star"]);
+    assert_eq!(slots(&app)[ellipse], ["ellipse", "star"]);
     assert!(!slots(&app)[slot_of(&app, "rectangle").unwrap()].contains(&"star"));
     // Onto its own group: nothing changes.
     let before = slots(&app);
@@ -408,7 +416,7 @@ fn the_commands_add_move_remove_and_reset_tools() {
     assert_eq!(crate::toolbar::slots(&app)[0].0, Some("Select"));
     // Out: one tool, or its whole group; an emptied slot goes.
     app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
-    assert_eq!(slots(&app)[ellipse], ["circle", "curvatureCircle", "star"]);
+    assert_eq!(slots(&app)[ellipse], ["star"]);
     app.run("toolbar.removeTool", json!({"tool": "addAnchor", "group": true})).unwrap();
     assert!(slot_of(&app, "pen").is_none() && slot_of(&app, "addAnchor").is_none());
     // Bad params change nothing.
@@ -459,7 +467,8 @@ fn the_edited_toolbar_is_saved_and_loads_sanitized() {
     // Preferences saved before Edit Toolbar load the shipped toolbars.
     let mut old = saved;
     old.as_object_mut().unwrap().remove("toolbar_edits");
-    assert_eq!(serde_json::from_value::<crate::state::UiState>(old).unwrap().toolbar_edits, ToolbarEdits::default());
+    let old = serde_json::from_value::<crate::state::UiState>(old).unwrap();
+    assert_eq!(old.toolbar_edits, ToolbarEdits { version: 0, ..Default::default() });
     // A hand-edited file: unknown tools and names go, each tool once, emptied slots go.
     let cat = |name: Option<&str>, slots: &[&[&str]]| ToolbarCategory {
         name: name.map(str::to_string),
@@ -468,7 +477,7 @@ fn the_edited_toolbar_is_saved_and_loads_sanitized() {
     let ui = crate::state::UiState {
         toolbar_edits: ToolbarEdits {
             basic: Some(vec![cat(Some("Nope"), &[&["pen", "nope"], &["pen"], &["nope"]]), cat(Some("Draw"), &[&[]])]),
-            advanced: None,
+            ..Default::default()
         },
         tools_drawer: true,
         ..Default::default()
@@ -627,13 +636,235 @@ fn a_saved_toolbar_without_trim_at_crossings_keeps_its_layout() {
     let mut app = app();
     let trim = vectorcraft_tools::addons::trim::ID;
     let saved = ToolbarCategory { name: Some("Draw".into()), slots: vec![["eraser", "scissors", "knife"].iter().map(|id| id.to_string()).collect()] };
-    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), advanced: None };
+    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["eraser", "scissors", "knife"]]);
     assert!(slot_of(&app, trim).is_none());
     app.run("toolbar.reset", json!({})).unwrap();
     let slot = slot_of(&app, "scissors").map(|i| slots(&app)[i].clone());
     assert!(slot.is_some_and(|s| s.contains(&trim)), "Reset Toolbar adds it");
+}
+
+/// The Circle tool has a button of its own in both toolbars as they ship, next to the Ellipse
+/// tool's and out of its flyout, with the Curvature Circle tool in its flyout; the button selects
+/// the tool.
+#[test]
+fn the_circle_tool_has_a_slot_of_its_own() {
+    let mut app = app();
+    let circle = vectorcraft_tools::circle::ID;
+    for advanced in [false, true] {
+        if advanced {
+            app.run("window.toolbarAdvanced", json!({})).unwrap();
+        }
+        let slot = slot_of(&app, circle).unwrap();
+        assert_eq!(slots(&app)[slot], [circle, vectorcraft_tools::curvature_circle::ID], "advanced: {advanced}");
+        assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), circle, "advanced: {advanced}");
+        let ellipse = slot_of(&app, "ellipse").unwrap();
+        assert!(!slots(&app)[ellipse].contains(&circle), "advanced: {advanced}");
+        assert_eq!(slot, ellipse + 1, "advanced: {advanced}");
+    }
+    // A click on its button in the Tools panel, with no flyout open, picks it.
+    let ctx = ctx();
+    for (i, advanced) in [true, false].into_iter().enumerate() {
+        if !advanced {
+            app.run("window.toolbarAdvanced", json!({})).unwrap();
+        }
+        app.run("tool.select", json!({"tool": "selection"})).unwrap();
+        let time = 10.0 * i as f64;
+        let nodes = settle(&mut app, &ctx, time);
+        click(&mut app, &ctx, time + 1.0, one(&nodes, &button_name(circle)).center());
+        assert_eq!(app.session.tool_id(), circle, "advanced: {advanced}");
+    }
+}
+
+/// Toolbar edits saved while the Circle tool shared the Ellipse tool's slot still load: the Circle
+/// and Curvature Circle tools move to a slot of their own right after it, the rest of the saved
+/// layout stays, and edits saved since then keep a Circle tool the user put in the Ellipse slot.
+#[test]
+fn a_saved_toolbar_with_circle_in_the_ellipse_slot_gives_it_its_own() {
+    let cat = |name: Option<&str>, slots: &[&[&str]]| ToolbarCategory {
+        name: name.map(str::to_string),
+        slots: slots.iter().map(|s| s.iter().map(|id| id.to_string()).collect()).collect(),
+    };
+    let old = json!({
+        "basic": [{"name": "Shapes", "slots": [["rectangle"], ["ellipse", "circle", "curvatureCircle", "star"], ["polygon"]]}],
+        "advanced": [{"slots": [["rectangle", "ellipse", "circle", "flare"], ["pen"]]}],
+    });
+    let mut edits: ToolbarEdits = serde_json::from_value(old).unwrap();
+    assert_eq!(edits.version, 0, "files from before the field");
+    crate::edit_toolbar::sanitize(&mut edits);
+    assert_eq!(edits.basic, Some(vec![cat(Some("Shapes"), &[&["rectangle"], &["ellipse", "star"], &["circle", "curvatureCircle"], &["polygon"]])]));
+    assert_eq!(edits.advanced, Some(vec![cat(None, &[&["rectangle", "ellipse", "flare"], &["circle"], &["pen"]])]));
+    assert_eq!(edits.version, crate::edit_toolbar::EDITS_VERSION);
+    // Loading again leaves it as it is, and so does a slot the user filled since.
+    let upgraded = edits.clone();
+    crate::edit_toolbar::sanitize(&mut edits);
+    assert_eq!(edits, upgraded);
+    let mut current = ToolbarEdits { basic: Some(vec![cat(Some("Shapes"), &[&["ellipse", "circle"]])]), ..Default::default() };
+    crate::edit_toolbar::sanitize(&mut current);
+    assert_eq!(current.basic, Some(vec![cat(Some("Shapes"), &[&["ellipse", "circle"]])]));
+    // A saved layout without the Ellipse tool beside the Circle tool keeps it where it was.
+    let mut apart: ToolbarEdits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["star", "circle"]]}]})).unwrap();
+    crate::edit_toolbar::sanitize(&mut apart);
+    assert_eq!(apart.basic, Some(vec![cat(Some("Shapes"), &[&["star", "circle"]])]));
+    // Through the whole preferences load, the app shows the upgraded layout.
+    let mut app = app();
+    app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}]})).unwrap();
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!(slots(&app), [["ellipse"], ["circle"]]);
+    // A version that is not a whole number reads as 0 and leaves the rest of the state.
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(u64::from(u32::MAX) + 1)] {
+        let edits: ToolbarEdits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["pen"]]}], "version": bad})).unwrap();
+        assert_eq!((edits.version, edits.basic), (0, Some(vec![cat(Some("Shapes"), &[&["pen"]])])), "{bad}");
+    }
+}
+
+/// Preferences saved while the Circle tool shared the Ellipse tool's slot can hold that group torn off the Tools
+/// panel: it comes back as the Circle tool's group, in the live layout and in a saved workspace. A torn-off Ellipse
+/// group that still holds several tools stays, and so does the layout of current preferences.
+#[test]
+fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
+    let tools = crate::toolbar::Owner::Tools;
+    let (ellipse, circle) = (crate::toolbar::strip_id(&tools, "ellipse"), crate::toolbar::strip_id(&tools, "circle"));
+    // The old strip: the Circle group's strip under the key the Ellipse group had.
+    let old = |edits: ToolbarEdits| {
+        let mut app = app();
+        app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+        let live = std::sync::Arc::make_mut(&mut app.ui.dock_workspace);
+        live.rename(&circle, ellipse.clone()).unwrap();
+        let saved = craft::behavior::dock::NamedWorkspace::new("mine", "Mine", live.clone());
+        app.ui.workspaces.set.saved.push(saved);
+        app.ui.strips_hidden_with.insert("toolbar:1".into(), vec![ellipse.clone()]);
+        app.ui.toolbar_edits = edits;
+        app
+    };
+    let holds = |app: &VectorcraftApp, panel: &str| {
+        let saved = app.ui.workspaces.set.saved.iter().find(|w| w.id == "mine").map(|w| w.layout.layout().contains(&panel.to_owned()));
+        (crate::panel_docking::layout_of(&app.ui).contains(&panel.to_owned()), saved)
+    };
+    let before: ToolbarEdits = serde_json::from_value(json!({})).unwrap();
+    let mut app = old(before.clone());
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((true, Some(true)), (false, Some(false))));
+    assert!(crate::toolbar::is_floating(&app, None, "circle"));
+    assert_eq!(app.ui.strips_hidden_with.get("toolbar:1"), Some(&vec![circle.clone()]), "the strips hidden with a rail follow");
+    // Showing Tools must leave a Circle strip that is already open where it is.
+    let mut app = old(before.clone());
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    let rail = tools.panel();
+    app.ui.strips_hidden_with.insert(rail.clone(), vec![ellipse.clone()]);
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert!(app.ui.strips_hidden_with[&rail].is_empty());
+    // Preferences without toolbar edits used the old shipped groups.
+    let mut app = old(ToolbarEdits::default());
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    saved.as_object_mut().unwrap().remove("toolbar_edits");
+    app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+    assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, false));
+    // A Circle strip closed after docking and floating again has two records.
+    let mut app = old(before.clone());
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    app.run("window.panel.dock", json!({"panel": circle, "side": "start"})).unwrap();
+    app.run("window.panel.float", json!({"panel": circle})).unwrap();
+    app.run("window.floatTools", json!({"tool": "circle", "floating": false})).unwrap();
+    let live = &app.ui.dock_workspace;
+    assert!(live.hidden().iter().any(|(panel, _)| panel == &circle));
+    assert!(live.floated().iter().any(|(panel, _)| panel == &circle));
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, false));
+    // A closed old strip's record replaces the stale record of a closed Circle strip.
+    let mut app = old(before.clone());
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    app.run("window.floatTools", json!({"tool": "circle", "floating": false})).unwrap();
+    app.run("window.panel.close", json!({"panel": ellipse})).unwrap();
+    let recorded = |app: &VectorcraftApp, panel: &String| app.ui.dock_workspace.hidden().iter().filter(|(p, _)| p == panel).count();
+    assert_eq!((holds(&app, &ellipse).0, recorded(&app, &ellipse), recorded(&app, &circle)), (false, 1, 1));
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!((recorded(&app, &ellipse), recorded(&app, &circle)), (0, 1));
+    // The shipped toolbars share the strip even when Advanced was selected at save time.
+    let mut app = old(before.clone());
+    app.ui.toolbar_advanced = true;
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((true, Some(true)), (false, Some(false))));
+    // The list follows a strip hidden with Tools after switching away from its workspace.
+    let mut app = old(before.clone());
+    app.ui.workspaces.set.current = "mine".into();
+    app.run("window.panel.close", json!({"panel": ellipse})).unwrap();
+    crate::toolbar::set_shown(&mut app, false);
+    crate::workspaces::switch(&mut app, "essentials").unwrap();
+    let rail = tools.panel();
+    for hidden in [vec![ellipse.clone()], vec![circle.clone(), ellipse.clone()]] {
+        let mut ui = app.ui.clone();
+        ui.strips_hidden_with.insert(rail.clone(), hidden);
+        let ui = ui.sanitized();
+        let remembered = &ui.workspaces.set.edited["mine"];
+        assert_eq!(
+            (
+                ui.strips_hidden_with.get(&rail),
+                remembered.hidden().iter().any(|(panel, _)| panel == &circle),
+                remembered.hidden().iter().any(|(panel, _)| panel == &ellipse),
+            ),
+            (Some(&vec![circle.clone()]), true, false)
+        );
+    }
+    // A multi-tool Ellipse slot in Advanced keeps the old strip in every layout.
+    let mut grouped = before.clone();
+    grouped.advanced = Some(vec![ToolbarCategory { name: None, slots: vec![vec!["ellipse".into(), "star".into()]] }]);
+    let mut app = old(grouped);
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((false, Some(false)), (true, Some(true))));
+    // An Ellipse slot that still has several tools keeps its strip.
+    let mut grouped = before;
+    let slot = ["ellipse", "circle", "curvatureCircle", "star"].map(str::to_string).to_vec();
+    grouped.basic = Some(vec![ToolbarCategory { name: Some("Shapes".into()), slots: vec![slot] }]);
+    let mut app = old(grouped);
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!(slots(&app), [vec!["ellipse", "star"], vec!["circle", "curvatureCircle"]]);
+    assert_eq!(holds(&app, &ellipse), (true, Some(true)));
+    // Current preferences are not moved.
+    let mut app = old(ToolbarEdits::default());
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!(holds(&app, &ellipse), (true, Some(true)));
+}
+
+#[test]
+fn a_torn_off_ellipse_strip_stays_when_circle_was_already_separate() {
+    let tools = crate::toolbar::Owner::Tools;
+    let (ellipse, circle) = (crate::toolbar::strip_id(&tools, "ellipse"), crate::toolbar::strip_id(&tools, "circle"));
+    let mut app = app();
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"]]}],
+        "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+    let grouped = app.ui.clone().sanitized();
+    assert!(crate::panel_docking::layout_of(&grouped).contains(&ellipse));
+
+    // With neither mode splitting an old group, removing Star leaves a one-tool Ellipse strip.
+    app.ui.toolbar_edits.basic.as_mut().unwrap()[0].slots.push(vec!["circle".into(), "curvatureCircle".into()]);
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    let live = crate::panel_docking::layout_of(&app.ui);
+    assert_eq!((live.contains(&ellipse), live.contains(&circle)), (true, false));
+}
+
+#[test]
+fn shipped_advanced_keeps_a_torn_off_ellipse_strip_when_basic_has_no_circle() {
+    let tools = crate::toolbar::Owner::Tools;
+    let (ellipse, circle) = (crate::toolbar::strip_id(&tools, "ellipse"), crate::toolbar::strip_id(&tools, "circle"));
+    let mut app = app();
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    let live = crate::panel_docking::layout_of(&app.ui);
+    assert_eq!((live.contains(&ellipse), live.contains(&circle)), (true, false));
 }
 
 /// The add-ons' tools are in neither toolbar as they ship (the Trim at Crossings Tool, in the

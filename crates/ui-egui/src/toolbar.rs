@@ -135,7 +135,8 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
         "Shapes",
         &[
             &["rectangle", "roundedRectangle", "star", "lineSegment", "arc", "threePointArc", "spiral", "rectangularGrid", "polarGrid", "flare"],
-            &["ellipse", "circle", "curvatureCircle"],
+            &["ellipse"],
+            &["circle", "curvatureCircle"],
             &["polygon"],
             &["shaper"],
         ],

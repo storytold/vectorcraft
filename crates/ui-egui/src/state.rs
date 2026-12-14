@@ -701,7 +701,7 @@ pub struct UiState {
     #[serde(skip)]
     pub link_statuses: crate::addons::select::link_status::Present,
     /// The Basic and Advanced toolbars as Edit Toolbar left them (none: as they ship).
-    #[serde(default)]
+    #[serde(default = "missing_toolbar_edits")]
     pub toolbar_edits: ToolbarEdits,
     /// The controls under the toolbar's tools that the All Tools drawer's Show section shows
     /// (`toolbar.show`).
@@ -1453,12 +1453,35 @@ impl ToolbarShow {
 }
 
 /// The toolbars Edit Toolbar changed: each one is `None` while it is as it ships.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolbarEdits {
     #[serde(default)]
     pub basic: Option<Vec<ToolbarCategory>>,
     #[serde(default)]
     pub advanced: Option<Vec<ToolbarCategory>>,
+    /// The layout version the edits were saved in (`edit_toolbar::EDITS_VERSION`); 0 in files saved
+    /// before the field and for a value that is not a whole number from 0 to `u32::MAX`, and
+    /// `edit_toolbar::sanitize` brings such edits up to date.
+    #[serde(default, deserialize_with = "deserialize_toolbar_edits_version")]
+    pub version: u32,
+}
+
+/// [`ToolbarEdits::version`] as saved, or 0 for a value that is not a whole number from 0 to `u32::MAX`, so that a
+/// hand-edited version does not drop the rest of the saved interface state.
+fn deserialize_toolbar_edits_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
+}
+
+impl Default for ToolbarEdits {
+    fn default() -> Self {
+        Self { basic: None, advanced: None, version: crate::edit_toolbar::EDITS_VERSION }
+    }
+}
+
+/// [`UiState::toolbar_edits`] for a file saved before the field: the shipped toolbars at version 0, so that
+/// `UiState::sanitized` moves a torn-off strip saved with the older toolbars.
+fn missing_toolbar_edits() -> ToolbarEdits {
+    ToolbarEdits { basic: None, advanced: None, version: 0 }
 }
 
 /// A group of panels dragged out of the dock, as files from before the canvas joined the panel
@@ -1523,12 +1546,15 @@ impl UiState {
             self.group_tool = UiState::default().group_tool;
         }
         sanitize_toolbar_pos(&mut self.control_bar_float_pos);
-        crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
+        let split_circle_group = crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
         let _ = crate::layout_migration::migrate_ui(&mut self);
         crate::panel_docking::reconcile(&mut self.dock_workspace);
         self.workspaces.sanitize();
+        if split_circle_group.contains(&true) {
+            crate::edit_toolbar::move_circle_strip(&mut self, split_circle_group);
+        }
         // A file from before the shortcut sets: its overrides, set name and holds become the sets.
         let legacy = std::mem::take(&mut self.legacy_shortcuts);
         if !legacy.is_empty() {

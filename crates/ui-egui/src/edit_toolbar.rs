@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 
 // PLAN: assumed paths of the framework items under `craft_ui` / `craft_behavior`.
 use craft::behavior::IconId;
+use craft::behavior::dock::Workspace;
 use craft::behavior::overlay::Side;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::contract::{Bind, Outcome as _, Show as _, ShowContainer as _};
@@ -123,8 +124,118 @@ fn prune(cats: &mut Vec<ToolbarCategory>) {
     cats.retain(|c| !c.slots.is_empty());
 }
 
-/// Keep known tools, each once, and known category names (a hand-edited preferences file).
-pub(crate) fn sanitize(edits: &mut ToolbarEdits) {
+/// The layout version of [`ToolbarEdits`]: 1 gave the Circle tool a slot of its own.
+pub(crate) const EDITS_VERSION: u32 = 1;
+
+/// Upgrade version 0 edits by moving Circle and any Curvature Circle tool out of a saved slot
+/// containing both Ellipse and Circle and into a new slot immediately after it.
+fn upgrade(edits: &mut ToolbarEdits) {
+    if edits.version >= EDITS_VERSION {
+        return;
+    }
+    let circles = [vectorcraft_tools::circle::ID, vectorcraft_tools::curvature_circle::ID];
+    for cats in [&mut edits.basic, &mut edits.advanced].into_iter().flatten() {
+        for c in cats.iter_mut() {
+            let mut i = 0;
+            while i < c.slots.len() {
+                let slot = &mut c.slots[i];
+                if slot.iter().any(|id| id == "ellipse") && slot.iter().any(|id| id == vectorcraft_tools::circle::ID) {
+                    let moved: Vec<String> = circles.iter().filter(|id| slot.iter().any(|s| s == *id)).map(|id| id.to_string()).collect();
+                    slot.retain(|id| !circles.contains(&id.as_str()));
+                    c.slots.insert(i + 1, moved);
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+    edits.version = EDITS_VERSION;
+}
+
+fn slot_led_by<'a>(cats: &'a [ToolbarCategory], first: &str) -> Option<&'a [String]> {
+    cats.iter().flat_map(|c| &c.slots).find(|s| s.first().is_some_and(|id| id == first)).map(Vec::as_slice)
+}
+
+/// Basic and Advanced share the same dock strip IDs. The old Ellipse strip moves to Circle
+/// in every layout and in the list of strips hidden with Tools when either mode split the old
+/// group, Ellipse leads no multi-tool slot in either mode, and Circle leads a multi-tool slot
+/// in at least one mode. Use each mode's upgraded edits or its shipped toolbar if it has no edits.
+pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]) {
+    if !split.contains(&true) {
+        return;
+    }
+    let mut circle_leads_group = false;
+    for (advanced, edits) in [(false, &ui.toolbar_edits.basic), (true, &ui.toolbar_edits.advanced)] {
+        let defaults;
+        let cats = if let Some(cats) = edits {
+            cats
+        } else {
+            defaults = shipped(advanced);
+            &defaults
+        };
+        if slot_led_by(cats, "ellipse").is_some_and(|slot| slot.len() > 1) {
+            return;
+        }
+        circle_leads_group |= slot_led_by(cats, vectorcraft_tools::circle::ID).is_some_and(|slot| slot.len() > 1);
+    }
+    if !circle_leads_group {
+        return;
+    }
+
+    let owner = crate::toolbar::Owner::Tools;
+    let (from, to) = (crate::toolbar::strip_id(&owner, "ellipse"), crate::toolbar::strip_id(&owner, vectorcraft_tools::circle::ID));
+    let live = std::sync::Arc::make_mut(&mut ui.dock_workspace);
+    let circle_was_open = live.layout().contains(&to);
+    rename_strip(live, &from, &to);
+    let set = &mut ui.workspaces.set;
+    for saved in &mut set.saved {
+        rename_strip(&mut saved.layout, &from, &to);
+    }
+    for layout in set.edited.values_mut() {
+        rename_strip(layout, &from, &to);
+    }
+    for strips in ui.strips_hidden_with.values_mut() {
+        if circle_was_open || strips.contains(&to) {
+            strips.retain(|strip| strip != &from);
+        } else {
+            for strip in strips.iter_mut().filter(|strip| **strip == from) {
+                strip.clone_from(&to);
+            }
+        }
+    }
+}
+
+/// Rename the strip `from` of `layout` to `to`. A closed `to` strip's records give way to a `from` strip that is
+/// open or closed; a layout without `from`, with `to` open, or saved by a newer version is left as it is.
+fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
+    if layout.version() > Workspace::<String>::VERSION {
+        return;
+    }
+    let recorded = |panel: &String| layout.hidden().iter().chain(layout.floated()).any(|(p, _)| p == panel);
+    if (layout.layout().contains(from) || recorded(from)) && !layout.layout().contains(to) && recorded(to) {
+        let hidden = layout.hidden().iter().filter(|(panel, _)| panel != to).cloned().collect();
+        let floated = layout.floated().iter().filter(|(panel, _)| panel != to).cloned().collect();
+        let mut proposed = Workspace::from_parts(layout.layout().clone(), hidden, floated);
+        if proposed.rename(from, to.clone()).is_ok() {
+            layout.replace(proposed);
+        }
+        return;
+    }
+    // `Err` leaves the layout as it was: `from` is missing or `to` is open.
+    let _ = layout.rename(from, to.clone());
+}
+
+/// Bring older layouts up to date ([`upgrade`]), then keep known tools, each once, and known
+/// category names (a hand-edited preferences file). Return whether the upgrade split an
+/// Ellipse-led group in each mode, Basic first and Advanced second.
+pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
+    let split = [(false, edits.basic.as_deref()), (true, edits.advanced.as_deref())].map(|(advanced, cats)| {
+        // In version 0, shipped Basic grouped Circle under Ellipse and shipped Advanced grouped it under Rectangle.
+        edits.version < EDITS_VERSION
+            && cats
+                .map_or(!advanced, |cats| slot_led_by(cats, "ellipse").is_some_and(|slot| slot.iter().any(|id| id == vectorcraft_tools::circle::ID)))
+    });
+    upgrade(edits);
     for cats in [&mut edits.basic, &mut edits.advanced].into_iter().flatten() {
         let mut seen = BTreeSet::new();
         for c in cats.iter_mut() {
@@ -135,6 +246,7 @@ pub(crate) fn sanitize(edits: &mut ToolbarEdits) {
         }
         prune(cats);
     }
+    split
 }
 
 /// Change the current toolbar with `f`: an edit that gives back the toolbar as it ships forgets
