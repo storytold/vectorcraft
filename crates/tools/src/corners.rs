@@ -62,6 +62,7 @@ struct PathWidgets {
     total: usize,
     /// Every corner of the path is selected: the path selected whole, or every corner's anchor.
     whole: bool,
+    recovered: bool,
 }
 
 impl PathWidgets {
@@ -74,7 +75,8 @@ impl PathWidgets {
         if selection.segments.contains_key(&id) {
             return None;
         }
-        let NodeKind::Path { path, live, .. } = &doc.node(id)?.kind else { return None };
+        let node = doc.node(id)?;
+        let NodeKind::Path { path, live, .. } = &node.kind else { return None };
         if !any_path && !matches!(live.as_deref(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
             return None;
         }
@@ -82,7 +84,8 @@ impl PathWidgets {
         if !editable(id) {
             return None;
         }
-        let lc = LiveCorners::new(path, live.as_deref())?;
+        let lc = if any_path { LiveCorners::for_widgets(node)? } else { LiveCorners::new(path, live.as_deref())? };
+        let recovered = live.is_none() && lc.is_cut();
         let det = lc.xf.determinant().abs();
         if det < 1e-12 {
             return None;
@@ -105,7 +108,7 @@ impl PathWidgets {
                 Widget { corner: *c, radius, drawn, kind: lc.kind(c.index), angle: angle_in(lc.xf, c), at, picked: picked.contains(&c.index) }
             })
             .collect();
-        Some(Self { id, xf: lc.xf, widgets, total: lc.corners.len(), whole })
+        Some(Self { id, xf: lc.xf, widgets, total: lc.corners.len(), whole, recovered })
     }
 
     /// The corners whose widgets show: anchor indices of the path's uncut outline.
@@ -225,6 +228,9 @@ impl CornerWidgets {
         let corners = |p: &PathWidgets| (!p.edits_every()).then(|| p.edited());
         let paths: Vec<&PathWidgets> = self.paths.iter().filter(|p| p.widgets.iter().any(|w| w.picked)).collect();
         let mut out = Map::new();
+        if paths.iter().any(|p| p.recovered) {
+            out.insert("recoverRoundedCorners".into(), json!(true));
+        }
         match paths.as_slice() {
             [p] => {
                 out.insert("id".into(), json!(p.id.0));
@@ -255,7 +261,7 @@ impl CornerWidgets {
         let (id, w) = (self.paths.get(i)?.id, self.widget(i, k)?);
         let node = doc.node(id)?;
         let NodeKind::Path { path, .. } = &node.kind else { return None };
-        let lc = LiveCorners::of(node)?;
+        let lc = LiveCorners::for_widgets(node)?;
         let mut out = BezPath::new();
         for (sp, from) in path.subpaths.iter().zip(lc.sources()) {
             // A subpath whose anchors do not match its sources gives no cut rather than a wrong one.
@@ -318,7 +324,11 @@ pub fn double_click_unless(cx: &ToolContext, p: Point, any_path: bool, yields: i
         return None;
     }
     let corners: Vec<usize> = if clicked.picked { path.edited() } else { vec![clicked.corner.index] };
-    Some(Action::Dialog(DIALOG.into(), json!({ "id": path.id.0, "corners": corners })))
+    let mut params = json!({ "id": path.id.0, "corners": corners });
+    if path.recovered {
+        params["recoverRoundedCorners"] = json!(true);
+    }
+    Some(Action::Dialog(DIALOG.into(), params))
 }
 
 /// A path's uncut outline with its corners' radii and kinds, and the corners' space (to outline
@@ -415,7 +425,7 @@ impl CornerDrag {
             .then(|| {
                 let path = widgets.paths.get(widget.0)?;
                 let corner = path.widgets.get(widget.1)?.corner.index;
-                let lc = cx.doc.node(path.id).and_then(LiveCorners::of)?;
+                let lc = cx.doc.node(path.id).and_then(LiveCorners::for_widgets)?;
                 // While every corner of every selected path is selected (the paths selected
                 // whole), a Shift-click picks this corner alone, as the first click of "click one
                 // widget, then Shift-click the others" does: toggling it would deselect it and
@@ -462,7 +472,7 @@ impl CornerDrag {
             .paths
             .iter()
             .map(|w| {
-                let lc = cx.doc.node(w.id).and_then(LiveCorners::of)?;
+                let lc = cx.doc.node(w.id).and_then(LiveCorners::for_widgets)?;
                 let n = lc.base.anchor_count();
                 let relative = lc.radii_relative();
                 let mut radii: Vec<f64> = (0..n).map(|k| lc.radius(k)).collect();
