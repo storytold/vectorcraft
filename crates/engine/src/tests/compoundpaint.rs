@@ -268,6 +268,24 @@ fn contrast_measures_the_compounds_color_for_a_member() {
     }
 }
 
+#[test]
+fn contrast_uses_a_groups_top_fill_when_the_active_compound_row_is_missing() {
+    let (mut s, compound, [member, _], child) = compound_with_unused_paint(COMPOUNDS[0]);
+    let other_child = rect(&mut s, 145.0);
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [child.0, other_child.0]}));
+    run(&mut s, "select.set", json!({"ids": [child.0, other_child.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "appearance.addFill", json!({"ids": [group]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [group], "index": 0, "color": "#ff0000", "opacity": 50}));
+    run(&mut s, "appearance.addFill", json!({"ids": [compound.0]}));
+    run(&mut s, "select.set", json!({"ids": [member.0, group]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    s.fill_active = true;
+    let expected = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff", "opacity": 100}));
+    let measured = run(&mut s, "color.contrast", json!({"against": "#ffffff", "opacity": 100}));
+    assert_eq!(measured["ratio"], expected["ratio"]);
+}
+
 /// With a selected path of a compound, "below" is the art under the whole compound, not the compound's
 /// own fill.
 #[test]

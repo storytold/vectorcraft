@@ -1299,14 +1299,22 @@ pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
 }
 
+/// The distinct appearance owners shown for the selected subjects, in selection order.
+fn displayed_owners(app: &VectorcraftApp) -> impl Iterator<Item = &Node> {
+    let mut owners = std::collections::HashSet::new();
+    app.session
+        .active()
+        .into_iter()
+        .flat_map(|st| st.selection.subjects())
+        .filter_map(|id| app.session.appearance_subject(*id))
+        .filter(move |node| owners.insert(node.id))
+}
+
 /// The selected objects the panel lists (several, at least one differing from the first in
 /// appearance, opacity or blend mode): what their stacks share, and whether their opacity and blend
 /// mode differ. `None` for one object, or several alike.
 fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
-    let st = app.session.active()?;
-    let mut owners = std::collections::HashSet::new();
-    let nodes: Vec<&Node> =
-        st.selection.subjects().iter().filter_map(|id| app.session.appearance_subject(*id)).filter(|node| owners.insert(node.id)).collect();
+    let nodes: Vec<&Node> = displayed_owners(app).collect();
     let (first, rest) = nodes.split_first()?;
     let transparency = rest.iter().any(|n| n.opacity != first.opacity || n.blend != first.blend);
     if rest.is_empty() || (!transparency && rest.iter().all(|n| n.appearance == first.appearance)) {
@@ -1411,7 +1419,8 @@ fn activate(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
                 vectorcraft_doc::NodeKind::Text(_) => open_row_popup(app, "color", key),
                 vectorcraft_doc::NodeKind::Image(_) => {}
                 _ => {
-                    app.run("appearance.targetContents", json!({"id": n.id.0})).ok();
+                    let ids: Vec<_> = displayed_owners(app).map(|owner| owner.id.0).collect();
+                    app.run("appearance.targetContents", json!({"ids": ids})).ok();
                 }
             }
         }

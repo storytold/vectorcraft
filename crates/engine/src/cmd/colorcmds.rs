@@ -1956,9 +1956,7 @@ fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appe
     if let Some((first, index)) = active {
         let owner = selected_appearance_owner(st, n);
         let row = aligned_row(first, &owner.appearance, index);
-        if owner.appearance.item_of_kind(Some(row), !stroke).is_some() {
-            return vec![(owner, Some(row))];
-        }
+        return vec![(owner, owner.appearance.item_of_kind(Some(row), !stroke))];
     }
     let mut nodes = vec![];
     super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);

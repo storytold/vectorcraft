@@ -25,6 +25,26 @@ fn node(app: &VectorcraftApp) -> Arc<Node> {
     first_subject(app).expect("an object")
 }
 
+#[test]
+fn activating_shared_contents_selects_members_of_both_groups() {
+    let mut app = app_with_a_selected_rectangle();
+    let mut members = Vec::new();
+    let mut groups = Vec::new();
+    for x in [0, 50] {
+        let first = app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("shape.rectangle", json!({"x": x + 15, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        members.extend([first, second]);
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        groups.push(app.run("object.group", json!({})).unwrap()["id"].clone());
+    }
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    let mut selected: Vec<_> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, members);
+}
+
 /// The panel's picked rows, lead and anchor.
 fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
