@@ -337,7 +337,7 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     }
     let Some((clip, art)) = children.split_first() else { return Some(vec![]) };
     let paint = clip.clip_paint();
-    if paint.fill.is_some() || paint.stroke.is_some() {
+    if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
         return None;
     }
     // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;

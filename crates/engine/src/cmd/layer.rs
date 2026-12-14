@@ -1617,7 +1617,7 @@ mod tests {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, rest)) = children.split_first() else { return false };
                     let paint = clip.clip_paint();
-                    if (paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
+                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
                         return true;
                     }
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };

@@ -1538,7 +1538,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(app.run(id, params))
         }
-        "engine.commands" => ok(all_commands(app)),
+        "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
         #[cfg(not(target_arch = "wasm32"))]
