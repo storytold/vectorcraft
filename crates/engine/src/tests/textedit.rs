@@ -43,6 +43,67 @@ fn undo_labels(s: &Session) -> Vec<String> {
     s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect()
 }
 
+/// Parallel rotated labels have intersecting page bounds but separate text boxes.
+fn overlapping_rotated_labels() -> (Session, NodeId, NodeId, Point) {
+    use craft_geom::Affine;
+
+    let mut s = session();
+    let (back, front) = (text(&mut s, "MMMMMMMMMMMM"), text(&mut s, "MMMMMMMMMMMM"));
+    let local = obj(&s, back).local_bounds();
+    let advance = local.height() + 12.0;
+    let rotation = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let place = Affine::translate((200.0, 200.0)) * rotation;
+    for (id, offset) in [(back, 0.0), (front, advance)] {
+        let next = place * Affine::translate((0.0, offset)) * obj(&s, id).xf.inverse();
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": next.as_coeffs()})).unwrap();
+    }
+    let p = obj(&s, back).xf * local.center();
+    let front_text = obj(&s, front);
+    assert!(front_text.bounds().unwrap().contains(p), "the nearer label's page bounds reach the click");
+    assert!(!front_text.local_bounds().inflate(8.0, 8.0).contains(front_text.xf.inverse() * p), "the nearer label itself is clear of the click");
+    s.execute("select.none", &json!({})).unwrap();
+    (s, back, front, p)
+}
+
+#[test]
+fn the_type_tool_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "the Type tool must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
+#[test]
+fn selection_picks_the_rotated_label_under_the_click() {
+    let (mut s, back, _, p) = overlapping_rotated_labels();
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.doc().unwrap().selection.objects, [back]);
+}
+
+#[test]
+fn selection_double_click_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    click(&mut s, p.x, p.y);
+    click(&mut s, p.x, p.y);
+    let requests = s.pointer(&PointerEvent::new(PointerKind::DoubleClick, p.x, p.y), v).unwrap();
+    assert_eq!(requests, [UiRequest::SwitchTool("type".into())]);
+    // The canvas applies the request and replays the click with the Type tool to place the caret.
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("prevTool", &json!("selection"));
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "double-click must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
 #[test]
 fn edit_range_takes_paragraph_attributes_and_ruby() {
     let mut s = session();
