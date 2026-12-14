@@ -300,6 +300,401 @@ fn every_repeated_contour_moves_to_the_cut_layer_with_its_new_stroke() {
 }
 
 #[test]
+fn cut_layer_rejects_effects_on_source_containers() {
+    for effect in ["distort.transform", "pathfinder.add", "threeD.extrude", "addon.color.halftone"] {
+        let (mut s, cut) = setup();
+        let group = s
+            .edit("Wrap cut", |d, sel| {
+                let group = group_nodes(d, &[NodeId(cut)])?;
+                sel.set([group]);
+                Ok(group)
+            })
+            .unwrap();
+        let source_layer = s.doc().unwrap().doc.layers[0].id;
+        for owner in [group, source_layer] {
+            let before = s.doc().unwrap().doc.clone();
+            s.edit("Add container effect", |d, _| {
+                let params = if effect == "distort.transform" { json!({"moveH": 20}) } else { json!({}) };
+                let effect = vectorcraft_render::effects::new_effect(effect, &params).unwrap();
+                d.node_mut(owner).unwrap().appearance.effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let with_effect = s.doc().unwrap().doc.clone();
+            let selection = s.doc().unwrap().selection.clone();
+            let steps = undo_steps(&s);
+            let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut"})).unwrap_err().to_string();
+            assert!(err.contains("source container"), "{effect}: {err}");
+            assert_eq!(s.doc().unwrap().doc, with_effect);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), steps);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_layer_rejects_active_destination_effects_and_accepts_hidden_ones() {
+    let (mut s, cut) = setup();
+    let layer = s.edit("Add cut layer", |d, _| Ok(d.add_layer(Some("Die Cut")))).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "item": null, "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    let params = json!({"cutId": cut, "cutLayer": "Die Cut"});
+    let err = s.execute(CMD, &params).unwrap_err().to_string();
+    assert!(err.contains("destination layer"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+
+    s.edit("Hide effect", |d, _| {
+        d.node_mut(layer).unwrap().appearance.effects[0].visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let bounds_before = bounds(&s, cut);
+    let layer_before = s.doc().unwrap().doc.node(layer).unwrap().clone();
+    let result = s.execute(CMD, &params).unwrap();
+    assert_eq!(result["ids"], json!([cut]));
+    assert_eq!(result["cutIds"], result["ids"]);
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(cut)), Some(layer));
+    assert_eq!(bounds(&s, cut), bounds_before);
+    assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().appearance, layer_before.appearance);
+}
+
+#[test]
+fn cut_layer_ignores_geometry_effects_on_transparent_rows() {
+    for (owner_index, reason) in [(0, "source container"), (1, "source container"), (2, "destination layer")] {
+        for stroke in [false, true] {
+            let (mut s, cut) = setup();
+            let (owner, destination) = s
+                .edit("Set up cut containers", |d, sel| {
+                    let source = d.layers[0].id;
+                    let group = group_nodes(d, &[NodeId(cut)])?;
+                    sel.set([group]);
+                    let destination = d.add_layer(Some("Die Cut"));
+                    Ok(([group, source, destination][owner_index], destination))
+                })
+                .unwrap();
+            for opacity in [0.5, 0.0] {
+                s.edit("Set container appearance row", |d, _| {
+                    let paint = Paint::solid(vectorcraft_color::Color::BLACK);
+                    let mut item = if stroke {
+                        AppearanceItem::Stroke(StrokeLayer { opacity, ..StrokeLayer::new(paint, 1.0) })
+                    } else {
+                        AppearanceItem::Fill(vectorcraft_doc::FillLayer { opacity, ..vectorcraft_doc::FillLayer::new(paint) })
+                    };
+                    item.effects_mut().push(effects::new_effect("distort.transform", &json!({"moveH": 20})).unwrap());
+                    d.node_mut(owner).unwrap().appearance.items = vec![item];
+                    Ok(())
+                })
+                .unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let params = json!({"cutId": cut, "cutLayer": "Die Cut"});
+                let result = s.execute(CMD, &params);
+                if opacity > 0.0 {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(reason), "{err}");
+                    assert_eq!(s.doc().unwrap().doc, before);
+                } else {
+                    assert_eq!(result.unwrap()["cutIds"], json!([cut]));
+                    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(cut)), Some(destination));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_cut_layer_settings_leave_the_document_and_selection_intact() {
+    let (mut s, cut) = setup();
+    s.edit("Add incompatible cut layers", |d, _| {
+        let layer = d.add_layer(Some("Locked"));
+        d.node_mut(layer).unwrap().locked = true;
+        let masked = d.add_layer(Some("Masked"));
+        let mask_art = d.alloc_id();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::group(mask_art, vec![]), true);
+        d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(mask));
+        d.add_layer(Some("Duplicate"));
+        d.add_layer(Some("Duplicate"));
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    for (params, reason) in [
+        (json!({"cutStroke": {"color": "#ff00ff"}}), "needs a cut layer"),
+        (json!({"cutId": cut, "cutLayer": "   "}), "needs a layer name"),
+        (json!({"cutLayer": "Die Cut"}), "choose a cut path"),
+        (json!({"cutId": cut, "cutLayer": "Locked"}), "visible, unlocked and unclipped"),
+        (json!({"cutId": cut, "cutLayer": "Masked"}), "no opacity mask"),
+        (json!({"cutId": cut, "cutLayer": "Duplicate"}), "more than one layer"),
+        (json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"none": true}}), "needs a solid color or swatch"),
+    ] {
+        let err = s.execute(CMD, &params).unwrap_err().to_string();
+        assert!(err.contains(reason), "{params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
+fn cut_layer_recolors_an_existing_stroke_in_place() {
+    let (mut s, cut) = setup();
+    let id = NodeId(cut);
+    s.edit("Give the contour a stroke", |d, _| {
+        let stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 3.0);
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
+        Ok(())
+    })
+    .unwrap();
+    let position = bounds(&s, cut);
+    let before = s.doc().unwrap().doc.node(id).unwrap().appearance.items.len();
+    s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}})).unwrap();
+    let appearance = &s.doc().unwrap().doc.node(id).unwrap().appearance;
+    assert_eq!(appearance.items.len(), before);
+    let stroke = appearance.stroke().unwrap();
+    assert_eq!(stroke.width, 3.0);
+    assert_eq!(stroke.paint.color().unwrap().to_hex(), "#ff00ff");
+    assert_eq!(bounds(&s, cut), position);
+}
+
+#[test]
+fn cut_layer_refuses_to_prune_an_export_asset_member() {
+    for shared_asset in [false, true] {
+        let (mut s, cut) = setup();
+        let other = s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let (inner, root) = s
+            .edit("Wrap cut", |d, sel| {
+                let inner = group_nodes(d, &[NodeId(cut)])?;
+                let root = group_nodes(d, &[inner])?;
+                sel.set([root]);
+                Ok((inner, root))
+            })
+            .unwrap();
+        let ids = if shared_asset { vec![inner.0, other] } else { vec![root.0] };
+        s.execute("assets.add", &json!({"ids": ids, "multiple": false, "name": "Cut artwork"})).unwrap();
+        let state = s.doc().unwrap();
+        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+        let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
+        assert!(err.contains("export asset"), "{err}");
+        let state = s.doc().unwrap();
+        assert_eq!(state.doc, before);
+        assert_eq!(state.selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
+fn cut_layer_refuses_to_prune_a_variable_target() {
+    let (mut s, cut) = setup();
+    let group = s
+        .edit("Wrap cut", |d, sel| {
+            let group = group_nodes(d, &[NodeId(cut)])?;
+            sel.set([group]);
+            Ok(group)
+        })
+        .unwrap();
+    s.execute("variable.define", &json!({"name": "Show cut", "kind": "visibility"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Show cut", "ids": [group.0]})).unwrap();
+    let state = s.doc().unwrap();
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+    let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut"})).unwrap_err().to_string();
+    assert!(err.contains("variable binding"), "{err}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn cut_layer_refuses_to_prune_a_saved_selection_member() {
+    let (mut s, cut) = setup();
+    let (inner, root) = s
+        .edit("Wrap cut", |d, sel| {
+            let inner = group_nodes(d, &[NodeId(cut)])?;
+            let root = group_nodes(d, &[inner])?;
+            sel.set([inner]);
+            Ok((inner, root))
+        })
+        .unwrap();
+    s.execute("select.save", &json!({"name": "Cut group"})).unwrap();
+    s.select(|_, sel| sel.set([root])).unwrap();
+    let state = s.doc().unwrap();
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+    let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
+    assert!(err.contains("saved selection"), "{err}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+    s.execute("select.recall", &json!({"name": "Cut group"})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [inner]);
+}
+
+#[test]
+fn cut_layer_refuses_to_prune_an_object_slice() {
+    let (mut s, cut) = setup();
+    let root = s
+        .edit("Wrap cut", |d, sel| {
+            let inner = group_nodes(d, &[NodeId(cut)])?;
+            let root = group_nodes(d, &[inner])?;
+            sel.set([root]);
+            Ok(root)
+        })
+        .unwrap();
+    s.execute("object.slice.make", &json!({})).unwrap();
+    let state = s.doc().unwrap();
+    assert!(state.doc.slice_options(root).is_some());
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+    let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
+    assert!(err.contains("object slice"), "{err}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn cut_layer_refuses_to_prune_a_group_with_metadata() {
+    use vectorcraft_doc::{ObjectAttributes, ObjectTag};
+
+    let cases = [
+        (Some("Cut artwork".into()), ObjectAttributes::default()),
+        (None, ObjectAttributes { note: "Cut after printing".into(), ..Default::default() }),
+        (None, ObjectAttributes { tags: vec![ObjectTag { id: 1, name: "job".into(), value: "labels".into() }], ..Default::default() }),
+        (None, ObjectAttributes { data: vec![("stock".into(), "paper".into())], ..Default::default() }),
+    ];
+    for (name, metadata) in cases {
+        let (mut s, cut) = setup();
+        s.edit("Wrap cut", |d, sel| {
+            let inner = group_nodes(d, &[NodeId(cut)])?;
+            let root = group_nodes(d, &[inner])?;
+            // Pruning would remove the inner group before reaching the metadata on the root.
+            let group = d.node_mut(root).unwrap();
+            group.name = name;
+            group.edit_attrs(|attrs| *attrs = metadata);
+            sel.set([root]);
+            Ok(())
+        })
+        .unwrap();
+        let state = s.doc().unwrap();
+        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+        let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
+        assert!(err.contains("discard metadata on group"), "{err}");
+        let state = s.doc().unwrap();
+        assert_eq!(state.doc, before);
+        assert_eq!(state.selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
+fn cut_layer_prunes_only_groups_emptied_inside_selected_artwork() {
+    for keep_art in [false, true] {
+        let (mut s, cut) = setup();
+        let sibling = s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let (inner, selected, parent) = s
+            .edit("Wrap art", |d, sel| {
+                let inner = group_nodes(d, &[NodeId(cut)])?;
+                let mut children = vec![inner];
+                if keep_art {
+                    children.push(NodeId(sibling));
+                }
+                let selected = group_nodes(d, &children)?;
+                let parent = group_nodes(d, &[selected])?;
+                sel.set([selected]);
+                Ok((inner, selected, parent))
+            })
+            .unwrap();
+        s.execute("assets.add", &json!({"ids": [cut]})).unwrap();
+        if keep_art {
+            s.execute("assets.add", &json!({"ids": [selected.0]})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap();
+        let state = s.doc().unwrap();
+        assert_eq!(state.doc.assets, before.assets, "assets still point to the original cut and any surviving artwork");
+        assert!(state.doc.node(inner).is_none(), "the emptied inner group is removed");
+        let artwork = state.doc.node(parent).unwrap().children().unwrap();
+        if keep_art {
+            assert_eq!(artwork.len(), 2);
+            assert!(artwork.iter().all(|group| group.children().unwrap().len() == 1));
+            assert_eq!(state.doc.parent_of(NodeId(sibling)), Some(selected));
+            assert_eq!(result["ids"][0], selected.0);
+            assert_eq!(state.selection.objects.len(), 4);
+        } else {
+            assert!(artwork.is_empty(), "the unselected parent stays in the drawing");
+            assert_eq!(result["ids"], result["cutIds"]);
+            assert_eq!(state.selection.objects.len(), 2);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn cut_layer_copy_budget_skips_pruned_groups() {
+    let (mut s, cut) = setup();
+    let art = s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let root = s
+        .edit("Wrap cut", |d, sel| {
+            let mut root = NodeId(cut);
+            for _ in 0..25 {
+                root = group_nodes(d, &[root])?;
+            }
+            sel.set([root, NodeId(art)]);
+            Ok(root)
+        })
+        .unwrap();
+
+    let result = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "rows": 100, "columns": 100})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(root).is_none());
+    assert_eq!(result["ids"][0], art, "the only surviving artwork needs no wrapper group");
+    assert_eq!(result["count"], 10_000);
+    assert_eq!(result["cutIds"].as_array().unwrap().len(), 10_000);
+}
+
+#[test]
+fn cut_layer_copy_budget_counts_masks_and_rolls_back_extraction() {
+    let (mut s, cut) = setup();
+    let art: Vec<_> = (1..=23)
+        .map(|i| {
+            let id = s.execute("shape.rectangle", &json!({"x": i, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+            NodeId(id)
+        })
+        .collect();
+    s.edit("Wrap cut and mask artwork", |d, sel| {
+        let root = group_nodes(d, &[NodeId(cut)])?;
+        let mask = vectorcraft_doc::OpacityMask::new(Node::group(d.alloc_id(), vec![]), true);
+        d.node_mut(art[0]).unwrap().extras_mut().mask = Some(Box::new(mask));
+        sel.set(art.iter().copied().chain([root]));
+        Ok(())
+    })
+    .unwrap();
+    let state = s.doc().unwrap();
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+    // The 23 art objects, their wrapper, the mask and the cut make 26 objects per new cell.
+    let error = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "rows": 100, "columns": 100})).unwrap_err();
+    assert!(error.to_string().contains("the copies would hold more than"), "{error}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();
     assert!(s.execute(CMD, &json!({"rows": 0})).is_err());

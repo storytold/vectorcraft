@@ -4,7 +4,8 @@
 //!
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
-//! empty for the selection itself), `cutLayer` (optional destination) and `cutStroke` (an optional swatch).
+//! empty for the selection itself), `cutLayer` (optional destination) and `cutStroke` (an optional
+//! solid swatch for cuts sent to that layer).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -88,6 +89,10 @@ fn stroke_options(app: &VectorcraftApp) -> Vec<(String, Label)> {
     out
 }
 
+fn cut_layer(fields: &DialogFields) -> Option<&str> {
+    fields.text("cutLayer").map(str::trim).filter(|name| !name.is_empty())
+}
+
 fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, Label)>) -> Vec<Param> {
     let len = |key: &str, label: &'static str| Param::number(key, label, 0.0, 1.0, 2).length(lengths);
     vec![
@@ -96,8 +101,11 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
         len("gapX", tl!("Horizontal Gap")),
         len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
-        Param::new("cutLayer", tl!("Cut Layer"), ParamKind::text("")),
-        Param::new("cutStroke", tl!("Cut Stroke Swatch"), ParamKind::choice(strokes, Some(String::new()))),
+        // Update the condition in the staged fields so it applies to later entries in the same request.
+        Param::new("cutLayer", tl!("Cut Layer"), ParamKind::text("")).on_change(|fields| {
+            fields.set("__hasCutLayer", FieldValue::Bool(cut_layer(fields).is_some()));
+        }),
+        Param::new("cutStroke", tl!("Cut Stroke Swatch"), ParamKind::choice(strokes, Some(String::new()))).enabled_when("__hasCutLayer", true),
         Param::new("fill", tl!("Fill the Artboard"), ParamKind::bool(false)),
         len("margin", tl!("Margin")).enabled_when("fill", true),
         Param::new(
@@ -125,6 +133,7 @@ pub fn fields() -> DialogFields {
         ("fill", FieldValue::Bool(false)),
         ("cutId", FieldValue::Text(String::new())),
         ("cutLayer", FieldValue::Text(String::new())),
+        ("__hasCutLayer", FieldValue::Bool(false)),
         ("cutStroke", FieldValue::Text(String::new())),
         ("rotate", FieldValue::Text("none".into())),
     ])
@@ -146,11 +155,11 @@ fn params(f: &DialogFields) -> Value {
     if let Some(id) = f.text("cutId").and_then(|t| t.parse::<u64>().ok()) {
         p.insert("cutId".into(), json!(id));
     }
-    if let Some(layer) = f.text("cutLayer").map(str::trim).filter(|text| !text.is_empty()) {
+    if let Some(layer) = cut_layer(f) {
         p.insert("cutLayer".into(), json!(layer));
-    }
-    if let Some(swatch) = f.text("cutStroke").filter(|text| !text.is_empty()) {
-        p.insert("cutStroke".into(), json!({"swatch": swatch}));
+        if let Some(swatch) = f.text("cutStroke").filter(|text| !text.is_empty()) {
+            p.insert("cutStroke".into(), json!({"swatch": swatch}));
+        }
     }
     Value::Object(p)
 }
@@ -213,6 +222,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
     use super::*;
 
     #[test]
@@ -220,6 +231,23 @@ mod tests {
         let mut f = fields();
         assert!(params(&f).get("cutId").is_none());
         f.set("cutId", FieldValue::Text("42".into()));
+        assert_eq!(params(&f)["cutId"], json!(42));
+    }
+
+    #[test]
+    fn cut_stroke_swatch_is_sent_only_with_a_named_layer() {
+        let mut f = fields();
+        assert!(params(&f).get("cutLayer").is_none());
+        assert!(params(&f).get("cutStroke").is_none());
+        f.set("cutId", FieldValue::Text("42".into()));
+        f.set("cutLayer", FieldValue::Text(" Die Cut ".into()));
+        assert_eq!(params(&f)["cutLayer"], json!("Die Cut"));
+        assert!(params(&f).get("cutStroke").is_none());
+        f.set("cutStroke", FieldValue::Text("Magenta".into()));
+        assert_eq!(params(&f)["cutStroke"], json!({"swatch": "Magenta"}));
+        f.set("cutLayer", FieldValue::Text("   ".into()));
+        assert!(params(&f).get("cutLayer").is_none());
+        assert!(params(&f).get("cutStroke").is_none());
         assert_eq!(params(&f)["cutId"], json!(42));
     }
 
@@ -293,6 +321,69 @@ mod tests {
 
     fn objects(h: &Harness) -> usize {
         h.state().session.doc().unwrap().doc.layers[0].children().unwrap().len()
+    }
+
+    #[test]
+    fn cut_stroke_picker_requires_a_named_layer() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        let disabled = |h: &Harness| h.get_by_label("Cut Stroke Swatch").accesskit_node().is_disabled();
+        assert!(disabled(&h), "the picker starts disabled");
+        set(&mut h, "cutLayer", json!(" Die Cut "));
+        assert!(!disabled(&h), "a named layer enables the picker");
+        set(&mut h, "cutLayer", json!("   "));
+        assert!(disabled(&h), "clearing the name disables the picker again");
+    }
+
+    #[test]
+    fn clearing_cut_layer_disables_reset() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        let can_reset = |h: &Harness| h.state().dialogs().unwrap().with(|host| host.can_reset_by_id(id(h)));
+        assert!(!can_reset(&h), "the opening values do not need a reset");
+        set(&mut h, "cutLayer", json!("Die Cut"));
+        assert!(can_reset(&h), "the layer name can be reset");
+        set(&mut h, "cutLayer", json!(""));
+        assert!(!can_reset(&h), "clearing the layer name restores the opening values");
+    }
+
+    #[test]
+    fn cut_layer_and_swatch_can_be_set_and_confirmed_in_one_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = crate::testing::windowed(two_documents().with_control(rx));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let cut = app.session.doc().unwrap().selection.objects[0];
+        app.run("swatch.new", json!({"name": "Cut Ink", "color": "#ff00ff"})).unwrap();
+        open(&mut app);
+
+        let send = |app: &mut VectorcraftApp, params: Value| {
+            let (request, reply) = craft::automation::ControlRequest::new("ui.dialog.set", params);
+            tx.send(request).unwrap();
+            crate::testing::app_frame(app, &ctx, egui::RawInput::default());
+            reply.try_recv().expect("the dialog has answered")
+        };
+        let layer = json!({"field": "cutLayer", "value": " Die Cut "});
+        let stroke = json!({"field": "cutStroke", "value": "Cut Ink"});
+        let invalid = json!({"field": "cutStroke", "value": "Missing Ink"});
+        let reply = send(&mut app, json!({"field": "preview", "value": false}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let before = app.session.doc().unwrap().doc.clone();
+        let reply = send(&mut app, json!({"fields": [layer, invalid]}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        let reply = send(&mut app, json!({"fields": [stroke]}));
+        assert_eq!(reply["ok"], false, "the refused batch must leave the layer unset: {reply}");
+        assert_eq!(app.session.doc().unwrap().doc, before);
+
+        let fields = json!([{"field": "cutId", "value": cut.0.to_string()}, layer, stroke]);
+        let reply = send(&mut app, json!({"fields": fields, "action": "confirm"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let doc = &app.session.doc().unwrap().doc;
+        let layer = doc.layers.iter().find(|layer| layer.name.as_deref() == Some("Die Cut")).expect("the cut layer was created");
+        let cuts = layer.children().unwrap();
+        assert!(cuts.iter().any(|node| node.id == cut), "the original contour moved to the named layer");
+        assert!(cuts.iter().all(|node| node.appearance.stroke_paint().color().is_some_and(|color| color.to_hex() == "#ff00ff")));
     }
 
     #[test]
