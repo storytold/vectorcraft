@@ -3471,7 +3471,7 @@
 	Length:	Dĺžka:
 	Less	Menej
 	Let AI agents use this window	Povoliť agentom AI používať toto okno
-	Letter	Písmeno
+	Letter	Letter
 	Letter Spacing	Rozstupy písmen
 	Letter Spacing:	Rozstupy písmen:
 	Letterhead A4	Hlavičkový papier A4
@@ -5807,7 +5807,7 @@
 	Script Console	Konzola skriptov
 	Script File Access	Prístup skriptov k súborom
 	Script Palette Event	Udalosť palety skriptu
-	Scripts	Indexy
+	Scripts	Skripty
 	Scroll	Posúvať
 	Scroll Sideways with Cmd/Ctrl + Wheel	Posúvať do strán pomocou Cmd/Ctrl a kolieska
 	Scrollwork	Ornamenty
@@ -7825,7 +7825,7 @@
 	“{name}” is not tagged with a {model} profile.	„{name}“ nemá priradený profil {model}.
 	“{name}” is tagged with the {model} profile “{profile}”, which is not the {model} working space “{working}”.	„{name}“ má priradený profil {model} „{profile}“, ktorý sa líši od pracovného priestoru {model} „{working}“.
 	… {n} more lines	… ďalšie riadky ({n})
-	−Bin	−Kôš
+	−Bin	−Bin
 	▾ Default Actions	▾ Predvolené akcie
 	● Recording	● Nahrávanie
 	⚠ {chord} was already used by {names} — it has been removed there.	⚠ Skratku {chord} už používali položky {names}. Bola im odobratá.
