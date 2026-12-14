@@ -499,7 +499,8 @@ impl Session {
     }
 
     /// The Transparency panel's values for the selection or for the object whose mask is being
-    /// edited. A selected dynamic symbol part supplies its opacity and blend mode.
+    /// edited. An active type-path row supplies matched row values, with mixed values absent.
+    /// A selected dynamic symbol part supplies its opacity and blend mode.
     pub fn transparency_info(&self) -> TransparencyInfo {
         match (self.active(), transparency_targets(self, &Value::Null)) {
             (Some(st), Ok(ids)) => {
@@ -510,6 +511,24 @@ impl Session {
                 {
                     info.opacity = Some((f64::from(part.opacity) * 10_000.0).round() / 100.0);
                     info.blend = Some(part.blend);
+                }
+                if st.doc.mask_edit.is_none() && st.selection.is_type_paths() {
+                    let values: Vec<_> = self
+                        .appearance_item()
+                        .and_then(|index| super::typepath::rows(self, &st.selection.objects, index, "transparency.info").ok())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(id, index)| {
+                            let NodeKind::Text(t) = &st.doc.node(id)?.kind else { return None };
+                            let item = t.type_path_paint.as_deref()?.items.get(index)?;
+                            Some(((f64::from(item.opacity()) * 10_000.0).round() as i64, item.blend()))
+                        })
+                        .collect();
+                    info.opacity = values
+                        .first()
+                        .filter(|(opacity, _)| values.iter().all(|(other, _)| other == opacity))
+                        .map(|(opacity, _)| *opacity as f64 / 100.0);
+                    info.blend = values.first().filter(|(_, blend)| values.iter().all(|(_, other)| other == blend)).map(|(_, blend)| *blend);
                 }
                 info
             }
@@ -525,10 +544,11 @@ impl Session {
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    // Without `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
+    // Without non-null `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
     // whose picked mesh points and selected dynamic symbol part take the opacity (and the part the
     // blend mode).
-    let i = if p.get("ids").is_none() && p.get("id").is_none() {
+    let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let i = if !named {
         s.transparency_info()
     } else {
         let ids = transparency_targets(s, p)?;

@@ -596,6 +596,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.similar",
     "select.storedPath",
     "select.toggle",
+    "select.typePath",
     "select.update",
     "shape.arc",
     "shape.circleThroughPoints",
