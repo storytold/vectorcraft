@@ -6,13 +6,15 @@
 //! {color, transparency, overprint}, stroke: {color, transparency, overprint, weight, cap, join,
 //! miter, dash}}, character, paragraph}`, each leaf a bool).
 
-use craft::behavior::Mixed;
+use craft::behavior::{ColumnWidth, Mixed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::{Grid, Row};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
+use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
 
 use super::{form, host};
@@ -50,7 +52,7 @@ fn params() -> Vec<Param> {
     let sizes = SAMPLE_SIZES.iter().map(|(n, label)| (n.to_string(), Label::from(tl!(label)))).collect();
     vec![
         Param::new("sampleSize", tl!("Raster Sample Size:"), ParamKind::choice(sizes, Some("1".into()))),
-        Param::custom("trees", "", trees).companions(["pickUp", "apply"]),
+        Param::custom("trees", "", trees).companions(["pickUp", "apply"]).full_width(),
     ]
 }
 
@@ -103,38 +105,60 @@ fn set_all(v: &mut Value, on: bool) {
     }
 }
 
-/// The two trees side by side.
+/// The two trees share one indented label per row, with independent pick-up and apply controls.
 fn trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) -> egui::Response {
-    Row::new()
-        .show(ui, |ui, _| {
-            for (key, title) in [("pickUp", tl!("Eyedropper Picks Up:")), ("apply", tl!("Eyedropper Applies:"))] {
-                Stack::new().show(ui, |ui, _| {
-                    Text::new(title).show(ui);
-                    tree(ui, fields, key);
+    const COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.2), ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
+    let keys = ["pickUp", "apply"];
+    let titles = [tl!("Eyedropper Picks Up:"), tl!("Eyedropper Applies:")];
+    let mut values = keys.map(|key| match fields.get(key) {
+        Some(FieldValue::Json(value)) => value.clone(),
+        _ => Value::Null,
+    });
+    let mut changed = [false; 2];
+    let shown = Grid::new(COLUMNS).fill_width().show(ui, |ui, _| {
+        Text::new(tl!("Attributes")).role(TypeRole::BodyStrong).show(ui);
+        for title in titles {
+            Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
+                Text::new(title).role(TypeRole::BodyStrong).show(ui);
+            });
+        }
+        for &(path, label, depth) in TREE {
+            let label = tl!(label);
+            Row::new().indent(depth).fill_width().show(ui, |ui, _| {
+                Text::new(label).role(if depth == 0 { TypeRole::BodyStrong } else { TypeRole::Body }).show(ui);
+            });
+            for i in 0..keys.len() {
+                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
+                    if let Some(node) = values[i].pointer_mut(path) {
+                        changed[i] |= option_checkbox(ui, node, (keys[i], path), titles[i], label);
+                    }
                 });
             }
-        })
-        .output
+        }
+    });
+    for ((key, value), changed) in keys.into_iter().zip(values).zip(changed) {
+        if changed {
+            fields.set(key, FieldValue::Json(value));
+        }
+    }
+    shown.output
 }
 
-/// One tree (`key`: `pickUp` or `apply`) of checkboxes; a branch's box sets everything under it.
-fn tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str) {
-    let Some(FieldValue::Json(mut t)) = fields.get(key).cloned() else { return };
-    let mut changed = false;
-    for (path, label, depth) in TREE {
-        let Some(node) = t.pointer_mut(path) else { continue };
-        let s = state(node);
-        Row::new().indent(*depth).show(ui, |ui, _| {
-            let shown = s.map_or(Mixed::Mixed, Mixed::Same);
-            let out = Checkbox::new(Bind::given(shown)).label(tl!(label)).show(ui);
-            if clicked(out.response()) {
-                set_all(node, s != Some(true));
-                changed = true;
-            }
-        });
-    }
-    if changed {
-        fields.set(key, FieldValue::Json(t));
+fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), title: &str, label: &str) -> bool {
+    let shown = state(node).map_or(Mixed::Mixed, Mixed::Same);
+    let output = Checkbox::new(Bind::given(shown)).id_salt(key).show(ui);
+    let group = match key.1 {
+        path if path.starts_with("/appearance/fill/") => tl!("Focal Fill"),
+        path if path.starts_with("/appearance/stroke/") => tl!("Focal Stroke"),
+        _ => "",
+    };
+    let name = if group.is_empty() { format!("{title} {label}") } else { format!("{title} {group} {label}") };
+    output.response().clone().accessible_name(name);
+    if let Some(&on) = output.value() {
+        set_all(node, on);
+        true
+    } else {
+        false
     }
 }
 
@@ -143,6 +167,70 @@ mod tests {
     use super::super::tests_rectangular_grid::{field_of, set_of, try_confirm};
     use super::*;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn the_dialog_paints_complete_aligned_rows_and_keeps_each_column_independent() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut ready = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(480.0, 740.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut ready, true) {
+                    crate::testing::install(ui.ctx());
+                    app.adopt_context(ui.ctx());
+                    return;
+                }
+                if let Some(dialogs) = app.dialogs() {
+                    dialogs.with(|host| host.run(ui));
+                }
+                host::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        open(h.state_mut());
+        h.run_steps(3);
+
+        let labels = |name: &str| -> Vec<egui::Rect> {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    let egui::Shape::Text(text) = &clipped.shape else { return None };
+                    if text.galley.text() != name {
+                        return None;
+                    }
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(clipped.clip_rect.expand(1.0).contains_rect(bounds), "{name} is clipped");
+                    Some(bounds)
+                })
+                .collect()
+        };
+        let dash = labels("Dash Pattern");
+        assert_eq!(dash.len(), 1, "the two settings share one complete label");
+        assert_eq!(labels("Miter Limit").len(), 1);
+        assert_eq!(labels("Transparency").len(), 3);
+        assert!(dash[0].left() > labels("Focal Stroke")[0].left(), "subordinate attributes are indented");
+
+        h.get_by_label("Eyedropper Applies: Focal Stroke").click();
+        h.run_steps(2);
+        h.get_by_label("Eyedropper Picks Up: Focal Stroke Dash Pattern").click();
+        h.run_steps(2);
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        let saved = h.state().session.prefs.eyedropper;
+        assert!(!saved.apply.appearance.stroke.dash && !saved.apply.appearance.stroke.color);
+        assert!(!saved.pick_up.appearance.stroke.dash && saved.pick_up.appearance.stroke.color);
+
+        open(h.state_mut());
+        h.run_steps(2);
+        h.get_by_label("Eyedropper Applies: Focal Stroke").click();
+        h.run_steps(2);
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.prefs.eyedropper, saved);
+    }
 
     #[test]
     fn the_trees_set_the_options() {
