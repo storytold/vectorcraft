@@ -134,7 +134,7 @@ pub fn refresh(app: &mut VectorcraftApp, now: f64) {
     if !due {
         return;
     }
-    let has = if key.is_some() { app.session.execute("links.list", &json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
+    let has = if key.is_some() { app.session.links_view_list(&json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
     app.ui.link_statuses = Present { key, at: now, has };
 }
 

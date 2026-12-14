@@ -3607,15 +3607,15 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
-    /// List links for the desktop panel, where the worker supplies DCS content checks.
-    pub fn links_panel_list(&mut self, p: &Value) -> Result<Value> {
+    /// List links for a desktop view using the worker’s DCS content checks.
+    pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
         let empty = BTreeSet::new();
         list_with_plates(self, p, Some(self.scanned_plate_links().unwrap_or(&empty)))
     }
 
-    /// Inspect a link for the desktop panel, where the worker supplies DCS content checks.
-    pub fn links_panel_info(&mut self, p: &Value) -> Result<Value> {
+    /// Inspect a link for a desktop view using the worker’s DCS content checks.
+    pub fn links_view_info(&mut self, p: &Value) -> Result<Value> {
         let scanned = self.scanned_plate_links().cloned().unwrap_or_default();
         info_with_plates(self, p, Some(&scanned))
     }
