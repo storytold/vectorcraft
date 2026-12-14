@@ -740,17 +740,76 @@ mod mask_tests {
         use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
         use vectorcraft_doc::{NodeId, OpacityMask};
 
-        let mut d = Document::new(10.0, 10.0);
-        let mut art = Node::group(NodeId(1), vec![]);
-        art.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(2), vec![]), true)));
-        let brush = Brush { name: "Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
-        let other = serde_json::json!({"type": "future", "name": "Unrecognized", "data": [1, 2, 3]});
-        d.unknown.insert(DOC_KEY.into(), serde_json::json!([other, brush]));
-
-        let settings = PrintSettings::default();
-        let plate = Separator::new(&d, &settings, false).plate("Black");
-        assert_eq!(plate.unknown[DOC_KEY][0], other);
-        assert_eq!(vectorcraft_brush::library(&plate)[0].name, "Mask");
+        for scenario in ["untouched", "updated", "copied", "missing-image"] {
+            let mut d = separation_report("/DeviceGray", 2, 8, "", "0080", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+            let mut image = None;
+            d.walk(|node| {
+                if matches!(node.kind, NodeKind::Image(_)) {
+                    image = Some(node.clone());
+                }
+            });
+            let image = image.unwrap();
+            let NodeKind::Image(im) = &image.kind else { panic!("image") };
+            let source_key = im.key.clone();
+            let original = d.images[&source_key].clone();
+            if scenario == "missing-image" {
+                d.images.remove(&source_key);
+            }
+            let mut art = Node::group(NodeId(1), vec![]);
+            if scenario != "untouched" {
+                art.extras_mut().mask = Some(Box::new(OpacityMask::new(image, true)));
+            }
+            let brush = Brush { name: "Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+            let other = serde_json::json!({"type": "future", "name": "Unrecognized", "data": [1, 2, 3]});
+            let mut untouched = serde_json::to_value(Brush {
+                name: "Plain".into(),
+                kind: BrushKind::Scatter(Scatter { art: Node::group(NodeId(3), vec![]), ..Default::default() }),
+            })
+            .unwrap();
+            untouched["futureField"] = serde_json::json!({"keep": true});
+            let raw = serde_json::json!([other, untouched, null, brush, other]);
+            d.unknown.insert(DOC_KEY.into(), raw.clone());
+            if scenario == "copied" {
+                let mut mask_art = Node::path(
+                    d.alloc_id(),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+                    vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+                );
+                for item in &mut mask_art.appearance.items {
+                    if let AppearanceItem::Stroke(stroke) = item {
+                        stroke.brush = Some("Mask".into());
+                    }
+                }
+                let mut owner = Node::group(d.alloc_id(), vec![]);
+                owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_art, true)));
+                d.insert(d.default_layer(), 0, owner).unwrap();
+            }
+            let settings = PrintSettings::default();
+            let plate = Separator::new(&d, &settings, false).plate("SpotRed");
+            let entries = plate.unknown[DOC_KEY].as_array().unwrap();
+            for slot in [0, 1, 2, 4] {
+                assert_eq!(entries[slot], raw[slot], "{scenario}: untouched slot {slot}");
+            }
+            assert_eq!(d.unknown[DOC_KEY], raw, "source library stays intact");
+            let brushes = vectorcraft_brush::library(&plate);
+            assert_eq!(brushes[1].name, "Mask", "updated brush keeps its slot");
+            assert_eq!(entries.len(), if scenario == "copied" { 6 } else { 5 });
+            if scenario == "untouched" {
+                assert_eq!(plate.unknown[DOC_KEY], raw);
+                continue;
+            }
+            for brush in &brushes[1..] {
+                let mask = brush.art()[0].extras().mask.as_ref().unwrap();
+                let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
+                if scenario == "missing-image" {
+                    assert_eq!(im.key, source_key);
+                    assert!(!plate.images.contains_key(&im.key));
+                } else {
+                    assert_ne!(im.key, source_key);
+                    assert_eq!(plate.images[&im.key], original);
+                }
+            }
+        }
     }
 
     /// The imported images' blobs, in paint order.

@@ -302,9 +302,6 @@ fn a_colorized_warped_image_is_written_once_for_all_its_pieces() {
     }
 }
 
-/// Printed separations keep a colorized image's pixels on every plate and separate its color:
-/// a spot-colorized image prints on its ink's plate only. An uncolorized image of the same pixels
-/// is separated as before.
 /// Private colorized-image keys cannot overwrite a different artwork resource.
 #[test]
 fn separation_private_image_keys_do_not_replace_artwork() {
@@ -362,6 +359,9 @@ fn separation_private_image_keys_do_not_replace_artwork() {
     }
 }
 
+/// Printed separations keep a colorized image's pixels on every plate and separate its color:
+/// a spot-colorized image prints on its ink's plate only. An uncolorized image of the same pixels
+/// is separated as before.
 #[test]
 fn separations_print_the_image_on_its_ink_plate() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
