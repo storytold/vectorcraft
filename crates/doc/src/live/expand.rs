@@ -471,7 +471,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     }
 }
 
-/// A live object evaluated into a plain group (keeping the object's id, name and transparency).
+/// A live object evaluated into a group (keeping the object's id, name and transparency).
 pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
     expanded_group_hooks(n, outline.into())
 }
@@ -479,8 +479,17 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let children = expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
-    let mut g = Node::new(n.id, NodeKind::Group { children, clip: false });
+    let mut expanded = expand_live_hooks(n, hooks);
+    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
+        && expanded.len() == 1
+        && expanded[0].clips()
+    {
+        let mut clip = expanded.remove(0);
+        clip.id = n.id;
+        clip
+    } else {
+        Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
+    };
     g.name = n.name.clone();
     g.visible = n.visible;
     g.locked = n.locked;

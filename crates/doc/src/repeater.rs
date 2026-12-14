@@ -253,33 +253,42 @@ impl BoundaryIndex {
             .collect();
         Self { bounds, children, segments, rule, components: vec![bounds] }
     }
-    fn visit(&self, query: Rect, f: &mut impl FnMut(&craft_geom::kurbo::PathSeg, &BezPath) -> bool) -> bool {
+    fn visit(&self, query: Rect, work_left: &mut usize, f: &mut impl FnMut(&craft_geom::kurbo::PathSeg, &BezPath) -> bool) -> Option<bool> {
         use craft_geom::kurbo::Shape;
         fn overlaps(a: Rect, b: Rect) -> bool {
             a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
         }
+        *work_left = work_left.checked_sub(1)?;
         if !overlaps(self.bounds, query) {
-            return false;
+            return Some(false);
         }
         for (s, path) in &self.segments {
+            *work_left = work_left.checked_sub(1)?;
             if overlaps(s.bounding_box(), query) {
                 #[cfg(test)]
                 SEGMENT_QUERIES.with(|n| n.set(n.get() + 1));
                 if f(s, path) {
-                    return true;
+                    return Some(true);
                 }
             }
         }
-        self.children.iter().any(|c| c.visit(query, f))
+        for child in &self.children {
+            if child.visit(query, work_left, f)? {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
     #[cfg(test)]
     fn inside(&self, rule: FillRule, p: Point) -> bool {
         use craft_geom::kurbo::Shape;
         let mut winding = 0;
-        self.visit(Rect::new(f64::NEG_INFINITY, p.y, p.x, p.y), &mut |_, path| {
+        let mut work_left = usize::MAX;
+        self.visit(Rect::new(f64::NEG_INFINITY, p.y, p.x, p.y), &mut work_left, &mut |_, path| {
             winding += path.winding(p);
             false
-        });
+        })
+        .expect("unlimited test query");
         match rule {
             FillRule::NonZero => winding != 0,
             FillRule::EvenOdd => winding % 2 != 0,
@@ -290,22 +299,17 @@ impl BoundaryIndex {
         use craft_geom::kurbo::Shape;
         *work_left = work_left.checked_sub(1)?;
         let mut winding = 0;
-        let exhausted = self.visit(Rect::new(f64::NEG_INFINITY, p.y, p.x, p.y), &mut |_, path| {
-            let Some(left) = work_left.checked_sub(1) else { return true };
-            *work_left = left;
+        self.visit(Rect::new(f64::NEG_INFINITY, p.y, p.x, p.y), work_left, &mut |_, path| {
             winding += path.winding(p);
             false
-        });
-        if exhausted {
-            return None;
-        }
+        })?;
         Some(match rule {
             FillRule::NonZero => winding != 0,
             FillRule::EvenOdd => winding % 2 != 0,
         })
     }
-    fn overlaps(&self, cell: Rect) -> bool {
-        self.visit(cell, &mut |_, _| true)
+    fn overlaps(&self, cell: Rect, work_left: &mut usize) -> Option<bool> {
+        self.visit(cell, work_left, &mut |_, _| true)
     }
     /// Conservative inner-coordinate spans for a row or column. Exact intersections fill
     /// interiors; edge boxes retain small components that none of the probes can see.
@@ -324,9 +328,7 @@ impl BoundaryIndex {
         } else {
             Line::new((self.bounds.x0 - 1.0, at), (self.bounds.x1 + 1.0, at))
         };
-        let exhausted = self.visit(query, &mut |s, _| {
-            let Some(left) = work_left.checked_sub(1) else { return true };
-            *work_left = left;
+        self.visit(query, work_left, &mut |s, _| {
             // Monotonic pieces give each crossing a direction, including curves whose
             // derivative vanishes on the row. Include the lower endpoint only, as winding
             // queries do, so shared vertices and tangencies do not add extra winding.
@@ -361,10 +363,7 @@ impl BoundaryIndex {
             }
             spans.push((lo - inner_pad, hi + inner_pad));
             false
-        });
-        if exhausted {
-            return None;
-        }
+        })?;
         // Coalesce coincident coordinates before sorting: many copies of one contour
         // must not spend the budget sorting the same two crossings over and over.
         let mut crossings: Vec<_> = crossings.into_values().collect();
@@ -414,6 +413,39 @@ fn charge_sort(len: usize, work_left: &mut usize) -> Option<()> {
 fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -> Vec<Cell> {
     cells_indexed(grid, half, None, |c, _| Some(keep(c))).unwrap_or_default()
 }
+// Keep integer indices and the next two-index increment exact in floating-point cell centers.
+fn cell_index(value: f64) -> Option<i64> {
+    let last = ((1_u64 << f64::MANTISSA_DIGITS) - 2) as f64;
+    (value.is_finite() && value.abs() <= last).then_some(value as i64)
+}
+
+fn cell_axis(fixed: bool, half: f64, extent: f64, step: f64, shift: f64, reverse: bool) -> Option<(f64, f64, i64, i64)> {
+    if fixed {
+        let n = cell_index((2.0 * half / step).round().max(1.0))?;
+        let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
+        Some(if reverse { (fitted, half - fitted / 2.0, 1 - n, 0) } else { (fitted, -half + fitted / 2.0, 0, n - 1) })
+    } else {
+        let k = cell_index((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil())?;
+        Some((step, 0.0, -k, k))
+    }
+}
+
+fn merge_ranges(mut ranges: Vec<(i64, i64)>, work_left: &mut usize) -> Option<Vec<(i64, i64)>> {
+    charge_sort(ranges.len(), work_left)?;
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = vec![];
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    Some(merged)
+}
+
 fn cells_indexed(
     grid: &RepeaterGrid,
     half: Vec2,
@@ -425,23 +457,8 @@ fn cells_indexed(
     // center sits half a fitted step inside the edge. Each row and column keeps that count, and
     // a shift moves its cells along it. Otherwise one cell sits on the center and the grid runs past both edges by the
     // cell's half-extent, and by as many more steps as the shift along that axis moves a row or column.
-    let axis = |half: f64, extent: f64, step: f64, shift: f64, reverse: bool| -> (f64, f64, i64, i64) {
-        if grid.fixed_tile_count {
-            let n = (2.0 * half / step).round().clamp(1.0, 1e6) as i64;
-            let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
-            if reverse {
-                // Negating the original indices preserves parity even when the count is even.
-                (fitted, half - fitted / 2.0, 1 - n, 0)
-            } else {
-                (fitted, -half + fitted / 2.0, 0, n - 1)
-            }
-        } else {
-            let k = ((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil()).min(1e6) as i64;
-            (step, 0.0, -k, k)
-        }
-    };
-    let (sx, x0, i0, i1) = axis(half.x, grid.extent_w, step.x, grid.shift_x, false);
-    let (sy, y0, j0, j1) = axis(half.y, grid.extent_h, step.y, grid.shift_y, grid.reverse_rows);
+    let (sx, x0, i0, i1) = cell_axis(grid.fixed_tile_count, half.x, grid.extent_w, step.x, grid.shift_x, false)?;
+    let (sy, y0, j0, j1) = cell_axis(grid.fixed_tile_count, half.y, grid.extent_h, step.y, grid.shift_y, grid.reverse_rows)?;
     let (shift_x, shift_y) = (grid.shift_x / 100.0 * sx, grid.shift_y / 100.0 * sy);
     if !(shift_x.is_finite() && shift_y.is_finite()) {
         return None;
@@ -464,7 +481,7 @@ fn cells_indexed(
     };
     // Only these two intervals can reach the bounds, for even and odd inner indices.
     // Merge them in paint order without visiting the potentially huge gap between them.
-    let mut ranges = if let Some(index) = index {
+    let ranges = if let Some(index) = index {
         index
             .components
             .iter()
@@ -479,19 +496,7 @@ fn cells_indexed(
     } else {
         vec![interval(outer, o0, os, reach), interval(outer, o0 + od, os, reach)]
     };
-    charge_sort(ranges.len(), &mut work_left)?;
-    ranges.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = vec![];
-    for (lo, hi) in ranges {
-        if let Some(last) = merged.last_mut()
-            && lo <= last.1.saturating_add(1)
-        {
-            last.1 = last.1.max(hi);
-        } else {
-            merged.push((lo, hi));
-        }
-    }
-    let mut ranges = merged;
+    let mut ranges = merge_ranges(ranges, &mut work_left)?;
 
     let reverse_outer = grid.reverse_rows && !grid.vertical_first;
     let reverse_inner = grid.reverse_rows && grid.vertical_first;
@@ -511,7 +516,7 @@ fn cells_indexed(
         // The other coordinate depends only on the inner index's parity. Visit each allowed
         // parity in order, skipping rejected cells without scanning the entire index range.
         let outer_at = o0 + a as f64 * os;
-        let mut spans = if let Some(index) = index {
+        let spans = if let Some(index) = index {
             let (op, ip) = if !grid.clipped {
                 (0.0, 0.0)
             } else if grid.vertical_first {
@@ -528,18 +533,7 @@ fn cells_indexed(
         } else {
             vec![(lo, hi)]
         };
-        charge_sort(spans.len(), &mut work_left)?;
-        spans.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = vec![];
-        for (a, b) in spans {
-            if let Some(last) = merged.last_mut()
-                && a <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(b);
-            } else {
-                merged.push((a, b));
-            }
-        }
+        let mut merged = merge_ranges(spans, &mut work_left)?;
         if reverse_inner {
             merged.reverse();
         }
@@ -607,7 +601,7 @@ fn inside(path: &BezPath, rule: FillRule, p: Point) -> bool {
 
 /// Whether the cell fit can be represented by a finite transform.
 pub fn fit_scale(grid: &RepeaterGrid, source: Rect) -> Option<f64> {
-    let fit = |extent: f64, length: f64| if length > 1e-9 { extent / length } else { f64::INFINITY };
+    let fit = |extent: f64, length: f64| if length > 0.0 { extent / length } else { f64::INFINITY };
     let s = grid.content / 100.0 * fit(grid.extent_w, source.width()).min(fit(grid.extent_h, source.height()));
     (s.is_finite()
         && source.center().x.is_finite()
@@ -629,7 +623,7 @@ pub fn boundary_has_area(path: &BezPath, rule: FillRule) -> bool {
     // An interior witness proves positive area cheaply, including regions narrower than
     // the sweep tolerance. Failure to find a witness does not prove the boundary is empty.
     let index = BoundaryIndex::new(normalized.segments().collect(), rule);
-    // Charge probes and exact segment windings across both passes. Coincident contours
+    // Charge probes, index nodes, and segment tests across both passes. Coincident contours
     // defeat spatial pruning, so limiting rows and layout candidates alone is insufficient.
     let mut work_left = MAX_REPEATER_WORK;
     let mut has_interior_witness = |candidate: &BezPath| -> Option<bool> {
@@ -684,7 +678,7 @@ pub fn repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath
 /// A valid layout with no eligible cells returns an empty vector.
 pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Option<Vec<Affine>> {
     let size = source.size();
-    if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {
+    if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 0.0 && size.height <= 0.0) {
         return None;
     }
     use craft_geom::kurbo::Shape;
@@ -719,7 +713,7 @@ pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: 
         }
         // A clipped cell that a segment of the boundary may cross is kept too: the clip cuts it.
         let cell = Rect::new(c.at.x - hw, c.at.y - hh, c.at.x + hw, c.at.y + hh);
-        Some(grid.clipped && index.overlaps(cell))
+        Some(grid.clipped && index.overlaps(cell, work_left)?)
     };
     let s = fit_scale(grid, source)?;
     let to_origin = Affine::translate(-source.center().to_vec2());
@@ -761,6 +755,72 @@ mod tests {
 
     fn centers(v: &[Affine], source: Rect) -> Vec<Point> {
         v.iter().map(|m| *m * source.center()).collect()
+    }
+
+    #[test]
+    fn repeater_revision_rejected_boxes_spend_work() {
+        let path = square(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let index = BoundaryIndex::new(path.segments().collect(), FillRule::NonZero);
+        // The root overlaps, but the first segment box does not reach this ray.
+        assert_eq!(index.inside_limited(FillRule::NonZero, Point::new(5.0, 5.0), &mut 2), None);
+        assert_eq!(index.inside_limited(FillRule::NonZero, Point::new(5.0, 5.0), &mut 100), Some(true));
+        assert_eq!(index.inside_limited(FillRule::NonZero, Point::new(-5.0, 5.0), &mut 100), Some(false));
+        assert!(index.spans(5.0, false, 0.0, 0.0, &mut 2).is_none());
+        assert_eq!(index.overlaps(Rect::new(2.0, 2.0, 3.0, 3.0), &mut 1), None);
+        assert_eq!(index.overlaps(Rect::new(2.0, 2.0, 3.0, 3.0), &mut 100), Some(false));
+        assert_eq!(index.overlaps(Rect::new(-1.0, -1.0, 1.0, 1.0), &mut 100), Some(true));
+        let mut complex = path.clone();
+        complex.extend(square(Rect::new(20.0, 20.0, 30.0, 30.0)));
+        complex.extend(square(Rect::new(40.0, 40.0, 50.0, 50.0)));
+        let tree = BoundaryIndex::new(complex.segments().collect(), FillRule::NonZero);
+        assert_eq!(tree.inside_limited(FillRule::NonZero, Point::new(5.0, 5.0), &mut 2), None);
+        assert_eq!(tree.inside_limited(FillRule::NonZero, Point::new(5.0, 5.0), &mut 100), Some(true));
+    }
+
+    #[test]
+    fn repeater_revision_sparse_distant_components() {
+        let step = 1.0 / 1024.0;
+        let source = Rect::new(0.0, 0.0, step, step);
+        let mut g = grid(1.0, 0.0);
+        g.extent_w = step;
+        g.extent_h = step;
+        g.clipped = false;
+        for vertical in [false, true] {
+            g.vertical_first = vertical;
+            let mut boundary = square(Rect::new(0.0, 0.0, 4.0 * step, 4.0 * step));
+            boundary.extend(square(Rect::new(3000.0, 0.0, 3000.0 + 4.0 * step, 4.0 * step)));
+            let copies = checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).unwrap();
+            assert!(copies.iter().any(|m| (*m * source.center()).x < 1.0));
+            assert!(copies.iter().any(|m| (*m * source.center()).x > 2999.0));
+            g.extent_w = 1e-30;
+            assert!(checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).is_none());
+            g.extent_w = step;
+        }
+        let ranges = vec![(-3, 0), (0, 2), (5, 8)];
+        assert_eq!(merge_ranges(ranges.clone(), &mut 100), Some(vec![(-3, 2), (5, 8)]));
+        assert!(merge_ranges(ranges, &mut 0).is_none());
+        assert!(merge_ranges(vec![], &mut 0).unwrap().is_empty());
+        let fitted = cell_axis(true, 1_500_000.0, 1.0, 1.0, 0.0, false).unwrap();
+        assert!(fitted.3 > 1_000_000, "fixed counts are not silently capped either");
+        assert!(fitted.0 <= 1.0, "the requested step is preserved when the count fits exactly");
+        for reverse in [false, true] {
+            assert!(cell_axis(true, 5.0, 1.0, 1.0, 0.0, reverse).is_some());
+            assert!(cell_axis(true, 1e30, 1.0, 1.0, 0.0, reverse).is_none());
+        }
+    }
+
+    #[test]
+    fn repeater_revision_fit_uses_every_positive_dimension() {
+        let mut g = grid(1.0, 0.0);
+        g.extent_w = 1e-10;
+        g.extent_h = 10.0;
+        assert!(fit_scale(&g, Rect::new(0.0, 0.0, 5e-10, 10.0)).unwrap() < 0.21);
+        assert_eq!(fit_scale(&g, Rect::new(0.0, 0.0, 0.0, 10.0)), Some(1.0));
+        assert!(fit_scale(&g, Rect::ZERO).is_none());
+        g.extent_w = 1.0;
+        g.extent_h = 1.0;
+        let tiny = Rect::new(0.0, 0.0, 1e-10, 1e-10);
+        assert!(!checked_repeater_transforms(&g, tiny, &square(Rect::new(0.0, 0.0, 2.0, 2.0)), FillRule::NonZero).unwrap().is_empty());
     }
 
     #[test]
@@ -934,7 +994,8 @@ mod tests {
         let index = BoundaryIndex::new(path.segments().collect(), FillRule::NonZero);
         SEGMENT_QUERIES.with(|n| n.set(0));
         assert!(index.inside(FillRule::NonZero, Point::new(1.0, 1.0)));
-        assert!(!index.overlaps(Rect::new(100.0, 100.0, 101.0, 101.0)));
+        let mut work_left = MAX_REPEATER_WORK;
+        assert!(!index.overlaps(Rect::new(100.0, 100.0, 101.0, 101.0), &mut work_left).unwrap());
         SEGMENT_QUERIES.with(|n| assert!(n.get() < path.segments().count() / 10));
     }
 
@@ -1062,8 +1123,9 @@ mod tests {
                     assert_eq!(index.inside(rule, p), inside(&path, rule, p));
                 }
             }
-            assert!(index.overlaps(Rect::new(-1.0, -1.0, 1.0, 1.0)));
-            assert!(!index.overlaps(Rect::new(200.0, 200.0, 201.0, 201.0)));
+            let mut work_left = MAX_REPEATER_WORK;
+            assert!(index.overlaps(Rect::new(-1.0, -1.0, 1.0, 1.0), &mut work_left).unwrap());
+            assert!(!index.overlaps(Rect::new(200.0, 200.0, 201.0, 201.0), &mut work_left).unwrap());
         }
         let tiny = square(Rect::new(1.0, 1.0, 2.0, 2.0));
         assert!(!repeater_transforms(&grid(100.0, 0.0), Rect::new(0.0, 0.0, 1.0, 1.0), &tiny, FillRule::NonZero).is_empty());
@@ -1357,13 +1419,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_index_intervals_skip_parity_adjustments() {
+    fn unrepresentable_index_intervals_refuse_before_parity_adjustments() {
         for vertical_first in [false, true] {
             let plain = RepeaterGrid { vertical_first, ..grid(10.0, 10.0) };
-            let expected: Vec<Cell> = cells(&plain, Vec2::new(50.0, 50.0), |c| !odd(c.column) && !odd(c.row));
-            // Exercise the interval guard directly, even though public layouts reject this shift.
+            assert!(cells_indexed(&plain, Vec2::new(50.0, 50.0), None, |_, _| Some(true)).is_some());
+            // An unrepresentable index is refused instead of truncating the requested range.
             let far = RepeaterGrid { shift_x: -1e300, shift_y: -1e300, ..plain };
-            assert_eq!(cells(&far, Vec2::new(50.0, 50.0), |_| true), expected);
+            assert!(cells_indexed(&far, Vec2::new(50.0, 50.0), None, |_, _| Some(true)).is_none());
         }
     }
 

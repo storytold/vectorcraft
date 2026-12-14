@@ -155,12 +155,10 @@ fn expand_gives_a_clip_group_of_plain_copies() {
     s.execute("object.repeat.expand", &json!({})).unwrap();
     let d = &s.doc().unwrap().doc;
     let n = d.node(r).unwrap();
-    let NodeKind::Group { children, clip: false } = &n.kind else { panic!("a group, {:?}", n.kind) };
-    let [inner] = children.as_slice() else { panic!("one clip group") };
-    let NodeKind::Group { children, clip: true } = &inner.kind else { panic!("a clip group") };
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("a clip group") };
     assert_eq!(children.len(), copies + 1);
     let mut ids: Vec<NodeId> = vec![];
-    inner.walk(&mut |c| ids.push(c.id));
+    n.walk(&mut |c| ids.push(c.id));
     assert!(ids.iter().all(|id| *id != NodeId(0)), "every expanded node has an id");
 }
 
@@ -285,4 +283,57 @@ fn finite_options_whose_steps_overflow_are_refused() {
     assert!(s.execute("object.repeater.options", &json!({"extentH": f64::MAX, "spaceY": f64::MAX})).is_err());
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn repeater_revision_arrange_keeps_history_at_boundary() {
+    let mut s = session();
+    let (boundary, art) = shapes(&mut s);
+    let extra = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    // Include an explicit boundary with two source shapes.
+    select(&mut s, &[art, extra, boundary]);
+    s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap();
+    select(&mut s, &[art]);
+    let before = undo_steps(&s);
+    s.execute("object.arrange.bringForward", &json!({})).unwrap();
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[extra]);
+    let redo = s.doc().unwrap().history.redo.len();
+    for cmd in ["object.arrange.bringForward", "object.arrange.bringToFront"] {
+        s.execute(cmd, &json!({})).unwrap();
+        assert_eq!(undo_steps(&s), before);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+    }
+    select(&mut s, &[boundary, extra]);
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    assert_eq!(undo_steps(&s), before);
+    select(&mut s, &[boundary]);
+    s.execute("object.arrange.sendBackward", &json!({})).unwrap();
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+}
+
+#[test]
+fn repeater_revision_expand_selects_releasable_clip() {
+    for (clipped, empty) in [(false, false), (true, false), (true, true)] {
+        let mut s = session();
+        shapes(&mut s);
+        let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": clipped})).unwrap());
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(r).unwrap();
+        n.opacity = 0.4;
+        if empty {
+            let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeat node") };
+            spec.source.clear();
+        }
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let n = s.doc().unwrap().doc.node(r).unwrap();
+        assert_eq!(n.clips(), clipped && !empty);
+        assert_eq!(n.opacity, 0.4);
+        assert_eq!(s.doc().unwrap().selection.objects, vec![r]);
+        if clipped && !empty {
+            s.execute("object.clippingMask.release", &json!({})).unwrap();
+            assert!(!s.doc().unwrap().doc.node(r).unwrap().clips());
+        }
+    }
 }
