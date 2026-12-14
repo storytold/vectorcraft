@@ -36,7 +36,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{BezPath, Point, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeLayer};
@@ -164,10 +164,88 @@ impl Drag {
     }
 }
 
+/// The draggable starting-point indicator of a closed stroked path's width profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StartHandle {
+    owner: NodeId,
+    id: NodeId,
+    sub: usize,
+    /// Current starting fraction `0..1` along the closed subpath.
+    start: f64,
+    /// Point on the subpath at `start`.
+    p: Point,
+    /// Unit tangent pointing along the subpath direction at `start`.
+    tan: Vec2,
+    /// Left normal at `start`.
+    n: Vec2,
+    /// Left side half-width (points) at profile `t = 0.0`.
+    left: f64,
+}
+
+impl StartHandle {
+    /// Triangle tip, placed just outside the left stroke edge pointing at `self.p`.
+    fn tip(&self, cx: &ToolContext) -> Point {
+        self.p + self.n * (self.left + cx.tol(7.0))
+    }
+
+    /// Visual centre of the elongated triangle, used for hit testing.
+    fn center(&self, cx: &ToolContext) -> Point {
+        self.tip(cx) + self.n * cx.tol(6.5)
+    }
+
+    /// Push the elongated starting-point triangle (and, while hovered/dragged, a dashed guide to
+    /// `self.p` and two opposite arrows along the path).
+    fn push_overlays(&self, cx: &ToolContext, hovered: bool, dragging: bool, out: &mut Vec<Overlay>) {
+        let tip = self.tip(cx);
+        let base = tip + self.n * cx.tol(13.0);
+        let half_w = cx.tol(4.0);
+        let b1 = base - self.tan * half_w;
+        let b2 = base + self.tan * half_w;
+        let fill = if hovered || dragging { [BLUE[0], BLUE[1], BLUE[2], 235] } else { [255, 255, 255, 235] };
+        out.push(Overlay::Highlight { quad: [tip, b1, b2, b2], color: fill });
+        let mut tri = BezPath::new();
+        tri.move_to(tip);
+        tri.line_to(b1);
+        tri.line_to(b2);
+        tri.close_path();
+        out.push(Overlay::Path { path: tri, color: BLUE, width: if hovered || dragging { 1.8 } else { 1.0 }, dashed: false });
+        if hovered || dragging {
+            out.push(Overlay::Line { a: self.p, b: tip, color: BLUE, dashed: true });
+            let mid = tip + self.n * cx.tol(8.5);
+            for dir in [-1.0_f64, 1.0_f64] {
+                let u = self.tan * dir;
+                let a = mid + u * cx.tol(6.5);
+                let b = mid + u * cx.tol(15.5);
+                out.push(Overlay::Line { a, b, color: BLUE, dashed: false });
+                let mut head = BezPath::new();
+                head.move_to(b - u * cx.tol(3.5) + self.n * cx.tol(3.0));
+                head.line_to(b);
+                head.line_to(b - u * cx.tol(3.5) - self.n * cx.tol(3.0));
+                out.push(Overlay::Path { path: head, color: BLUE, width: 1.6, dashed: false });
+            }
+            if !dragging {
+                out.push(Overlay::HoverText { center: self.center(cx), radius: cx.tol(10.0), text: "Drag to move width profile start point" });
+            }
+        }
+    }
+}
+
+fn unit_vec(v: Vec2) -> Vec2 {
+    let len = v.hypot();
+    if len > 1e-12 && len.is_finite() { v / len } else { Vec2::new(1.0, 0.0) }
+}
+
+fn norm_start(t: f64) -> f64 {
+    let s = t.rem_euclid(1.0);
+    if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
 #[derive(Default)]
 pub struct WidthTool {
     hover: Option<Spot>,
+    hover_start: Option<StartHandle>,
     drag: Option<Drag>,
+    start_drag: Option<StartHandle>,
     /// Selected width points: the stroke's owner and their positions t.
     selected: Option<(NodeId, Vec<f64>)>,
     /// The selected width points when the button went down: a dropped press puts them back.
@@ -293,8 +371,10 @@ impl WidthTool {
             if d > reach || skip(owner) {
                 return None;
             }
-            let (left, right) = sides_at(st, t);
-            Some((d, Spot { owner, id, sub, t, p: q, n: left_normal(tan), left, right }))
+            let closed = path.subpaths.get(sub).is_some_and(|sp| sp.closed);
+            let prof_t = st.profile_t(t, closed);
+            let (left, right) = sides_at(st, prof_t);
+            Some((d, Spot { owner, id, sub, t: prof_t, p: q, n: left_normal(tan), left, right }))
         };
         let best_of = |ids: &mut dyn Iterator<Item = NodeId>| ids.filter_map(consider).min_by(|a, b| a.0.total_cmp(&b.0));
         // The selected paths first (a selected compound path: its members).
@@ -337,7 +417,8 @@ impl WidthTool {
             .enumerate()
             .filter(|(index, _)| !hidden.contains(&Some(*index)))
             .filter_map(|(index, (t, l, r))| {
-                let (p, tan) = eval_fraction(sp, *t)?;
+                let path_t = st.path_t(*t, sp.closed);
+                let (p, tan) = eval_fraction(sp, path_t)?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
@@ -354,6 +435,74 @@ impl WidthTool {
             .into_iter()
             .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of(cx, owner, id, sub, hidden)))
             .collect()
+    }
+
+    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
+    fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+        let editable = cx.editable_in_isolation();
+        if !editable(owner) || self.keeps_size(cx, owner) || !closed_stroke(cx.doc, owner) {
+            return vec![];
+        }
+        let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
+        let start = st.profile_start_norm();
+        let (left, _) = sides_at(st, 0.0);
+        let mut out = vec![];
+        for id in paths_of(cx.doc, owner) {
+            if !editable(id) {
+                continue;
+            }
+            let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
+            for (sub, sp) in path.subpaths.iter().enumerate() {
+                if !sp.closed {
+                    continue;
+                }
+                if let Some((p, tan)) = eval_fraction(sp, start) {
+                    let u = unit_vec(tan);
+                    out.push(StartHandle { owner, id, sub, start, p, tan: u, n: left_normal(u), left });
+                }
+            }
+        }
+        out
+    }
+
+    /// All currently shown starting-point handles (selected closed profiled strokes, plus hovered).
+    fn visible_start_handles(&self, cx: &ToolContext) -> Vec<StartHandle> {
+        let mut owners = Vec::new();
+        let mut push_owner = |owner: NodeId| {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        };
+        for &id in &cx.selection.objects {
+            push_owner(stroke_owner(cx.doc, id));
+        }
+        if let Some(s) = self.live_hover(cx) {
+            push_owner(s.owner);
+        }
+        if let Some((owner, _)) = &self.selected {
+            push_owner(*owner);
+        }
+        if let Some(h) = self.hover_start {
+            push_owner(h.owner);
+        }
+        owners.into_iter().flat_map(|owner| self.start_handles_for(cx, owner)).collect()
+    }
+
+    /// The visible starting-point handle under `p`, if within reach of its triangle and not
+    /// directly over an existing width point or handle end (which keeps priority).
+    fn start_handle_at(&self, cx: &ToolContext, p: Point) -> Option<StartHandle> {
+        if let Ok(spot) = self.edit_spot_at(cx, p)
+            && Self::hit(cx, &spot, p).is_some()
+        {
+            return None;
+        }
+        let tol = cx.tol(6.5);
+        self.visible_start_handles(cx)
+            .into_iter()
+            .map(|h| (h.center(cx).distance(p), h))
+            .filter(|(d, _)| *d <= tol)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, h)| h)
     }
 
     /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
@@ -541,12 +690,21 @@ impl Tool for WidthTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
-                // A brushed stroke takes no width points, so the cursor offers no edit over it.
-                self.hover = self.edit_spot_at(cx, p).ok();
+                if let Some(h) = self.start_handle_at(cx, p) {
+                    self.hover_start = Some(h);
+                    self.hover = None;
+                } else {
+                    self.hover_start = None;
+                    // A brushed stroke takes no width points, so the cursor offers no edit over it.
+                    self.hover = self.edit_spot_at(cx, p).ok();
+                }
                 vec![]
             }
             PointerKind::TripleClick => vec![],
             PointerKind::DoubleClick => {
+                if self.start_handle_at(cx, p).is_some() {
+                    return vec![];
+                }
                 // The double-click's first click selected just the point under it: the points
                 // selected before it are selected again.
                 let before_click = self.before_click.take().and_then(|(sel, pressed)| pressed.then_some(sel));
@@ -606,6 +764,12 @@ impl Tool for WidthTool {
                 vec![Action::Dialog("widthPoint".into(), params)]
             }
             PointerKind::Down => {
+                if let Some(h) = self.start_handle_at(cx, p) {
+                    self.start_drag = Some(h);
+                    self.hover_start = Some(h);
+                    self.hover = None;
+                    return vec![Action::Begin("Width Profile Start".into())];
+                }
                 self.before_press = Some(self.selected.clone());
                 // Only the press right after the click counts as the double-click's second one.
                 self.before_click = self.before_click.take().filter(|(_, pressed)| !pressed).map(|(sel, _)| (sel, true));
@@ -681,6 +845,15 @@ impl Tool for WidthTool {
                 vec![Action::Begin(label.into())]
             }
             PointerKind::Drag => {
+                if let Some(h) = &mut self.start_drag {
+                    let Some(NodeKind::Path { path, .. }) = cx.doc.node(h.id).map(|n| &n.kind) else { return vec![] };
+                    let Some(sp) = path.subpaths.get(h.sub) else { return vec![] };
+                    let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                    let start = norm_start(t);
+                    let u = unit_vec(tan);
+                    (h.start, h.p, h.tan, h.n) = (start, q, u, left_normal(u));
+                    return vec![Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": h.owner.0, "start": start}))];
+                }
                 let Some(d) = &mut self.drag else { return vec![] };
                 if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
                     return vec![];
@@ -693,7 +866,8 @@ impl Tool for WidthTool {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
                         let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
-                        (d.t, d.spot.p, d.spot.n) = (t, q, left_normal(tan));
+                        let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(t, |st| st.profile_t(t, sp.closed));
+                        (d.t, d.spot.p, d.spot.n) = (prof_t, q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
                         // there, making a discontinuous point.
                         let tol = cx.tol(5.0);
@@ -706,7 +880,13 @@ impl Tool for WidthTool {
                 }
                 vec![Self::preview(d)]
             }
-            PointerKind::Up => self.release(cx, ev),
+            PointerKind::Up => {
+                if let Some(h) = self.start_drag.take() {
+                    self.hover_start = Some(h);
+                    return vec![Action::Commit];
+                }
+                self.release(cx, ev)
+            }
         }
     }
     /// Escape cancels a drag. Between drags Delete/Backspace remove the selected width points and
@@ -716,12 +896,14 @@ impl Tool for WidthTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Escape)
             && self.drag.is_none()
+            && self.start_drag.is_none()
             && self.selected.as_ref().is_some_and(|(id, _)| !self.selected_indices(cx, *id).is_empty() && !self.keeps_size(cx, *id))
     }
     /// A dropped press ends the drag, and the width points selected when the button went down are
     /// selected again.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
+        self.start_drag = None;
         if let Some(selected) = self.before_press.take() {
             self.selected = selected;
         }
@@ -730,6 +912,9 @@ impl Tool for WidthTool {
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key == ToolKey::Escape {
             // During a drag: the stroke and the selected width points go back.
+            if self.start_drag.take().is_some() {
+                return vec![Action::Cancel];
+            }
             if self.drag.take().is_some() {
                 self.selected = self.before_press.take().flatten();
                 return vec![Action::Cancel];
@@ -790,10 +975,26 @@ impl Tool for WidthTool {
             out.push(Overlay::Line { a: h.p + h.n * h.left, b: h.p - h.n * h.right, color: BLUE, dashed: true });
             out.push(Overlay::Path { path: diamond(h.p, r), color: BLUE, width: 1.0, dashed: false });
         }
+        if let Some(h) = &self.start_drag {
+            for other in self.visible_start_handles(cx) {
+                if other.id != h.id || other.sub != h.sub {
+                    other.push_overlays(cx, false, false, &mut out);
+                }
+            }
+            h.push_overlays(cx, true, true, &mut out);
+            if cx.measurement_labels {
+                out.push(Overlay::Measure { p: h.center(cx) + h.n * cx.tol(10.0), text: format!("Start: {:.0}%", h.start * 100.0) });
+            }
+        } else {
+            for h in self.visible_start_handles(cx) {
+                let hovered = self.hover_start.is_some_and(|hs| hs.id == h.id && hs.sub == h.sub);
+                h.push_overlays(cx, hovered, false, &mut out);
+            }
+        }
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.start_drag.is_some() || self.hover_start.is_some() || self.start_handle_at(cx, p).is_some() {
             return Cursor::WidthPoint;
         }
         // The stroke under the pointer, as the last move found it (no search every frame).
@@ -804,11 +1005,12 @@ impl Tool for WidthTool {
         }
     }
     fn busy(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.start_drag.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.hover = None;
-        if self.drag.take().is_some() { vec![Action::Commit] } else { vec![] }
+        self.hover_start = None;
+        if self.drag.take().is_some() || self.start_drag.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 }
 
@@ -1723,5 +1925,70 @@ mod tests {
         assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
         assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
         assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+    }
+
+    #[test]
+    fn closed_path_start_triangle_shows_arrows_on_hover_and_drags_start() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile::lens());
+        }
+        let sq = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0), Point::new(100.0, 200.0)],
+            true,
+        ));
+        d.insert(Some(l), 0, Node::path(id, sq, ap)).unwrap();
+        let mut s = Selection::default();
+        s.objects.push(id);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+
+        // Selected closed profiled path shows the starting-point triangle right away, without arrows.
+        let mut t = WidthTool::default();
+        let idle = t.overlays(&c);
+        assert!(idle.iter().any(|o| matches!(o, Overlay::Highlight { .. })), "idle start triangle fill");
+        assert_eq!(idle.iter().filter(|o| matches!(o, Overlay::Line { .. })).count(), 0, "no arrows before hover");
+
+        // Hovering the triangle reveals the dashed guide line, two opposite arrows, and HoverText.
+        let handle = t.visible_start_handles(&c)[0];
+        let mid = handle.center(&c);
+        t.pointer(&c, &ev(PointerKind::Move, mid.x, mid.y, Mods::default()));
+        let hovered = t.overlays(&c);
+        assert_eq!(hovered.iter().filter(|o| matches!(o, Overlay::Line { dashed: false, .. })).count(), 2, "two opposite arrow shafts");
+        assert_eq!(hovered.iter().filter(|o| matches!(o, Overlay::Line { dashed: true, .. })).count(), 1, "dashed guide to path start");
+        assert!(hovered.iter().any(|o| matches!(o, Overlay::HoverText { .. })), "hover tooltip");
+        assert_eq!(t.cursor(&c, mid, Mods::default()), Cursor::WidthPoint);
+
+        // Clicking directly on the starting point's VSW marker still edits the width point, not the start handle.
+        assert!(t.start_handle_at(&c, handle.p).is_none(), "width point marker has priority over start triangle");
+
+        // Dragging the triangle previews `stroke.widthProfile.setStart` and commits on release.
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, mid.x, mid.y, Mods::default())), vec![Action::Begin("Width Profile Start".into())]);
+        let dragged = t.pointer(&c, &ev(PointerKind::Drag, 200.0, 100.0, Mods::default()));
+        let [Action::Preview(cmd, val)] = dragged.as_slice() else { panic!("expected preview: {dragged:?}") };
+        assert_eq!(cmd, "stroke.widthProfile.setStart");
+        assert_eq!(val["id"], json!(id.0));
+        assert!((val["start"].as_f64().unwrap() - 0.25).abs() < 1e-3, "{val}");
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 200.0, 100.0, Mods::default())), vec![Action::Commit]);
+
+        // Moving the cursor to the opposite side of the path keeps the triangle on its original side,
+        // leaving the opposite side of the starting width marker completely open to edit.
+        t.pointer(&c, &ev(PointerKind::Move, 150.0, 150.0, Mods::default()));
+        let after_move = t.visible_start_handles(&c)[0];
+        assert_eq!(after_move.center(&c), handle.center(&c), "triangle stays on its fixed side");
+
+        // Open profiled path shows no starting-point triangle.
+        let (mut d_open, oid) = doc_line();
+        d_open.node_mut(oid).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        let mut s_open = Selection::default();
+        s_open.objects.push(oid);
+        let c_open = cx(&d_open, &s_open, &p);
+        let t_open = WidthTool::default();
+        assert!(t_open.visible_start_handles(&c_open).is_empty());
     }
 }

@@ -20,7 +20,7 @@ use super::{kink, segments, subpaths, tangent, unit};
 /// Filled outline of `bp` stroked with `width` scaled by `profile`, with the caps, joins and miter
 /// limit of `st`, flattened to `tol`.
 pub fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
-    outline_spans(bp, &[], width, profile, st, tol)
+    outline_spans(bp, &[], &[], width, profile, st, tol)
 }
 
 /// Outline only flattened segments near `near`, retaining each run's original fractions of its
@@ -54,7 +54,7 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
             kept.push(!(a.x.max(b.x) < near.x0 || a.x.min(b.x) > near.x1 || a.y.max(b.y) < near.y0 || a.y.min(b.y) > near.y1));
         }
         if kept.iter().all(|v| *v) {
-            ctx.subpath(&mut out, &flat, &segs, closed, (0.0, 1.0));
+            ctx.subpath(&mut out, &flat, &segs, closed, closed, (0.0, 1.0));
             continue;
         }
         cut = true;
@@ -79,14 +79,14 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
             } else if let Some(part) = run.take()
                 && part.pts.len() > 1
             {
-                ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
+                ctx.subpath(&mut out, &part, &segs, false, false, (from, walked / total));
             }
             walked += lengths[i];
         }
         if let Some(part) = run
             && part.pts.len() > 1
         {
-            ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
+            ctx.subpath(&mut out, &part, &segs, false, false, (from, walked / total));
         }
     }
     cut.then_some(out)
@@ -95,7 +95,15 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
 /// [`width_outline`] of pieces of longer subpaths: subpath `i` of `bp` covers the fractions
 /// `spans[i]` of the subpath it was cut from (see [`Dashed::spans`](super::Dashed::spans));
 /// subpaths without a span are whole.
-pub(super) fn outline_spans(bp: &BezPath, spans: &[(f64, f64)], width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
+pub(super) fn outline_spans(
+    bp: &BezPath,
+    spans: &[(f64, f64)],
+    span_closed: &[bool],
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+) -> BezPath {
     let ctx = Ctx::new(width, profile, st, tol);
     let mut out = BezPath::new();
     for (i, (r, closed)) in subpaths(bp).into_iter().enumerate() {
@@ -103,7 +111,8 @@ pub(super) fn outline_spans(bp: &BezPath, spans: &[(f64, f64)], width: f64, prof
         let flat = ctx.flatten(&segs, closed);
         if flat.pts.len() > 1 {
             let span = spans.get(i).copied().unwrap_or((0.0, 1.0));
-            ctx.subpath(&mut out, &flat, &segs, closed, span);
+            let closed_source = span_closed.get(i).copied().unwrap_or(closed);
+            ctx.subpath(&mut out, &flat, &segs, closed, closed_source, span);
         }
     }
     out
@@ -294,7 +303,7 @@ fn refine(flat: Flat, segs: &[PathSeg], reach: f64, tol: f64) -> Flat {
 /// share one sample). `span` maps the subpath onto the profile (see [`outline_spans`]); `bend` is
 /// the gap (in width factor) the straight line between samples may leave the curve, the outline
 /// tolerance turned into the profile's units (see [`adaptive_samples`]).
-fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, span: (f64, f64), bend: f64) -> Samples {
+fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, profile_start: f64, span: (f64, f64), bend: f64) -> Samples {
     // Start at a midpoint per profile segment: the fit through those keeps a gentle taper smooth
     // with little path data. A stronger bend measures itself finer (see `adaptive_samples`): the
     // straight line between samples must stay within the outline tolerance, as a plain stroke's
@@ -307,10 +316,25 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     if total <= 1e-12 || range <= 1e-12 {
         return split_at(flat, closed, &[], segs);
     }
-    // Where the profile's points fall along this piece (a span past 1 wraps round a closed path).
-    let mut ts: Vec<f64> = profile.points.iter().flat_map(|p| [p.0, p.0 + 1.0]).collect();
-    ts.sort_by(f64::total_cmp);
-    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    // Where the profile's points fall along this piece (a span past 1 wraps round a closed path,
+    // and a shifted start on a closed path wraps into [span.0, span.1] from both sides).
+    let ts: Vec<f64> = if profile_start > 0.0 {
+        let mut pts: Vec<f64> = profile
+            .points
+            .iter()
+            .map(|p| p.0)
+            .chain([0.0, 1.0])
+            .flat_map(|t| [t + profile_start - 1.0, t + profile_start, t + profile_start + 1.0])
+            .collect();
+        pts.sort_by(f64::total_cmp);
+        pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        pts
+    } else {
+        let mut pts: Vec<f64> = profile.points.iter().flat_map(|p| [p.0, p.0 + 1.0]).collect();
+        pts.sort_by(f64::total_cmp);
+        pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        pts
+    };
     // A flat profile draws the same straight pieces as before: sample only its points.
     let constant = profile.points.first().is_some_and(|f| profile.points.iter().all(|p| (p.1 - f.1).abs() <= 1e-12 && (p.2 - f.2).abs() <= 1e-12));
     let cap = (4096 / ts.len().max(1)).max(1);
@@ -329,18 +353,24 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     }
     for w in ts.windows(2) {
         let (a, b) = (w[0], w[1]);
+        if b < span.0 - 1e-9 || a > span.1 + 1e-9 {
+            continue;
+        }
         let samples = if constant {
             1
         } else {
-            // `ts` has the profile both at t and t + 1 for a dash crossing a closed seam; the
-            // shifted copy has the same shape, so measure its bend on the unshifted segment.
-            let start = a.rem_euclid(1.0);
+            // `ts` holds wrapped copies of the profile for a closed seam or shifted start; measure
+            // its bend on the unshifted profile segment.
+            let mut start = (a - profile_start).rem_euclid(1.0);
+            if start >= 1.0 - 1e-9 {
+                start = 0.0;
+            }
             let end = start + (b - a);
             let want = adaptive_samples(profile, start, end, SAMPLES, MAX_SAMPLES, bend).min(cap);
             // Judge the flattened points inside this profile segment, not the subpath's overall
             // density: a long straight run beside a densely flattened curve has few points of its
             // own, and only they can tell whether the run already follows the width curve.
-            if sampled_enough(profile, &at, a, b, bend) { 1 } else { want }
+            if sampled_enough(profile, profile_start, &at, a, b, bend) { 1 } else { want }
         };
         for k in 0..samples {
             marks.push(a + (b - a) * k as f64 / samples as f64);
@@ -349,7 +379,7 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     if let Some(&last) = ts.last() {
         marks.push(last);
     }
-    let marks: Vec<f64> = marks.into_iter().map(|t| (t - span.0) / range * total).collect();
+    let marks: Vec<f64> = marks.into_iter().filter(|&t| t > span.0 + 1e-9 && t < span.1 - 1e-9).map(|t| (t - span.0) / range * total).collect();
     split_at(flat, closed, &marks, segs)
 }
 
@@ -386,7 +416,7 @@ fn deviation(profile: &WidthProfile, t0: f64, t1: f64) -> f64 {
 /// profile position. The subpath's overall point density cannot answer this: a long straight run
 /// beside a densely flattened curve has few points of its own, and its width must still follow the
 /// curve rather than run straight between its ends.
-fn sampled_enough(profile: &WidthProfile, at: &[f64], a: f64, b: f64, bend: f64) -> bool {
+fn sampled_enough(profile: &WidthProfile, profile_start: f64, at: &[f64], a: f64, b: f64, bend: f64) -> bool {
     let first = at.partition_point(|p| *p < a);
     let last = at.partition_point(|p| *p <= b);
     // A segment whose flattened points only sit on its boundaries is a straight run: one probe in
@@ -395,9 +425,14 @@ fn sampled_enough(profile: &WidthProfile, at: &[f64], a: f64, b: f64, bend: f64)
     if !at[first..last].iter().any(|&p| p > a + 1e-9 && p < b - 1e-9) {
         return false;
     }
-    // A dash crossing a closed seam has a window past 1 (`[1.0, 1.5]`), where the widths wrap;
-    // probe the positions `densify` measured its samples at. `at` stays unwrapped for selection.
-    let shift = a - a.rem_euclid(1.0);
+    // A dash crossing a closed seam or a shifted start has a window outside [0, 1], where the
+    // widths wrap; probe the positions `densify` measured its samples at. `at` stays unwrapped for
+    // selection.
+    let mut start = (a - profile_start).rem_euclid(1.0);
+    if start >= 1.0 - 1e-9 {
+        start = 0.0;
+    }
+    let shift = a - start;
     let mut from = a - shift;
     for &p in &at[first..last] {
         let p = p - shift;
@@ -499,6 +534,7 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
 struct Ctx<'a> {
     half: f64,
     profile: &'a WidthProfile,
+    profile_start: f64,
     cap: LineCap,
     join: LineJoin,
     miter_limit: f64,
@@ -636,7 +672,15 @@ struct Vertex {
 
 impl<'a> Ctx<'a> {
     fn new(width: f64, profile: &'a WidthProfile, st: &StrokeLayer, tol: f64) -> Self {
-        Self { half: width / 2.0, profile, cap: st.cap, join: st.join, miter_limit: st.miter_limit, tol: tol.max(1e-4) }
+        Self {
+            half: width / 2.0,
+            profile,
+            profile_start: st.profile_start_norm(),
+            cap: st.cap,
+            join: st.join,
+            miter_limit: st.miter_limit,
+            tol: tol.max(1e-4),
+        }
     }
 
     /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
@@ -648,11 +692,12 @@ impl<'a> Ctx<'a> {
         if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, self.tol) } else { flat }
     }
 
-    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) {
+    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, closed_source: bool, span: (f64, f64)) {
         // The flattened edge and its cubic fit are already within `tol`, so a width bend that
         // strays further would show as a dent or a bulge that the plain stroke does not have.
         let bend = self.tol.max(1e-9) / self.half.max(1e-12);
-        let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, span, bend);
+        let start = if closed_source { self.profile_start } else { 0.0 };
+        let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, start, span, bend);
         let n = pts.len();
         let seg_count = if closed { n } else { n - 1 };
         let seg_dir: Vec<Vec2> = (0..seg_count)
@@ -674,13 +719,18 @@ impl<'a> Ctx<'a> {
         // at a discontinuous point).
         let width_at = |d: f64| {
             let t = span.0 + (span.1 - span.0) * d / total;
+            let u = if closed_source && start > 0.0 {
+                let s = (t - start).rem_euclid(1.0);
+                if s >= 1.0 - 1e-9 || s <= 1e-9 { 0.0 } else { s }
+            } else if t > 1.0 {
+                t - 1.0
+            } else {
+                t
+            };
             // A closed path joins its own start and end: a profile with different widths there
             // is a step, not a stretch across the seam.
-            let (b, a) = if closed && span == (0.0, 1.0) && d <= 1e-12 {
-                (self.profile.around(1.0).0, self.profile.around(0.0).1)
-            } else {
-                self.profile.around(if t > 1.0 { t - 1.0 } else { t })
-            };
+            let at_seam = if start > 0.0 { closed_source && u == 0.0 } else { closed && span == (0.0, 1.0) && d <= 1e-12 };
+            let (b, a) = if at_seam { (self.profile.around(1.0).0, self.profile.around(0.0).1) } else { self.profile.around(u) };
             let side = |(l, r): (f64, f64)| (self.half * l.max(0.0), self.half * r.max(0.0));
             (side(b), side(a))
         };
@@ -1443,7 +1493,7 @@ mod tests {
         // A dash from 0.9 to 1.1 of the subpath, its flattened points ending at 1.1: `[1.0, 1.5]`
         // is the wrapped half of the profile's first segment.
         let at = [0.9, 0.95, 1.0, 1.05, 1.1];
-        assert!(!sampled_enough(&profile, &at, 1.0, 1.5, 0.002), "the wrapped width bends");
+        assert!(!sampled_enough(&profile, 0.0, &at, 1.0, 1.5, 0.002), "the wrapped width bends");
     }
 
     #[test]
@@ -1462,5 +1512,34 @@ mod tests {
         let wave = count(vec![(0.0, 0.3, 0.3), (0.25, 1.0, 1.0), (0.5, 0.3, 0.3), (0.75, 1.0, 1.0), (1.0, 0.3, 0.3)]);
         assert!(lens <= uniform * 3 / 2, "lens {lens} vs uniform {uniform}");
         assert!(wave <= uniform * 3, "wave {wave} vs uniform {uniform}");
+    }
+
+    #[test]
+    fn shifted_profile_start_rotates_outline_and_wraps_dashes() {
+        let mut sq = BezPath::new();
+        sq.move_to((0.0, 0.0));
+        sq.line_to((100.0, 0.0));
+        sq.line_to((100.0, 100.0));
+        sq.line_to((0.0, 100.0));
+        sq.close_path();
+
+        let mut st = capped(LineCap::Butt);
+        st.profile = Some(WidthProfile::lens());
+        st.profile_start = 0.25;
+        let out = width_outline(&sq, 10.0, st.profile.as_ref().unwrap(), &st, 0.01);
+        // Peak (profile t = 0.5) now sits at subpath t = 0.75 (0, 100), not t = 0.5 (100, 100).
+        // Start/seam (profile t = 0) now sits at subpath t = 0.25 (100, 0) where width is 0.
+        assert!(out.contains(Point::new(-3.5, 100.0)), "peak outer edge at shifted 0.75: {out:?}");
+        assert!(!out.contains(Point::new(103.5, 0.0)), "zero width at shifted start 0.25: {out:?}");
+
+        // Dashed stroke with Taper Start and shifted profile_start steps cleanly at t = 0.25.
+        let mut dashed = st.clone();
+        dashed.profile = Some(WidthProfile::taper_start());
+        dashed.dash = Some(vectorcraft_doc::Dash { pattern: vec![300.0, 100.0], offset: 350.0, ..Default::default() });
+        let dash_out = super::super::line_outline(&sq, &dashed, 10.0, 0.01);
+        // With offset 350 on a 400 pt square, the dash runs s = 50..350 (t = 0.125..0.875), crossing t = 0.25 (100, 0).
+        // Just before t = 0.25 (at x = 95, y = 0) width approaches 1.0 (half = 5 pt); just after (x = 100, y = 5) it starts near 0.
+        assert!(dash_out.contains(Point::new(95.0, -4.0)), "wide tail before shifted seam: {dash_out:?}");
+        assert!(!dash_out.contains(Point::new(104.0, 5.0)), "tapered start after shifted seam: {dash_out:?}");
     }
 }

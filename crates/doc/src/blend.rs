@@ -442,7 +442,19 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
     o.miter_limit = lerp_f64(x.miter_limit, y.miter_limit, t);
     o.dash = lerp_dash(x.dash.as_ref(), y.dash.as_ref(), t);
     o.arrow_scale = (lerp_f64(x.arrow_scale.0, y.arrow_scale.0, t), lerp_f64(x.arrow_scale.1, y.arrow_scale.1, t));
-    o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
+    let (xs, ys) = (x.profile_start_norm(), y.profile_start_norm());
+    if (xs - ys).abs() <= 1e-12 {
+        o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
+        o.profile_start = xs;
+    } else {
+        let shift = |p: &WidthProfile, ps: f64| {
+            if ps > 0.0 { reorient_profile_points(p, Orient { start: -ps, closed: true, ..Orient::default() }) } else { p.clone() }
+        };
+        let xp = x.profile.as_ref().map(|p| shift(p, xs));
+        let yp = y.profile.as_ref().map(|p| shift(p, ys));
+        o.profile = lerp_profile(xp.as_ref(), yp.as_ref(), t);
+        o.profile_start = 0.0;
+    }
     o.pressure = lerp_pressure(x.pressure.as_ref(), y.pressure.as_ref(), t);
     o.tilt = lerp_pressure(x.tilt.as_ref(), y.tilt.as_ref(), t);
     o.bearing = lerp_angle(x.bearing.as_ref(), y.bearing.as_ref(), t);
@@ -914,12 +926,35 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     }
 }
 
+/// Samples of width profile `p` reoriented along `o` (sampling split spans smoothly when `o.seam() > 0`).
+fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
+    let mut pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+    // A width profile is a smooth curve through its points: where the new start splits a span,
+    // samples of that span keep its curve once its ends become ends of the profile.
+    let seam = o.seam();
+    let i = p.points.partition_point(|q| q.0 < seam);
+    if seam > 0.0
+        && let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|j| p.points.get(j)), p.points.get(i))
+        && seam - a.0 > 1e-9
+        && b.0 - seam > 1e-9
+    {
+        const SAMPLES: usize = 32;
+        let (a, b) = (a.0, b.0);
+        let extra: Vec<(f64, (f64, f64))> =
+            (1..SAMPLES).map(|k| a + (b - a) * k as f64 / SAMPLES as f64).filter(|f| (f - seam).abs() > 1e-9).map(|f| (f, p.at(f))).collect();
+        pts.splice(i..i, extra);
+    }
+    let out = reoriented(&pts, o, |f| p.at(f), |v| v, |(l, r)| (r, l));
+    WidthProfile { points: out.into_iter().map(|(t, (l, r))| (t, l, r)).collect() }
+}
+
 /// A key's stroke read along its subpaths turned as `o` says (`lens`: their lengths): its width
 /// profile (whose sides swap when reversed), pen pressure, tilt, bearing, rotation and wheel, its
 /// dashes, a gradient along the path or across it (whose sides swap when reversed). Its arrowheads
 /// stay as they are.
 fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
-    if o.is_identity() {
+    let ps = if o.closed { s.profile_start_norm() } else { 0.0 };
+    if o.is_identity() && (ps == 0.0 || s.profile.is_none()) {
         return;
     }
     if let Some(d) = &mut s.dash {
@@ -946,24 +981,11 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
     }
     let same = |v: f64| v;
     if let Some(p) = &mut s.profile {
-        let mut pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
-        // A width profile is a smooth curve through its points: where the new start splits a span,
-        // samples of that span keep its curve once its ends become ends of the profile.
-        let seam = o.seam();
-        let i = p.points.partition_point(|q| q.0 < seam);
-        if seam > 0.0
-            && let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|j| p.points.get(j)), p.points.get(i))
-            && seam - a.0 > 1e-9
-            && b.0 - seam > 1e-9
-        {
-            const SAMPLES: usize = 32;
-            let (a, b) = (a.0, b.0);
-            let extra: Vec<(f64, (f64, f64))> =
-                (1..SAMPLES).map(|k| a + (b - a) * k as f64 / SAMPLES as f64).filter(|f| (f - seam).abs() > 1e-9).map(|f| (f, p.at(f))).collect();
-            pts.splice(i..i, extra);
+        let op = if ps > 0.0 { Orient { start: o.start - ps, ..o } } else { o };
+        *p = reorient_profile_points(p, op);
+        if ps > 0.0 {
+            s.profile_start = 0.0;
         }
-        let out = reoriented(&pts, o, |f| p.at(f), |v| v, |(l, r)| (r, l));
-        p.points = out.into_iter().map(|(t, (l, r))| (t, l, r)).collect();
     }
     for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
         let out = reoriented(&p.points, o, |f| p.at(f), same, same);
@@ -1035,7 +1057,9 @@ fn fold_stroke(s: &mut StrokeLayer) {
 /// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
 /// its arrowheads swapped.
 fn reorient_strokes(n: &mut Node, o: Orient) {
-    if o.is_identity() {
+    let has_shifted_profile = o.closed
+        && n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(s) if s.profile.is_some() && s.profile_start_norm() > 0.0));
+    if o.is_identity() && !has_shifted_profile {
         return;
     }
     let lens: Vec<f64> =
@@ -1081,7 +1105,21 @@ pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
         node_path(n).map(|(p, ..)| p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect()).unwrap_or_default();
     for it in n.appearance.items.iter_mut() {
         if let AppearanceItem::Stroke(s) = it {
-            reorient_stroke(s, o, &lens);
+            if o.closed && o.reversed && o.fold.is_none() && s.profile.is_some() && s.profile_start_norm() > 0.0 {
+                let ps = s.profile_start_norm();
+                let new_start = (o.seam() - ps).rem_euclid(1.0);
+                let new_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
+                // Reorient dashes/recordings normally via `o`, while preserving `profile` shape in-place with shifted `profile_start`.
+                let prof = s.profile.take();
+                reorient_stroke(s, o, &lens);
+                if let Some(p) = prof {
+                    let flip = Orient { reversed: true, closed: true, ..Orient::default() };
+                    s.profile = Some(reorient_profile_points(&p, flip));
+                    s.profile_start = new_start;
+                }
+            } else {
+                reorient_stroke(s, o, &lens);
+            }
         }
     }
 }
@@ -4650,6 +4688,23 @@ mod tests {
         let rot = |t: f64, f: f64| stroke(&blend.at(t)).rotation.as_ref().map_or(0.0, |p| p.unwrapped_at(f));
         assert!((craft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
         assert!((rot(0.5, 0.499) - rot(0.5, 0.501)).abs() < 1.0, "no jump where the key started: {:?}", stroke(&blend.at(0.5)).rotation);
+
+        // A closed key with non-zero profile_start preserves its shifted profile when blended or reversed.
+        let mut shifted = keyed(square(100.0), &|s| {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.25;
+        });
+        let mid = stroke(&Lerp::new(&plain, &shifted, (None, None)).at(1.0));
+        assert_eq!(mid.profile_start, 0.0);
+        assert!((mid.profile.as_ref().unwrap().at(0.75).0 - 1.0).abs() < 2e-3, "blended peak sits at 0.75");
+
+        let mut sp_rev = shifted.path_data().unwrap().subpaths[0].clone();
+        reverse_stroke_records(&mut shifted, &[true]);
+        sp_rev.reverse();
+        let s_rev = stroke(&shifted);
+        // On reversed square, u = 0.5 is now A1 (which was old u = 0.25, profile_start), and u = 0 is A3 (old u = 0.75, peak 1.0).
+        assert!((s_rev.profile_start - 0.5).abs() < 1e-9, "profile_start follows the reversed seam: {}", s_rev.profile_start);
+        assert!((s_rev.profile.as_ref().unwrap().at(s_rev.profile_t(0.0, true)).0 - 1.0).abs() < 1e-6, "peak stays at A3");
     }
 
     #[test]

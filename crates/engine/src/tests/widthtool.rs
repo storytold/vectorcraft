@@ -316,3 +316,23 @@ fn a_seam_point_with_its_own_width_shows_once_and_drags_both() {
     drag(&mut s, v, (200.0 + 100.0 * ux, 200.0 + 100.0 * uy), (30.0 * ox, 30.0 * oy));
     assert_eq!(profile(&s, id), before);
 }
+
+/// Dragging the starting-point triangle on a closed profiled path moves `profile_start` in one
+/// undo step, shifts width points with it, and refuses open paths via `stroke.widthProfile.setStart`.
+#[test]
+fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
+    let (mut s, id, _) = circle();
+    s.execute("stroke.set", &json!({"ids": [id.0], "profile": "lens"})).unwrap();
+    let undo_before = s.doc().unwrap().history.undo.len();
+    let r = s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.25})).unwrap();
+    assert!((r["start"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+    assert!((s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start - 0.25).abs() < 1e-9);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start, 0.0);
+
+    // Open paths refuse `stroke.widthProfile.setStart`.
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [line.0], "weight": 10, "profile": "lens"})).unwrap();
+    assert!(s.execute("stroke.widthProfile.setStart", &json!({"id": line.0, "start": 0.25})).is_err());
+}

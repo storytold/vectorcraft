@@ -101,10 +101,11 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
 /// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
 /// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
 /// meeting point, which can lie outside the exact width all along the segment.
-fn profile_at(profile: &WidthProfile, segs: &[PathSeg], lens: &[f64], total: f64, closed: bool, i: usize, t: f64) -> (f64, f64) {
+fn profile_at((profile, start): (&WidthProfile, f64), segs: &[PathSeg], lens: &[f64], total: f64, closed: bool, i: usize, t: f64) -> (f64, f64) {
+    let shift = |u: f64| if closed && start != 0.0 { (u - start).rem_euclid(1.0) } else { u };
     let n = segs.len();
     let before = lens[..i].iter().sum::<f64>();
-    let mut w = profile.at((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
+    let mut w = profile.at(shift((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total));
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
@@ -112,7 +113,7 @@ fn profile_at(profile: &WidthProfile, segs: &[PathSeg], lens: &[f64], total: f64
     let end = if i + 1 == n { 0.0 } else { before + lens[i] };
     for (is, at) in [(starts, before), (ends, end)] {
         if is {
-            let (l, r) = profile.at(at / total);
+            let (l, r) = profile.at(shift(at / total));
             w = (w.0.max(l), w.1.max(r));
         }
     }
@@ -451,7 +452,7 @@ impl StrokeLayer {
                             let total = lens.iter().sum::<f64>().max(1e-12);
                             (lens, total)
                         });
-                        let (l, rt) = profile_at(pr, &segs, lens, *total, closed, i, nr.t);
+                        let (l, rt) = profile_at((pr, self.profile_start_norm()), &segs, lens, *total, closed, i, nr.t);
                         // Nearest to a segment's end, `p` is beside a join or past a cap, which
                         // spans the widths of both sides.
                         let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
@@ -817,7 +818,7 @@ impl StrokeLayer {
         let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let (lw, rw) = profile_at_prefix(pr, sub.segs, al, sub.closed, i, n.t);
+            let (lw, rw) = profile_at_prefix(pr, self.profile_start_norm(), sub.segs, al, sub.closed, i, n.t);
             let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
             let tn = tangent(&seg, n.t);
             let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
@@ -1157,17 +1158,18 @@ impl SubpathArcLen {
 }
 
 /// O(1) prefix-indexed equivalent of [`profile_at`].
-fn profile_at_prefix(profile: &WidthProfile, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
+fn profile_at_prefix(profile: &WidthProfile, start: f64, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
+    let shift = |u: f64| if closed && start != 0.0 { (u - start).rem_euclid(1.0) } else { u };
     let n = segs.len();
     let before = al.prefix[i];
-    let mut w = profile.at((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
+    let mut w = profile.at(shift((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total));
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
     for (is, at) in [(starts, before), (ends, end)] {
         if is {
-            let (l, r) = profile.at(at / al.total);
+            let (l, r) = profile.at(shift(at / al.total));
             w = (w.0.max(l), w.1.max(r));
         }
     }
@@ -1219,7 +1221,7 @@ impl SubpathCtx<'_> {
         let factor = if self.dash_caps.is_some() {
             self.full / self.half.max(1e-12)
         } else if let (Some(pr), Some(al)) = (&stroke.profile, al) {
-            let (l, rt) = profile_at_prefix(pr, self.segs, al, self.closed, i, nr.t);
+            let (l, rt) = profile_at_prefix(pr, stroke.profile_start_norm(), self.segs, al, self.closed, i, nr.t);
             let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
             let tn = tangent(&self.segs[i], nr.t);
             let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;

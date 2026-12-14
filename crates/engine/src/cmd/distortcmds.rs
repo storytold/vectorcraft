@@ -69,6 +69,15 @@ pub fn specs() -> Vec<CommandSpec> {
             width_profile_set
         ),
         cmd!(
+            "stroke.widthProfile.setStart",
+            "Width Profile Start",
+            [],
+            None,
+            "{id, start: 0..1 (fraction along a closed subpath where the width profile starts; wraps modulo 1)} → {start}. Moves where the stroke's width profile starts along a closed path; open paths keep 0.",
+            has_doc,
+            width_profile_set_start
+        ),
+        cmd!(
             "object.liquify",
             "Liquify",
             [],
@@ -557,6 +566,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if prof.points.is_empty() {
             st.profile = None;
+            st.profile_start = 0.0;
         }
         Ok(usize::from(st.profile != before))
     })?;
@@ -597,11 +607,38 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(st) = n.appearance.stroke_mut() {
                 st.profile = profile.clone();
+                if st.profile.is_none() {
+                    st.profile_start = 0.0;
+                }
             }
         }
         Ok(())
     })?;
     ok()
+}
+
+fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.setStart";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let raw = f64_req(p, "start", C)?;
+    if !raw.is_finite() {
+        return Err(bad(C, "`start` must be a finite number"));
+    }
+    let wrapped = raw.rem_euclid(1.0);
+    let start = if wrapped >= 1.0 - 1e-12 || wrapped <= 1e-12 { 0.0 } else { wrapped };
+    super::overprint::edit_counted(s, "Width Profile Start", |d| {
+        let owner = stroke_owner(d, id);
+        if !closed_stroke(d, owner) {
+            return Err(bad(C, "path must be closed"));
+        }
+        let st = weighted_stroke(d, id)?;
+        if (st.profile_start_norm() - start).abs() <= 1e-9 {
+            return Ok(0);
+        }
+        st.profile_start = start;
+        Ok(1)
+    })?;
+    Ok(json!({ "start": start }))
 }
 
 // ---------- liquify ----------

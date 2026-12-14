@@ -371,6 +371,9 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(pr) = &profile {
             st.profile = pr.clone();
+            if st.profile.is_none() {
+                st.profile_start = 0.0;
+            }
         }
     };
     let of = super::appearance::reference_of(s, p, item, C)?;

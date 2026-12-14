@@ -93,26 +93,33 @@ struct Lay<'a> {
 }
 
 impl Lay<'_> {
+    /// Width profile factors `(before, after)` at subpath fraction `t`, accounting for
+    /// [`StrokeLayer::profile_start`] and closed-seam steps.
+    fn around(&self, t: f64, closed: bool) -> ((f64, f64), (f64, f64)) {
+        let Some(p) = &self.st.profile else { return ((1.0, 1.0), (1.0, 1.0)) };
+        let u = self.st.profile_t(t, closed);
+        if closed && u == 0.0 { (p.around(1.0).0, p.around(0.0).1) } else { p.around(u) }
+    }
+
     /// How far the stroke reaches either side of the path at fraction `t` of a subpath: its wider
     /// side, just before or just after a step there.
-    fn half(&self, t: f64) -> f64 {
-        let Some(p) = &self.st.profile else { return self.hw };
-        let ((bl, br), (al, ar)) = p.around(t);
+    fn half(&self, t: f64, closed: bool) -> f64 {
+        let ((bl, br), (al, ar)) = self.around(t, closed);
         self.hw * bl.max(br).max(al).max(ar).max(0.0)
     }
 
     /// How far a rib at fraction `t` reaches either side of the path to cover the stroke there.
-    fn cover(&self, t: f64) -> f64 {
+    fn cover(&self, t: f64, closed: bool) -> f64 {
         // A square cap's corners stand √2 of the half-width out from where the dash ends, and a
         // dash can end just past a corner: reach that far, or they paint outside every slice.
         let diag = if self.st.dash.is_some() && self.st.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
-        self.half(t) * diag + self.margin
+        self.half(t, closed) * diag + self.margin
     }
 
     /// The across band at fraction `t` of a subpath whose visible side is `side` (`Some(true)`:
     /// left; `None`: both, a centred stroke).
-    fn band(&self, t: f64, side: Option<bool>) -> (f64, f64) {
-        let (l, r) = self.st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(t));
+    fn band(&self, t: f64, closed: bool, side: Option<bool>) -> (f64, f64) {
+        let (l, r) = self.st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(self.st.profile_t(t, closed)));
         let (l, r) = (self.hw * l.max(0.0), self.hw * r.max(0.0));
         match side {
             None => (l, r),
@@ -176,7 +183,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
     let trims = arrow::trims(st);
     let mut lay = Lay { st, hw, margin, ext: (0.0, 0.0) };
     // Caps reach as far past the ends as the stroke is wide there.
-    let cap = |t: f64| cap_extent(st.cap, 2.0 * lay.half(t));
+    let cap = |t: f64| cap_extent(st.cap, 2.0 * lay.half(t, false));
     lay.ext = (cap(0.0).max(heads.0) + margin, cap(1.0).max(heads.1) + margin);
     let subs = subpaths(bp);
     let count = subs.len();
@@ -193,8 +200,8 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
             0 => continue,
             // A subpath of no length: a dot (round and projecting caps paint it).
             1 => {
-                let (d, b, e) = (Vec2::new(1.0, 0.0), lay.band(0.0, side), lay.ext.0.max(lay.ext.1));
-                let r = lay.cover(0.0);
+                let (d, b, e) = (Vec2::new(1.0, 0.0), lay.band(0.0, closed, side), lay.ext.0.max(lay.ext.1));
+                let r = lay.cover(0.0, closed);
                 vec![Rib::square(flat.pts[0] - d * e, d, r, 0.0, b), Rib::square(flat.pts[0] + d * e, d, r, 0.0, b)]
             }
             _ => {
@@ -203,7 +210,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                     continue;
                 }
                 let steps = if max_dt < 1.0 { (1.0 / max_dt).ceil() as usize } else { 1 };
-                let profile = st.profile.iter().flat_map(|p| p.points.iter().map(|q| q.0));
+                let profile = st.profile.iter().flat_map(|p| p.points.iter().map(move |q| st.path_t(q.0, closed)));
                 let heads = if closed { (0.0, 0.0) } else { heads };
                 // A tip-aligned arrowhead shortens the line it sits on, and the stroke's outline
                 // reads the width profile along the shortened line (`stroke_pieces`); the ribs
@@ -271,7 +278,7 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     // subpath is also its end. Ribs near an arrowhead reach across it.
     // The fraction of the profile at how far `s` is along the subpath: the profile spans `span`.
     let t_at = |s: f64| if span.1 > span.0 { ((s - span.0) / (span.1 - span.0)).clamp(0.0, 1.0) } else { 0.0 };
-    let cover: Vec<f64> = (0..n).map(|i| if closed && i == 0 { lay.cover(0.0).max(lay.cover(1.0)) } else { lay.cover(t_at(along[i])) }).collect();
+    let cover: Vec<f64> = (0..n).map(|i| lay.cover(t_at(along[i]), closed)).collect();
     let window = match lay.st.dash {
         Some(_) if lay.st.profile.is_some() => cap_extent(lay.st.cap, 2.0 * lay.hw * lay.st.profile_max()),
         _ => 0.0,
@@ -294,7 +301,7 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     };
     let mut out = Vec::with_capacity(n + 4);
     if !closed {
-        let (d, b) = (dir[0], lay.band(0.0, side));
+        let (d, b) = (dir[0], lay.band(0.0, closed, side));
         out.push(Rib::square(pts[0] - d * lay.ext.0, d, reach(0), 0.0, b));
         out.push(Rib::square(pts[0], d, reach(0), 0.0, b));
     }
@@ -302,15 +309,15 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
-        let ribs = lay.turn(pts[v], dir[(v + seg_count - 1) % seg_count], dir[v % seg_count], reach(v), t, lay.band(t, side));
+        let ribs = lay.turn(pts[v], dir[(v + seg_count - 1) % seg_count], dir[v % seg_count], reach(v), t, lay.band(t, closed, side));
         // A closed subpath starts after the fan of its first corner and ends with it.
         let skip = if closed && i == 0 { ribs.len() - 1 } else { 0 };
         out.extend(ribs.into_iter().skip(skip));
     }
     if closed {
-        out.extend(lay.turn(pts[0], dir[seg_count - 1], dir[0], reach(0), 1.0, lay.band(1.0, side)));
+        out.extend(lay.turn(pts[0], dir[seg_count - 1], dir[0], reach(0), 1.0, lay.band(1.0, closed, side)));
     } else {
-        let (d, b) = (dir[seg_count - 1], lay.band(1.0, side));
+        let (d, b) = (dir[seg_count - 1], lay.band(1.0, closed, side));
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));
         out.push(Rib::square(pts[n - 1] + d * lay.ext.1, d, reach(n - 1), 1.0, b));
     }

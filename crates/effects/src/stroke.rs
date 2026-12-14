@@ -85,10 +85,10 @@ fn outline_by(stroker: Stroker, line: &BezPath, st: &StrokeLayer, width: f64, to
     match (st.profile.as_ref(), dashed) {
         (Some(profile), None) => width_outline(line, width, profile, st, tol),
         (Some(profile), Some(d)) => {
-            let mut out = width::outline_spans(&d.path, &d.spans, width, profile, st, tol);
+            let mut out = width::outline_spans(&d.path, &d.spans, &d.span_closed, width, profile, st, tol);
             for dot in &d.dots {
                 // The dot spans the profile's left and right widths there.
-                let (l, r) = profile.at(dot.t);
+                let (l, r) = profile.at(st.profile_t(dot.t, dot.closed));
                 let (l, r) = (l.max(0.0), r.max(0.0));
                 let at = dot.at + width::left(dot.dir) * (width * (l - r) / 4.0);
                 out.extend(dot_outline(&[Dot { at, ..*dot }], width * (l + r) / 2.0, st.cap, tol).iter());
@@ -196,7 +196,7 @@ fn point_dots(line: &BezPath) -> Vec<Dot> {
                 PathEl::CurveTo(a, b, c) => *a == at && *b == at && *c == at,
                 PathEl::ClosePath => true,
             });
-            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0 })
+            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0, closed: false })
         })
         .collect()
 }

@@ -194,6 +194,21 @@ fn slices_cover_everything_the_stroke_paints() {
             assert_covered(&triangle, &st);
         }
     }
+    // Closed path with shifted profile_start covers the shifted wide region and places Across bands at shifted widths.
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let mut st = stroke(10.0, mode);
+        st.profile = Some(WidthProfile::lens());
+        st.profile_start = 0.25;
+        assert_covered(&sq, &st);
+    }
+    let mut across = stroke(10.0, StrokeGradientMode::Across);
+    across.profile = Some(WidthProfile::lens());
+    across.profile_start = 0.375;
+    let sl = slices(&sq, &across);
+    // At t = 0.875 ((0, 50) midpoint of left edge, normal = (-1, 0)), shifted profile is at 0.5 (full ±5 pt width).
+    assert!((param(&sl, Point::new(-2.5, 50.0)).unwrap() - 0.25).abs() < 0.05);
+    assert!((param(&sl, Point::new(2.5, 50.0)).unwrap() - 0.75).abs() < 0.05);
 }
 
 #[test]

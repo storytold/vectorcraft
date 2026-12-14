@@ -88,6 +88,10 @@ pub struct StrokeLayer {
     pub arrow_scale: (f64, f64),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
+    /// Where the width profile starts along a closed subpath, as a fraction `0..1` of its length.
+    /// Zero starts at the subpath's first anchor; open subpaths ignore it.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub profile_start: f64,
     /// Brush applied to the stroke (by brush name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush: Option<String>,
@@ -200,6 +204,7 @@ impl StrokeLayer {
             end_arrow: None,
             arrow_scale: (100.0, 100.0),
             profile: None,
+            profile_start: 0.0,
             brush: None,
             brush_options: serde_json::Map::new(),
             opacity: 1.0,
@@ -240,6 +245,34 @@ impl StrokeLayer {
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
+    }
+    /// [`Self::profile_start`] wrapped into `[0, 1)`, with non-finite values treated as `0.0`.
+    pub fn profile_start_norm(&self) -> f64 {
+        if !self.profile_start.is_finite() {
+            return 0.0;
+        }
+        let s = self.profile_start.rem_euclid(1.0);
+        if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+    }
+    /// Map a subpath arc-length fraction `path_t` (`0..=1`) to its width-profile coordinate.
+    /// Open subpaths ignore [`Self::profile_start`].
+    pub fn profile_t(&self, path_t: f64, closed: bool) -> f64 {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        if start == 0.0 {
+            return path_t;
+        }
+        let u = (path_t - start).rem_euclid(1.0);
+        if u >= 1.0 - 1e-12 { 0.0 } else { u }
+    }
+    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its arc-length fraction on the
+    /// subpath. Open subpaths ignore [`Self::profile_start`].
+    pub fn path_t(&self, profile_t: f64, closed: bool) -> f64 {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        if start == 0.0 {
+            return profile_t;
+        }
+        let p = (profile_t + start).rem_euclid(1.0);
+        if p >= 1.0 - 1e-12 { 0.0 } else { p }
     }
     /// The stroke's body across a path that is `closed` or open: how far it reaches from the path
     /// at full width (half the weight centred; the whole weight on one side when aligned inside or
