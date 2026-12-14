@@ -1007,14 +1007,23 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     }
 }
 
-/// Opacity and blend mode as the Transparency panel and Control bar show them: the Appearance
-/// panel's active item's, else the first picked gradient mesh point's opacity (which
+/// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
+/// takes precedence during mask editing. Type paths without
+/// an active row have no object transparency to edit. Otherwise: the Appearance
+/// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    let n = first_node(app)?;
-    if let Some(it) = app.session.appearance_item().and_then(|i| n.appearance.items.get(i)) {
-        return Some((it.opacity(), it.blend()));
+    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some()) {
+        let info = app.session.transparency_info();
+        return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
     }
+    if let Some(values) = app.session.appearance_item_transparency() {
+        return Some(values);
+    }
+    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_none() && st.selection.is_type_paths()) {
+        return None;
+    }
+    let n = first_node(app)?;
     let picked = app.session.mesh_points_picked().and_then(|points| {
         let (id, v) = points.first()?;
         let d = &app.session.active()?.doc;
@@ -1031,16 +1040,16 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
 /// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node id can name
 /// another object), the selected objects (or the object targeted in the Layers panel) in id order, and the selected
 /// symbol part. A field with an unfinished value drops it when these change, and keeps it when the same objects are
-/// selected in another order.
-pub(crate) type SelectionTarget = (Option<(u64, u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+/// selected in another order. Switching between whole objects and their type paths changes the target.
+pub(crate) type SelectionTarget = (Option<(u64, u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>, bool);
 
 /// The [`SelectionTarget`] of the active document.
 pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
-    let Some(st) = app.session.active() else { return (None, vec![], None) };
+    let Some(st) = app.session.active() else { return (None, vec![], None, false) };
     let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
     let mut subjects = st.selection.subjects().to_vec();
     subjects.sort_unstable();
-    (Some((st.uid, st.reverts, st.history_restores, st.rollbacks)), subjects, part)
+    (Some((st.uid, st.reverts, st.history_restores, st.rollbacks)), subjects, part, st.selection.is_type_paths())
 }
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
