@@ -604,6 +604,43 @@ fn direct_and_group_selection_pick_blend_keys() {
     assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]);
 }
 
+/// Group Selection uses type path commands when Shift adds an area frame to an empty or type
+/// path selection, preserves whole-object selection among other objects, and removes type paths
+/// on release without clearing the remaining paths.
+#[test]
+fn group_selection_shift_click_targets_type_paths() {
+    let (mut d, text) = doc_with_area_type();
+    let rect = d.layers[0].children().unwrap()[0].id;
+    let other = d.alloc_id();
+    let mut node = d.node(text).unwrap().clone();
+    node.id = other;
+    node.transform(craft_geom::Affine::translate((200.0, 0.0)), false);
+    d.insert(Some(d.layers[0].id), 2, node).unwrap();
+    let p = paint();
+    let mut paths = Selection::default();
+    paths.set_type_paths([other]);
+    for s in [Selection::default(), paths] {
+        let c = cx(&d, &s, &p);
+        let mut t = DirectSelectionTool::new(true);
+        let ev = PointerEvent::new(PointerKind::Down, 420.0, 320.0).with_mods(Mods { shift: true, ..Mods::default() });
+        assert_eq!(t.pointer(&c, &ev), vec![select_type_path(text, "add")]);
+    }
+    let mut s = Selection::default();
+    s.set([rect]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(true);
+    let shift = Mods { shift: true, ..Mods::default() };
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 420.0, 320.0).with_mods(shift)),
+        vec![Action::Exec("select.toggle".into(), json!({"id": text.0}))]
+    );
+    s.set_type_paths([other, text]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(true);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 420.0, 320.0).with_mods(shift)).is_empty());
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 420.0, 320.0).with_mods(shift)), vec![select_type_path(text, "toggle")]);
+}
+
 #[test]
 fn dragging_a_frame_corner_or_edge_reshapes_area_type() {
     let (d, text) = doc_with_area_type();
@@ -611,10 +648,10 @@ fn dragging_a_frame_corner_or_edge_reshapes_area_type() {
     let s = Selection::default();
     let cx1 = cx(&d, &s, &p);
     let mut t = DirectSelectionTool::new(false);
-    // The bottom-right corner of the 120 × 40 frame at (300, 300) selects the text...
+    // The bottom-right corner of the 120 × 40 frame at (300, 300) selects the text's type path...
     assert_eq!(
         t.pointer(&cx1, &PointerEvent::new(PointerKind::Down, 421.0, 339.0)),
-        vec![Action::Exec("select.set".into(), json!({"ids": [text.0]})), Action::Notify(FRAME_PICKED.into())]
+        vec![Action::Exec("select.typePath".into(), json!({"ids": [text.0], "mode": "set"})), Action::Notify(FRAME_PICKED.into())]
     );
     // ...and drags that corner.
     let a = t.pointer(&cx1, &PointerEvent::new(PointerKind::Drag, 461.0, 399.0));
@@ -782,7 +819,7 @@ fn dragging_an_anchor_of_type_on_a_path_reshapes_its_path() {
     let mut t = DirectSelectionTool::new(false);
     assert_eq!(
         t.pointer(&cx1, &PointerEvent::new(PointerKind::Down, 101.0, 301.0)),
-        vec![Action::Exec("select.set".into(), json!({"ids": [text.0]}))]
+        vec![Action::Exec("select.typePath".into(), json!({"ids": [text.0], "mode": "set"}))]
     );
     let a = t.pointer(&cx1, &PointerEvent::new(PointerKind::Drag, 121.0, 261.0));
     assert_eq!(a[0], Action::Begin("Reshape Type Path".into()));

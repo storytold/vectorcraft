@@ -1028,7 +1028,7 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
         }
     }
     // Numbers Without Units Are Points matters only while a unit is Picas.
-    for unit in ["unitsGeneral", "unitsStroke", "unitsType"] {
+    for unit in ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"] {
         for (value, enabled) in [("picas", true), ("points", false)] {
             let mut a = app();
             open(&mut a, Some("Units"));
@@ -1036,6 +1036,22 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
             let (shown, _) = row_state(&mut a, "numbersWithoutUnitsArePoints").expect("the row is built");
             assert_eq!(shown, enabled, "{unit} {value}");
         }
+    }
+}
+
+#[test]
+fn workspace_picas_enable_the_bare_points_preference() {
+    let mut a = app();
+    open(&mut a, Some("Units"));
+    let key = "numbersWithoutUnitsArePoints";
+    assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(false));
+    for measure in ["stroke", "type"] {
+        crate::workspaces::set_units(&mut a, &json!({measure: "picas"})).unwrap();
+        assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(true));
+        assert!(crate::workspaces::set_units(&mut a, &json!({measure: "ha"})).is_err());
+        assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(true));
+        crate::workspaces::set_units(&mut a, &json!({measure: null})).unwrap();
+        assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(false));
     }
 }
 

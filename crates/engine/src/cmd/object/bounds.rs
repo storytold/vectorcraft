@@ -154,7 +154,7 @@ fn snapped_box(
     let mut after = d.clone();
     for q in &at {
         if let Some(n) = after.node_mut_at(q)
-            && !(areas && resize_type_area(n, xf))
+            && !(areas && resize_type_area(n, xf, sc.patterns))
         {
             transform_node(n, xf, sc, true);
         }
