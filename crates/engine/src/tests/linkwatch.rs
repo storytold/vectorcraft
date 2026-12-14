@@ -47,6 +47,33 @@ fn update_changed_reads_changed_files_again_once() {
     assert_eq!(s.execute("links.check", &json!({})).unwrap()["modified"], 1);
 }
 
+#[test]
+fn the_background_watch_detects_a_rewrite_with_identical_size_and_mtime() {
+    let dir = Folder::new("watch-preserved-stamp");
+    let path = dir.file("art.bmp");
+    let bmp = |rgb: [u8; 3]| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 40, image::Rgb(rgb))).write_to(&mut bytes, image::ImageFormat::Bmp).unwrap();
+        bytes.into_inner()
+    };
+    std::fs::write(&path, bmp(RED)).unwrap();
+    crate::tests_links::settle(&path);
+    let before = std::fs::metadata(&path).unwrap();
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    let id = place(&mut s, &path);
+    assert_eq!(look(&mut s)["updated"], json!([]));
+
+    std::fs::write(&path, bmp(BLUE)).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+    assert_eq!(look(&mut s)["updated"], json!([]), "the next look does not repeat the update");
+}
+
 /// A file only a symbol's art shows is watched too, and read again by the id of the symbol's image.
 #[test]
 fn update_changed_reads_a_file_only_a_symbol_shows() {
@@ -146,7 +173,8 @@ fn a_look_that_stores_its_stamps_between_the_polls_reads_keeps_them() {
     let id = place(&mut s, &path);
     look(&mut s);
     let uid = s.doc().unwrap().uid;
-    let stamps: Vec<_> = link_watch::linked_files(&s.doc().unwrap().doc).into_iter().map(|(p, ids)| (p, ids, Some((1, 1)))).collect();
+    let stamps: Vec<_> =
+        link_watch::linked_files(&s.doc().unwrap().doc).into_iter().map(|(p, ids)| (p, ids, Some(link_watch::Stamp::metadata_only(1, 1)))).collect();
     let scan = link_watch::LinkScan::default();
     s.link_scan = Some(scan.clone());
     // The worker takes its turn after the slot is read and before the flag is, if the slot is free.

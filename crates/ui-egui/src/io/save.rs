@@ -1574,11 +1574,16 @@ pub(super) fn ask_before_losing_with(
 }
 
 /// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
-/// active one: OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing
-/// is lost or the document is closed.
-pub(crate) fn ask_before_losing_then(app: &mut VectorcraftApp, uid: u64, path: &str, params: &Value, then: dialogs::confirm::Then) -> Option<Value> {
-    let st = app.session.documents().iter().find(|st| st.uid == uid)?;
-    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+/// active one or still be open: `source` is its [`fileio::lossy_source`], taken when the bytes were
+/// made. OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing is lost.
+pub(crate) fn ask_before_losing_then(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    source: Option<&(String, Vec<String>)>,
+    path: &str,
+    then: dialogs::confirm::Then,
+) -> Option<Value> {
+    let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(uid);
     let (message, detail) = losing_question(path, &what);
@@ -1678,6 +1683,7 @@ pub(crate) fn notes_of(r: &Value) -> Vec<String> {
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
     app.ui.script_print_failure_notes.clear();
+    app.ui.status_startup_note_text.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));
 }
 
@@ -1688,6 +1694,7 @@ pub(crate) fn clear_notes_left(app: &mut VectorcraftApp, left: Option<(String, u
     if left.is_some_and(|(status, sets)| status == app.ui.status && sets == app.ui.status_sets) {
         app.status("");
         app.ui.status_notes = None;
+        app.ui.status_startup_note_text.clear();
     }
 }
 

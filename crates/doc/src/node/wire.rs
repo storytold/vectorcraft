@@ -97,7 +97,16 @@ impl Serialize for Node {
         field!("shaper", &e.shaper);
         // A generated art object's art, written while this lives, holds plain art only.
         let _inside = generated.map(|_| crate::generated::Inside::enter());
-        field!("kind", &self.kind);
+        let kind = if e.clipping && matches!(self.kind, NodeKind::Path { clipping: false, .. }) {
+            let mut kind = self.kind.clone();
+            if let NodeKind::Path { clipping, .. } = &mut kind {
+                *clipping = true;
+            }
+            std::borrow::Cow::Owned(kind)
+        } else {
+            std::borrow::Cow::Borrowed(&self.kind)
+        };
+        field!("kind", kind.as_ref());
         field!("graphic_style", &e.graphic_style);
         field!("attrs", &e.attrs);
         field!("slice", &e.slice);
@@ -496,6 +505,7 @@ impl From<NodeWire> for Node {
             _ => None,
         };
         let extras = NodeExtras {
+            exclude_effect_paint: false,
             mesh_ink_sources: None,
             mask: w.mask,
             trace: w.trace,
@@ -528,15 +538,22 @@ impl From<NodeWire> for Node {
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
-            // Only a plain group clips by its members' overlap, and only a clip group is taken
-            // apart by Release.
-            clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
-            clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
+            // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
+            clip_intersect: w.clip_intersect,
+            clip_wrapper: w.clip_wrapper,
             image_quad,
-            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
+            embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
+            // Non-path clipping marks are restored by the containing mask on read.
+            clipping: false,
         };
-        Node {
+        if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
+            && let Some(mask) = children.first_mut()
+            && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
+        {
+            std::sync::Arc::make_mut(mask).set_clipping_path(true);
+        }
+        let mut node = Node {
             id: w.id,
             name: w.name,
             visible: w.visible,
@@ -550,6 +567,8 @@ impl From<NodeWire> for Node {
             kind: w.kind,
             bbox_angle: w.bbox_angle,
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
-        }
+        };
+        node.drop_marks_of_other_kinds();
+        node
     }
 }

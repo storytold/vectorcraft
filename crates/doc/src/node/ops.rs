@@ -434,7 +434,10 @@ impl Node {
             NodeKind::Mesh(m) => m.bounds(),
             // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
             // copies out by the source's bounds measured without the document.
-            NodeKind::Repeat(r) => r.copies_bounds(union(&r.source)?, symbols.map(|s| s.document())),
+            NodeKind::Repeat(r) => match symbols {
+                None => r.bounds(None),
+                Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
+            },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.
             NodeKind::Intertwine { children } => union(children),
@@ -587,8 +590,12 @@ impl Node {
                 let o = crate::live::max_outset(children, symbols);
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
+            NodeKind::Envelope { content, .. } => {
                 let o = crate::live::max_outset(content, symbols);
+                self.geometric(symbols).map(|b| b.inflate(o, o))
+            }
+            NodeKind::Repeat(r) => {
+                let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
@@ -817,6 +824,18 @@ impl Node {
         }
     }
 
+    /// Visit source art, excluding the boundary of every nested Repeater.
+    pub fn walk_art<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
+        f(self);
+        let children = match &self.kind {
+            NodeKind::Repeat(r) => r.repeated(),
+            _ => self.children().map_or(&[][..], |c| c.as_slice()),
+        };
+        for child in children {
+            child.walk_art(f);
+        }
+    }
+
     /// [`Self::walk`] that ends at the first node for which `f` returns [`std::ops::ControlFlow::Break`]: no
     /// node after it is visited, and the break is returned.
     pub fn try_walk<'a, B>(&'a self, f: &mut impl FnMut(&'a Node) -> std::ops::ControlFlow<B>) -> std::ops::ControlFlow<B> {
@@ -1025,6 +1044,28 @@ impl Node {
         }
     }
 
+    /// Whether this object is marked as the clipping path of the clip group or clipping layer that
+    /// holds it. A path keeps the mark in its kind, where files write it; other objects (compound
+    /// paths, type, a group of the pieces a clipping path's effects draw) keep it in their extras,
+    /// which files don't write. A path made from another object may carry the mark in either.
+    pub fn is_clipping_path(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
+    }
+
+    /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
+    pub fn set_clipping_path(&mut self, on: bool) {
+        let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
+            *clipping = on;
+            true
+        } else {
+            false
+        };
+        let in_extras = on && !in_kind;
+        if self.extras().clipping != in_extras {
+            self.extras_mut().clipping = in_extras;
+        }
+    }
+
     /// Where the ruler guides at the end of `children` (a layer's) begin: the index past the last
     /// child that is not one. Art goes below this index and ruler guides at or above it.
     pub fn guide_run_start(children: &[Arc<Node>]) -> usize {
@@ -1040,10 +1081,11 @@ impl Node {
     }
 
     /// Call `f` on the position (along the axis it crosses) of each ruler guide of this layer and
-    /// of its sublayers, with whether the guide is vertical. Only layers that hold one are copied.
+    /// of its sublayers, with whether the guide is vertical (an angled guide's position is its
+    /// distance from the origin, [`crate::Guide::angle`]). Only layers that hold one are copied.
     pub fn map_ruler_guide_positions(&mut self, f: &mut impl FnMut(bool, &mut f64)) {
         if let Some(held) = held_guides(self, &Self::is_ruler_guide) {
-            map_held(self, held, f);
+            map_held(self, held, &mut |vertical, pos, _| f(*vertical, pos));
         }
     }
 
@@ -1064,14 +1106,29 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
-            // Keep kind-specific marks consistent with native-file deserialization.
-            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
-            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
-            if self.extras().clip_intersect && !overlap {
-                self.extras_mut().clip_intersect = false;
-            }
-            if self.extras().clip_wrapper && !wrapper {
-                self.extras_mut().clip_wrapper = false;
+            self.drop_marks_of_other_kinds();
+        }
+    }
+
+    /// Clear the marks that only another kind of node holds: [`crate::NodeExtras::clip_intersect`]
+    /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
+    /// a clip group, and [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`]
+    /// off one that is not an image. The native reader clears the same marks by kind, and also
+    /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
+    pub fn drop_marks_of_other_kinds(&mut self) {
+        let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
+        let clip_group = matches!(self.kind, NodeKind::Group { clip: true, .. });
+        let image = matches!(self.kind, NodeKind::Image(_));
+        let e = self.extras();
+        let stray =
+            (e.clip_intersect && !plain_group) || (e.clip_wrapper && !clip_group) || (!image && (e.image_quad.is_some() || e.embedded_profile));
+        if stray {
+            let mut e = self.extras_mut();
+            e.clip_intersect &= plain_group;
+            e.clip_wrapper &= clip_group;
+            if !image {
+                e.image_quad = None;
+                e.embedded_profile = false;
             }
         }
     }
@@ -1137,17 +1194,17 @@ pub(crate) fn strip_held(layer: &mut Node, held: HeldGuides) {
     });
 }
 
-/// Call `f` (whether it is vertical, its position) on each ruler guide of `layer` and of its
-/// sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the sublayers
-/// holding one, and the guides, are copied, and only those sublayers are visited.
-pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(bool, &mut f64)) {
+/// Call `f` (whether it is vertical, its position, its angle) on each ruler guide of `layer` and
+/// of its sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the
+/// sublayers holding one, and the guides, are copied, and only those sublayers are visited.
+pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
     let Some(ch) = layer.children_mut() else { return };
     for (i, inner) in held.0 {
         let Some(c) = ch.get_mut(i) else { continue };
         if !inner.0.is_empty() {
             map_held(Arc::make_mut(c), inner, f);
-        } else if let NodeKind::RulerGuide { vertical, pos, .. } = &mut Arc::make_mut(c).kind {
-            f(*vertical, pos);
+        } else if let NodeKind::RulerGuide { vertical, pos, angle, .. } = &mut Arc::make_mut(c).kind {
+            f(vertical, pos, angle);
         }
     }
 }
@@ -1193,13 +1250,19 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+            || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self
                 .appearance
                 .items
                 .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+                .any(|i| {
+                    i.visible()
+                        && ((!i.paint().is_none() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint())))
+                            // Symbol instances pass row effects to their art even without a row paint.
+                            || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
+                })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

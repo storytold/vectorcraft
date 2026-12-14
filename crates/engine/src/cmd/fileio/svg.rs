@@ -39,7 +39,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "images",
         ty: "string",
         default: "\"embed\"",
-        description: "embed (data: URIs) | link (linked images keep their file; embedded ones are written next to the SVG, or returned as `linked`)",
+        description: "embed (data: URIs) | link (images and warped pieces keep their source files when they reuse the original pixels. SVG writes embedded or generated image data next to the SVG or returns it as `linked`).",
     },
     FormatOption {
         name: "objectIds",
@@ -65,7 +65,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "preserveEditing",
         ty: "boolean",
         default: "false",
-        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost",
+        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost; plain-art import restores units and retained ruler guides when edits outside metadata make the native document stale or it cannot be read, an angled guide at its angle with the root transform applied to its line; pixel documents with no retained guides omit settings when the root reopens in pixels; one artboard omits other artboards' guides, and all-art output restores artboard guides as canvas guides for multiple artboards",
     },
     FormatOption {
         name: "metadata",

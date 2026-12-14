@@ -418,6 +418,48 @@ fn a_batch_without_file_access_writes_no_file_and_journals_it() {
     assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
 }
 
+/// Step restrictions survive replay and cannot relax a batch restriction. Invalid flags roll back.
+#[test]
+fn batch_step_execution_restrictions_are_preserved() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-step-options");
+    let path = dir.join("saved.vectorcraft");
+    for option in ["fileAccess", "requireSavePath"] {
+        let restricted = option == "requireSavePath";
+        for outer_restricted in [false, true] {
+            for step_restricted in [false, true] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({})).unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let save_params = if option == "fileAccess" { json!({"path": path}) } else { json!({}) };
+                let mut batch = json!({"commands": [
+                    {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}},
+                    {"command": "document.save", "params": save_params, option: if step_restricted { restricted } else { !restricted }}
+                ], option: if outer_restricted { restricted } else { !restricted }});
+                let refused = outer_restricted || step_restricted;
+                assert_eq!(s.execute("command.batch", &batch).is_err(), refused, "{batch}");
+                if refused {
+                    assert_eq!(s.doc().unwrap().doc, before, "a refused save rolls back the artwork");
+                    assert!(!path.exists(), "a refused save writes no file");
+                } else {
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                    let replay = replayed(&s);
+                    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "step flags replay");
+                    assert_eq!(path.exists(), option == "fileAccess");
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+                batch["commands"][1][option] = json!("invalid");
+                let before = s.doc().unwrap().doc.clone();
+                assert!(s.execute("command.batch", &batch).unwrap_err().to_string().contains(option));
+                assert_eq!(s.doc().unwrap().doc, before, "invalid flags roll back earlier steps");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_batch_step_records_what_it_took_from_the_preferences() {
     let mut s = Session::new();
@@ -430,7 +472,10 @@ fn a_batch_step_records_what_it_took_from_the_preferences() {
     ]);
     s.execute("command.batch", &json!({ "commands": steps })).unwrap();
     let p = &s.journal.last().unwrap().1;
-    assert_eq!(p["commands"][2]["params"], json!({"sx": 300, "strokes": true, "corners": false, "basis": "box", "guideBox": true}));
+    assert_eq!(
+        p["commands"][2]["params"],
+        json!({"sx": 300, "strokes": true, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
+    );
     // Replayed with other preferences, the scale still scales the stroke.
     let r = replayed(&s);
     assert!(!r.prefs.scale_strokes);
@@ -1829,4 +1874,28 @@ fn show_on_shape_creation_is_a_saved_preference() {
     assert_eq!(saved["showOnShapeCreation"], json!(true));
     let read: Prefs = serde_json::from_value(saved).unwrap();
     assert!(read.show_on_shape_creation);
+}
+
+#[test]
+fn review_batch_options_preflight_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-preflight");
+    for option in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        let path = dir.join("should-not-exist.vectorcraft");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.begin_interaction("Panel").unwrap();
+        s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        assert!(
+            s.execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "document.save", "params": {"path": path}},
+                    {"command": "select.none", option: "invalid"}
+                ]})
+            )
+            .is_err()
+        );
+        assert!(!path.exists(), "invalid later options must prevent earlier saves");
+        assert!(s.in_interaction(), "invalid options do not settle the preview");
+    }
 }

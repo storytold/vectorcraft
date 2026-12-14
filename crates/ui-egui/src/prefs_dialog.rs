@@ -21,9 +21,11 @@ use crate::i18n::LangExt as _;
 
 mod descriptions;
 mod model;
+mod placement;
 mod runtime;
 mod script_access;
 
+pub(crate) use placement::section_titles;
 pub use runtime::*;
 
 use model::Live;

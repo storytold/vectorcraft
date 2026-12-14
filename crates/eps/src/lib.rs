@@ -27,6 +27,7 @@
 //! - `tiff`: the TIFF preview.
 //! - `import`: the PostScript interpreter.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
+//! - `ppd`: PostScript Printer Description files ([`parse_ppd`]): page sizes and imageable areas.
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
@@ -44,6 +45,7 @@ mod gradient_key;
 mod import;
 mod latin;
 mod legacy_ai;
+mod ppd;
 mod print;
 mod ps;
 mod scene;
@@ -57,10 +59,11 @@ pub use import::blend_work;
 pub use import::{
     AiLayers, Imported, NameEncoding, POSTSCRIPT_ERRORS, STYLES_UNREAD, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded,
     ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import,
-    import_ai, import_names, import_trusting, import_with, is_loss, layered_ai, layered_ai_from, page,
+    import_ai, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, page,
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
-pub use print::{PrintFonts, PrintJob, PrintPage, print};
+pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
+pub use print::{DataFormat, PrintFonts, PrintJob, PrintPage, print};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
