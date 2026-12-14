@@ -594,6 +594,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn font_metric_defaults_keep_fractional_cff_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.2, 0., 200.6, 200.).to_path(0.1);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features { true_type_bearings: Some(false), ..Default::default() };
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features| {
+            let result = session.execute(command, &json!({"format":"otf","family":"Fractional","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features)?;
+        assert_eq!((fitted.0, fitted.2), (50, Some(301)));
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        assert_eq!(ink(&features)?, fitted, "setting the initial CFF metric preserves ink and advance");
+        features.glyph_metrics.get_mut(&'A').unwrap().left_bearing = -25;
+        assert_eq!(ink(&features)?.1 + 25, fitted.1 - fitted.0, "a bearing over the origin preserves width");
+        Ok(())
+    }
+
     fn visible_ink_metrics(face: &ttf_parser::Face<'_>, character: char) -> crate::Result<(u32, u32, Option<u16>)> {
         let command = "document.exportFont";
         let glyph = face.glyph_index(character).ok_or_else(|| bad(command, format!("Missing {character}.")))?;
