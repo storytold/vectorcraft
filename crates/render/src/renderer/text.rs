@@ -8,7 +8,18 @@ use crate::paint;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 
 impl Renderer {
+    /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
+    /// paint behind the characters.
+    pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        if let Some(shape) = n.type_path_shape()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
+        }
+    }
+
     pub(super) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
+        self.draw_type_path(ctx, f, n);
         let t = &*f.doc.inline_resolved(t);
         // Type drawn as `fx_owner` (the node `draw_arc` is drawing, or type art that `fx_arts`
         // keeps, see `draw_fx_art`) takes its glyph geometry from `texts`, as on the fast path,
