@@ -226,7 +226,7 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 
 /// The repeats of the selection: selected ones, and those around a selected object. None while
 /// an object of a dynamic symbol instance's art is selected.
-fn selected_repeats(s: &Session) -> Vec<NodeId> {
+pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
@@ -240,6 +240,13 @@ fn selected_repeats(s: &Session) -> Vec<NodeId> {
         }
     }
     out
+}
+
+/// Is `r` a Repeater ([`RepeatKind::Repeater`])?
+pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
+    s.active()
+        .and_then(|st| st.doc.node(r))
+        .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
 }
 
 fn has_repeat(s: &Session) -> std::result::Result<(), String> {
@@ -256,7 +263,7 @@ fn ids_json(ids: &[NodeId]) -> Value {
 
 /// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
 /// no object is an error, so the command never acts on the other ids alone.
-fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     match ids_param(p, "ids", cmd)? {
         Some(ids) => {
             let st = s.doc()?;
@@ -322,7 +329,7 @@ fn leave_edit(d: &mut Document, sel: &mut Selection) -> Result<(PatternEdit, Vec
 
 fn after_edit_mode(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     st.revision += 1;
     Ok(())
@@ -992,6 +999,9 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
         && let [r] = existing.as_slice()
     {
         let r = *r;
+        if is_repeater(s, r) {
+            return Err(bad(cmd, "release the Repeater first: its boundary would be repeated with its shapes"));
+        }
         s.edit(label, |d, _| {
             let n = d.node_mut(r).ok_or(EngineError::NoNode(r))?;
             if let NodeKind::Repeat(spec) = &mut n.kind {
@@ -1132,6 +1142,9 @@ pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeat.options";
     let reps = selected_repeats(s);
+    if reps.iter().any(|r| is_repeater(s, *r)) {
+        return Err(bad(C, "a Repeater's options are set with object.repeater.options"));
+    }
     let numbers = ["instances", "radius", "startAngle", "endAngle", "hSpacing", "vSpacing", "rows", "cols", "brickOffset", "angle"];
     check_numbers(p, &numbers, C)?;
     check_switches(p, &["reverseOverlap", "flipRows", "flipCols"], C)?;
@@ -1209,6 +1222,8 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                         *c = v;
                     }
                 }
+                // Refused above.
+                RepeatKind::Repeater(_) => {}
             }
         }
         Ok(())

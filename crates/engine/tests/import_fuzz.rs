@@ -4545,6 +4545,51 @@ proptest! {
     }
 }
 
+// ---------- PostScript Printer Descriptions ----------
+
+/// A PPD with quoted values over several lines, translations, comments and an imageable area.
+const PPD_SAMPLE: &str = "*PPD-Adobe: \"4.3\"\n*% A comment\n*NickName: \"Fuzz Setter\"\n*LanguageLevel: \"2\"\n*DefaultResolution: 600x1200dpi\n\
+    *OpenUI *PageSize/Media Size: PickOne\n*DefaultPageSize: Letter\n*PageSize Letter/US Letter: \"<</PageSize[612 792]>>\nsetpagedevice\"\n*End\n\
+    *PageSize A4/A4: \"<</PageSize [595 842]>>setpagedevice\"\n*CloseUI: *PageSize\n*ImageableArea Letter/US Letter: \"18 36 570 720\"\n\
+    *ImageableArea A4: \"12 12 583 830\"\n*PaperDimension Letter/US Letter: \"612 792\"\n";
+
+/// Read the PPD `bytes`; when it reads, lay out and print a job on each of its page sizes.
+fn ppd(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
+    let read = catch_quiet(|| vectorcraft_eps::parse_ppd(bytes).ok()).map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))?;
+    let Some(read) = read else { return Ok(()) };
+    let dir = vectorcraft_testkit::TempDir::new("fuzz-ppd");
+    let path = dir.join("fixture.ppd");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut s = rich_session();
+    let _ = no_panic(s.execute("print.ppd", &json!({"path": path})));
+    for size in read.page_sizes.iter().take(4) {
+        let settings = json!({"ppd": {"path": path, "pageSize": size.name}, "scaling": "fit"});
+        let _ = no_panic(s.execute("print.preview", &json!({"settings": settings})));
+        let _ = no_panic(s.execute("file.print", &json!({"format": "postscript", "dataFormat": "binary", "settings": settings})));
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn ppd_garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..600), head in prop::sample::select(vec!["", "*PPD-Adobe: \"4.3\"\n", "*PPD-Adobe: \"4.3\"\n*PageSize X/Y: \""])) {
+        let mut data = head.as_bytes().to_vec();
+        data.extend(bytes);
+        ppd("ppd garbage", &data)?;
+    }
+
+    #[test]
+    fn mutated_ppds_never_panic(
+        cut in 0usize..2_000,
+        edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec!['"', '*', '%', ':', '/', '\n', '\r', ' ', '[', ']', '-', '0', '9', '.', 'e', 'x'])), 0..12),
+    ) {
+        ppd("mutated ppd", mutate_text(PPD_SAMPLE, cut, &edits).as_bytes())?;
+    }
+}
+
 // ---------- perspective grid presets files ----------
 
 /// Import perspective grid presets from `data`, then apply each one and draw on its grid.
@@ -4686,12 +4731,7 @@ fn meshes_text() -> &'static str {
             let pts = grid_points(r, rows, cols);
             let handles = smooth_handles(rows, cols, &pts);
             let width = cols as usize + 1;
-            let points = pts
-                .iter()
-                .zip(handles)
-                .enumerate()
-                .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width), opacity: 1.0, handles: h })
-                .collect();
+            let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width), 1.0, h)).collect();
             GradientMesh { rows, cols, points }
         };
         let mut doc = Document::new(300.0, 200.0);
@@ -5918,10 +5958,24 @@ proptest! {
         // How many objects C's look reached, what applying it answered, and whether that look is
         // C's red 2 pt stroke with no fill.
         let (mut styled, mut applied, mut red_stroke) = (0, Value::Null, false);
+        let expects_pattern = ops.iter().any(|(op, paint)| *paint && (op.ends_with(" p") || op.ends_with(" P")));
+        let mut rejected_incomplete_pattern = false;
+        let mut load_error = None;
         survive("one-paint styles applied", || {
             let mut s = rich_session();
             let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "fuzz.ai"});
-            let library = no_panic(s.execute("graphicStyle.loadLibrary", &p)).ok()?["library"].clone();
+            let before = s.doc().ok()?.doc.clone();
+            let library = match no_panic(s.execute("graphicStyle.loadLibrary", &p)) {
+                Ok(loaded) => loaded["library"].clone(),
+                Err(error) => {
+                    rejected_incomplete_pattern = expects_pattern
+                        && matches!(&error, vectorcraft_engine::EngineError::BadParams { cmd, msg }
+                            if cmd == "graphicStyle.loadLibrary" && msg.contains("`A`") && vectorcraft_eps::is_graphic_style_tile_loss(msg))
+                        && std::sync::Arc::ptr_eq(&before, &s.doc().ok()?.doc);
+                    load_error = Some(error);
+                    return None;
+                }
+            };
             no_panic(s.execute("select.all", &json!({}))).ok()?;
             // Every style is added and the first one, A when it reads, applied; then C is applied.
             let _ = no_panic(s.execute("graphicStyle.addFromLibrary", &json!({"library": library, "apply": true})));
@@ -5936,9 +5990,10 @@ proptest! {
             }
             Some(d)
         })?;
-        // Text that isn't a paint operator can leave a string or a comment open over the style list.
-        if ops.iter().all(|(_, paint)| *paint) {
-            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}");
+        // Unreadable patterns must be reported when loading a library. Other paint-only libraries
+        // must still apply C. Arbitrary text may leave a string or comment open over the style list.
+        if ops.iter().all(|(_, paint)| *paint) && !rejected_incomplete_pattern {
+            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}; load error: {load_error:?}");
         }
     }
 

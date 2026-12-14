@@ -234,8 +234,8 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
             }
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
-        "pathfinder.repeat" => match last_pathfinder_label(app) {
-            Some(name) => fmt(tl!("Repeat {name}"), &[("name", tl!(name))]),
+        "pathfinder.repeat" => match app.last_pathfinder.as_deref().and_then(crate::panels::pathfinder::operation_name) {
+            Some(name) => fmt(tl!("Repeat {name}"), &[("name", name)]),
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
         // The filter's name is the plug-in's own text, never translated.
@@ -503,6 +503,7 @@ pub fn menu_strings() -> std::collections::BTreeSet<String> {
         }
     }
     out.extend(crate::prefs_dialog::UI_FIELDS.iter().map(|f| f.2.to_string()));
+    out.extend(crate::prefs_dialog::section_titles().map(str::to_string));
 
     out.extend(crate::dialogs::FILM_GRAIN_FIELDS.iter().map(|(_, label, _)| label.to_string()));
     out.extend(crate::dialogs::PAINT_DAUB_BRUSH_TYPE_LABELS.iter().map(|label| label.to_string()));

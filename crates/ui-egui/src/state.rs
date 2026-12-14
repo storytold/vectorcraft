@@ -312,6 +312,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),
+    (crate::panels::repeater::ID, "Repeater", "layout-grid"),
     ("stroke", "Stroke", "dc-stroke"),
     ("gradient", "Gradient", "dc-gradient"),
     ("transparency", "Transparency", "dc-transparency"),
@@ -603,6 +604,10 @@ pub struct UiState {
     /// Type › Find Font…'s last Find In choice (`find_font::FIND_IN`), kept while the app runs.
     #[serde(skip)]
     pub find_font_in: String,
+    #[serde(skip)]
+    pub(crate) font_studio: Option<crate::font_studio::Studio>,
+    #[serde(skip)]
+    pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -789,14 +794,22 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// An export status and the error from trying to open its location, translated separately.
+    #[serde(skip)]
+    pub status_reveal_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
-    /// The status text a plug-in wrote, with the app's words before and after it: while the status
-    /// is these three together, the status bar translates the app's words and shows the plug-in's
-    /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
+    /// Literal startup-script names and authored errors, by position in `startup_notes`.
+    #[serde(skip)]
+    pub(crate) startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Startup text for the notes currently shown by the status bar.
+    #[serde(skip)]
+    pub(crate) status_startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Literal text with the app's words before and after it. While the status is these three
+    /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
     /// The status and structured plug-in event failure translated when shown. Not saved.
@@ -973,6 +986,11 @@ pub struct UiState {
     /// ([`crate::panels::color::deserialize_panel_state`]).
     #[serde(default, deserialize_with = "crate::panels::color::deserialize_panel_state")]
     pub color_panel: craft::color_ui::ui::ColorPanelState,
+    /// Hide Options and Show Recent Colors of the Color panel in pop-ups: the Fill and Stroke chips' Color Mixer and
+    /// the gradient stop's, which has no Recent Colors row (`ui.colorPanel {popup: true}`). A missing or unreadable value shows both
+    /// ([`crate::panels::color::deserialize_popup_view`]).
+    #[serde(default, deserialize_with = "crate::panels::color::deserialize_popup_view")]
+    pub color_popup: crate::panels::color::PopupView,
     /// The Color Wheel panel's session state. Not saved.
     #[serde(skip)]
     pub color_wheel_panel: crate::panels::color_wheel::WheelUi,
@@ -1004,6 +1022,9 @@ pub struct UiState {
     /// row (#6617). Separate from the Color panel's.
     #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
     pub swatches_show_recent_colors: bool,
+    /// Show Recent Colors of the Swatches panel in a Fill/Stroke chip pop-up, whose menu sets it.
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub swatches_popup_show_recent_colors: bool,
     /// The SVG Options chosen last (`svg` object of the export/save commands; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
@@ -1168,9 +1189,16 @@ pub struct UiState {
     /// The panel parts a panel menu's Hide Options turned off. Not saved.
     #[serde(skip)]
     pub hidden_parts: BTreeSet<&'static str>,
+    /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
+    #[serde(skip)]
+    pub(crate) popup_views: crate::panels::popup_view::PopupViews,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The largest size the open Fill/Stroke chip popover's body has taken, and the Color Mixer view it was taken
+    /// with. Not saved.
+    #[serde(skip)]
+    pub(crate) paint_popover_size: (crate::panels::color::PopupView, crate::panels::HeldSize),
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1471,6 +1499,18 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    pub(crate) fn insert_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.insert(index, None);
+        }
+    }
+
+    pub(crate) fn remove_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.remove(index);
+        }
+    }
+
     /// Clear transient state after loading saved preferences.
     pub fn sanitized(mut self) -> Self {
         self.tools_drawer = false;
@@ -1559,6 +1599,8 @@ impl Default for UiState {
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
+            font_studio: None,
+            font_drafts: Default::default(),
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1611,7 +1653,10 @@ impl Default for UiState {
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_reveal_error: None,
             startup_notes: Vec::new(),
+            startup_note_text: Vec::new(),
+            status_startup_note_text: Vec::new(),
             status_kept: None,
             status_plugin_event: None,
             palette_open: false,
@@ -1660,6 +1705,7 @@ impl Default for UiState {
             align_to: Default::default(),
             align_spacing: 0.0,
             color_panel: Default::default(),
+            color_popup: Default::default(),
             color_wheel_panel: Default::default(),
             color_themes_panel: Default::default(),
             color_guide_panel: Default::default(),
@@ -1669,6 +1715,7 @@ impl Default for UiState {
             new_swatch: None,
             color_wheel: Default::default(),
             swatches_show_recent_colors: true,
+            swatches_popup_show_recent_colors: true,
             svg_options: Value::Null,
             place_link: true,
             place_import_options: true,
@@ -1718,7 +1765,9 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
+            popup_views: Default::default(),
             paint_popover: None,
+            paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),

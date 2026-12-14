@@ -23,6 +23,33 @@ use crate::VectorcraftApp;
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
 pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
 
+/// The roles of controls, which [`Panel::unannounced`] expects a name on even while they are disabled and declare no
+/// action.
+const CONTROLS: [Role; 18] = [
+    Role::BUTTON,
+    Role::CHECK_BOX,
+    Role::RADIO_BUTTON,
+    Role::SWITCH,
+    Role::LINK,
+    Role::SLIDER,
+    Role::SPIN_BUTTON,
+    Role::TEXT_INPUT,
+    Role::MULTILINE_TEXT_INPUT,
+    Role::COMBO_BOX,
+    Role::COLOR_WELL,
+    Role::SCROLL_BAR,
+    Role::TAB,
+    Role::LIST_BOX_OPTION,
+    Role::MENU_ITEM,
+    Role::MENU_ITEM_CHECK_BOX,
+    Role::MENU_ITEM_RADIO,
+    Role::TREE_ITEM,
+];
+
+/// The roles of controls that hold a value, which [`Panel::unannounced`] expects them to report.
+const VALUED: [Role; 7] =
+    [Role::SLIDER, Role::SPIN_BUTTON, Role::TEXT_INPUT, Role::MULTILINE_TEXT_INPUT, Role::COMBO_BOX, Role::COLOR_WELL, Role::SCROLL_BAR];
+
 /// One panel (or a few drawn together) over an app, driven by accessible names.
 pub(crate) struct Panel {
     fixture: Fixture,
@@ -32,6 +59,11 @@ pub(crate) struct Panel {
 impl Panel {
     /// Draws `draw` over `app` and settles its first frames.
     pub(crate) fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, draw)
+    }
+
+    /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
+    pub(crate) fn showing(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
@@ -344,6 +376,29 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks the number field named `name`, then turns the wheel over it by `notches`, one a frame (up positive). The
+    /// wheel gesture stays open until [`Panel::end_wheel`].
+    pub(crate) fn wheel_field(&mut self, name: &str, notches: i32) {
+        self.click_role(name, Role::SPIN_BUTTON);
+        self.wheel_on(name, notches);
+    }
+
+    /// Goes on turning the wheel over the number field named `name`, as [`Panel::wheel_field`] does, without a click.
+    pub(crate) fn wheel_on(&mut self, name: &str, notches: i32) {
+        let at = self.aim(name, self.look_role(name, Role::SPIN_BUTTON)).center();
+        for _ in 0..notches.abs() {
+            self.frame_with(vec![Event::PointerMoved(at), craft::ui::testing::pointer::wheel_lines(notches.signum() as f32)]);
+        }
+        self.after();
+    }
+
+    /// Lets the gap that ends a wheel gesture pass.
+    pub(crate) fn end_wheel(&mut self) {
+        self.advance(craft::behavior::GESTURE_GAP * 2.0);
+        self.after();
+        self.after();
+    }
+
     /// Drags from the control named `from` to the one named `to`.
     pub(crate) fn drag(&mut self, from: &str, to: &str, mods: Modifiers) {
         let to = self.find_aimed(to).center();
@@ -401,6 +456,13 @@ impl Panel {
     pub(crate) fn secondary_click_nth(&mut self, role: craft::ui::contract::Role, index: usize) {
         self.frame();
         let at = self.aim(&format!("{role:?} at {index}"), self.look_nth(role, index)).center();
+        self.secondary_click_at(at);
+    }
+
+    /// Right-clicks the control of `role` named `name`, where nodes of other roles share the name.
+    pub(crate) fn secondary_click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
+        self.frame();
+        let at = self.aim(name, self.look_role(name, role)).center();
         self.secondary_click_at(at);
     }
 
@@ -618,6 +680,41 @@ impl Panel {
     pub(crate) fn shows_value_with(&self, matches: impl Fn(&str) -> bool) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.value_of(key).is_some_and(&matches))
+    }
+
+    /// Lists the role and rect of each control in the latest frame that a screen reader cannot announce in full.
+    /// This includes controls shown to assistive technology without a name, including disabled controls, and fields,
+    /// sliders, steppers, combo boxes, color wells, and scroll bars without a text or numeric value.
+    pub(crate) fn unannounced(&self) -> Vec<String> {
+        use craft::ui::testing::access::{is_interactive, name};
+        let tree = self.fixture.tree();
+        let mut found = Vec::new();
+        for key in tree.keys() {
+            let role = tree.role_of(key);
+            let control = is_interactive(tree, key) || role.is_some_and(|role| CONTROLS.contains(&role));
+            if tree.is_hidden(key) || !control {
+                continue;
+            }
+            let rect = tree.bounds_of(key);
+            let Some(name) = name(tree, key) else {
+                found.push(format!("{role:?} at {rect:?} has no name"));
+                continue;
+            };
+            let valued = role.is_some_and(|role| VALUED.contains(&role));
+            if valued
+                && tree.value_of(key).is_none()
+                && !tree.update().nodes.iter().any(|(id, node)| id.0 == key.raw() && node.numeric_value().is_some())
+            {
+                found.push(format!("{role:?} {name:?} at {rect:?} has no value"));
+            }
+        }
+        found
+    }
+
+    /// How many interactive nodes the latest frame shows to assistive technology.
+    pub(crate) fn controls(&self) -> usize {
+        let tree = self.fixture.tree();
+        tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
     }
 
     /// The toggle state of the control named `name`.

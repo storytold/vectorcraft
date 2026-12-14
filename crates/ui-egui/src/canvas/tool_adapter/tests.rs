@@ -271,6 +271,39 @@ fn precise_cursors_hide_the_brush_tip_outline() {
     }
 }
 
+/// Over the canvas the Pen, the Paintbrush, the Pencil and the Magic Wand show their own glyphs (#1998), and Caps Lock
+/// swaps each for the crosshair.
+#[test]
+fn drawing_tools_show_their_own_glyph_over_the_canvas() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    use craft::ui::runtime::windows::WindowHost;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let mut step = 0.0;
+    for (tool, glyph) in
+        [("pen", "cursor-pen-new"), ("paintbrush", "cursor-paintbrush"), ("pencil", "cursor-pencil-new"), ("magicWand", "cursor-magic-wand")]
+    {
+        app.select_tool(tool);
+        for caps_lock in [false, true] {
+            WindowHost::of(&ctx).set_caps_lock(Some(caps_lock));
+            for _ in 0..2 {
+                step += 1.0;
+                frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+            }
+            let shown = craft::ui::runtime::cursor::current(&ctx);
+            if caps_lock {
+                assert_eq!(shown, Some(PaintedCursor::Crosshair.into()), "{tool} with Caps Lock");
+            } else {
+                let Some(Cursor::Painted(PaintedCursor::Tool { icon, .. })) = &shown else { panic!("{tool} shows {shown:?}") };
+                assert_eq!(icon.name(), glyph, "{tool}");
+            }
+        }
+    }
+}
+
 /// `view.capsLock` sets the Caps Lock state the tools and the canvas's pointer follow until the host's state changes.
 #[test]
 fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
@@ -306,18 +339,54 @@ fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
     assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
 }
 
-/// A `view.capsLock` call that runs before the first canvas pass stays in place when the host's Caps Lock is off.
+/// A `view.capsLock` call that runs before the first canvas pass stays in place, whichever value it sets, until the
+/// host's Caps Lock changes.
 #[test]
 fn the_caps_lock_command_before_the_first_frame_stays_in_place() {
     use craft::ui::runtime::windows::WindowHost;
+    for on in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("blobBrush");
+        app.run("view.capsLock", serde_json::json!({ "on": on })).unwrap();
+        let ctx = crate::testing::ui_context();
+        WindowHost::of(&ctx).set_caps_lock(Some(!on));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.caps_lock, on, "command {on}: the first host reading is only the baseline");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.caps_lock, on, "command {on}: the host's unchanged state leaves the command's in place");
+        WindowHost::of(&ctx).set_caps_lock(Some(on));
+        frame(&mut app, &ctx, vec![]);
+        WindowHost::of(&ctx).set_caps_lock(Some(!on));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.caps_lock, !on, "command {on}: a change of the host's state replaces the command's");
+    }
+}
+
+/// Without a `view.capsLock` call, the first canvas pass takes the host's Caps Lock state.
+#[test]
+fn the_first_frame_takes_the_hosts_caps_lock_state() {
+    use craft::ui::runtime::windows::WindowHost;
+    for on in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("blobBrush");
+        let ctx = crate::testing::ui_context();
+        WindowHost::of(&ctx).set_caps_lock(Some(on));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.caps_lock, on, "host {on}");
+    }
+}
+
+/// A `view.capsLock` call that only reads the state does not stop the first canvas pass from taking the host's.
+#[test]
+fn a_caps_lock_read_before_the_first_frame_leaves_the_host_state_to_follow() {
+    use craft::ui::runtime::windows::WindowHost;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-    app.select_tool("blobBrush");
-    app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
+    assert_eq!(app.run("view.capsLock", serde_json::json!({})).unwrap(), serde_json::json!({"on": false}));
     let ctx = crate::testing::ui_context();
-    WindowHost::of(&ctx).set_caps_lock(Some(false));
-    frame(&mut app, &ctx, vec![]);
-    assert!(app.session.caps_lock, "the first host reading is only the baseline");
+    WindowHost::of(&ctx).set_caps_lock(Some(true));
     frame(&mut app, &ctx, vec![]);
     assert!(app.session.caps_lock);
 }

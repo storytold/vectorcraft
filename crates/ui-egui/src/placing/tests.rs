@@ -105,7 +105,16 @@ fn placed(app: &mut VectorcraftApp) {
 
 /// Waits until the read that was started has finished on its job (the held reader was let go).
 fn read_finished(app: &VectorcraftApp) {
-    app.placing.reading.wait_ended();
+    app.placing.reading.wait_ended(&app.placing.lane);
+}
+
+/// A wait for a Place read to end, when no read was started, fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_read_that_never_started_fails_at_once() {
+    let app = app(true);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_finished(&app)));
+    let text = failed.err().and_then(|p| p.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default();
+    assert!(text.contains("the Place worker stopped before a read completed"), "the wait fails at once: {text:?}");
 }
 
 /// Waits until the first file read for Place has been read, then polls once.
@@ -2471,6 +2480,44 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
         texts.push('\n');
     }
     texts
+}
+
+/// A ready placement leaves the canvas free to finish a Dimension preview, then places the file.
+#[test]
+fn place_progress_waits_for_a_live_dimension_preview() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = app(true);
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.select_tool("dimension");
+    let view = vectorcraft_engine::ViewInfo::default();
+    let click = |app: &mut VectorcraftApp, x, y| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 20.0, 20.0);
+    click(&mut app, 80.0, 20.0);
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 50.0, 60.0), view);
+    assert!(app.session.in_interaction());
+
+    let path = saved("dimension-progress", "Placed.png", &picture(Png, 16, 16));
+    start(&mut app, &json!({"path": path, "at": [250, 180]}), false).unwrap();
+    poll_read(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the file waits for the preview");
+    age(&mut app);
+    progress(&mut app, &ctx); // The first frame measures the new window.
+    assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
+    assert!(!app.any_dialog_open());
+
+    click(&mut app, 50.0, 60.0);
+    assert!(!app.session.in_interaction());
+    placed(&mut app);
+    assert!(names(&app).iter().any(|name| name == "Placed.png"));
+    let doc = &app.session.doc().unwrap().doc;
+    assert!(doc.layers.iter().flat_map(|layer| layer.children().into_iter().flatten()).any(|node| node.extras().dimension.is_some()));
 }
 
 /// #5930: placing a file that takes longer than 0.4 s shows a progress window with its name,

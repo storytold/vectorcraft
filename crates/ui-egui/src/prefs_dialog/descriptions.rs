@@ -54,8 +54,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
-    ("holdToolKeys", "Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again."),
-    ("holdShortcuts", "Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut."),
+    (
+        "holdToolKeys",
+        "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
+    ),
+    (
+        "holdShortcuts",
+        "Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.",
+    ),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
@@ -106,6 +112,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "autoSizeAreaType",
         "New area type starts with Auto Size on, so a rectangular frame of horizontal type grows or shrinks in height to fit its text.",
+    ),
+    (
+        "keepPointTypeInPlace",
+        "Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.",
     ),
     ("fontPreview", "Font lists and the Type › Font menu show a sample of each font beside its name."),
     (
@@ -213,6 +223,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
+    ("transparencyGridSize", "The size of each transparency grid square on screen."),
+    ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
+    ("transparencyGridColor2", "The second transparency grid color. Set both colors the same for a solid background."),
     // Smart Guides
     (
         "__smartGuides",
@@ -221,7 +235,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("smartGuideColor", "The color of Smart Guide lines and labels."),
     (
         "alignmentGuides",
-        "Shows a line along the edge or center that art lines up with; off, art still lines up without the line, and Snap to Glyph does not apply.",
+        "Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.",
     ),
     ("objectHighlighting", "With a selection tool, outlines the unselected object under the pointer in its layer color while you are not dragging."),
     ("transformToolsGuides", "Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art."),
@@ -238,6 +252,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",

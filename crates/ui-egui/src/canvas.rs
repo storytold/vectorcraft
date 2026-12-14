@@ -21,11 +21,12 @@ use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
 use crate::state::ViewMove;
 
+mod accessibility;
 mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
-mod contour_bar;
+pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
@@ -45,9 +46,11 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
+pub(crate) mod value_box;
 mod widgets;
 
-pub(crate) use artboards::shows_transparency_grid;
+pub(crate) use accessibility::SelectionDescription;
+pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
@@ -317,6 +320,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     {
         rulers::apply(app, ui, out);
     }
+    accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
     let Body { reply, context_at, context_key, edited, hand_pan, arc_view, pan } = body;
     let request = reply
@@ -666,24 +670,25 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
     (bar_view != space.view).then_some(bar_view)
 }
 
-/// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+/// The bounds of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
+/// the first when it has gone). The bounds are measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
 /// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
 pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
+    let target = ViewTarget::over(document_bounds(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
     }
 }
 
-/// The size the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
-pub(crate) fn document_size(all: Option<Rect>) -> Size {
-    all.map_or(Size::new(1.0, 1.0), |r| Size::new(r.width().max(1.0), r.height().max(1.0)))
+/// The bounds the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
+/// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
+pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
+    all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
 }
 
 #[cfg(test)]

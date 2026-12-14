@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::progress::Progress;
@@ -40,7 +40,7 @@ type Then = Box<dyn FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result
 type Done = (u64, Result<Value, String>);
 
 /// Work waiting on a [`Lane`].
-type Task = Box<dyn FnOnce() + Send>;
+type Task = Box<dyn FnOnce(&Lane) + Send>;
 
 /// What a [`Lane`] shares with the job that drains it.
 #[derive(Default)]
@@ -50,26 +50,58 @@ struct LaneState {
     running: bool,
 }
 
+#[derive(Default)]
+struct SharedLane {
+    state: Mutex<LaneState>,
+    changed: Condvar,
+}
+
 /// Work that runs one task at a time in the order it was pushed, on one job of the host's
 /// [`craft::host::Jobs`]. `Jobs::spawn` runs jobs side by side and a `JobQueue` runs the newest
 /// first among equals, but a save's result is applied in start order and a batch of large
 /// pictures is decoded in turn.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Lane {
-    state: Arc<Mutex<LaneState>>,
+    shared: Arc<SharedLane>,
 }
 
 impl Lane {
     /// Queues `task`; when no job drains the lane, spawns one named `name`.
     pub(crate) fn push(&self, jobs: &dyn craft::host::Jobs, name: &'static str, task: Task) {
         let spawn = {
-            let Ok(mut state) = self.state.lock() else { return };
+            let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.queue.push_back(task);
             !std::mem::replace(&mut state.running, true)
         };
         if spawn {
-            let drainer = Drainer { state: Some(self.state.clone()) };
+            let drainer = Drainer { lane: Some(self.clone()) };
             jobs.spawn(name, Box::new(move || drainer.run()));
+        }
+    }
+
+    /// Rechecks waiters' predicates after a task publishes a result.
+    pub(crate) fn notify(&self) {
+        let _state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shared.changed.notify_all();
+    }
+
+    /// Checks for a result until one arrives or the drainer stops. A task that publishes a result
+    /// calls [`Self::notify`] after publication.
+    pub(crate) fn wait_for<T>(&self, mut result: impl FnMut() -> Option<T>) -> Option<T> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = result() {
+                return Some(value);
+            }
+            if !state.running {
+                return None;
+            }
+            #[cfg(test)]
+            if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
+                waiting();
+            }
+            state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -79,63 +111,64 @@ impl Lane {
 /// the next push starts a new drain.
 struct Drainer {
     /// The lane, until the job runs.
-    state: Option<Arc<Mutex<LaneState>>>,
+    lane: Option<Lane>,
 }
 
 impl Drainer {
     fn run(mut self) {
-        if let Some(state) = self.state.take() {
-            drain_guarded(&state);
+        if let Some(lane) = self.lane.take() {
+            drain_guarded(&lane);
         }
     }
 }
 
 impl Drop for Drainer {
     fn drop(&mut self) {
-        if let Some(state) = self.state.take() {
-            drain_guarded(&state);
+        if let Some(lane) = self.lane.take() {
+            drain_guarded(&lane);
         }
     }
 }
 
 /// [`drain`], marking the lane idle when a task panics.
-fn drain_guarded(state: &Mutex<LaneState>) {
-    let mut idle = Idle { state, armed: true };
-    drain(state);
+fn drain_guarded(lane: &Lane) {
+    let mut idle = Idle { shared: &lane.shared, armed: true };
+    drain(lane);
     idle.armed = false;
 }
 
 /// Marks the lane idle when a task panics out of [`drain`].
 struct Idle<'a> {
-    state: &'a Mutex<LaneState>,
+    shared: &'a SharedLane,
     armed: bool,
 }
 
 impl Drop for Idle<'_> {
     fn drop(&mut self) {
-        if self.armed
-            && let Ok(mut state) = self.state.lock()
-        {
+        if self.armed {
+            let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.running = false;
+            self.shared.changed.notify_all();
         }
     }
 }
 
 /// Runs the lane's tasks until none is left; the lock is not held while one runs, so a task may push
 /// another and an inline `Jobs` may run this inside `push`.
-fn drain(state: &Mutex<LaneState>) {
+fn drain(lane: &Lane) {
     loop {
         let task = {
-            let Ok(mut state) = state.lock() else { return };
+            let mut state = lane.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             match state.queue.pop_front() {
                 Some(task) => task,
                 None => {
                     state.running = false;
+                    lane.shared.changed.notify_all();
                     return;
                 }
             }
         };
-        task();
+        task(lane);
     }
 }
 
@@ -323,12 +356,13 @@ fn start(
         bg.lane.push(
             &*jobs,
             "vectorcraft-save",
-            Box::new(move || {
+            Box::new(move |lane| {
                 let r = scope
                     .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
                 // The app may have quit meanwhile: nothing to hand it to.
                 let _ = tx.send((id, r));
+                lane.notify();
             }),
         );
         let line = status.clone();
@@ -396,25 +430,24 @@ pub fn wait_all(app: &mut VectorcraftApp) {
 
 #[cfg(test)]
 thread_local! {
-    /// Run once on this thread when [`wait_until`] next starts to wait for a job's result, so a test
-    /// lets a held job finish only once the wait has started.
+    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks.
+    /// The hook can signal a held job to proceed.
     pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
-/// or no job is left.
+/// or no job is left. If the drainer stops, fail jobs that gave no result.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
     while !ready(app) && !app.background.jobs.is_empty() {
-        #[cfg(test)]
-        if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
-            waiting();
-        }
-        let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.recv().ok()) else {
-            // No result can arrive: the jobs can't finish.
+        let done = app.background.results.as_ref().and_then(|(_, rx)| app.background.lane.wait_for(|| rx.try_recv().ok()));
+        let Some(done) = done else {
+            // No result can arrive: the jobs can't finish. Their tasks still queued on the stopped
+            // lane are dropped with it, so a later push does not run work already reported failed.
+            app.background.lane = Lane::default();
+            app.background.results = None;
             for job in std::mem::take(&mut app.background.jobs) {
                 apply(app, job, Err("the background worker stopped".into()));
             }
-            app.background.results = None;
             return;
         };
         finish(app, done);
@@ -491,15 +524,24 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
         return;
     };
     let status = app.ui.status.clone();
-    let tracked = &mut app.ui.script_print_failure_notes;
-    let mut notes =
-        app.ui.status_notes.take().filter(|(noted, _)| *noted == status || !tracked.is_empty()).map(|(_, notes)| notes).unwrap_or_default();
+    let mut notes = app
+        .ui
+        .status_notes
+        .take()
+        .filter(|(noted, _)| *noted == status || !app.ui.script_print_failure_notes.is_empty())
+        .map(|(_, notes)| notes)
+        .unwrap_or_else(|| {
+            app.ui.status_startup_note_text.clear();
+            Vec::new()
+        });
     let prepend_status = notes.first() != Some(&status);
     if prepend_status {
         notes.insert(0, status.clone());
+        app.ui.insert_note_slot(0);
     }
     notes.insert(1, note);
-    for (_, index) in tracked {
+    app.ui.insert_note_slot(1);
+    for (_, index) in &mut app.ui.script_print_failure_notes {
         if prepend_status {
             *index += 2;
         } else if *index >= 1 {

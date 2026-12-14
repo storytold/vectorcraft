@@ -49,43 +49,35 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown_zoom = view.map(|v| crate::state::zoom_display_percent(v.zoom, print));
 
     let (mut show_pick, mut stop) = (None, false);
-    let mut snapping = None;
+    let mut snapping = Vec::new();
+    // With no hover point the axes stay empty and keep their width.
+    let origin = app.ruler_origin();
+    let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
+        .map(|(axis, value)| value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default());
+    let suffix = unit.suffix();
+    // No rate until the window has drawn continuously for a moment (`frame_rate`).
+    let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
+    let times = [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps];
+    let checks = super::control_bar::SnapChecks::of(app);
     // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
     // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
+    // Each group's row stays outside its memoized view, so the bar sees the row's rank.
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
-        // With no hover point the axes stay empty and keep their width.
-        let origin = app.ruler_origin();
         Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            for (axis, value) in [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))] {
-                let text = value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default();
-                Text::new(text).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: -8888.88 {}", unit.suffix())).show(ui);
-            }
+            let pointer = PointerReadout { texts: &pointer, suffix };
+            let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
         });
-        let readout = |text: String, sample: String| Text::new(text).shade(Shade::Faint).sample(sample);
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
-            readout(format!("{render} {:.1} ms", app.perf.render_ms), format!("{render} 8888.8 ms")).show(ui);
-            readout(format!("{ui_name} {:.1} ms", app.perf.frame_ms), format!("{ui_name} 8888.8 ms")).show(ui);
-            // No rate until the window has drawn continuously for a moment (`frame_rate`).
-            let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
-            readout(fps, "8888 fps".into()).show(ui);
+            let timings = Timings { times: &times, render_name: render, ui_name };
+            let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
         });
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
-            for (icon, label, command, on) in [
-                ("sparkles", tl!("Smart Guides"), "view.smartGuides", app.ui.view.smart_guides),
-                ("dc-reference-point", tl!("Snap to Point"), "view.snapToPoint", app.ui.view.snap_to_point),
-                ("grid-3x3", tl!("Snap to Grid"), "view.snapToGrid", app.ui.view.snap_to_grid),
-            ] {
-                if IconButton::new(IconId::new(icon)).label(label).selected(on).show(ui).clicked() {
-                    snapping = Some((command, json!({})));
-                }
-            }
+            let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
+            let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
         });
         Row::new().fit_rank(2).show(ui, |ui, _| {
-            let label = tl!("Snapping");
-            let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
-            Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                snapping = super::control_bar::snapping_menu_contents(app, ui).or(snapping.take());
-            });
+            let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
+            let _ = MemoView::new("status-bar-snapping-menu", menu, show_snapping_menu).show(ui);
         });
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
@@ -123,16 +115,22 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
-                message = message.tooltip(listed_notes(notes, MAX_LISTED_NOTES));
+                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
             message.show(ui);
+            // The desktop app marks the crash log entries reported once this notice was drawn.
+            if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+                let notice = crate::troubleshooting::earlier_session_error_drawn();
+                ui.ctx().data_mut(|data| data.insert_temp(notice, true));
+            }
         }
     });
 
     if stop {
         app.session.script_interrupt().set();
     }
-    if let Some((id, params)) = snapping {
+    // The menu reports after the toggles, and the last choice counts.
+    if let Some((id, params)) = snapping.pop() {
         crate::menus::invoke(app, id, params);
     }
     // The last choice of each kind counts, as the controls report one choice of each in a pass.
@@ -335,6 +333,90 @@ fn show_artboards(p: &mut ArtboardNavigator<'_>, ui: &mut Ui) {
     }
 }
 
+/// What the status bar's pointer position readout shows. The bar replays it while these hold still and nothing
+/// reaches it (`MemoView`): only frames where the pointer moves over the canvas run it.
+#[derive(MemoProps)]
+struct PointerReadout<'a> {
+    /// The X and Y readouts, each empty while the pointer is off the canvas.
+    texts: &'a [String; 2],
+    /// The General unit's suffix, which sizes each readout's room.
+    suffix: &'a str,
+}
+
+/// The pointer position readout of the status bar, from [`PointerReadout`].
+fn show_pointer(p: &mut PointerReadout<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::POINTER_RUNS.with(|n| n.set(n.get() + 1));
+    for (axis, text) in ["X", "Y"].into_iter().zip(p.texts) {
+        Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: -8888.88 {}", p.suffix)).show(ui);
+    }
+}
+
+/// What the status bar's timings show: the render and UI times and the frame rate, as written. The bar replays them
+/// while the written values hold still and nothing reaches them (`MemoView`).
+#[derive(MemoProps)]
+struct Timings<'a> {
+    /// The render time, UI frame time and frame rate readouts.
+    times: &'a [String; 3],
+    /// The name the render readout starts with, which sizes its room.
+    render_name: &'a str,
+    /// The name the UI readout starts with, which sizes its room.
+    ui_name: &'a str,
+}
+
+/// The timings of the status bar, from [`Timings`].
+fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::TIMING_RUNS.with(|n| n.set(n.get() + 1));
+    let [render, frame, fps] = p.times;
+    let readout = |text: &str, sample: String| Text::new(text.to_owned()).shade(Shade::Faint).sample(sample);
+    readout(render, format!("{} 8888.8 ms", p.render_name)).show(ui);
+    readout(frame, format!("{} 8888.8 ms", p.ui_name)).show(ui);
+    readout(fps, "8888 fps".into()).show(ui);
+}
+
+/// What the status bar's snapping toggles and Snapping menu read. The bar replays each while these hold still and
+/// nothing reaches it (`MemoView`).
+#[derive(MemoProps)]
+struct Snapping<'a> {
+    /// The checks of the snapping commands and preferences.
+    checks: super::control_bar::SnapChecks,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// The command and params of the toggle or menu row chosen in the pass.
+    picked: Outbox<'a, (&'static str, serde_json::Value)>,
+}
+
+/// The Smart Guides, Snap to Point and Snap to Grid toggles of the status bar, from [`Snapping`].
+fn show_snap_toggles(p: &mut Snapping<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::SNAPPING_RUNS.with(|n| n.set(n.get() + 1));
+    for (icon, label, command, on) in [
+        ("sparkles", tl!("Smart Guides"), "view.smartGuides", p.checks.smart_guides),
+        ("dc-reference-point", tl!("Snap to Point"), "view.snapToPoint", p.checks.snap_to_point),
+        ("grid-3x3", tl!("Snap to Grid"), "view.snapToGrid", p.checks.snap_to_grid),
+    ] {
+        if IconButton::new(IconId::new(icon)).label(label).selected(on).show(ui).clicked() {
+            p.picked.send((command, json!({})));
+        }
+    }
+}
+
+/// The Snapping menu of the status bar and the button that opens it, from [`Snapping`].
+fn show_snapping_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::SNAPPING_RUNS.with(|n| n.set(n.get() + 1));
+    let label = tl!("Snapping");
+    let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
+    let mut ran = None;
+    Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+        ran = super::control_bar::snapping_menu_contents(p.checks, ui);
+    });
+    if let Some(ran) = ran {
+        p.picked.send(ran);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,12 +494,122 @@ mod tests {
         }
     }
 
+    #[test]
+    fn drawing_the_crash_log_notice_marks_it_drawn() {
+        let drawn = |panel: &Panel| panel.ctx().data_mut(|d| d.remove_temp::<bool>(crate::troubleshooting::earlier_session_error_drawn()));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("Something else");
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        assert_eq!(drawn(&panel), None, "another message is not the notice");
+        crate::troubleshooting::earlier_session_error(&mut panel.app());
+        panel.frame();
+        assert_eq!(drawn(&panel), Some(true));
+    }
+
     thread_local! {
         /// How many times this thread ran the status bar's navigation controls ([`show_rotation`] and
         /// [`show_artboards`]).
         pub(super) static NAVIGATION_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's Zoom field and Zoom Presets menu ([`show_zoom`]).
         pub(super) static ZOOM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's pointer position readout ([`show_pointer`]).
+        pub(super) static POINTER_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's timings ([`show_timings`]).
+        pub(super) static TIMING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's snapping toggles and Snapping menu ([`show_snap_toggles`]
+        /// and [`show_snapping_menu`]).
+        pub(super) static SNAPPING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many times this thread ran the status bar's pointer readout, timings and snapping controls.
+    fn readout_runs() -> (u64, u64, u64) {
+        (POINTER_RUNS.with(std::cell::Cell::get), TIMING_RUNS.with(std::cell::Cell::get), SNAPPING_RUNS.with(std::cell::Cell::get))
+    }
+
+    /// A status bar over a new 300 by 200 point document, settled.
+    fn settled_status_bar() -> Panel {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1600.0, 300.0));
+        panel.frame();
+        panel.frame();
+        panel
+    }
+
+    /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping
+    /// controls.
+    #[test]
+    fn idle_frames_replay_the_trailing_readouts() {
+        let mut panel = settled_status_bar();
+        let before = readout_runs();
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert_eq!(readout_runs(), before, "idle frames run none of the trailing readouts");
+        assert!(panel.shows("Smart Guides") && panel.shows("Snapping"), "the replayed controls still show");
+    }
+
+    /// A pointer move over the canvas runs the pointer readout alone, and the readout shows the new position.
+    #[test]
+    fn a_pointer_move_runs_only_the_pointer_readout() {
+        let mut panel = settled_status_bar();
+        let before = readout_runs();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.frame();
+        let after = readout_runs();
+        assert!(after.0 > before.0, "the pointer readout runs");
+        assert_eq!((after.1, after.2), (before.1, before.2), "the timings and the snapping controls replay");
+        assert!(panel.texts().iter().any(|(text, _)| text.starts_with("X: 7")), "the readout shows the new X: {:?}", panel.texts());
+        panel.app().hover_doc = None;
+        panel.frame();
+        assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("X:")), "leaving the canvas empties the readout");
+    }
+
+    /// A new written time runs the timings alone and shows it; a time that writes as before replays them.
+    #[test]
+    fn a_new_time_runs_only_the_timings() {
+        let mut panel = settled_status_bar();
+        panel.app().perf.frame_ms = 4.71;
+        panel.frame();
+        let before = readout_runs();
+        panel.app().perf.frame_ms = 4.74;
+        panel.frame();
+        assert_eq!(readout_runs(), before, "4.74 ms writes as 4.7 ms, as 4.71 ms does");
+        panel.app().perf.frame_ms = 12.5;
+        panel.frame();
+        let after = readout_runs();
+        assert!(after.1 > before.1, "a new time runs the timings");
+        assert_eq!((after.0, after.2), (before.0, before.2), "the pointer readout and the snapping controls replay");
+        assert!(panel.texts().iter().any(|(text, _)| text.ends_with(" 12.5 ms")), "the timings show it: {:?}", panel.texts());
+    }
+
+    /// A snapping toggle or preference changed elsewhere runs the snapping controls, and they show it: the toggle's
+    /// pressed state and the menu's check.
+    #[test]
+    fn a_snapping_change_runs_the_snapping_controls() {
+        let mut panel = settled_status_bar();
+        let on = panel.app().ui.view.smart_guides;
+        let before = readout_runs();
+        panel.app().run("view.smartGuides", json!({})).unwrap();
+        panel.frame();
+        let after = readout_runs();
+        assert!(after.2 > before.2, "a new Smart Guides state runs the snapping controls");
+        assert_eq!((after.0, after.1), (before.0, before.1), "the pointer readout and the timings replay");
+        assert_eq!(panel.app().ui.view.smart_guides, !on);
+        assert_eq!(panel.toggled("Smart Guides"), Some(craft::behavior::Mixed::Same(!on)), "the toggle shows it");
+        let tangent = panel.app().session.prefs.snap_tangent;
+        panel.frame();
+        let before = readout_runs();
+        panel.app().session.prefs.snap_tangent = !tangent;
+        panel.frame();
+        assert!(readout_runs().2 > before.2, "a new Snap to Tangent preference runs the snapping controls");
+        panel.click("Snapping");
+        panel.click_role("Snap to Tangent", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(panel.app().session.prefs.snap_tangent, tangent, "the menu's row flips the preference it shows");
     }
 
     /// Frames that change nothing the zoom and navigation controls show replay them instead of laying them out again;
@@ -861,6 +1053,9 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -875,11 +1070,20 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         };
         return format!("{}: {text}", notice.name);
     }
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
     let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
+    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
     if let Some((before, kept, after)) = app.session.script_authored_failure()
         && is(&before, kept, &after)
     {
-        return crate::i18n::msg_keeping(&before, kept, &after);
+        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
     }
     if let Some((before, kept, after)) = &app.ui.status_kept
         && is(before, kept, after)
@@ -887,6 +1091,12 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         return crate::i18n::msg_keeping(before, kept, after);
     }
     crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
 }
 
 /// Most notes the status message's hover and access information list.
@@ -902,17 +1112,26 @@ fn status_notes(ui: &crate::state::UiState) -> &[String] {
 
 /// `notes` in the interface language, one to a line, the first `most` of them (at most
 /// [`MAX_LISTED_NOTES`]) and how many more.
-pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
     let lang = crate::i18n::current();
     let most = most.min(MAX_LISTED_NOTES);
-    let mut lines: Vec<String> = notes.iter().take(most).map(|n| format!("• {}", crate::i18n::message(lang, n))).collect();
+    let mut lines: Vec<String> = notes
+        .iter()
+        .take(most)
+        .enumerate()
+        .map(|(index, note)| {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+                Some(text) => text.localized(lang, note),
+                None => crate::i18n::message(lang, note),
+            });
+            format!("• {shown}")
+        })
+        .collect();
     if notes.len() > most {
         lines.push(format!("… (+{})", notes.len() - most));
     }
     lines.join("\n")
 }
 
-/// Contextual hint for the active tool: segments of (text, bold). Keys in bold segments are
-/// written as shortcuts are ("Alt+Click"); [`hint_segments`] names them for the platform.
 /// The hint of the Zoom tool with Performance › Animated Zoom on.
 pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

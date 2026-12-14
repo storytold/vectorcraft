@@ -1435,3 +1435,69 @@ fn flattening_skips_pattern_tile_images_on_hidden_and_template_layers() {
         assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none(), "template {template}");
     }
 }
+
+/// Enabled opacity masks need flattening or omission even when their source tint is opaque.
+#[test]
+fn opaque_colorized_images_with_opacity_masks_follow_the_transparency_policy() {
+    // GUARDS: opaque colorized images with node masks bypassed flatten and omit.
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+    for (enabled, ancestor) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut s, _) = colorized_bitmap_over_square();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap().last().unwrap().id;
+        let mask_art = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 10.0, 70.0, 30.0)),
+            Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)), vectorcraft_color::Paint::None, 0.0),
+        );
+        let mut mask = OpacityMask::new(mask_art, true);
+        mask.disabled = !enabled;
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))));
+        n.extras_mut().colorize_opaque = true;
+        n.extras_mut().mask = Some(Box::new(mask));
+        if ancestor {
+            let mask = d.node_mut(id).unwrap().extras_mut().mask.take();
+            let image = d.remove(id).unwrap();
+            let mut group = Node::group(d.alloc_id(), vec![image]);
+            group.extras_mut().mask = mask;
+            d.insert(Some(d.layers[0].id), usize::MAX, group).unwrap();
+        }
+        let before = colour_at(d, 35.0, 15.0);
+        for mode in ["flatten", "omit"] {
+            // Omission concerns an image's own transparency; flattening also honors ancestors.
+            if ancestor && mode == "omit" {
+                continue;
+            }
+            let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "transparentImages": mode})).unwrap();
+            if mode == "flatten" {
+                let flattened = warnings(&r).iter().any(|w| w.contains("flattened with the art under them"));
+                assert_eq!(flattened, enabled, "disabled masks must preserve direct export: {r}");
+            }
+            let mut opened = Session::new();
+            opened.execute("document.open", &json!({"name": "masked.ai", "dataBase64": r["dataBase64"]})).unwrap();
+            let d = &opened.doc().unwrap().doc;
+            if enabled && mode == "omit" {
+                assert_eq!(images(d).0, 0, "the masked image is omitted");
+                assert_eq!(colour_at(d, 35.0, 15.0), [255, 0, 0]);
+            } else {
+                assert!(images(d).0 > 0, "the image remains: {r}");
+                let after = colour_at(d, 35.0, 15.0);
+                for (a, b) in after.into_iter().zip(before) {
+                    assert!(a.abs_diff(b) <= 5, "{enabled} {mode}: {before:?} to {after:?}");
+                }
+            }
+        }
+        if enabled && !ancestor {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let vectorcraft_doc::NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("image") };
+            let key = im.key.clone();
+            d.images.insert(key, vectorcraft_doc::ImageBlob::png(vec![1, 2, 3]));
+            let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "transparentImages": "flatten"})).unwrap();
+            assert_eq!(undecoded_notes(&r), 1, "the unreadable masked image is reported: {r}");
+            let mut opened = Session::new();
+            opened.execute("document.open", &json!({"name": "broken.ai", "dataBase64": r["dataBase64"]})).unwrap();
+            assert_eq!(images(&opened.doc().unwrap().doc).0, 0, "the unreadable image is absent");
+        }
+    }
+}

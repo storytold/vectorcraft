@@ -153,26 +153,37 @@ impl Writer<'_> {
             if self.doc.image_blob(im).is_none_or(|blob| blob.gray_source().is_none()) {
                 return;
             }
-            let key = self.colorized_key(im, *color);
+            let key = self.colorized_key(im, *color, n.colorize_opaque());
             *self.colorized_counts.entry(key).or_default() += 1;
         });
     }
 
-    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color) -> super::ColorizedKey {
+    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        (im.key.clone(), im.width, im.height, self.tiny().then_some(rgb))
+        let source = opaque.then(|| match color {
+            Color::Rgb { r, g, b } => [0, r.to_bits(), g.to_bits(), b.to_bits(), 0],
+            Color::Cmyk { c, m, y, k } => [1, c.to_bits(), m.to_bits(), y.to_bits(), k.to_bits()],
+            Color::Gray { k } => [2, k.to_bits(), 0, 0, 0],
+            Color::Lab { l, a, b } => [3, l.to_bits(), a.to_bits(), b.to_bits(), 0],
+        });
+        (im.key.clone(), im.width, im.height, (self.tiny() || opaque).then_some(rgb), opaque, source)
     }
 
     /// Colorize the decoded gray pixels without changing the source blob. The white pixels of the
     /// coverage image contribute their alpha to an alpha mask; Tiny uses the same alpha in RGBA.
+    /// An opaque colorized image ([`Node::colorize_opaque`]) is written as the color tinted to
+    /// each pixel's darkness, then converted to RGB, with the pixel's own alpha, in both profiles.
     /// `swatch` is the swatch `color` is linked to, if any.
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
-        let key = self.colorized_key(im, color);
+        let opaque = n.colorize_opaque();
+        let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let href = if let Some(href) = self.colorized_hrefs.get(&key) {
             href.clone()
         } else {
-            let Some((width, height, coverage)) = blob.coverage() else {
+            // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
+            let read = if opaque { blob.darkness_and_alpha() } else { blob.coverage().map(|(w, h, cover)| (w, h, cover, None)) };
+            let Some((width, height, coverage, own_alpha)) = read else {
                 self.warn(UNDECODED);
                 return;
             };
@@ -185,8 +196,19 @@ impl Writer<'_> {
                 return;
             }
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
-            for alpha in coverage {
-                rgba.extend_from_slice(&if self.tiny() { [rgb[0], rgb[1], rgb[2], alpha] } else { [255, 255, 255, alpha] });
+            let mut tints = [None; 256];
+            for (i, alpha) in coverage.into_iter().enumerate() {
+                rgba.extend_from_slice(&if opaque {
+                    let own = own_alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
+                    // Scale the source inks before converting, once per darkness level.
+                    let [r, g, b] = *tints[usize::from(alpha)]
+                        .get_or_insert_with(|| color.tinted(f32::from(alpha) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    [r, g, b, own]
+                } else if self.tiny() {
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                } else {
+                    [255, 255, 255, alpha]
+                });
             }
             let Ok(pixels) =
                 craft_image_codecs::Image::from_raw(width, height, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba)
@@ -227,7 +249,7 @@ impl Writer<'_> {
         let outer = self.attrs(&css::transparency(n));
         let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
         self.note_color(&color, swatch);
-        if self.tiny() {
+        if self.tiny() || opaque {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
             } else {
@@ -271,12 +293,21 @@ impl Writer<'_> {
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
-        let (doc, link) = (self.doc, self.opts.images == ImageMode::Link);
-        match (im.link.as_ref().filter(|_| link), doc.image_blob(im)) {
-            (Some(l), _) => Some(l.path.clone()),
-            (None, Some(b)) if !b.bytes.is_empty() => Some(self.blob_href(&web_image(b))),
-            _ => im.link.as_ref().map(|l| l.path.clone()),
+        if let Some(href) = self.linked_image_href(im) {
+            return Some(href.to_owned());
         }
+        let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        Some(self.blob_href(&web_image(blob)))
+    }
+
+    fn linked_image_href<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a str> {
+        let link = im.link.as_ref()?;
+        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        external.then_some(link.path.as_str())
+    }
+
+    pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
+        (im.key.clone(), im.width, im.height, self.linked_image_href(im).map(str::to_owned))
     }
 
     /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
@@ -284,7 +315,7 @@ impl Writer<'_> {
     pub(super) fn share_images(&mut self, art: &Node) {
         self.count_colorized_images(art);
         // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<(String, u32, u32), (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
+        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
         walk_drawn(art, self.opts.hidden_layers, &mut |c| {
             if let NodeKind::Image(im) = &c.kind {
                 let shown = self.doc.shown_image(c, im);
@@ -294,14 +325,15 @@ impl Writer<'_> {
                 {
                     return;
                 }
-                seen.entry((im.key.clone(), im.width, im.height)).or_insert_with(|| (0, im.clone())).0 += 1;
+                seen.entry(self.shared_image_key(im)).or_insert_with(|| (0, im.clone())).0 += 1;
             }
         });
         let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
         repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for ((key, width, height), (_, im)) in repeated {
+        for (key, (_, im)) in repeated {
             let Some(href) = self.image_href(&im) else { continue };
             let id = self.fresh_id("image");
+            let (width, height) = (im.width, im.height);
             self.def(
                 0,
                 &format!(
@@ -309,7 +341,7 @@ impl Writer<'_> {
                     xml_escape(&href)
                 ),
             );
-            self.shared_images.insert((key, width, height), id);
+            self.shared_images.insert(key, id);
         }
     }
 

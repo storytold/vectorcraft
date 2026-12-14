@@ -9,7 +9,7 @@
 //!
 //! It edits any selected path too, whatever drew it, keeping its shape except where edited
 //! (#798). A click on one of its points makes that the current point (direct-selected); a drag
-//! moves it, re-curving only the two segments at it ([`curvature_move`]); double-click, or
+//! moves it and re-curves through its smooth neighbours ([`curvature_move_reflow`]); double-click, or
 //! Alt-click on any point but an end of an open path, toggles it between smooth and corner. An
 //! Alt-click on an end of an open path makes it the current point without changing it, so the
 //! next click goes on from it. Backspace/Delete removes the current point, the curve
@@ -143,26 +143,44 @@ fn neighbours(sp: &SubPath, i: usize) -> [Option<usize>; 2] {
 /// segments beyond don't move and a corner without handles keeps none.
 ///
 /// The neighbours' tangents are not re-curved: a selected path may come from the Pen or any other
-/// tool, and turning its smooth points would reshape what the user drew. The path the tool is
-/// drawing ([`Grab::Drawn`]) is rebuilt by [`curvature_spline`] from its points, so there the
-/// neighbours do turn with the dragged point. False when there is no anchor `i`.
+/// tool, and the local edit keeps those authored tangents. False when there is no anchor `i`.
 pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
+    move_point(sp, i, q, false)
+}
+
+/// Move an existing Curvature point and recompute both handles of its adjacent smooth anchors.
+/// Their positions, corners, and anchors past those neighbours keep their existing geometry.
+pub fn curvature_move_reflow(sp: &mut SubPath, i: usize, q: Point) -> bool {
+    move_point(sp, i, q, true)
+}
+
+fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     let Some(&a) = sp.anchors.get(i) else { return false };
+    if reflow && a.p == q {
+        return true;
+    }
     let mut own = [a.h_in - a.p, a.h_out - a.p];
-    // Each neighbour, its handle on the segment to `a` scaled.
-    let mut ends: [Option<Anchor>; 2] = [None; 2];
-    for (side, j) in neighbours(sp, i).into_iter().enumerate() {
+    let adjacent = neighbours(sp, i);
+    let previous_fits = if reflow { adjacent.map(|j| j.and_then(|j| neighbor_fit(sp, j).map(|fit| (sp.anchors[j], fit)))) } else { [None, None] };
+    for (side, j) in adjacent.into_iter().enumerate() {
         let Some(b) = j.and_then(|j| sp.anchors.get_mut(j)) else { continue };
         let old = a.p.distance(b.p);
         let s = if old > 1e-9 { q.distance(b.p) / old } else { 1.0 };
         let h = if side == 0 { &mut b.h_out } else { &mut b.h_in };
         *h = b.p + (*h - b.p) * s;
         own[side] *= s;
-        ends[side] = Some(*b);
     }
     let mut m = Anchor { p: q, h_in: q + own[0], h_out: q + own[1], kind: a.kind };
+    if reflow {
+        sp.anchors[i] = m;
+        for (j, before) in adjacent.into_iter().zip(previous_fits) {
+            if let Some((j, (original, before))) = j.zip(before) {
+                refit_neighbor(sp, j, original, before, a.p.distance(q));
+            }
+        }
+    }
     if a.kind == AnchorKind::Smooth {
-        match ends {
+        match adjacent.map(|j| j.map(|j| sp.anchors[j])) {
             [Some(prev), Some(next)] => {
                 if let Some((h_in, h_out)) = smooth_handles(prev.p, q, next.p) {
                     (m.h_in, m.h_out) = (fit_to_tangent(q, h_in, prev.p, prev.h_out), fit_to_tangent(q, h_out, next.p, next.h_in));
@@ -175,10 +193,74 @@ pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
             [None, None] => {}
         }
     }
-    if let Some(x) = sp.anchors.get_mut(i) {
-        *x = m;
-    }
+    sp.anchors[i] = m;
     true
+}
+
+/// Fitted handles and the chord scale around a smooth point with two distinct neighbors.
+fn neighbor_fit(sp: &SubPath, i: usize) -> Option<([Point; 2], f64)> {
+    let a = sp.anchors[i];
+    let [Some(prev), Some(next)] = neighbours(sp, i) else { return None };
+    if a.kind != AnchorKind::Smooth || prev == next {
+        return None;
+    }
+    let (prev, next) = (sp.anchors[prev].p, sp.anchors[next].p);
+    let (left, right) = (a.p.distance(prev), a.p.distance(next));
+    let (short, long) = (left.min(right), left.max(right));
+    let scale = if short > 1e-9 { short } else { long.max(a.h_in.distance(a.h_out)) };
+    let fit = smooth_handles(prev, a.p, next).map_or([a.p; 2], |(h_in, h_out)| [h_in, h_out]);
+    // A virtually collapsed segment cannot define a stable tangent. Ease toward the remaining
+    // chord so the curve has the same limit from any direction at contact.
+    if !(long > 1e-9 && short < long / 20.0) {
+        return Some((fit, scale));
+    }
+    let straight = if left > right { a.p - prev } else { next - a.p };
+    let blend = 1.0 - 20.0 * short / long;
+    let (h_in, h_out) = (a.p.distance(fit[0]), a.p.distance(fit[1]));
+    let left_length = h_in * (1.0 - blend) + left / 3.0 * blend;
+    let right_length = h_out * (1.0 - blend) + right / 3.0 * blend;
+    let tangent = (fit[1] - fit[0]) * (1.0 - blend) + straight * ((left + right) / (3.0 * long) * blend);
+    let total = left_length + right_length;
+    Some(([a.p - tangent * (left_length / total), a.p + tangent * (right_length / total)], scale))
+}
+
+/// A nudge carries each authored handle's angle and length smoothly to the new fit. An authored
+/// handle may start out off the common tangent, and its angle fades independently of the other.
+fn refit_neighbor(sp: &mut SubPath, i: usize, original: Anchor, (before, scale): ([Point; 2], f64), distance: f64) {
+    let Some((after, _)) = neighbor_fit(sp, i) else { return };
+    let p = original.p;
+    let remaining = if scale > 1e-9 { (1.0 - distance / scale).max(0.0) } else { 0.0 };
+    let authored_arms = [p - original.h_in, original.h_out - p];
+    let authored = authored_arms[0] + authored_arms[1];
+    let authored = if authored.hypot() > 1e-9 { authored } else { authored_arms[0] };
+    let old_tangent = before[1] - before[0];
+    let new_tangent = after[1] - after[0];
+    let angle = |from: Vec2, to: Vec2| from.cross(to).atan2(from.dot(to));
+    let turn = |v: Vec2, angle: f64| {
+        let (sin, cos) = angle.sin_cos();
+        Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+    };
+    let tangent = if old_tangent.hypot() > 1e-9 || authored.hypot() <= 1e-9 {
+        turn(new_tangent / new_tangent.hypot().max(1e-9), angle(old_tangent, authored) * remaining)
+    } else {
+        // No fitted direction existed at the start. Blend vectors so opposite directions fade
+        // through zero rather than reversing the signed angle at a half turn.
+        let old = authored / authored.hypot();
+        let new = new_tangent / new_tangent.hypot().max(scale / 3.0).max(1e-9);
+        old * remaining + new * (1.0 - remaining)
+    };
+    let arm = |s: usize| {
+        let (old, new, authored_length) = (p.distance(before[s]), p.distance(after[s]), authored_arms[s].hypot());
+        let length = if old <= 1e-9 {
+            new * (1.0 - remaining) + authored_length * remaining
+        } else {
+            let fold = (new / old).min(1.0);
+            (new + (authored_length - old) * remaining * fold).max(0.0)
+        };
+        turn(tangent, angle(authored, authored_arms[s]) * remaining) * length
+    };
+    let a = &mut sp.anchors[i];
+    (a.h_in, a.h_out) = (p - arm(0), p + arm(1));
 }
 
 /// cos 75°: [`fit_to_tangent`] shortens a handle in full up to a turn of 150°, and less toward a
@@ -673,9 +755,10 @@ impl Tool for CurvatureTool {
                         }
                         Action::Preview("path.curvature".into(), self.params())
                     }
-                    Grab::Anchor(id, si, ai) => {
-                        Action::Preview(EDIT.into(), json!({"id": id.0, "subpath": si, "op": "move", "anchor": ai, "x": p.x, "y": p.y}))
-                    }
+                    Grab::Anchor(id, si, ai) => Action::Preview(
+                        EDIT.into(),
+                        json!({"id": id.0, "subpath": si, "op": "move", "anchor": ai, "x": p.x, "y": p.y, "reflow": true}),
+                    ),
                     Grab::Inserted(id, si, seg, t) => {
                         Action::Preview(EDIT.into(), json!({"id": id.0, "subpath": si, "op": "insert", "segment": seg, "t": t, "x": p.x, "y": p.y}))
                     }

@@ -164,7 +164,7 @@ fn gradient_commands_refuse_a_number_or_boolean_given_as_text() {
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("paint.editGradient", &json!({"angle": 30, "reverse": false, "stroke": null, "stops": stops(json!(50))})).unwrap();
+    s.execute("paint.editGradient", &json!({"angle": 30, "reverse": false, "stops": stops(json!(50))})).unwrap();
     let g = fill_gradient(&s, id);
     assert_eq!((g.angle, g.gradient.stops[0].tint), (30.0, 0.5));
 }
