@@ -560,11 +560,8 @@ fn script_tag(ch: char) -> Tag {
     Tag::new(&bytes)
 }
 
-pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>) -> Result<(), String> {
     let plan = &letters.plan;
-    if plan.is_empty() {
-        return Ok(());
-    }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     let mut features = Vec::new();
     let mut lookups = Vec::new();
@@ -653,6 +650,16 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         let scripts = ScriptList::new(records.collect());
         font.add_table(&Gsub::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+    let plan = &letters.plan;
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let id = |ch: &char| GlyphId16::new(ids[ch]);
+    add_gsub(font, letters, ids)?;
     if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
