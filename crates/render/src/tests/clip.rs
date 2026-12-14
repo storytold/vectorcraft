@@ -238,6 +238,34 @@ fn add_over_clip(d: &mut Document, width: f64) -> Node {
 }
 
 #[test]
+fn a_flat_layer_uses_painted_pathfinder_bounds_after_becoming_mixed() {
+    let mut doc = Document::new(420.0, 100.0);
+    let layer = doc.layers[0].id;
+    let paths: Vec<_> = (0..2_050)
+        .map(|i| {
+            let x = if i == 0 { 10.0 } else { 310.0 + f64::from(i % 16) * 4.0 };
+            let path = rect(Rect::new(x, 20.0, x + 5.0, 25.0));
+            let appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        })
+        .collect();
+    doc.children_mut(Some(layer)).unwrap().extend(paths);
+    let options = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.render(&doc, 40, 100, Affine::IDENTITY, &options);
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_some()));
+
+    let result = add_over_clip(&mut doc, 100.0);
+    doc.insert(Some(layer), 0, result).unwrap();
+    let pan = Affine::translate((-60.0, 0.0));
+    let updated = renderer.render(&doc, 40, 100, pan, &options);
+    let fresh = Renderer::new().render(&doc, 40, 100, pan, &options);
+    assert_eq!(updated.pixel(20, 50), BLACK, "only the result beyond the clip is in view");
+    assert!(updated.pixels == fresh.pixels);
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_none()));
+}
+
+#[test]
 fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_clip() {
     let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 100.0);
     let mut d = Document::new(100.0, 100.0);

@@ -343,7 +343,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
-            let parts: Vec<Node> = mask_parts(&m.art).iter().map(|part| d.reid(part)).collect();
+            let parts = d.reid_connector_parts(&mask_parts(&m.art));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;
         }
