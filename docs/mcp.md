@@ -11022,8 +11022,9 @@ If you have already aimed another arc, select Straight Line briefly to target th
 Up and Down choose the upper and lower sides of the chord. On a nearly vertical chord, Up chooses left and Down
 chooses right. In the desktop app, use Shift+Arrow to nudge while aiming an arc. Headless `press_key` does not
 nudge with Shift+Arrow while Quick Pen is active; use `object.nudge {"dx": 0, "dy": -1, "big": true}` to move the
-selection up by ten keyboard increments. The flipped setting for upcoming arcs stays until the
-path ends, and applies relative to the direction each arc is drawn.
+selected artwork by ten keyboard increments along the constrained up axis (`constrainAngle` rotates that axis).
+The side chosen while aiming or holding an arc stays until the path ends, and applies relative to the direction
+each arc is drawn. Flipping a placed arc leaves the upcoming side unchanged.
 `[` and `]` make the arc size 15° smaller or larger, for the last sharp-corner arc and the
 arcs after it, as `tool.quickPen.arcSmaller {}` and `tool.quickPen.arcLarger {}` do (each first finishes any pending
 tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active, the step would leave 1° to

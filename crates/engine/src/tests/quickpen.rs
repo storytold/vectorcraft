@@ -1831,3 +1831,33 @@ fn stationary_hover_keeps_the_placed_arc_target() {
         }
     }
 }
+
+/// A side chosen while held survives release and action cycling, but ends with the path.
+#[test]
+fn held_arc_side_survives_release_until_the_path_ends() {
+    for realtime in [false, true] {
+        for k in [ToolKey::Down, ToolKey::Letter('c')] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": realtime})).unwrap();
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+            click(&mut s, 100.0, 300.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), view()).unwrap();
+            key(&mut s, k);
+            for _ in 0..3 {
+                key(&mut s, ToolKey::AltTap);
+            }
+            s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0), view()).unwrap();
+            assert!(only_path(&s).anchors[1].p.y > 300.0, "the held arc keeps its side");
+            click(&mut s, 500.0, 300.0);
+            assert!(only_path(&s).anchors[3].p.y > 300.0, "the next arc inherits the held side");
+            key(&mut s, ToolKey::Escape);
+            click(&mut s, 100.0, 100.0);
+            click(&mut s, 300.0, 100.0);
+            let all = paths(&s);
+            assert_eq!(all.len(), 2);
+            let fresh = all.iter().find(|(_, p)| p.subpaths[0].anchors[0].p == pt(100.0, 100.0)).unwrap();
+            assert!(fresh.1.subpaths[0].anchors[1].p.y < 100.0, "a new path starts on the default side");
+        }
+    }
+}

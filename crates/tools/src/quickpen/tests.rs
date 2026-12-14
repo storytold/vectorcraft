@@ -549,3 +549,56 @@ fn rejected_arc_endpoint_drag_keeps_the_last_valid_piece() {
         assert!(!t.drag_to(&cx, pt(540.0, y)).is_empty(), "a valid drag recovers");
     }
 }
+
+/// Held side changes persist through action cycling and release; placed edits stay local.
+#[test]
+fn held_arc_side_changes_persist_without_changing_placed_defaults() {
+    for stroke in [Stroke::SharpArc, Stroke::ContinuousArc] {
+        for key in [ToolKey::Down, ToolKey::Letter('c')] {
+            for held in [false, true] {
+                let (d, id, mut t) = pressed_piece(300.0, stroke, DEFAULT_TURN);
+                if !held {
+                    t.press = None;
+                    t.drawing.as_mut().unwrap().before_press = None;
+                }
+                let mut sel = Selection::default();
+                sel.set([id]);
+                let paint = paint();
+                let cx = cx(&d, &sel, &paint);
+                // Up and Down target only an aimed or held arc, so use C after placement.
+                let key = if held { key } else { ToolKey::Letter('c') };
+                assert!(!t.key(&cx, key, Mods::default()).is_empty());
+                assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip);
+                assert_eq!(t.piece_to(pt(700.0, 300.0)).flip, held, "only held edits set upcoming arcs");
+                if held {
+                    assert!(t.key(&cx, ToolKey::Down, Mods::default()).is_empty(), "the chosen side is idempotent");
+                    for _ in 0..3 {
+                        assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty());
+                    }
+                    assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip, "action cycling keeps the chosen side");
+                    assert!(!t.key(&cx, ToolKey::Up, Mods::default()).is_empty());
+                    assert!(!t.piece_to(pt(700.0, 300.0)).flip, "Up replaces the upcoming side too");
+                    assert!(!t.key(&cx, ToolKey::Down, Mods::default()).is_empty());
+                    t.press = None;
+                    assert!(t.piece_to(pt(700.0, 300.0)).flip, "release keeps upcoming arcs on that side");
+                }
+            }
+        }
+    }
+}
+
+/// Rejected held side changes must not change the side used by a later piece.
+#[test]
+fn rejected_held_side_changes_preserve_upcoming_arcs() {
+    let (d, id, mut t) = pressed_piece(3_999_900.0, Stroke::SharpArc, DEFAULT_TURN);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = cx(&d, &sel, &paint);
+    let before = t.drawing.clone();
+    for key in [ToolKey::Down, ToolKey::Letter('c')] {
+        assert!(t.key(&cx, key, Mods::default()).is_empty());
+        assert_eq!(t.drawing, before);
+        assert!(!t.piece_to(pt(700.0, 300.0)).flip);
+    }
+}

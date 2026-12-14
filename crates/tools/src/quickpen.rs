@@ -9,7 +9,7 @@
 //! a sharp-corner arc or a continuous arc without an incoming direction. It changes the arc being
 //! aimed or dragged first, or the last placed arc before aiming again. Up and Down choose the upper
 //! and lower sides of its chord (left and right on a nearly vertical chord). The side chosen for
-//! the preview stays until the path ends. [ and ] make the arc size 15°
+//! an aimed or held arc stays until the path ends. [ and ] make the arc size 15°
 //! smaller or larger, for the last sharp-corner arc and the ones after it; during a drag they
 //! change the arc being dragged. A dragged piece ends where the press is let go. A click on the first
 //! point closes the path, a click on an end of an open path goes on drawing from it, and Escape
@@ -646,10 +646,15 @@ impl QuickPenTool {
             },
         };
         let next = side.unwrap_or(!*flip);
-        if *flip == next {
+        let changed = *flip != next;
+        *flip = next;
+        // Held changes choose the side for upcoming arcs too; placed edits stay local.
+        if matches!(target, FlipTarget::Last) && self.press.is_some() {
+            dr.flip_next = next;
+        }
+        if !changed {
             return vec![];
         }
-        *flip = next;
         match target {
             FlipTarget::Next => vec![],
             FlipTarget::Last => self.redraw(),
