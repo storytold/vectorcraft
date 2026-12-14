@@ -265,6 +265,46 @@ fn preferences_type_increments_follow_q_in_the_live_draft() {
 }
 
 #[test]
+fn preferences_type_increments_use_the_draft_bare_points_setting() {
+    let key = "numbersWithoutUnitsArePoints";
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", key: points}}));
+        crate::prefs_dialog::open(&mut app, Some("Type"));
+        let mut panel = Panel::new(app, crate::prefs_dialog::show);
+        crate::prefs_dialog::set_field(&mut panel.app(), key, json!(points)).unwrap();
+        run(&mut panel.app(), "prefs.set", json!({"key": key, "value": !points}));
+        panel.frame();
+        panel.type_into("Size/Leading", "2");
+        let expected = if points { 2.0 } else { 24.0 };
+        assert_eq!(panel.app().session.prefs.type_size_increment, expected);
+        assert_eq!(panel.app().session.prefs.numbers_without_units_are_points, points);
+    }
+}
+
+#[test]
+fn preferences_type_increments_follow_external_bare_points_changes() {
+    let key = "numbersWithoutUnitsArePoints";
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", key: !points}}));
+        crate::prefs_dialog::open(&mut app, Some("Type"));
+        let mut panel = Panel::new(app, crate::prefs_dialog::show);
+        run(&mut panel.app(), "prefs.set", json!({"key": key, "value": points}));
+        panel.frame();
+        panel.type_into("Size/Leading", "3");
+        let expected = if points { 3.0 } else { 36.0 };
+        assert_eq!(panel.app().session.prefs.type_size_increment, expected);
+        assert_eq!(panel.app().session.prefs.numbers_without_units_are_points, points);
+
+        crate::prefs_dialog::open(&mut panel.app(), Some("Type"));
+        assert!(panel.app().run("prefs.set", json!({"key": key, "value": "invalid"})).is_err());
+        panel.type_into("Baseline Shift", "3");
+        assert_eq!(panel.app().session.prefs.baseline_shift_increment, expected);
+    }
+}
+
+#[test]
 fn character_picas_respect_bare_points_and_explicit_units() {
     for points in [true, false] {
         let mut app = app_with_rect();

@@ -191,7 +191,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "The unit for new documents from built-in sizes other than pixel sizes and for opened files that record no unit; choosing one here and clicking OK also sets the active document's units.",
     ),
     ("unitsStroke", "Stroke weights, dashes and gaps show in this unit, and numbers typed for them are read in it."),
-    ("unitsType", "Type sizes and baseline shift show in this unit, and numbers typed for them are read in it."),
+    (
+        "unitsType",
+        "Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.",
+    ),
     (
         "unitsAsianType",
         "Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.",

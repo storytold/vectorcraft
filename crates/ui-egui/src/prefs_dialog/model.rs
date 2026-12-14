@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::units::{Measure, named_type_unit};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
 use crate::VectorcraftApp;
@@ -297,14 +298,10 @@ impl Live<'_> {
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
                 let name = self.text_of(measure.pref_key());
-                let unit = if measure == vectorcraft_engine::units::Measure::Type {
-                    vectorcraft_doc::Unit::named_east_asian(name).filter(|unit| *unit != vectorcraft_doc::Unit::Ha)
-                } else {
-                    vectorcraft_doc::Unit::named(name)
-                };
+                let unit = if measure == Measure::Type { named_type_unit(name) } else { vectorcraft_doc::Unit::named(name) };
                 let shown = crate::canvas::rulers::unit_kind(unit.unwrap_or_default());
                 let lengths = LengthUnits::new(UnitKind::Points, shown, PIXELS_PER_INCH);
-                let lengths = crate::fields::bare_points(lengths, self.app.session.prefs.numbers_without_units_are_points);
+                let lengths = crate::fields::bare_points(lengths, self.bool_of("numbersWithoutUnitsArePoints"));
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
             PrefKind::Int { min, max } => RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max),

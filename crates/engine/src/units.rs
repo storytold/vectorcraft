@@ -76,7 +76,8 @@ fn read_type_unit<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option
     Ok(v.as_str().and_then(named_type_unit))
 }
 
-fn named_type_unit(name: &str) -> Option<Unit> {
+/// Resolve a Type preference or workspace unit by name. Type offers the standard units and Q.
+pub fn named_type_unit(name: &str) -> Option<Unit> {
     Unit::named_east_asian(name).filter(|unit| *unit != Unit::Ha)
 }
 

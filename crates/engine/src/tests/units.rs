@@ -348,9 +348,13 @@ fn standard_type_units_survive_preferences_and_workspace_round_trips() {
     for unit in Unit::ALL {
         s.execute("prefs.set", &json!({"key": "unitsType", "value": unit.key()})).unwrap();
         assert_eq!(s.type_unit(), unit);
+    }
+    for unit in Unit::ALL {
         s.unit_overrides.set(Measure::Type, Some(unit.label())).unwrap();
         let saved = serde_json::to_value(s.unit_overrides).unwrap();
+        assert_eq!(saved, json!({"type": unit.key()}));
         s.unit_overrides = serde_json::from_value(saved).unwrap();
+        assert_eq!(s.unit_overrides.get(Measure::Type), Some(unit));
         assert_eq!(s.type_unit(), unit);
         assert!(s.unit_overrides.set(Measure::Type, Some("ha")).is_err());
         assert_eq!(s.type_unit(), unit, "an invalid override preserves the current unit");

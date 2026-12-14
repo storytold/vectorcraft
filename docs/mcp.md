@@ -12805,9 +12805,9 @@ leaves the document's units as they are; Reset All Preferences… followed by OK
 `q` and `ha` (Ha). Both units represent a quarter of a millimeter (0.709 pt). General, Stroke, `document.setUnits`
 and the rulers keep their ten standard units. A workspace's Type override can also use `q`. Leading follows East
 Asian Type independently of the workspace.
-A length typed with a unit
-reads `13q` or `13h` (also `13 Q`, `13Ha`) in any field or string param (`text.setStyle {size: "13 Q"}`): the value
-is stored in points.
+Character length controls and length parameters such as `text.setStyle {size: "13 Q"}` accept explicit units
+(`13q`, `13 Q`, `13h`, `13Ha`). Text lengths are stored in points. Character Style Options interprets bare size,
+leading and baseline shift values in points.
 `document.switchUnits` (Cmd/Ctrl+Alt+Shift+U) sets the active document's units to the next unit in the order a
 right-click on a ruler lists them (Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters,
 Yards, Feet, then Points again), in one undo step, and replies `{units}`.
