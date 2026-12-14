@@ -968,23 +968,25 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     }
 }
 
-/// Samples of width profile `p` reoriented along `o` (sampling split spans smoothly when `o.seam() > 0`).
+/// Samples of width profile `p` reoriented along `o` (sampling spans at or split by `o.seam()`
+/// smoothly so endpoints retain the interior curve's slope when rotated).
 fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
-    let mut pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
-    // A width profile is a smooth curve through its points: where the new start splits a span,
-    // samples of that span keep its curve once its ends become ends of the profile.
     let seam = o.seam();
-    let i = p.points.partition_point(|q| q.0 < seam);
-    if seam > 0.0
-        && let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|j| p.points.get(j)), p.points.get(i))
-        && seam - a.0 > 1e-9
-        && b.0 - seam > 1e-9
-    {
-        const SAMPLES: usize = 32;
-        let (a, b) = (a.0, b.0);
-        let extra: Vec<(f64, (f64, f64))> =
-            (1..SAMPLES).map(|k| a + (b - a) * k as f64 / SAMPLES as f64).filter(|f| (f - seam).abs() > 1e-9).map(|f| (f, p.at(f))).collect();
-        pts.splice(i..i, extra);
+    let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { 64 } else { 0 });
+    for (idx, &(t, l, r)) in p.points.iter().enumerate() {
+        pts.push((t, (l, r)));
+        if seam > 0.0
+            && let Some(&(next_t, _, _)) = p.points.get(idx + 1)
+            && next_t - t > 1e-9
+            && t <= seam + 1e-9
+            && next_t >= seam - 1e-9
+        {
+            const SAMPLES: usize = 32;
+            for k in 1..SAMPLES {
+                let f = t + (next_t - t) * k as f64 / SAMPLES as f64;
+                pts.push((f, p.at(f)));
+            }
+        }
     }
     let out = reoriented(&pts, o, |f| p.at(f), |v| v, |(l, r)| (r, l));
     WidthProfile { points: out.into_iter().map(|(t, (l, r))| (t, l, r)).collect() }
@@ -4794,6 +4796,16 @@ mod tests {
         let rev_mixed = stroke(&mixed_one_anchor);
         assert!(rev_mixed.profile.as_ref().unwrap().at(0.0).0 > 0.9, "reversed taperStart starts full width");
         assert!(rev_mixed.profile.as_ref().unwrap().at(1.0).0 < 1e-3, "reversed taperStart ends tapered");
+
+        // Seam landing directly on a width point (profile_start = 0.5 on Lens peak) preserves the peak's curve.
+        let half_shifted = keyed(square(100.0), &|s| {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.5;
+        });
+        let baked_half = stroke(&Lerp::new(&plain, &half_shifted, (None, None)).at(1.0));
+        let got = baked_half.profile.as_ref().unwrap().at(0.1).0;
+        let want = WidthProfile::lens().at(0.6).0;
+        assert!((got - want).abs() < 2e-3, "peak seam at 0.5 keeps smooth tangent: got {got}, want {want}");
     }
 
     #[test]
