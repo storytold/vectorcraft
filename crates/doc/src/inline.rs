@@ -15,6 +15,8 @@ use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 pub const SYMBOL_SIZES: &str = "symbolSizes";
 /// Half the side of the square symbol art is normalised to.
 pub const SYMBOL_HALF: f64 = 10.0;
+/// How many nested inline graphics can draw inside one another.
+pub const MAX_INLINE_DEPTH: u32 = 4;
 
 /// The box symbol art `art` is measured by in [`Document::symbol_art_bounds`]: its visual bounds,
 /// or its geometric bounds when it has no visual bounds.

@@ -7,10 +7,12 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::marks::outset;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, Node, NodeKind};
+use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
-use vectorcraft_render::{AntiAlias, RenderOptions};
+use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document};
@@ -53,16 +55,97 @@ pub(crate) fn prepare_noting(
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let printed = vectorcraft_pdf::printed_document(doc, set);
+    let mut printed = vectorcraft_pdf::printed_document(doc, set);
     if bitmap {
         let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
         notes.extend(capped_note(set, lowest));
         return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };
+    if composite && set.advanced.overprints == PrintOverprints::Simulate {
+        outline_simulated_characters(printed.to_mut());
+    }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
     Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// The flattener needs the simulated glyphs' blend on their drawn paths. Ordinary vector PDF
+/// printing can simulate them as live text. Mask text has no inks to overprint.
+fn outline_simulated_characters(doc: &mut Document) {
+    let white = DiscardWhite::of(doc);
+    if !doc.any_node(|node| has_simulated_characters(node, &white)) {
+        return;
+    }
+    let mut placed = doc.clone();
+    // Baked symbol instances can share source IDs. Replace each actual drawn location and
+    // use the source document to allocate IDs and keep any image pixels from their glyphs.
+    for root in placed.art_roots_mut() {
+        replace_simulated_characters(doc, root, &white);
+    }
+    placed.raise_next_id(doc.peek_next_id());
+    placed.images = std::mem::take(&mut doc.images);
+    placed.unknown = std::mem::take(&mut doc.unknown);
+    *doc = placed;
+}
+
+fn replace_simulated_characters(doc: &mut Document, node: &mut Arc<Node>, white: &DiscardWhite) {
+    if has_simulated_characters(node, white) {
+        outline_character_art(doc, node, white, vectorcraft_doc::depth::MAX_DRAWN_DEPTH, 0);
+        darken_overprints(node, white, &doc.images);
+        clear_overprints(node);
+        *node = Arc::new(doc.reid(node));
+    } else if node.children().is_some() {
+        for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
+            replace_simulated_characters(doc, child, white);
+        }
+    }
+}
+
+fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
+    let inks = |flag: bool, paint: &Paint| flag && !paint.is_none() && !white.discards(paint);
+    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| {
+        let style = &run.style;
+        inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
+    }))
+}
+
+fn outline_character_art(doc: &Document, node: &mut Arc<Node>, white: &DiscardWhite, depth: usize, inline_depth: u32) {
+    if depth == 0 {
+        return;
+    }
+    let has_nested_inlines = inline_depth > 0 && matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|run| run.inline.is_some()));
+    if has_simulated_characters(node, white) || has_nested_inlines {
+        let Some(outlined) = effects::outline_text_with_inlines(doc, node, |art, xf| {
+            if inline_depth >= MAX_INLINE_DEPTH {
+                return None;
+            }
+            let mut placed = art.clone();
+            placed.transform(xf, true);
+            let mut placed = Arc::new(placed);
+            outline_character_art(doc, &mut placed, white, depth - 1, inline_depth + 1);
+            Some(placed)
+        }) else {
+            return;
+        };
+        let mut outlined = super::flatten::carry(node, outlined);
+        outlined.knockout = vectorcraft_doc::Knockout::Off;
+        outlined.visible = node.visible;
+        *node = Arc::new(outlined);
+        return;
+    }
+    if inline_depth > 0
+        && matches!(node.kind, NodeKind::SymbolInstance { .. })
+        && let Some(placed) = effects::outline_object(Some(doc), node)
+    {
+        let mut placed = super::flatten::carry(node, placed);
+        placed.knockout = vectorcraft_doc::Knockout::Off;
+        placed.visible = node.visible;
+        *node = Arc::new(placed);
+    }
+    for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
+        outline_character_art(doc, child, white, depth - 1, inline_depth);
+    }
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler
@@ -158,7 +241,13 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut art = doc.clone();
     drop_guides(&mut art.layers);
     let anti_alias = if doc.raster_effects.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    let opts = RenderOptions { skip_templates: true, anti_alias, rich_black, ..Default::default() };
+    let opts = RenderOptions {
+        skip_templates: true,
+        anti_alias,
+        rich_black,
+        overprint_preview: set.advanced.overprints == PrintOverprints::Simulate,
+        ..Default::default()
+    };
     let mut out = doc.clone();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];

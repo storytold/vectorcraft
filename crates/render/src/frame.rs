@@ -144,8 +144,7 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) image: Arc<Pixmap>,
 }
 
-/// How deep inline graphics nest (text in a symbol shown inline in text…) before they draw nothing.
-pub(crate) const MAX_INLINE_DEPTH: u32 = 4;
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 /// Set once a missing inline symbol has been logged (it would log every frame otherwise).
 pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

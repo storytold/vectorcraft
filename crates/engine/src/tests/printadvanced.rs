@@ -74,6 +74,73 @@ fn simulated_overprints_print_what_overprint_preview_shows() {
     assert!(!near(discarded, shown) && discarded[2] < 64 && discarded[0] > 192, "yellow knocks out: {discarded:?}");
 }
 
+fn prints_simulated_character_inks(format: &str, options: Value) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, Node, TextObject};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ffff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 220, "y": 20, "width": 12, "height": 12})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Dot"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut fill_id = None;
+    for (x, fills, strokes) in [(20.0, true, false), (110.0, false, true)] {
+        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = CharStyle {
+            size: 48.0,
+            fill: if fills { yellow.clone() } else { Paint::None },
+            stroke: if strokes { yellow } else { Paint::None },
+            stroke_width: 5.0,
+            overprint_fill: fills,
+            overprint_stroke: strokes,
+            ..Default::default()
+        };
+        let text = TextObject::point(craft_geom::Point::new(x, 65.0), "H", style);
+        let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if fills {
+            fill_id = Some(node.id.0);
+        }
+        d.insert(d.default_layer(), usize::MAX, node).unwrap();
+    }
+    s.execute("text.insertInline", &json!({"id": fill_id.unwrap(), "at": 1, "symbol": "Dot"})).unwrap();
+
+    let settings = json!({"autoRotate": false, "advanced": options});
+    let result = s.execute("file.print", &json!({"format": format, "settings": settings})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(result["dataBase64"].as_str().unwrap()).unwrap();
+    let printed = if format == "postscript" { vectorcraft_eps::import(&bytes).unwrap().document } else { vectorcraft_pdf::import(&bytes).unwrap() };
+    let page = printed.artboards[0].rect;
+    let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let transform: Vec<_> = preview["sheets"][0]["transform"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    let at = craft_geom::Affine::new(transform.try_into().unwrap());
+    let mut renderer = Renderer::new();
+    for (label, source) in [("fill", Rect::new(0.0, 0.0, 100.0, 100.0)), ("stroke", Rect::new(100.0, 0.0, 200.0, 100.0))] {
+        let region = at.transform_rect_bbox(source) + page.origin().to_vec2();
+        let image = renderer.render_region(&printed, region, 1.0, true);
+        let (pixels, _) = image.pixels.as_chunks::<4>();
+        let green = pixels.iter().filter(|p| p[1] > 128 && p[1].saturating_sub(p[0].max(p[2])) >= 64).count();
+        assert!(green > 20, "{format} should print green where the overprinting character {label} overlaps cyan, got {green} green pixels");
+        if label == "fill" {
+            let magenta = pixels.iter().filter(|p| p[0].min(p[2]).saturating_sub(p[1]) >= 64).count();
+            assert!(magenta > 20, "{format} should still show the inline magenta dot, got {magenta} magenta pixels");
+        }
+    }
+}
+
+#[test]
+fn bitmap_print_simulates_character_overprints() {
+    prints_simulated_character_inks("pdf", json!({"overprints": "simulate", "printAsBitmap": true}));
+}
+
+#[test]
+fn flattened_postscript_simulates_character_overprints() {
+    prints_simulated_character_inks("postscript", json!({"overprints": "simulate"}));
+}
+
 #[test]
 fn a_flattener_preset_flattens_transparency_before_printing() {
     let (mut s, _) = session();

@@ -733,16 +733,19 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 /// The glyph outlines of type `t` in text space with its underline and strikethrough bars: one
 /// path per run, and all of them as one.
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath) {
-    let (runs, all, ..) = laid_out(t);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (runs, all, ..) = laid_out(t, &layout);
     (runs, all)
 }
 
 /// [`glyph_outlines`], the bounds of `t`'s layout in text space, and its colour glyphs, which have
 /// no outlines, placed in the document with their runs: bitmap glyphs (emoji) as images holding
 /// their pixels, then COLR and SVG glyphs as their art, as the renderer paints them.
-fn laid_out(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath, Rect, Vec<(usize, Node)>) {
+fn laid_out(
+    t: &vectorcraft_doc::TextObject,
+    layout: &vectorcraft_text::TextLayout,
+) -> (Vec<kurbo::BezPath>, kurbo::BezPath, Rect, Vec<(usize, Node)>) {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
     let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
     let mut all = kurbo::BezPath::new();
     // Ruby (furigana) glyphs are painted with their base text's run, as the renderer paints them.
@@ -753,7 +756,7 @@ fn laid_out(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::Bez
         all.extend(g.outline.iter());
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
         if let Some(r) = runs.get_mut(run) {
             r.extend(bar.iter());
         }
@@ -832,8 +835,20 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
 /// bounding box of those bounds in the document. The group is marked as type's outlines
 /// ([`vectorcraft_doc::NodeExtras::type_outlines`]).
 pub fn outline_text(n: &Node) -> Option<Node> {
+    outline_text_art(None, n, |_, _| None)
+}
+
+/// Outline glyphs and give each inline graphic to `place_inline`, with the text renderer's transform.
+pub fn outline_text_with_inlines(doc: &Document, n: &Node, place_inline: impl FnMut(&Node, Affine) -> Option<Arc<Node>>) -> Option<Node> {
+    outline_text_art(Some(doc), n, place_inline)
+}
+
+fn outline_text_art(doc: Option<&Document>, n: &Node, mut place_inline: impl FnMut(&Node, Affine) -> Option<Arc<Node>>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let (runs, all, bounds, colours) = laid_out(t);
+    let resolved = doc.map(|doc| doc.inline_resolved(t));
+    let t = resolved.as_deref().unwrap_or(t);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (runs, all, bounds, colours) = laid_out(t, &layout);
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
@@ -847,20 +862,28 @@ pub fn outline_text(n: &Node) -> Option<Node> {
         children.push(Arc::new(piece));
         children.extend(stroke.map(Arc::new));
     }
-    if !n.appearance.items.is_empty() && !all.elements().is_empty() {
-        let (below, above) = n.appearance.split_contents();
-        let tb = t.xf.transform_rect_bbox(bounds);
-        let glyphs = |items: &[AppearanceItem]| {
-            let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
-            ap.pin_gradients(tb);
-            Arc::new(Node::path(n.id, path(&all), ap))
-        };
-        if !below.is_empty() {
-            children.insert(0, glyphs(below));
+    let (below, above) = n.appearance.split_contents();
+    let glyphs = |items: &[AppearanceItem]| {
+        let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
+        ap.pin_gradients(t.xf.transform_rect_bbox(bounds));
+        Arc::new(Node::path(n.id, path(&all), ap))
+    };
+    if !all.elements().is_empty() && !below.is_empty() {
+        children.insert(0, glyphs(below));
+    }
+    if let Some(doc) = doc
+        && !layout.inlines.is_empty()
+    {
+        let symbols = doc.symbol_boxes();
+        for inline in &layout.inlines {
+            let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+            let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
+            let xf = t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol);
+            children.extend(place_inline(&symbol.art, xf));
         }
-        if !above.is_empty() {
-            children.push(glyphs(above));
-        }
+    }
+    if !all.elements().is_empty() && !above.is_empty() {
+        children.push(glyphs(above));
     }
     let mut g = Node::group(n.id, children);
     g.extras_mut().type_outlines = true;

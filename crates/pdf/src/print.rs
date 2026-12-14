@@ -40,7 +40,7 @@ use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
-use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_overprints, darken_overprints};
+use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
@@ -415,8 +415,8 @@ impl Placing {
 }
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
-/// (drawn with Darken, as Overprint Preview shows them), after which nothing overprints any
-/// more; or preserved. Separations always honour them.
+/// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
+/// character flags for text rendering. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
     if set.output.mode == OutputMode::Separations || how == PrintOverprints::Preserve {
@@ -428,8 +428,10 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     for n in nodes {
         if how == PrintOverprints::Simulate {
             darken_overprints(n, &discard_white, &doc.images);
+            clear_appearance_overprints(n);
+        } else {
+            clear_overprints(n);
         }
-        clear_overprints(n);
     }
 }
 
@@ -732,8 +734,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.out = w.out.clone();
         // Composite output keeps overprints as the Advanced option says (plates darken them).
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
-        // A plate's overprinting characters darken, as its fills and strokes do.
-        ex.darken_overprints = separations;
+        // Draw overprinting characters with the same blend as their appearance rows.
+        ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {

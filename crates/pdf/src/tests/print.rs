@@ -1145,6 +1145,33 @@ fn overprinting_type_leaves_the_inks_below_on_separations() {
 }
 
 #[test]
+fn composite_simulation_darkens_overprinting_character_fills_and_strokes() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for (fill, stroke) in [(true, false), (false, true)] {
+        let style = vectorcraft_doc::CharStyle {
+            size: 48.0,
+            fill: if fill { yellow.clone() } else { Paint::None },
+            stroke: if stroke { yellow.clone() } else { Paint::None },
+            stroke_width: 4.0,
+            overprint_fill: fill,
+            overprint_stroke: stroke,
+            ..Default::default()
+        };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))]);
+        let discard = job(&d, json!({"advanced": {"overprints": "discard"}}));
+        assert!(!String::from_utf8_lossy(&discard.bytes).contains("/Darken"));
+        let simulate = job(&d, json!({"advanced": {"overprints": "simulate"}}));
+        let pdf = String::from_utf8_lossy(&simulate.bytes);
+        assert!(pdf.contains("/Darken"), "the composite simulates its overprinting character fill={fill} stroke={stroke}");
+        if fill {
+            // The PDF exporter embeds filled characters and draws their strokes as paths.
+            assert!(pdf.contains("/ToUnicode"), "the simulated character fill still carries live text");
+        }
+    }
+}
+
+#[test]
 fn a_type_objects_own_black_fill_overprints_on_separations() {
     // No character fill: the type object's own fill paints the characters.
     let style = vectorcraft_doc::CharStyle { fill: Paint::None, ..Default::default() };
