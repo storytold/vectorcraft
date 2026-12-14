@@ -153,6 +153,7 @@ fn view_usage_keeps_xobject_images_hidden_with_layers_enabled() {
             results.push((draw, hidden, report.document.images.is_empty(), report.warnings.iter().any(|w| w.contains("hidden layers"))));
         }
     }
+    assert_eq!(results.len(), 6, "{results:?}");
     assert!(results.iter().all(|(_, hidden, empty, warned)| empty == hidden && warned == hidden), "{results:?}");
 }
 
@@ -196,7 +197,37 @@ fn layer_reopen_preserves_marked_content_memberships() {
             results.push((policy, inside_form, enclosed, red == visible, blue != blocked, warned == blocked));
         }
     }
+    assert_eq!(results.len(), 10, "{results:?}");
     assert!(results.iter().all(|(_, _, _, visible, recovered, warned)| *visible && *recovered && *warned), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_keeps_nested_plain_group_art_hidden() {
+    let a = first_extra(1);
+    let (b, form) = (a + 1, a + 2);
+    let (hidden, _) = view_off_group(b);
+    let catalog = format!("/OCProperties << /OCGs [{a} 0 R {b} 0 R] /D << /AS [<< /Event /View /Category [/View] /OCGs [{b} 0 R] >>] >> >>");
+    let shown = "<< /Type /OCG /Name (Shown) >>";
+    let resources = format!("/Properties << /A {a} 0 R /B {b} 0 R >> /XObject << /Form {form} 0 R >>");
+    let marked = "/OC /B BDC /OC /A BDC 1 0 0 rg 5 5 4 4 re f EMC EMC";
+    let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", marked);
+    let mut results = Vec::new();
+    for (draw, inside_form) in [(marked, false), ("/Form Do", true)] {
+        let page = PdfPage {
+            resources: resources.clone(),
+            ..PdfPage::new(20.0, 20.0, &format!("0 1 0 rg 0 0 4 4 re f {draw} /OC /B BDC 0 0 1 rg 10 10 4 4 re f EMC"))
+        };
+        let bytes = pdf_with_catalog(&[page], &[shown, &hidden, &wrapper], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let mut red_visible = false;
+        for layer in report.document.layers.iter().filter(|layer| layer.visible) {
+            layer.walk(&mut |node| red_visible |= node.appearance.fill_paint().color() == Some(Color::rgb(1.0, 0.0, 0.0)));
+        }
+        let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
+        results.push((inside_form, red_visible, warned));
+    }
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results.iter().all(|(_, red_visible, warned)| !red_visible && *warned), "{results:?}");
 }
 
 #[test]
@@ -233,6 +264,7 @@ fn layer_reopen_preserves_visible_xobject_memberships() {
             ));
         }
     }
+    assert_eq!(results.len(), 6, "{results:?}");
     assert!(results.iter().all(|(_, _, blocked, visible, recovered, warned)| *visible && *recovered != *blocked && warned == blocked), "{results:?}");
 }
 
@@ -289,6 +321,7 @@ fn layer_reopen_preserves_visibility_inside_painted_patterns() {
             results.push((in_form, draw, has_hidden, report.warnings.iter().any(|w| w.contains("hidden layers"))));
         }
     }
+    assert_eq!(results.len(), 8, "{results:?}");
     assert!(results.iter().all(|(_, _, has_hidden, warned)| !has_hidden && *warned), "{results:?}");
 }
 
@@ -321,6 +354,7 @@ fn layer_reopen_ignores_unpainted_pattern_selections() {
         let recovered = report.document.layers.iter().any(|layer| !layer.visible && colors(layer) == [Color::rgb(0.0, 0.0, 1.0)]);
         results.push((draw, recovered, report.warnings.iter().any(|w| w.contains("hidden layers"))));
     }
+    assert_eq!(results.len(), 8, "{results:?}");
     assert!(results.iter().all(|(_, recovered, warned)| *recovered && !warned), "{results:?}");
 }
 
@@ -379,6 +413,7 @@ fn layer_reopen_checks_the_mask_at_transparency_form_entry() {
             results.push((group_dict, draw, masked, recovered, report.warnings.iter().any(|w| w.contains("hidden layers"))));
         }
     }
+    assert_eq!(results.len(), 9, "{results:?}");
     assert!(results.iter().all(|(_, _, masked, recovered, warned)| recovered != masked && warned == masked), "{results:?}");
 }
 
@@ -422,6 +457,7 @@ fn layer_reopen_requires_complete_mask_and_type3_visibility_reads() {
             }
         }
     }
+    assert_eq!(results.len(), 24, "{results:?}");
     assert!(results.iter().all(|(_, _, _, blocked, recovered, warned)| recovered != blocked && warned == blocked), "{results:?}");
 }
 
@@ -463,6 +499,7 @@ fn layer_reopen_checks_shared_masks_and_glyphs_in_each_property_scope() {
             results.push((draw, blocked, report.warnings.iter().any(|w| w.contains("hidden layers"))));
         }
     }
+    assert_eq!(results.len(), 4, "{results:?}");
     assert!(results.iter().all(|(_, blocked, warned)| blocked == warned), "{results:?}");
 }
 
@@ -485,6 +522,7 @@ fn layer_reopen_requires_a_complete_encoding_for_painted_type3_procedures() {
         let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         results.push((prefix, paint, blocked, report.warnings.iter().any(|w| w.contains("hidden layers"))));
     }
+    assert_eq!(results.len(), 3, "{results:?}");
     assert!(results.iter().all(|(_, _, blocked, warned)| blocked == warned), "{results:?}");
 }
 
@@ -519,6 +557,7 @@ fn view_usage_scan_reads_only_the_bounded_array_prefixes() {
         let ocgs = crate::import_scan::Ocgs::read(&pdf);
         observed.push((ocgs.skips_any(), hides));
     }
+    assert_eq!(observed.len(), 6, "{observed:?}");
     assert!(observed.iter().all(|(actual, expected)| actual == expected), "{observed:?}");
 }
 

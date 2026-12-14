@@ -956,6 +956,9 @@ impl<'p> Walker<'_, 'p> {
                 // member's layer would hide it in the original configuration.
                 return None;
             }
+        } else if !self.all_on {
+            // Keep artwork hidden by an enclosing tag from reopening onto a visible layer.
+            self.reopen_unsafe |= self.content_visible(dict, Some(id), true) && !self.is_visible() && self.ocgs.layer_visible(group);
         }
         group
     }
