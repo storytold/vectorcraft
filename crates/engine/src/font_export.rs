@@ -482,10 +482,15 @@ fn collect_outlines(
     }
     if auto_space {
         for (ch, _, _) in boards {
-            if sampled.as_deref().is_none_or(|sample| sample.contains(ch))
-                && !features.glyph_metrics.contains_key(&ch)
-                && let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty())
-            {
+            let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty()) else { continue };
+            if sampled.as_deref().is_some_and(|sample| !sample.contains(ch)) {
+                // An unsampled board is retained only to compare its outline with a measured master.
+                // Center an out-of-range outline horizontally without fitting an advance.
+                if crate::font_design::validate_coordinates(&glyph.0).is_err() {
+                    let center = glyph.0.control_box().center().x;
+                    glyph.0.apply_affine(Affine::translate((-center, 0.)));
+                }
+            } else if !features.glyph_metrics.contains_key(&ch) {
                 *glyph = crate::font_spacing::spacing(&glyph.0, margin).map_err(|e| format!("{e}\n{ch}"))?;
             }
         }
