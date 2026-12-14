@@ -540,12 +540,11 @@ impl From<NodeWire> for Node {
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
-            // Only a plain group clips by its members' overlap, and only a clip group is taken
-            // apart by Release.
-            clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
-            clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
+            // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
+            clip_intersect: w.clip_intersect,
+            clip_wrapper: w.clip_wrapper,
             image_quad,
-            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
+            embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
             // Non-path clipping marks are restored by the containing mask on read.
             clipping: false,
@@ -556,7 +555,7 @@ impl From<NodeWire> for Node {
         {
             std::sync::Arc::make_mut(mask).set_clipping_path(true);
         }
-        Node {
+        let mut node = Node {
             id: w.id,
             name: w.name,
             visible: w.visible,
@@ -570,6 +569,8 @@ impl From<NodeWire> for Node {
             kind: w.kind,
             bbox_angle: w.bbox_angle,
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
-        }
+        };
+        node.drop_marks_of_other_kinds();
+        node
     }
 }
