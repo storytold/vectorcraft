@@ -76,6 +76,14 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 }
 
 impl Renderer {
+    /// The key of the raster kept for effect `slot` of `n`, painted in `ink` in frame `f`. The ink
+    /// passes of a transparent Bitmap effect keep theirs apart: transparent Bitmap effects nested in
+    /// it read their content in screen colors, and as outermost ones blended in inks
+    /// ([`Self::paint_in_inks`]).
+    pub(super) fn raster_key(&self, f: &Frame, n: &Node, slot: usize, ink: Ink) -> crate::frame::RasterKey {
+        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass)
+    }
+
     /// Whether kept pixel rasters and view copies draw in frame `f` only at the current sampling
     /// phase: in an exact frame and while the ink passes are drawn again ([`Renderer::ink_retry`]).
     fn exact_pixel_pans(&self, f: &Frame) -> bool {
@@ -86,7 +94,7 @@ impl Renderer {
     /// and ink plane during paired passes of a frame that is not exact.
     fn note_ink_pan_reuse(&mut self, f: &Frame, key: Option<crate::frame::RasterKey>, fractional: bool, rebuilt: bool) {
         let Some(seen) = self.ink_pan_reuse.as_mut().filter(|_| !f.exact_pans && (fractional || rebuilt)) else { return };
-        let Some((node, slot, ink, _)) = key else { return };
+        let Some((node, slot, ink, ..)) = key else { return };
         let plane = match ink.base() {
             Ink::Cmy => 0,
             Ink::K => 1,
@@ -179,7 +187,7 @@ impl Renderer {
         let line = 72.0 / ppi;
         let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, ink, f.raster_neutral_marks(content.node)));
+        let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
         let again = key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
@@ -665,7 +673,7 @@ impl Renderer {
         let (linear, stamp, anchor) = (linear_key(f.view), self.stamp, content.reach.origin());
         let outline = feather_outline(chain, content, anchor);
         let fits = |k: &crate::frame::RasterKey, e: &PixelEntry| {
-            (k.1, k.2, k.3) == (key.1, key.2, key.3)
+            (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
                 && e.stamp < stamp
                 && e.linear == linear
                 && match crop {
@@ -898,7 +906,7 @@ impl Renderer {
         let mut planes = std::collections::HashMap::<_, Vec<_>>::new();
         for (&key, e) in &self.pixel_fx {
             if matches!(key.2.base(), Ink::Cmy | Ink::K) && e.pan.is_some() && e.k < 1.0 && !e.exact_pans {
-                planes.entry((key.0, key.1)).or_default().push(key);
+                planes.entry((key.0, key.1, key.4)).or_default().push(key);
             }
         }
         planes.retain(|_, keys| keys.iter().any(|key| key.2.base() == Ink::Cmy) && keys.iter().any(|key| key.2.base() == Ink::K));
@@ -914,7 +922,7 @@ impl Renderer {
                 if !pixel {
                     continue;
                 }
-                let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                let keys = planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
                 // A pair is reduced only when every plane has a view copy; otherwise both keep
                 // their whole rasters, and are evicted together below if still over budget.
                 if keys.len() > 1 && !keys.iter().all(|key| self.pixel_fx.get(key).is_some_and(|e| e.pan.is_some() && e.shown.is_some())) {
@@ -938,7 +946,8 @@ impl Renderer {
                     return;
                 }
                 if pixel {
-                    let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                    let keys =
+                        planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
                     for key in keys {
                         total -= self.pixel_fx.remove(key).map_or(0, |e| e.bytes());
                     }

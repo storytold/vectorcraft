@@ -13833,6 +13833,9 @@ are part of the image, and the shadows and glows below it are cast by the image.
 screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
 (lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn, in its color model.
 Dark art that a transparent `bitmap` image draws in pixels smaller than those keeps its alpha on the canvas only.
+In a CMYK document with Separations Preview off, only the outermost transparent `bitmap` effect, the last one in its
+stack, reads its content blended in inks. The ones inside that content or above it in the stack read screen colors.
+With Separations Preview on, all of them read the preview's colors.
 When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
 images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
 options otherwise. SVG export and `object.rasterize` always make process-color images.

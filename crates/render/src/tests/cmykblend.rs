@@ -147,6 +147,102 @@ fn stacked_transparent_bitmaps_keep_dark_art_black_with_linear_raster_work() {
     assert!(rasters > 0 && rasters <= 8 * count, "{count} effects used {rasters} rasters");
 }
 
+/// A Rasterize effect at 72 ppi with the Bitmap color model on a transparent background.
+fn transparent_bitmap() -> vectorcraft_doc::Effect {
+    let params = serde_json::json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap", "background": "transparent"});
+    vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true }
+}
+
+/// A group with a transparent Bitmap effect reads its content blended in inks when it is the
+/// outermost one and in screen colors inside another, so a renderer that has drawn it one way
+/// draws the other as a new renderer does: for the group's own image, for a blur before it, and
+/// for a blurred or shadowed group that holds it.
+#[test]
+fn a_transparent_bitmap_drawn_alone_and_nested_keeps_separate_images() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let blur = || effect("blur.gaussian", serde_json::json!({"radius": 0.1}));
+    let shadow = || {
+        let params = serde_json::json!({"x": 4.0, "y": 4.0, "blur": 0.5, "opacity": 100.0});
+        effect("stylize.dropShadow", params)
+    };
+    for (what, before, around) in [
+        ("rasterize", None, None),
+        ("blur, rasterize", Some(blur()), None),
+        ("a blurred group", None, Some(blur())),
+        ("a shadowed group", None, Some(shadow())),
+    ] {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), CYAN);
+        add(&mut d, below);
+        // CMYK white in Difference keeps black ink black, and makes black on screen white.
+        let black = rect(&mut d, Rect::new(5.0, 5.0, 12.0, 12.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mut white = rect(&mut d, Rect::new(5.0, 5.0, 12.0, 12.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        white.blend = Blend::Difference;
+        let mut inner = Node::group(d.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+        inner.appearance.effects.extend(before);
+        inner.appearance.effects.push(transparent_bitmap());
+        let mut inner = Arc::new(inner);
+        if let Some(fx) = around {
+            let mut group = Node::group(d.alloc_id(), vec![inner]);
+            group.appearance.effects.push(fx);
+            inner = Arc::new(group);
+        }
+        let l = d.layers[0].id;
+        let mut nested = d.clone();
+        let mut outer = Node::group(nested.alloc_id(), vec![inner.clone()]);
+        outer.appearance.effects.push(transparent_bitmap());
+        nested.children_mut(Some(l)).unwrap().push(Arc::new(outer));
+        let mut alone = d;
+        alone.children_mut(Some(l)).unwrap().push(inner);
+        let draw = |r: &mut Renderer, d: &Document| r.render(d, 20, 20, Affine::IDENTITY, &RenderOptions::default()).pixels;
+        let fresh = |d: &Document| draw(&mut Renderer::new(), d);
+        assert!(fresh(&alone) != fresh(&nested), "{what}: the two ways differ");
+        for (first, then, order) in [(&nested, &alone, "nested, then alone"), (&alone, &nested, "alone, then nested")] {
+            let mut r = Renderer::new();
+            draw(&mut r, first);
+            assert!(draw(&mut r, then) == fresh(then), "{what}: {order}");
+        }
+    }
+}
+
+/// Both ink passes of a transparent Bitmap effect draw the symbol instances in it, also the last
+/// one the frame's allowance holds.
+#[test]
+fn a_transparent_bitmap_gives_both_ink_passes_the_same_symbol_allowance() {
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let art = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Black".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Affine::IDENTITY });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    group.appearance.effects.push(transparent_bitmap());
+    add(&mut d, group);
+    crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+    let got = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+    crate::renderer::SYMBOL_START.set(0);
+    assert_eq!(got.pixel(10, 10)[3], 255, "the instance's black ink reaches the cutoff");
+}
+
+/// The cutoff of a transparent Bitmap effect reads the document's colors, not those of a soft proof
+/// that keeps the inks' numbers: a gray that only the proof shows darker than the cutoff is clear.
+#[test]
+fn a_transparent_bitmap_cutoff_ignores_the_soft_proof() {
+    use vectorcraft_color::cms::{DEVICE_CMYK, ProofSetup, ProofTarget, active};
+    let proof = ProofSetup { target: ProofTarget::Cmyk(DEVICE_CMYK.into()), preserve_numbers: true, ..Default::default() };
+    let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let gray = (30..80)
+        .map(|k| Color::cmyk(0.0, 0.0, 0.0, k as f32 / 100.0))
+        .find(|c| luma(c.to_rgb()) > 0.52 && luma(active().proof_color(c, &proof)) < 0.48)
+        .expect("a gray the proof shows darker than the cutoff");
+    let mut d = doc(ColorMode::Cmyk, None, gray, Blend::Normal, 1.0);
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.effects.push(transparent_bitmap());
+    for proof in [None, Some(proof)] {
+        let opts = RenderOptions { background: None, artboards: false, proof, ..Default::default() };
+        let got = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts);
+        assert_eq!(got.pixel(10, 10)[3], 0, "{gray:?}, {:?}", opts.proof);
+    }
+}
+
 #[test]
 fn opacity_mixes_inks() {
     let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));
@@ -556,6 +652,27 @@ fn rich_black_uses_transparent_bitmap_alpha_for_vector_coverage() {
     assert!(accurate.pixel(10, 10)[..3].iter().any(|c| *c > 0), "bitmap black has a profile color");
     assert_eq!(rich.pixel(10, 10), accurate.pixel(10, 10), "bitmap black hides vector eligibility");
     assert_eq!(rich.pixel(30, 10), [0, 0, 0, 255], "cleared white leaves the underlying vector black eligible");
+}
+
+/// Black vector ink that the bitmap cutoff clears does not count as vector black over the image
+/// below it.
+#[test]
+fn rich_black_ignores_vector_black_a_transparent_bitmap_clears() {
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let below = black_image(&mut d);
+    add(&mut d, below);
+    // 48% white over black ink: a light gray, with more vector black in it than white.
+    let black = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    white.opacity = 0.48;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+    group.appearance.effects.push(transparent_bitmap());
+    add(&mut d, group);
+    let opts = RenderOptions { rich_black: true, image_mips: true, ..Default::default() };
+    let off = RenderOptions { rich_black: false, ..opts.clone() };
+    let accurate = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &off).pixel(10, 10);
+    assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0]), 1) && accurate[0] > 0, "the bitmap is clear over the image: {accurate:?}");
+    assert_eq!(Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10), accurate, "the image's black keeps its profile color");
 }
 
 #[test]
