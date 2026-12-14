@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn font_metric_overrides_keep_a_fitted_wide_glyph_exportable_and_measurable() -> crate::Result<()> {
         let command = "document.exportFont";
-        for (left, right, expected_advance) in [(900., 920., 500), (900.01, 920.03, 501)] {
+        for (left, right, expected_advance, true_type_pair) in [(900., 920., 500, "AA -50"), (900.01, 920.03, 501, "AA -51")] {
             let mut doc = Document::new(1000., 50.);
             doc.artboards[0].name = "A".into();
             let layer = doc.layers[0].id;
@@ -737,7 +737,8 @@ mod tests {
                 let bbox = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing ink."))?;
                 assert_eq!((bbox.x_min, bbox.x_max, face.glyph_hor_advance(id)), (50, 450, Some(expected_advance)));
                 let measured = session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"features":features}))?;
-                assert_eq!(measured["pairs"], fitted["pairs"]);
+                assert_eq!(fitted["pairs"], "AA -50");
+                assert_eq!(measured["pairs"], if bearing_model { true_type_pair } else { "AA -50" });
                 features.glyph_metrics.get_mut(&'A').ok_or_else(|| bad(command, "Missing custom A metrics."))?.left_bearing = 15900;
                 assert!(session.execute(command, &json!({"format":format,"family":"Wide","autoSpace":true,"features":features})).is_err());
             }
