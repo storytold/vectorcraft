@@ -195,6 +195,8 @@ impl Session {
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,
+            plate_scan: None,
+            plate_scan_requested: false,
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,

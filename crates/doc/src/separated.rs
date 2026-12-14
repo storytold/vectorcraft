@@ -30,6 +30,13 @@ const MARK: &str = "VectorCraft plate ";
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
 
+/// An optional separate line so older readers still find the original plate-file stamps.
+const HASHES_MARK: &str = "VectorCraft plate hashes";
+
+fn valid_plate_hash(hash: &str) -> bool {
+    hash.strip_prefix("img").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// A plate file of its own that a separated image was read from, as it was then: a change to it
 /// changes the image as a change to the DCS file does.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +47,8 @@ pub struct PlateFile {
     pub size: u64,
     /// Its modification time (ms since the Unix epoch; 0 when the file system keeps none).
     pub modified: u64,
+    /// The hash of the plate bytes, when recorded by the reader.
+    pub hash: Option<String>,
 }
 
 /// `text` in hexadecimal (TIFF text is ASCII).
@@ -224,6 +233,14 @@ fn files_description(files: &[PlateFile]) -> String {
     for f in files.iter().take(MAX_PLATES) {
         out.push_str(&format!(" {} {} {}", hex(&f.name), f.size, f.modified));
     }
+    if files.iter().take(MAX_PLATES).any(|f| f.hash.as_deref().is_some_and(valid_plate_hash)) {
+        out.push('\n');
+        out.push_str(HASHES_MARK);
+        for f in files.iter().take(MAX_PLATES) {
+            out.push(' ');
+            out.push_str(f.hash.as_deref().filter(|hash| valid_plate_hash(hash)).unwrap_or("-"));
+        }
+    }
     out
 }
 
@@ -243,10 +260,21 @@ fn clip_description(clip: &PathData) -> Option<String> {
 /// The plate files of a composite's ImageDescription; none when it isn't one.
 fn parse_files(s: &str) -> Vec<PlateFile> {
     let Some(rest) = s.lines().find_map(|l| l.strip_prefix(FILES_MARK)) else { return vec![] };
-    let words: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty()).collect();
-    let file =
-        |w: &[&str]| Some(PlateFile { name: unhex(w.first()?, MAX_FILE_NAME)?, size: w.get(1)?.parse().ok()?, modified: w.get(2)?.parse().ok()? });
-    words.chunks(3).take(MAX_PLATES).filter_map(file).collect()
+    let words: Vec<&str> = rest.split_ascii_whitespace().take(MAX_PLATES * 3).collect();
+    let mut hashes = s.lines().find_map(|l| l.strip_prefix(HASHES_MARK)).unwrap_or_default().split_ascii_whitespace();
+    words
+        .chunks(3)
+        .filter_map(|w| {
+            // Each token belongs to one stamp even when a malformed stamp is discarded.
+            let hash = hashes.next().filter(|word| valid_plate_hash(word));
+            Some(PlateFile {
+                name: unhex(w.first()?, MAX_FILE_NAME)?,
+                size: w.get(1)?.parse().ok()?,
+                modified: w.get(2)?.parse().ok()?,
+                hash: hash.map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 impl ImageBlob {
@@ -274,7 +302,7 @@ impl ImageBlob {
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
             img.encoder().write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch).ok()?;
         }
-        // One line for the plate files, one for the clipping path.
+        // Separate lines keep the file stamps, optional fingerprints and clipping path compatible with older readers.
         let lines: Vec<String> =
             [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)].into_iter().flatten().collect();
         if !lines.is_empty() {
@@ -503,8 +531,10 @@ mod tests {
     #[test]
     fn the_tiff_keeps_every_plate_and_shows_the_composite() {
         let s = two();
-        let files =
-            [PlateFile { name: "pic (1).C".into(), size: 1234, modified: 1_700_000_000_000 }, PlateFile { name: "ü.K".into(), size: 0, modified: 0 }];
+        let files = [
+            PlateFile { name: "pic (1).C".into(), size: 1234, modified: 1_700_000_000_000, hash: Some(crate::links::hash_bytes(b"plate")) },
+            PlateFile { name: "ü.K".into(), size: 0, modified: 0, hash: None },
+        ];
         let b = ImageBlob::separated_tiff(&s, Some((300.0, 300.0)), &files).unwrap();
         assert_eq!(b.plate_files(), files);
         assert!(ImageBlob::separated_tiff(&s, None, &[]).unwrap().plate_files().is_empty());
@@ -521,7 +551,7 @@ mod tests {
     fn the_tiff_keeps_the_clipping_path_beside_the_plate_files() {
         let s = two();
         let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
-        let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2 }];
+        let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2, hash: None }];
         let b = ImageBlob::separated_tiff_clipped(&s, None, &files, Some(&clip)).unwrap();
         assert_eq!(b.separated_clip(), Some(clip.clone()));
         assert_eq!(b.plate_files(), files);
