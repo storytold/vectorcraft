@@ -122,28 +122,6 @@ impl PlateContent {
 }
 
 #[cfg(test)]
-mod plate_cache_tests {
-    use super::*;
-    use vectorcraft_doc::{NodeId, links::LinkInfo, separated::PlateFile};
-
-    #[test]
-    fn large_plate_scan_reuse_depends_on_links_and_scan_age() {
-        let links = |hash: &str| {
-            vec![PlateLink {
-                ids: vec![NodeId(1)],
-                link: LinkInfo::new("drawing.eps"),
-                files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
-            }]
-        };
-        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), read_bytes: 8 * 1024 * 1024 };
-        let during_cooldown = Duration::from_secs(29);
-        assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
-        assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));
-        assert!(!cached.reusable(&links("img0000000000000001"), Duration::from_secs(30)));
-    }
-}
-
-#[cfg(test)]
 impl LinkScanResult {
     /// A look's stamps of document `uid`'s linked files, with no missing-link scan.
     pub(crate) fn stamps(uid: u64, stamps: Vec<(String, Vec<u64>, Option<Stamp>)>) -> Self {
@@ -464,5 +442,27 @@ impl Session {
             "askWhenModified" => Ok(json!({"updated": [], "ask": ids, "modified": []})),
             _ => Ok(json!({"updated": [], "ask": [], "modified": ids})),
         }
+    }
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use vectorcraft_doc::{NodeId, links::LinkInfo, separated::PlateFile};
+
+    #[test]
+    fn large_plate_scan_reuse_depends_on_links_and_scan_age() {
+        let links = |hash: &str| {
+            vec![PlateLink {
+                ids: vec![NodeId(1)],
+                link: LinkInfo::new("drawing.eps"),
+                files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
+            }]
+        };
+        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), read_bytes: 8 * 1024 * 1024 };
+        let during_cooldown = Duration::from_secs(29);
+        assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000001"), Duration::from_secs(30)));
     }
 }
