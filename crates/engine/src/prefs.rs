@@ -124,6 +124,8 @@ pub struct Prefs {
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Space pans with pointer motion alone instead of requiring a drag, off by default.
+    pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
     /// tool active before comes back; a quick press chooses the tool for good.
     pub hold_tool_keys: bool,
@@ -157,6 +159,7 @@ pub struct Prefs {
     pub select_newly_drawn_objects: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
+    pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
@@ -282,6 +285,9 @@ pub struct Prefs {
     pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
+    /// User Interface › Document Tabs › Regular-width Tab Titles. Off by default. This changes standard-size tab titles
+    /// to the semibold label face on builds that embed the condensed tab-title face.
+    pub regular_width_tab_titles: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -679,6 +685,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
+            pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,
             key_hold_delay: KEY_HOLD_DELAY,
@@ -692,6 +699,7 @@ impl Default for Prefs {
             select_newly_drawn_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
+            keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
@@ -771,6 +779,7 @@ impl Default for Prefs {
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            regular_width_tab_titles: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),

@@ -508,3 +508,23 @@ fn nested_isolated_blending_groups_stay_within_the_offscreen_budget() {
     render_with(&mut r, &within, &RenderOptions::default());
     assert_eq!(r.stats.view_sized, 0, "a group within the budget");
 }
+
+/// An isolated type frame composites its stroke blend within the text object before the backdrop.
+#[test]
+fn isolated_type_frame_strokes_keep_their_own_backdrop() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    let mut d = doc(|d| {
+        let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+        let mut paint = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 16.0);
+        paint.stroke_mut().unwrap().blend = Blend::Screen;
+        text.type_path_paint = Some(Box::new(paint));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    });
+    let id = d.layers[0].children().unwrap()[1].id;
+    let ordinary = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 50);
+    d.node_mut(id).unwrap().isolate = true;
+    let isolated = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 50);
+    assert_ne!(ordinary, isolated, "the frame stroke must not screen against the page when isolated");
+    assert_eq!(&isolated[..3], &[255, 0, 0]);
+}

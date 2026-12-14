@@ -33,7 +33,8 @@ const fn section(title: &'static str, keys: &'static [&'static str]) -> Section 
 
 /// The window's preference pages in the order of the categories, each setting on exactly one of them. Rows that are
 /// not preferences: `__smartGuides`, `__snapToGrid` and `__taskBar` (the UI-only rows), `prefsFile`,
-/// `resetWarningDialogs`, `scriptAccess`, `editOriginal` and `transparencyGridPreview`.
+/// `resetWarningDialogs`, `scriptAccess`, `editOriginal`, `transparencyGridPreview` and the rows that open an options
+/// dialog (`open…Options`).
 pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "General",
@@ -44,7 +45,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Drawing and Editing Paths",
                 &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
             ),
-            section("Objects and Transform", &["usePreviewBounds", "transformPatternTiles", "scaleCorners", "scaleStrokes", "doubleClickToIsolate"]),
+            section(
+                "Objects and Transform",
+                &[
+                    "usePreviewBounds",
+                    "transformPatternTiles",
+                    "scaleCorners",
+                    "scaleStrokes",
+                    "doubleClickToIsolate",
+                    "openEyedropperOptions",
+                    "openPathfinderOptions",
+                ],
+            ),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
@@ -65,6 +77,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "zoomWithMouseWheel",
                     "ctrlWheelScrollsSideways",
                     "trackpadRotateView",
+                    "panWithSpaceWithoutClick",
                     "scrubNumericFields",
                     "altSelectsMenuBar",
                     "escapeDeselects",
@@ -94,6 +107,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectNewlyDrawnObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
+                    "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
                     "reshapeKeepsHandleAngles",
                     "selectSameTintPercent",
@@ -138,6 +152,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 &["__snapToGrid", "forceSnapToGrid", "gridColor", "gridStyle", "gridlineEvery", "gridSubdivisions", "gridsInBack", "showPixelGrid"],
             ),
             section("Pattern Editing", &["patternTileEdgeColor"]),
+            section("Perspective Grid", &["openPerspectiveGridOptions"]),
             section(
                 "Transparency Grid",
                 &["transparencyGridOverride", "transparencyGridSize", "transparencyGridColor1", "transparencyGridColor2", "transparencyGridPreview"],
@@ -153,7 +168,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
-            section("Snapping", &["snapToLastLocation", "snappingTolerance", "snapTangent", "snapPerpendicular"]),
+            section(
+                "Snapping",
+                &["snapToLastLocation", "snappingTolerance", "snapTangent", "snapPerpendicular", "openPixelSnapOptions", "openGlyphSnapOptions"],
+            ),
         ],
     },
     Page { id: "Slices", sections: &[section("", &["showSliceNumbers", "sliceLineColor"])] },
@@ -171,7 +189,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
-            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs"]),
+            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
             section("Language", &["interfaceLanguage", "uiDirection"]),

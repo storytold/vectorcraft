@@ -159,6 +159,8 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
+    pub(crate) lent_selection_override: Option<&'static str>,
     /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
     /// Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
@@ -552,6 +554,10 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// Result of the last desktop DCS plate content check.
+    pub(crate) plate_scan: Option<link_watch::PlateScan>,
+    /// The Links panel asks for plate content checks while it is being shown.
+    pub(crate) plate_scan_requested: bool,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,

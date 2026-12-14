@@ -1234,6 +1234,16 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+            if flip.first() == Some(&true)
+                && let Some(extras) = n.extras_if_any()
+            {
+                if let Some(connector) = &mut extras.connector {
+                    std::mem::swap(&mut connector.start, &mut connector.end);
+                }
+                if let Some(delta) = &mut extras.port_segment_delta {
+                    *delta = -*delta;
+                }
+            }
         }
         let path = path_mut(&mut d, *id)?;
         for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
@@ -2994,6 +3004,7 @@ mod tests {
             key_anchor: Some((NodeId(90), (0, 3))),
             symbol_part: Some(vectorcraft_doc::SymbolPart { instance: NodeId(94), path: vec![0, 2] }),
             on_path_member: Some(NodeId(95)),
+            type_paths: [NodeId(96)].into(),
             new_art: Arc::new([NodeId(90), NodeId(97)].into()),
         }
     }

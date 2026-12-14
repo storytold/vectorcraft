@@ -550,11 +550,13 @@ fn place(position: LayerPosition) -> &'static str {
 }
 
 /// Rows dropped above, below or into a row (Alt copies): layers, groups and objects move there
-/// (`layer.move`); ruler guides go to the layer of the row, its own for a layer (`guide.setLayer`).
+/// (`layer.move`); ruler guides go to the layer the place is in: a layer dropped into, or the layer
+/// that holds the row they land beside, and beside a top-level layer that layer (`guide.setLayer`).
 /// A place beside a ruler guide's row is at the top of its layer's art; a place just above a
-/// spine's row is below the blend's last key object. Rows dropped in the empty space under the last
+/// spine's row is below the blend's last key object. Layers dropped in the empty space under the last
 /// row arrive as a place after the bottom layer (`layer_drop` in craft-layers' `panel/drag.rs`); the
-/// engine's `layer.move` takes the bottom layer there only as a copy (#8237).
+/// engine's `layer.move` takes the bottom layer there only as a copy (#8237). Objects dropped there
+/// arrive as a place in the bottom layer ([`LayerTree::top_level_takes`](craft::layers::ui::tree::LayerTree)).
 fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, Value)> {
     // Only where the list takes the rows (in isolation mode, inside the isolated art): the group they
     // land in is the target, or the one holding it.
@@ -578,8 +580,10 @@ fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, 
     };
     let guides: Vec<usize> = mv.layers.iter().filter_map(|r| if let RowId::Guide(i) = r { Some(*i) } else { None }).collect();
     if !guides.is_empty() {
-        let n = doc.node(target)?;
-        let layer = if n.is_layer() { target } else { doc.layer_containing(target)? };
+        // Into a row: that layer, or the layer holding the object. Beside a row: the layer holding the row, as the line
+        // shows, so beside a sublayer the guide goes to its parent layer; beside a top-level layer, to that layer.
+        let holder = if position == LayerPosition::Into { Some(target) } else { doc.parent_of(target) };
+        let layer = doc.layer_containing(holder.unwrap_or(target))?;
         return (guides.len() == mv.layers.len()).then(|| ("guide.setLayer".into(), json!({"indexes": guides, "layer": layer.0})));
     }
     let ids: Vec<u64> = mv.layers.iter().filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();

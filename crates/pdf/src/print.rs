@@ -119,6 +119,9 @@ pub struct PageSummary {
     /// down (the first is where `transform` puts it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<[f64; 4]>,
+    /// Each copy's offset from the first, in page axes and points, independent of placement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copy_offsets: Vec<[f64; 2]>,
     /// The imageable area on the page, `[x0, y0, x1, y1]`: inside the margin, or the PPD's.
     pub imageable: [f64; 4],
 }
@@ -469,7 +472,10 @@ pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
-        let doc = printed_document(doc, set);
+        Self::from_printed_document(printed_document(doc, set), set, postscript)
+    }
+
+    fn from_printed_document(doc: Cow<'a, Document>, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
         let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
@@ -536,14 +542,21 @@ impl<'a> Job<'a> {
     }
 }
 
+/// The order used by the Print dialog's sheet list and any overlay for a listed sheet.
+fn preview_sheets(sheets: &[(usize, Option<usize>)], reverse: bool) -> impl ExactSizeIterator<Item = &(usize, Option<usize>)> {
+    (0..sheets.len()).map(move |index| {
+        let index = if reverse { sheets.len() - 1 - index } else { index };
+        &sheets[index]
+    })
+}
+
 /// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, false)?;
-    let sheets = job
-        .sheets
-        .iter()
+    let sheets = preview_sheets(&job.sheets, set.reverse)
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
+            let [a, b, c, d, _, _] = l.view.as_coeffs();
             Some(PageSummary {
                 artboard: l.artboard,
                 tile: l.tile.map(|t| t.0 + 1),
@@ -556,6 +569,7 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
                 area: [l.area.x0, l.area.y0, l.area.x1, l.area.y1],
                 trim: [l.page_trim.x0, l.page_trim.y0, l.page_trim.x1, l.page_trim.y1],
                 copies: l.copies.iter().map(|m| l.view.transform_rect_bbox(l.trim + *m)).map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+                copy_offsets: l.copies.iter().map(|m| [a * m.x + c * m.y, b * m.x + d * m.y]).collect(),
                 imageable: [l.imageable.x0, l.imageable.y0, l.imageable.x1, l.imageable.y1],
             })
         })
@@ -569,6 +583,67 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
         warnings: job.warnings,
         setting_notes: job.setting_notes,
     })
+}
+
+/// Printer's marks for a preview sheet, with page-space geometry and each copy's transform.
+pub struct PreviewMarks {
+    /// The writer's marks, in drawing space and separated for the sheet's ink when applicable.
+    pub art: Node,
+    /// The paper in page space.
+    pub paper: Rect,
+    /// The visible part of a tile in page space, when tiling.
+    pub tile_clip: Option<Rect>,
+    /// Drawing space to page space, including the translation of each copy.
+    pub copies: Vec<Affine>,
+}
+
+/// Prepared printer-mark layout shared by the preview sheets of one print job.
+pub struct PreviewMarkJob {
+    job: Job<'static>,
+    settings: PrintSettings,
+}
+
+impl PreviewMarkJob {
+    pub fn new(doc: &Document, settings: &PrintSettings) -> Result<Option<Self>, PdfError> {
+        if !crate::printer_marks(&settings.marks).any() {
+            return Ok(None);
+        }
+        settings.check()?;
+        let prepared = Cow::Owned(printed_document(doc, settings).into_owned());
+        let job = Job::from_printed_document(prepared, settings, false)?;
+        Ok(Some(Self { job, settings: settings.clone() }))
+    }
+
+    pub fn sheet(&self, index: usize) -> Option<PreviewMarks> {
+        let marks = crate::printer_marks(&self.settings.marks);
+        marks_for_sheet(&self.job, &self.settings, &marks, index)
+    }
+}
+
+/// Marks for one sheet of the preview. Produce the same marks as the writer without preparing every plate's art.
+pub fn preview_marks(doc: &Document, set: &PrintSettings, index: usize) -> Result<Option<PreviewMarks>, PdfError> {
+    let marks = crate::printer_marks(&set.marks);
+    if !marks.any() {
+        return Ok(None);
+    }
+    let job = Job::new(doc, set, false)?;
+    Ok(marks_for_sheet(&job, set, &marks, index))
+}
+
+fn marks_for_sheet(job: &Job<'_>, set: &PrintSettings, marks: &vectorcraft_doc::marks::PrinterMarks, index: usize) -> Option<PreviewMarks> {
+    let mut sheets = preview_sheets(&job.sheets, set.reverse);
+    let (l, plate) = sheets.nth(index.min(sheets.len().saturating_sub(1)))?;
+    let l = &job.layouts[*l];
+    let ink = job.ink(*plate);
+    let mut art = marks_art(&job.doc, marks, l, ink, &job.doc.title, vectorcraft_doc::metadata::output_time())?;
+    if let Some(ink) = ink {
+        Separator::new(&job.doc, set, false).node(&ink.name, &mut art);
+    }
+    let paper = Rect::new(0.0, 0.0, l.size.0, l.size.1);
+    let tile_clip = l.window.map(|window| l.view.transform_rect_bbox(window).intersect(paper));
+    let moves = if l.copies.is_empty() { &[Vec2::ZERO] } else { l.copies.as_slice() };
+    let copies = moves.iter().map(|m| l.view * Affine::translate(*m)).collect();
+    Some(PreviewMarks { art, paper, tile_clip, copies })
 }
 
 /// One sheet of a laid-out job, ready for a writer (PDF here, PostScript in the EPS writer).

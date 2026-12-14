@@ -156,7 +156,7 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
             &["width", "warp", "twirl", "pucker", "bloat", "scallop", "crystallize", "wrinkle"],
             &["rotate", "reflect", "scale", "shear", "reshape", "freeTransform", "puppetWarp"],
             &["shapeBuilder", "livePaintBucket", "fillArea", "livePaintSelection", "blend"],
-            &["dimension"],
+            &["dimension", "smartConnector"],
         ],
     ),
     ("Type", &[&["areaType", "typeOnPath", "verticalAreaType", "verticalTypeOnPath"], &["type", "verticalType", "touchType"]]),
@@ -292,7 +292,8 @@ fn rail_glyph(ui: &Ui) -> u8 {
 
 /// Runs `body`, a rail's tools, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes through a ribbon
 /// place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so `size.icon.lg`
-/// stays the side of the Fill and Stroke wells and of the icon column's glyphs.
+/// stays the side of the icon column's glyphs and the base side of the Fill and Stroke wells, which grow from it in a
+/// rail of two or more columns.
 fn with_rail_glyph<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     let glyph = rail_glyph(ui);
     with_env(
@@ -699,6 +700,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::dialogs::dimension::controls(app, ui);
         return;
     }
+    if app.session.tool_id() == vectorcraft_tools::connector::ID {
+        return connector_options(app, ui);
+    }
     /// (value, label) of each choice.
     type Choices = &'static [(&'static str, &'static str)];
     const MIRROR: [(&str, &str, Choices); 2] = [
@@ -746,6 +750,21 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
     if let Some(value) = picked.filter(|value| *value != on) {
         app.run("tool.setOption", json!({ "key": "join", "value": value })).ok();
+    }
+}
+
+/// Connector routing and arrowhead options, set through `tool.setOption`.
+fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let opts = app.session.tool_options();
+    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow"))];
+    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+    let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
+    if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {
+        app.run("tool.setOption", json!({"key":"route","value":value})).ok();
+    }
+    let arrow = opts["arrow"].as_bool().unwrap_or(false);
+    if let Some(value) = Checkbox::new(Bind::given(arrow)).label(tl!("Arrowhead")).show(ui).value().copied() {
+        app.run("tool.setOption", json!({"key":"arrow","value":value})).ok();
     }
 }
 
@@ -890,8 +909,8 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 }
 
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
-/// tools: in two columns the three drawing modes show, in one only the current one, which cycles
-/// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
+/// tools: in two columns the proxy's wells grow to the rail's width and the three drawing modes
+/// show, in one only the current mode, which cycles them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
 /// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
@@ -901,7 +920,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
     if show.fill_stroke {
-        crate::panels::proxy_replayed(app, ui, "rail-proxy");
+        crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1);
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {

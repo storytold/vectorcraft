@@ -185,9 +185,8 @@ pub(crate) fn begin(d: &mut Document, sel: &mut Selection, id: NodeId) -> Result
     let layer = d.add_layer(Some(MASK_EDIT_LAYER));
     let parts = mask_parts(&art);
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        // Fresh ids: copies of a masked object share the ids inside their mask art.
-        let copy = d.reid(part);
+    for copy in d.reid_connector_parts(&parts) {
+        // Fresh IDs keep separate instances of mask art independent.
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
     // Copied type whose layout caches `reid` dropped has them again.

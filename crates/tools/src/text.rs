@@ -36,7 +36,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::{BezPath, Point, Rect, Shape};
+use craft_geom::{BezPath, Homography, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
@@ -896,11 +896,36 @@ impl TypeTool {
         self.anchor = self.caret;
     }
 
+    fn point_type_projection(cx: &ToolContext, id: NodeId, t: &TextObject) -> Option<Homography> {
+        if !matches!(t.kind, TextKind::Point) {
+            return None;
+        }
+        cx.doc.node(id)?.projection()
+    }
+
+    /// Invert the projection applied to point type before converting a canvas point to layout space.
+    fn layout_point(cx: &ToolContext, id: NodeId, t: &TextObject, p: Point) -> Option<Point> {
+        let p = match Self::point_type_projection(cx, id, t) {
+            Some(h) => h.inverse()?.apply(p)?,
+            None => p,
+        };
+        Some(t.xf.inverse() * p)
+    }
+
+    /// Display a layout point in document space, including the point type's perspective.
+    fn page_point(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+        let p = t.xf * p;
+        match projection {
+            Some(h) => h.apply(p),
+            None => Some(p),
+        }
+    }
+
     /// Byte under `p` in the edited text if `p` is inside it (frame, path band or layout bounds).
     fn hit_edited(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let t = self.current(cx)?;
+        let local = Self::layout_point(cx, self.editing?, &t, p)?;
         let lay = self.layout(&t);
-        let local = t.xf.inverse() * p;
         let tol = cx.tol(4.0);
         let inside = match &t.kind {
             TextKind::Area { frame } => frame.bounds().is_some_and(|b| b.inflate(tol, tol).contains(local)),
@@ -973,8 +998,9 @@ impl TypeTool {
     fn edit_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
         self.pending_edit = None;
         let (id, t) = Self::type_under(cx, p)?;
+        let local = Self::layout_point(cx, id, t, p)?;
         let lay = self.layout(t);
-        let byte = vectorcraft_text::hit_byte(&lay, t.xf.inverse() * p);
+        let byte = vectorcraft_text::hit_byte(&lay, local);
         let same_story = self.editing.is_some_and(|e| cx.doc.story_of(e).contains(&id));
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
