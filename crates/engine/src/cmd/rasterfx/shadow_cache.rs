@@ -9,7 +9,7 @@ use vectorcraft_color::{
     BlendMode, Color, Paint,
     cms::{self, Cms},
 };
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, LiveShape, Node, NodeKind};
 
 use super::{RasterFx, effects, raster_fx};
 
@@ -61,9 +61,14 @@ impl ShadowCache {
         {
             return None;
         }
-        let NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false } = &whole.kind else {
+        let NodeKind::Path { path, rule: FillRule::NonZero, live, clipping: false, guide: false } = &whole.kind else {
             return None;
         };
+        // The renderer paints the stored path. Unrounded live rectangles can use the same
+        // geometry checks as ordinary paths.
+        if live.as_deref().is_some_and(|shape| !matches!(shape, LiveShape::Rectangle { radii, .. } if radii.iter().all(|&r| r == 0.0))) {
+            return None;
+        }
         let [contour] = &path.subpaths[..] else { return None };
         if !contour.closed || contour.anchors.len() != 4 || !(0..4).all(|i| contour.segment_is_line(i)) {
             return None;

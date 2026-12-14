@@ -8,7 +8,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextObject,
 };
 use vectorcraft_render::{Rendered, Renderer, effects};
 
@@ -146,6 +146,40 @@ fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
     assert_eq!(shadow_passes(&d), 1);
     d.raster_effects_ppi = 300.0;
     assert_eq!(shadow_passes(&d), 4);
+}
+
+fn live_rectangle_shadow_passes(radius: f64) -> usize {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 240, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#4080BF", "defaultsOnly": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+    let ids = [10, 60, 110, 160].map(|x| {
+        let mut params = json!({"x": x, "y": 10, "width": 24, "height": 24});
+        if radius > 0.0 {
+            params["radius"] = json!(radius);
+        }
+        let result = s.execute("shape.rectangle", &params).unwrap();
+        result["id"].as_u64().unwrap()
+    });
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null, "ids": ids, "params": shadow().params})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    for id in ids {
+        let node = d.node(NodeId(id)).unwrap();
+        let NodeKind::Path { live: Some(live), .. } = &node.kind else { panic!("expected a live rectangle") };
+        assert!(matches!(live.as_ref(), LiveShape::Rectangle { radii, .. } if radii == &[radius; 4]));
+    }
+    shadow_passes(d)
+}
+
+#[test]
+fn pdf_reuses_shadows_of_live_square_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(0.0), 1);
+}
+
+#[test]
+fn pdf_does_not_reuse_shadows_of_live_rounded_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(4.0), 4);
 }
 
 #[test]
