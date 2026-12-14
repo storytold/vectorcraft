@@ -1,6 +1,8 @@
 //! Production preflight: the existing output-aware type walk, linked-file probes and image
 //! resolution calculation, returned as findings that the interface can locate and recheck.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_text::{FontDb, FontMatch};
@@ -23,6 +25,19 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    check_with_plates(s, p, None)
+}
+
+impl Session {
+    /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
+    pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
+        self.plate_scan_requested = true;
+        let scanned = self.scanned_plate_links().cloned().unwrap_or_default();
+        check_with_plates(self, p, Some(&scanned))
+    }
+}
+
+fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -35,7 +50,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
-    let statuses = super::links::statuses(s.doc()?);
+    let statuses = super::links::statuses_with_plates(s.doc()?, scanned);
     let context = if output == "print" {
         super::print::preflight_context(s, &indices)?
     } else {
