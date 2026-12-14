@@ -312,6 +312,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),
+    (crate::panels::repeater::ID, "Repeater", "layout-grid"),
     ("stroke", "Stroke", "dc-stroke"),
     ("gradient", "Gradient", "dc-gradient"),
     ("transparency", "Transparency", "dc-transparency"),
