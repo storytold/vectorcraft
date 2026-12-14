@@ -695,34 +695,30 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
         }
     }
 
-    // 2. For unselected objects: in normal viewmode, an opaque fill in front occludes
-    // unselected objects behind it (#3405).
+    // 2. A fill can hide an unselected anchor below it. An anchor in front remains pickable
+    // even when its path does not paint anything at the pointer.
     let unselected = &owners[unselected_idx..];
     if unselected.is_empty() {
         return None;
     }
-
-    let filter: Option<Box<dyn Fn(NodeId) -> bool>> = if !cx.outline
-        && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
-        && matches!(h.kind, HitKind::Fill)
-    {
-        let leaf = h.leaf;
-        let ancestry = h.ancestry.clone();
-        let part = cx.doc.node(leaf).and_then(|n| compound_part_at(n, p, tol));
-        Some(Box::new(move |id| id == leaf || ancestry.contains(&id) || part == Some(id)))
-    } else {
-        None
-    };
-
+    let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
     unselected.iter().copied().find_map(|id| {
-        if let Some(f) = &filter
-            && !f(id)
-        {
-            return None;
-        }
         let pd = cx.doc.node(id).and_then(editable_path)?;
-        nearest_anchor(&pd, p, tol, None).map(|(si, ai, a)| (id, si, ai, a))
+        let (si, ai, a) = nearest_anchor(&pd, p, tol, None)?;
+        unoccluded_anchor(cx, id, p, tol, hit.as_ref()).then_some((id, si, ai, a))
     })
+}
+
+fn above(cx: &ToolContext, id: NodeId, other: NodeId) -> bool {
+    cx.doc.index_path(id).zip(cx.doc.index_path(other)).is_some_and(|(a, b)| !a.starts_with(&b) && a > b)
+}
+
+fn unoccluded_anchor(cx: &ToolContext, id: NodeId, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
+    let Some(fill) = hit.filter(|hit| !cx.outline && hit.kind == HitKind::Fill) else { return true };
+    id == fill.leaf
+        || fill.ancestry.contains(&id)
+        || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
+        || above(cx, id, fill.leaf)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -1683,8 +1679,7 @@ impl DirectSelectionTool {
         if self.takes_point(cx, p) {
             return None;
         }
-        // A selected path's anchors or the anchors of the path under the pointer, as Highlight
-        // anchors on mouse over finds them: walking every path on each hover is too slow.
+        // Use the same anchor cue as Highlight anchors on mouse over.
         let hit = hit_test(cx.doc, p, cx.selection_hit_options());
         if let Some((id, _)) = hovered_anchor_with_hit(cx, p, hit.as_ref()) {
             return Some(if in_selection(cx, id) { Cursor::DirectAnchorSelected } else { Cursor::DirectAnchor });
@@ -1705,8 +1700,8 @@ impl DirectSelectionTool {
     }
 }
 
-/// The anchor within a press's reach of `p` ([`ToolContext::point_tol`]), of a selected path or the
-/// path under `p`: what Highlight anchors on mouse over marks (a press there picks it).
+/// The anchor within a press's reach of `p` ([`ToolContext::point_tol`]): what Highlight anchors
+/// on mouse over marks.
 fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
     let hit = hit_test(cx.doc, p, cx.selection_hit_options());
     hovered_anchor_with_hit(cx, p, hit.as_ref())
@@ -1714,15 +1709,51 @@ fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
 
 fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Option<(NodeId, Point)> {
     let tol = cx.point_tol();
-    let under = hit.map(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).unwrap_or(h.leaf));
-    // The paths inside a selected group come before an object above them, as a press takes them
-    // ([`hit_anchor`]).
-    let selected = if cx.selection.objects.is_empty() { None } else { Some(selected_part_boxes(cx)) };
-    let near = selected.iter().flat_map(|boxes| boxes.iter()).filter(|(_, b)| b.inflate(tol, tol).contains(p)).map(|&(id, _)| id);
-    near.filter(|id| in_scope(cx.doc, cx.isolation, *id)).chain(under).find_map(|id| {
+    let at = |id| {
         let path = cx.doc.node(id).and_then(editable_path)?;
-        nearest_anchor(&path, p, tol, None).map(|(.., a)| (id, a))
-    })
+        nearest_anchor(&path, p, tol, cx.selection.partial(id)).map(|(.., a)| (id, a))
+    };
+    // The paths inside a selected group come before an object above them, as a press takes them.
+    if !cx.selection.objects.is_empty()
+        && let Some(anchor) = selected_part_boxes(cx)
+            .iter()
+            .filter(|(id, b)| b.inflate(tol, tol).contains(p) && in_scope(cx.doc, cx.isolation, *id))
+            .find_map(|&(id, _)| at(id))
+    {
+        return Some(anchor);
+    }
+    let painted = hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at);
+    // A one-point subpath has no segment for the painted hit test to find. Cache its position so a
+    // hover doesn't have to walk every path looking for it.
+    let lone = crate::select::lone_anchors(cx, || {
+        let mut points = vec![];
+        walk_pickable(cx.doc, cx.isolation, |node| {
+            if let Some(path) = node.path_data() {
+                points.extend(path.subpaths.iter().filter_map(|part| match part.anchors.as_slice() {
+                    [anchor] => Some((node.id, anchor.p)),
+                    _ => None,
+                }));
+            }
+        });
+        points.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        points.into()
+    });
+    let editable = cx.doc.editable();
+    let first = lone.partition_point(|(_, a)| a.x < p.x - tol);
+    lone[first..]
+        .iter()
+        .copied()
+        .take_while(|(_, a)| a.x <= p.x + tol)
+        .filter(|(id, a)| {
+            a.distance(p) <= tol
+                && editable(*id)
+                && in_scope(cx.doc, cx.isolation, *id)
+                && (cx.guides || cx.doc.node(*id).is_some_and(|n| !n.is_guide()))
+                && unoccluded_anchor(cx, *id, p, tol, hit)
+        })
+        .fold(painted, |best, (id, a)| {
+            if best.is_none_or(|(other, b)| if id == other { a.distance(p) < b.distance(p) } else { above(cx, id, other) }) { at(id) } else { best }
+        })
 }
 
 /// The frame anchors of the selected area type and the path anchors of the selected type on a
