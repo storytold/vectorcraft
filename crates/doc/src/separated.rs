@@ -369,6 +369,18 @@ impl ImageBlob {
     /// read. The plates of the last image read are kept for the next call (print separates one
     /// image plate after plate).
     pub fn separated(&self) -> Option<Arc<Separated>> {
+        self.read_separated(false)
+    }
+
+    /// Decode the image plates, stopping between planes if the current job is canceled.
+    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
+        crate::cancel::check()?;
+        let plates = self.read_separated(true);
+        crate::cancel::check()?;
+        Ok(plates)
+    }
+
+    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }
@@ -376,19 +388,17 @@ impl ImageBlob {
             return None;
         }
         let key = self.content_key();
-        LAST.with_borrow_mut(|last| match last {
-            Some((k, s)) if *k == key => Some(s.clone()),
-            _ => {
-                let s = Arc::new(read_plates(&self.bytes)?);
-                *last = Some((key, s.clone()));
-                Some(s)
-            }
-        })
+        if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
+            return Some(cached);
+        }
+        let plates = Arc::new(read_plates(&self.bytes, cancellable)?);
+        LAST.with_borrow_mut(|last| *last = Some((key, plates.clone())));
+        Some(plates)
     }
 }
 
 /// The plates of TIFF `bytes`, each the size of its first image.
-fn read_plates(bytes: &[u8]) -> Option<Separated> {
+fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
@@ -397,6 +407,9 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
     // not cut short, and so is one with more than [`MAX_DIRECTORIES`] directories.
     let mut directories = 1usize;
     while d.more_images() {
+        if cancellable {
+            crate::cancel::check().ok()?;
+        }
         directories += 1;
         if directories > MAX_DIRECTORIES {
             return None;
@@ -411,6 +424,12 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         }
         let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
+        if cancellable {
+            crate::cancel::progress_step("Reading image plates");
+        }
+    }
+    if cancellable {
+        crate::cancel::check().ok()?;
     }
     Separated::new(w, h, plates)
 }
@@ -427,6 +446,50 @@ mod tests {
     fn two() -> Separated {
         let plates = vec![plate("Cyan", [0.0; 4], &[255, 0]), plate("Spot Orange", [0.0, 0.6, 1.0, 0.0], &[128, 0])];
         Separated::new(2, 1, plates).unwrap()
+    }
+
+    #[test]
+    fn a_canceled_plate_read_stops_before_the_next_plane_and_can_be_retried() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink: crate::cancel::ProgressSink = {
+            let token = token.clone();
+            let seen = seen.clone();
+            std::rc::Rc::new(move |done, _, _| {
+                seen.borrow_mut().push(done);
+                token.cancel();
+            })
+        };
+        let result = crate::cancel::scope(&token, Some(sink), || blob.separated_cancellable());
+        assert!(matches!(result, Err(crate::cancel::Cancelled)));
+        assert_eq!(*seen.borrow(), [1]);
+        assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    #[test]
+    fn a_canceled_scope_keeps_default_plate_queries_available() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        let result = crate::cancel::scope(&token, None, || blob.separated());
+        assert_eq!(result.as_deref(), Some(&two()));
+    }
+
+    #[test]
+    fn plate_progress_counts_more_than_one_image_in_the_same_scope() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let counts = seen.clone();
+        let sink: crate::cancel::ProgressSink = std::rc::Rc::new(move |done, _, _| counts.borrow_mut().push(done));
+        let mut other = two();
+        other.plates[0].data.reverse();
+        let images = [ImageBlob::separated_tiff(&two(), None, &[]).unwrap(), ImageBlob::separated_tiff(&other, None, &[]).unwrap()];
+        crate::cancel::scope(&crate::cancel::CancelToken::new(), Some(sink), || {
+            for image in &images {
+                assert!(image.separated_cancellable().unwrap().is_some());
+            }
+        });
+        assert_eq!(*seen.borrow(), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -526,7 +589,7 @@ mod tests {
         assert!(most.is_separated() && most.separated().is_some());
         let over = tiff(MAX_PLATES);
         assert!(!over.is_separated() && over.separated().is_none() && over.spot_plates().is_empty());
-        assert!(read_plates(&over.bytes).is_none(), "read_plates stops at the limit too");
+        assert!(read_plates(&over.bytes, false).is_none(), "read_plates stops at the limit too");
     }
 
     #[test]

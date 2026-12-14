@@ -331,6 +331,24 @@ impl Opened {
         }
     }
 
+    /// Trim box sizes in points, in the unrotated frame of a drawing's private editing data.
+    pub fn unrotated_trim_sizes(&self) -> Vec<(f64, f64)> {
+        use craft::pdf::syntax::page::Rotation;
+
+        self.pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let trim = frame(page, CropTo::Trim).1;
+                if matches!(page.rotation(), Rotation::Horizontal | Rotation::FlippedHorizontal) {
+                    (trim.height(), trim.width())
+                } else {
+                    (trim.width(), trim.height())
+                }
+            })
+            .collect()
+    }
+
     /// How far page `index`'s (0-based) bleed box reaches past its trim box, `[top, bottom, left,
     /// right]` in points, as the page shows (rotated); `None` past the last page, and when the bleed
     /// box doesn't hold the trim box.

@@ -359,6 +359,7 @@ fn read_opened(
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
     let mut bounding_source = None;
+    let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
     let (mut order, mut known) = (vec![], HashSet::new());
     // Artboards on the trim boxes have the bleed boxes round them as the document's bleed, so the
@@ -376,6 +377,12 @@ fn read_opened(
         let (init, frame) = crate::pages::frame(page, opts.crop);
         let mut ab = Rect::new(x, 0.0, x + frame.width(), frame.height());
         let xf = Affine::translate((x - frame.x0, -frame.y0)) * init;
+        if i == 0 {
+            let trim = crate::pages::page_box(page, CropTo::Trim);
+            let unit = f64::from(page.user_unit());
+            let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
+            first_trim_transform = xf * into_trim.inverse();
+        }
         let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
         b.page = ab;
         // The first id of this page's art.
@@ -572,8 +579,23 @@ fn read_opened(
         }
     }
     warnings.extend(depth_notes);
-    let user_unit = picked.first().and_then(|&n| pages.get(n)).map_or(1.0, |page| f64::from(page.user_unit()));
-    Ok(ImportReport { document: doc, warnings, native: crate::editing::editing_in(pdf), only_text, bounding_source, user_unit })
+    let mut picked_pages = picked.iter().filter_map(|&n| pages.get(n));
+    let first = picked_pages.next();
+    let user_unit = first.map_or(1.0, |page| f64::from(page.user_unit()));
+    let same_axes = first.is_some_and(|first| {
+        let rotation = std::mem::discriminant(&first.rotation());
+        picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
+    });
+    let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    Ok(ImportReport {
+        document: doc,
+        warnings,
+        native: crate::editing::editing_in(pdf),
+        only_text,
+        bounding_source,
+        graphic_style_trim_transform,
+        user_unit,
+    })
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque
