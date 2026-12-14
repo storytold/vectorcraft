@@ -82,6 +82,16 @@ pub const UNITS: &[(&str, &str)] = &[
     ("yards", "Yards"),
     ("feet", "Feet"),
 ];
+/// The Type preference and workspace choices, including the unit for Japanese font sizes.
+pub const TYPE_UNITS: &[(&str, &str)] = &{
+    let mut out = [(Unit::Q.key(), Unit::Q.label()); UNITS.len() + 1];
+    let mut i = 0;
+    while i < UNITS.len() {
+        out[i] = UNITS[i];
+        i += 1;
+    }
+    out
+};
 /// What Units › East Asian Type offers, as (`Unit::key`, `Unit::label`): [`Unit::EAST_ASIAN`].
 pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     let mut out = [("", ""); Unit::EAST_ASIAN.len()];
@@ -161,6 +171,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
+    p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
@@ -179,6 +190,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Command Click to Select Objects Behind", bool),
+    p!(
+        "keepDrawingToolDuringSelectionHold",
+        "Selection & Anchor Display",
+        "Selection",
+        "Switch Selection Tools keeps the drawing tool during a Cmd/Ctrl hold",
+        bool
+    ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
@@ -237,7 +255,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
-    p!("unitsType", "Units", "", "Type", choice(UNITS)),
+    p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),

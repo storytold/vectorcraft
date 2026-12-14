@@ -4,11 +4,12 @@
 use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::Which;
+use super::{ShadowCache, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
     pub png_compression: PngCompression,
+    pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
@@ -26,6 +27,7 @@ impl FlattenReport {
         Self {
             which,
             png_compression: PngCompression::default(),
+            shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
             first_new_id: doc.peek_next_id(),

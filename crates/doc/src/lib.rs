@@ -15,8 +15,10 @@ pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
+pub mod connector;
 pub mod corners;
 pub mod decode;
+pub mod dependencies;
 pub mod depth;
 pub mod dimension;
 pub mod flare;
@@ -464,6 +466,9 @@ pub struct Document {
     /// bare numbers a browser reads as pixels (#11605). Native files keep it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub svg_size_in_points: bool,
+    /// Some object is a connector. Ordinary edits skip connector refresh while this is false.
+    #[serde(skip)]
+    pub connectors: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
