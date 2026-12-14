@@ -14000,6 +14000,8 @@ PDF export and SVG export make transparent `bitmap` images as Expand Appearance 
 flattens transparency or resamples images.
 In a CMYK document with Separations Preview off, only the outermost transparent `bitmap` effect, the last one in its
 stack, reads its content blended in inks. The ones inside that content or above it in the stack read screen colors.
+Where a pattern fills art that is blended in inks, the outermost transparent `bitmap` effects in the pattern's tile
+also read their content blended in inks.
 With Separations Preview on, all of them read the preview's colors.
 When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
 images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
