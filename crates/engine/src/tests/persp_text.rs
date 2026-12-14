@@ -59,6 +59,56 @@ fn type_in_perspective_is_projected_and_stays_type() {
     let _ = h;
 }
 
+/// A Type click and drag use the caret and range shown on the perspective plane.
+#[test]
+fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, 520, 0]})).unwrap();
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let h = projected.projection().unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let caret = |byte| {
+        let (a, b) = vectorcraft_text::caret_position(&layout, byte);
+        (h.apply(t.xf * a).unwrap(), h.apply(t.xf * b).unwrap())
+    };
+    let at = |byte| {
+        let (a, b) = caret(byte);
+        Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    };
+    let start = at(0);
+    assert!(start.x > t.bounds().unwrap().x1, "the projected start is beyond the end of the flat label");
+
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, start.x, start.y), v).unwrap();
+    }
+    assert_eq!(s.tool_options()["editing"], id.0);
+    assert_eq!(s.tool_options()["caret"], 0, "the projected start places the caret before the first character");
+    let (a, b) = caret(0);
+    let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
+    assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
+    assert!(
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        "the caret is drawn where the projected text is edited"
+    );
+
+    for (kind, p) in [(PointerKind::Down, at(1)), (PointerKind::Drag, at(3)), (PointerKind::Up, at(3))] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    let options = s.tool_options();
+    assert_eq!((options["start"].as_u64(), options["end"].as_u64()), (Some(1), Some(3)));
+    s.tool_typed_text("X", v).unwrap();
+    let after = node(&s, id);
+    let NodeKind::Text(t) = &after.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "HXLO");
+    assert!(after.projection().is_some());
+}
+
 #[test]
 fn type_in_perspective_exports_projected_outlines() {
     let (mut s, _) = persp_session();
