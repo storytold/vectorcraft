@@ -1298,8 +1298,8 @@ mod tests {
 
     /// General › Constrain Angle: an arc is drawn along the turned axes, turned about its first
     /// end so that its second end is on the pointer; Shift's equal lengths are taken along the
-    /// turned axes, and F, C and ↑ keep the turn and the ends; at 0° and whole turns the arc is as
-    /// before.
+    /// turned axes, and F, C and ↑ keep the turn and the ends; at whole turns the arc is the one
+    /// drawn at 0°.
     #[test]
     fn arcs_follow_the_constrain_angle() {
         let t = FamilyTool::new("arc");
@@ -1314,13 +1314,26 @@ mod tests {
         assert_eq!(c, "shape.arc");
         let run = |v: &Value| ((v["x2"].as_f64().unwrap() - v["x1"].as_f64().unwrap()), (v["y2"].as_f64().unwrap() - v["y1"].as_f64().unwrap()));
         assert_eq!((v["x1"].clone(), v["y1"].clone(), v["rotation"].clone()), (json!(100.0), json!(100.0), json!(-90.0)), "{v}");
+        // Turning the run by `rotation` degrees clockwise on the y-down page lands it on the pointer.
+        let turned = |v: &Value| {
+            let (dx, dy) = run(v);
+            let r = v["rotation"].as_f64().unwrap().to_radians();
+            (dx * r.cos() - dy * r.sin(), dx * r.sin() + dy * r.cos())
+        };
         let (dx, dy) = run(&v);
         assert!((dx.abs() - 20.0).abs() < 1e-9 && (dy.abs() - 60.0).abs() < 1e-9, "{v}");
+        let (px, py) = turned(&v);
+        assert!((px - 60.0).abs() < 1e-9 && (py - 20.0).abs() < 1e-9, "the end on the pointer: {v}");
         let shift = Mods { shift: true, ..Mods::default() };
         let (_, v) = t.command_at(a, b, shift, 30.0);
         let (dx, dy) = run(&v);
-        assert!((dx.abs() - dy.abs()).abs() < 1e-9, "equal along the turned axes: {v}");
+        assert!(dx.abs() > 1.0 && (dx.abs() - dy.abs()).abs() < 1e-9, "equal along the turned axes: {v}");
         assert_eq!(v["rotation"], json!(-30.0));
+        // The square's corner is on the pointer's side of the press along both turned axes: the
+        // pointer's run (60, 20) taken back through a turn of 30° counterclockwise on the page.
+        let r = 30f64.to_radians();
+        let (ux, uy) = (60.0 * r.cos() - 20.0 * r.sin(), 60.0 * r.sin() + 20.0 * r.cos());
+        assert!(dx * ux > 0.0 && dy * uy > 0.0, "toward the pointer: {v}");
 
         // A Shift drag at 30°: the pointer is not held to the page's diagonal.
         let (d, _) = doc_with_rect();

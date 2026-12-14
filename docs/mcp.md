@@ -1170,16 +1170,17 @@ from the typed letter, so with nothing being dragged `c` and `f` do not run thei
 
 An Arc tool drag sends `shape.arc` with `x1`, `y1` at the press and `x2`, `y2` at the pointer, in whichever direction the
 drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. Shift puts the end on the corner of the square on
-the pointer's side, and Alt puts the start at the point opposite the pointer across the press, so the end stays at the
-pointer. The tool's `lengthX`, `lengthY` and `reference` options are for the click dialog only.
+the pointer's side, and Alt puts the start at the point opposite the second end across the press. The tool's `lengthX`,
+`lengthY` and `reference` options are for the click dialog only.
 
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
-and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the press, `x2`, `y2` offset
-from it by the drag's run along those axes, and a `rotation` of the Constrain Angle's negative, which puts the end on the
-pointer; the click dialog sends `lengthX` and `lengthY` measured along those axes, the reference point `x`, `y` at the
-click, and the same `rotation`. `shape.arc` takes `rotation` in degrees clockwise on the page, about `x1`, `y1` or about the
-reference point `x`, `y`; the arc's bounding box turns with it. Without `rotation`, or at 0° or a whole turn, the arc is
-upright, and a `rotation` that is not a number is an error that adds nothing.
+and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the press,
+or with Alt the point opposite the second end across the press), `x2`, `y2` offset from it by the arc's run along those axes,
+and a `rotation` of the Constrain Angle's negative, which puts the end on the pointer (with Shift, on the corner of the
+square taken along those axes); the click dialog sends `lengthX` and `lengthY` measured along those axes, the reference
+point `x`, `y` at the click, and the same `rotation`. `shape.arc` takes `rotation` in degrees clockwise on the page, about
+`x1`, `y1` or about the reference point `x`, `y`; the arc's bounding box turns with it. Without `rotation`, or at 0° or a
+whole turn, the arc is upright, and a `rotation` that is not a number is an error that adds nothing.
 
 A Spiral tool drag sends `shape.spiral` with the spiral's outer end at the pointer: `radius` is the pointer's distance
 from the center `cx`, `cy` and `rotation` its direction in degrees clockwise on the page from the x axis, left out when
