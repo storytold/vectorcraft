@@ -36,9 +36,8 @@ fn stop_at(position: f32) -> RulerStop {
 
 /// Types `value` in the X field, as the field does for the stop or marker picked on the ruler.
 fn type_position(app: &mut VectorcraftApp, value: f64) {
-    let (node, para, span) = current_para(app).unwrap();
-    let picked = (app.ui.tabs_panel.stop, app.ui.tabs_panel.marker);
-    set_position(app, &node, &para, span, picked, value);
+    let start = position_start(app).expect("a text paragraph is selected");
+    preview_position(app, &start, value, Live::Released);
 }
 
 /// Runs the panel menu command `id` (`ui.tabs.*`) on the app.
@@ -764,6 +763,255 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
+/// The Tabs panel over a text whose stops are at `positions`, each with its own leader (`a`, `b`, …), with stop `picked`
+/// picked, and the text's id.
+fn stops_panel(positions: &[f64], picked: usize) -> (crate::tests::panel_harness::Panel, u64) {
+    let (mut app, ids) = decimal_stops_app(1, positions);
+    let stops: Vec<_> = positions.iter().zip('a'..).map(|(p, leader)| json!({"position": p, "leader": leader.to_string()})).collect();
+    app.run("text.tabs.set", json!({"stops": stops})).unwrap();
+    app.ui.tabs_panel.stop = picked;
+    (crate::tests::panel_harness::Panel::new(app, show), ids[0])
+}
+
+/// Each stop's position and leader in the panel's document.
+fn led_stops(panel: &crate::tests::panel_harness::Panel, id: u64) -> Vec<(f64, String)> {
+    stops_of(&panel.app(), id).into_iter().map(|(position, leader, _)| (position, leader)).collect()
+}
+
+fn led(stops: &[(f64, &str)]) -> Vec<(f64, String)> {
+    stops.iter().map(|(position, leader)| (*position, (*leader).to_string())).collect()
+}
+
+/// A wheel run over X moves the picked stop at each notch, past a neighbor that keeps its place, also after the two met.
+/// The panel shows the moving stop, which stays picked after the run, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_x_moves_the_picked_stop_past_its_neighbor_as_it_turns() {
+    use craft::ui::contract::Role;
+    let (mut panel, id) = stops_panel(&[30.0, 32.0], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 1);
+    assert_eq!(led_stops(&panel, id), led(&[(31.0, "a"), (32.0, "b")]), "the first notch shows");
+    panel.wheel_on("X:", 1);
+    assert_eq!(led_stops(&panel, id).len(), 1, "the two stops meet at 32 pt");
+    panel.wheel_on("X:", 2);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]), "the neighbor is back in its place");
+    assert_eq!(panel.value_role("Leader:", Role::TEXT_INPUT).as_deref(), Some("a"), "the panel shows the moving stop");
+    let revision = panel.app().session.active().unwrap().revision;
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.app().session.active().unwrap().revision, revision, "a still pointer changes nothing");
+    assert_eq!(undo_steps(&panel.app()), before, "the run is not over");
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]));
+    let finished = {
+        let app = panel.app();
+        (undo_steps(&app), app.ui.tabs_panel.stop)
+    };
+    assert_eq!(finished, (before + 1, 1), "one undo step, the moved stop picked");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(30.0, "a"), (32.0, "b")]));
+}
+
+/// The text follows a value as it is typed in X. Escape and an emptied field put the stop back with no undo step and keep
+/// it picked, and Enter keeps the typed position as one undo step.
+#[test]
+fn typing_in_x_moves_the_picked_stop_as_it_is_typed() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    let before = undo_steps(&panel.app());
+    let at_first = led(&[(30.0, "a"), (50.0, "b")]);
+    let moved = led(&[(50.0, "b"), (70.0, "a")]);
+    for (clears, end, stops, steps, picked) in
+        [(false, Key::Escape, &at_first, before, 0), (true, Key::Enter, &at_first, before, 0), (false, Key::Enter, &moved, before + 1, 1)]
+    {
+        draft(&mut panel, "X:", Role::SPIN_BUTTON, "70");
+        assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (moved.clone(), before), "the typed position shows");
+        if clears {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.key(end, Modifiers::NONE);
+        assert_eq!((&led_stops(&panel, id), undo_steps(&panel.app())), (stops, steps), "{end:?}, emptied: {clears}");
+        assert_eq!(panel.app().ui.tabs_panel.stop, picked, "{end:?}, emptied: {clears}");
+        assert!(!panel.app().session.in_interaction(), "{end:?}, emptied: {clears}: no preview is open");
+    }
+}
+
+/// Clearing X restores its preview and keeps the same draft, including the picked stop across a neighbor.
+#[test]
+fn typing_x_after_clearing_its_preview_stays_one_gesture() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut panel, id) = stops_panel(&[10.0, 30.0], 0);
+    let before = led_stops(&panel, id);
+    let depth = undo_steps(&panel.app());
+    draft(&mut panel, "X:", Role::SPIN_BUTTON, "25");
+    let gesture = *panel.app().edit_previews.keys().next().unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(25.0, "a"), (30.0, "b")]));
+    assert_eq!(undo_steps(&panel.app()), depth);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(led_stops(&panel, id), before, "clear restores the original stops immediately");
+    assert_eq!(undo_steps(&panel.app()), depth);
+    panel.frame();
+    panel.type_text("40");
+    assert_eq!(led_stops(&panel, id), led(&[(30.0, "b"), (40.0, "a")]), "replacement previews before Enter");
+    assert!(panel.app().session.in_interaction());
+    assert!(panel.app().edit_previews.contains_key(&gesture), "the replacement belongs to the same gesture");
+    assert_eq!(undo_steps(&panel.app()), depth);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(led_stops(&panel, id), led(&[(30.0, "b"), (40.0, "a")]));
+    assert_eq!(panel.app().ui.tabs_panel.stop, 1);
+    assert_eq!(undo_steps(&panel.app()), depth + 1);
+    assert!(!panel.app().session.in_interaction());
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), before);
+}
+
+/// A format command changes the stops during the X preview and shares its Undo step. The old draft cannot overwrite the new stops.
+#[test]
+fn an_x_draft_does_not_replace_stops_changed_by_a_format_command() {
+    use craft::ui::contract::Role;
+    let (app, ids) = decimal_stops_app(2, &[40.0]);
+    let before = stops_of(&app, ids[1]);
+    let depth = undo_steps(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    draft(&mut panel, "X:", Role::SPIN_BUTTON, "70");
+    let mut previewed = before.clone();
+    previewed[0].0 = 70.0;
+    assert_eq!(stops_of(&panel.app(), ids[0]), previewed, "X previews on input");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before);
+    panel.app().run("text.tabs.set", json!({"stops": [{"position": 80, "align": "decimal", "leader": "-"}]})).unwrap();
+    let changed = stops_of(&panel.app(), ids[0]);
+    assert_eq!(changed, vec![(80.0, "-".to_string(), '.')]);
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(stops_of(&panel.app(), ids[0]), changed, "the stale X draft does not replace the command");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before);
+    assert_eq!(undo_steps(&panel.app()), depth + 1, "the preview and format command share one Undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(stops_of(&panel.app(), ids[0]), before, "Undo restores the original target's stops");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before, "Undo leaves the other target's stops at their original values");
+
+    let mut fresh = before.clone();
+    fresh[0].0 = 60.0;
+    draft(&mut panel, "X:", Role::SPIN_BUTTON, "60");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(stops_of(&panel.app(), ids[0]), fresh, "a fresh X edit applies after Undo");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before);
+}
+
+/// A wheel run over X in a paragraph with no stops adds one stop at its first notch and moves it.
+#[test]
+fn a_wheel_run_on_x_without_stops_adds_one_stop() {
+    let (mut panel, id) = stops_panel(&[], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 2);
+    let shown = led_stops(&panel, id);
+    assert!(shown.len() == 1 && shown[0].0 > 0.0, "the stop shows before the run ends: {shown:?}");
+    panel.end_wheel();
+    assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (shown, before + 1));
+}
+
+/// A wheel run over X with the first-line marker picked moves the first line at each notch: alone in one paragraph, and to
+/// the same place in paragraphs whose left indents differ, where a run back to where it began changes nothing.
+#[test]
+fn a_wheel_run_on_x_moves_the_first_line_marker_as_it_turns() {
+    for second_left in [24.0, 40.0] {
+        let mut app = indent_app(24.0, 12.0);
+        let id = current(&app).unwrap().0.id.0;
+        app.run("text.setFormat", json!({"paragraphIndents": [{"id": id, "start": 4, "leftIndent": second_left}]})).unwrap();
+        app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+        let before = undo_steps(&app);
+        let indents = |panel: &crate::tests::panel_harness::Panel| {
+            let app = panel.app();
+            (indent_values(&app, 0), indent_values(&app, 1))
+        };
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        let began = indents(&panel);
+        let moved = ((24.0, 15.0), (second_left, 39.0 - second_left));
+        panel.wheel_field("X:", 3);
+        assert_eq!((indents(&panel), undo_steps(&panel.app())), (moved, before), "left indent {second_left}: the notches show");
+        panel.end_wheel();
+        assert_eq!((indents(&panel), undo_steps(&panel.app())), (moved, before + 1), "left indent {second_left}: one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(indents(&panel), began);
+        if second_left == 24.0 {
+            panel.wheel_field("X:", 3);
+            panel.wheel_on("X:", -3);
+            panel.end_wheel();
+            assert_eq!((indents(&panel), undo_steps(&panel.app())), (began, before), "a run back changes nothing");
+        }
+    }
+}
+
+/// A wheel run past the place an indent marker's bounds allow goes on: the marker waits there and comes back with the
+/// wheel, and the run stays one undo step.
+#[test]
+fn a_wheel_run_past_a_markers_bounds_stays_one_edit() {
+    let mut app = indent_app(0.0, 296.0);
+    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+    let before = undo_steps(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let span = current(&panel.app()).unwrap().2;
+    panel.wheel_field("X:", 8);
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, span), "the marker stops at the end of the ruler");
+    panel.wheel_on("X:", -6);
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, 298.0));
+    panel.end_wheel();
+    let finished = {
+        let app = panel.app();
+        (indent_values(&app, 0), undo_steps(&app))
+    };
+    assert_eq!(finished, ((0.0, 298.0), before + 1));
+}
+
+/// A wheel run over X ends where another command changes the stops, and leaves that command's stops alone. One whose text
+/// is no longer selected keeps what it set there and leaves the newly selected text alone.
+#[test]
+fn a_wheel_run_on_x_ends_with_the_stops_it_moves() {
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    panel.wheel_field("X:", 1);
+    panel.app().run("text.tabs.set", json!({"stops": [{"position": 80, "leader": "c"}, {"position": 90, "leader": "d"}]})).unwrap();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(80.0, "c"), (90.0, "d")]), "the command's stops stay");
+
+    let (app, ids) = decimal_stops_app(2, &[40.0]);
+    let other = stops_of(&app, ids[1]);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.wheel_field("X:", 1);
+    panel.app().run("select.set", json!({"ids": [ids[1]]})).unwrap();
+    panel.frame();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(stops_of(&panel.app(), ids[0])[0].0, 41.0, "the first text keeps the notch it took");
+    assert_eq!(stops_of(&panel.app(), ids[1]), other, "the second takes none");
+}
+
+/// A panel command during a wheel run over X acts on the moved stop, which the panel shows, and a panel that goes away
+/// during a run leaves the moved stop picked.
+#[test]
+fn the_moved_stop_is_picked_when_a_command_or_a_closed_panel_ends_the_run() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+    tab_command(&mut panel.app(), DELETE_TAB);
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (60.0, "c")]), "Delete Tab takes the stop that moved");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]), "Undo restores the moved stop");
+
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    let gesture = *panel.app().edit_previews.keys().next().expect("the wheel opened a preview");
+    crate::edits::end_removed(&mut panel.app(), &[gesture]);
+    assert_eq!(panel.app().ui.tabs_panel.stop, 1);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+}
+
 /// A position typed in the X field of a paragraph with no stops adds a stop there with the chosen
 /// alignment, keeps its hundredths of a point, picks it, and is one undo step.
 #[test]
@@ -1400,8 +1648,8 @@ fn stops_dragged_together_keep_their_own_alignment_and_leader() {
 }
 
 /// A value typed in the X, Leader or Align On field and not yet entered is dropped when the
-/// selection moves to another text whose stop holds the same values: Enter then leaves both texts'
-/// stops as they were. A value typed for the newly selected text still sets its stop.
+/// selection moves to another text whose stop holds the same values. X keeps its original preview;
+/// Enter leaves the new target untouched. A fresh edit for the newly selected text still sets its stop.
 #[test]
 fn a_field_value_typed_before_the_selection_changes_does_not_reach_the_new_text() {
     use craft::ui::contract::Role;
@@ -1411,15 +1659,26 @@ fn a_field_value_typed_before_the_selection_changes_does_not_reach_the_new_text(
         let before = stops_of(&app, a);
         let mut panel = crate::tests::panel_harness::Panel::new(app, show);
         draft(&mut panel, label, role, typed);
+        let original = stops_of(&panel.app(), a);
+        let mut expected = before.clone();
+        if label == "X:" {
+            expected[0].0 = 70.0;
+        }
+        assert_eq!(original, expected, "{label}: input frame changes only X");
+        assert_eq!(stops_of(&panel.app(), b), before, "the new target is untouched on input");
         panel.app().run("select.set", json!({"ids": [b]})).unwrap();
         panel.frame();
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         for id in [a, b] {
-            assert_eq!(stops_of(&panel.app(), id), before, "{label} {typed:?} typed for text {a}, entered after selecting text {b}: text {id}");
+            assert_eq!(
+                &stops_of(&panel.app(), id),
+                if id == a { &original } else { &before },
+                "{label} {typed:?} typed for text {a}, entered after selecting text {b}: text {id}"
+            );
         }
         draft(&mut panel, label, role, typed);
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        assert_eq!(stops_of(&panel.app(), a), before, "{label} {typed:?} typed for text {b}: text {a}");
+        assert_eq!(stops_of(&panel.app(), a), original, "{label} {typed:?} typed for text {b}: text {a}");
         assert_ne!(stops_of(&panel.app(), b), before, "{label} {typed:?} typed for text {b} sets its stop");
     }
 }
@@ -1437,6 +1696,11 @@ fn a_field_value_typed_before_undo_does_not_reach_text_that_takes_the_undone_tex
         draft(&mut panel, label, role, typed);
         let again = {
             let mut app = panel.app();
+            if label == "X:" {
+                assert_eq!(stops_of(&app, ids[0])[0].0, 70.0, "X previews on the input frame");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(stops_of(&app, ids[0]), before, "Undo restores the preview before removing the text");
+            }
             // Undo the stops, then the text itself.
             app.run("edit.undo", json!({})).unwrap();
             app.run("edit.undo", json!({})).unwrap();
@@ -1456,7 +1720,7 @@ fn a_field_value_typed_before_undo_does_not_reach_text_that_takes_the_undone_tex
 
 /// A value typed in the X, Leader or Align On field for text duplicated in a preview and not yet entered is dropped
 /// when canceling the preview takes the copy away and a new copy takes its id: Enter then leaves the new copy's
-/// stops as they were.
+/// stops as they were. Typing leaves the original Duplicate and the temporary copy's stops intact.
 #[test]
 fn a_field_value_typed_before_a_canceled_preview_does_not_reach_text_that_takes_the_copys_id() {
     use craft::ui::contract::Role;
@@ -1465,12 +1729,19 @@ fn a_field_value_typed_before_a_canceled_preview_does_not_reach_text_that_takes_
         let before = stops_of(&app, ids[0]);
         app.session.begin_interaction("Duplicate").unwrap();
         app.session.preview("edit.duplicate", &json!({})).unwrap();
+        let duplicate = app.session.active().unwrap().interaction.as_ref().unwrap().id;
         let copy = app.session.active().unwrap().selection.objects.clone();
         assert!(copy.len() == 1 && copy[0].0 != ids[0], "the preview selects the copy");
         let mut panel = crate::tests::panel_harness::Panel::new(app, show);
         draft(&mut panel, label, role, typed);
         {
             let mut app = panel.app();
+            assert_eq!(
+                app.session.active().unwrap().interaction.as_ref().map(|it| (it.id, it.label.as_str())),
+                Some((duplicate, "Duplicate")),
+                "{label}: typing leaves the external Duplicate alive"
+            );
+            assert_eq!(stops_of(&app, copy[0].0), before, "{label}: typing leaves the temporary copy's stops unchanged");
             let rollbacks = app.session.active().unwrap().rollbacks;
             app.session.cancel_interaction().unwrap();
             assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
@@ -1547,12 +1818,20 @@ fn an_x_value_typed_before_another_document_is_activated_does_not_reach_it() {
     let before = stops_of(&app, id);
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
     draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+    let mut previewed = before.clone();
+    previewed[0].0 = 70.0;
+    assert_eq!(stops_of(&panel.app(), id), previewed, "the original document previews on the input frame");
     panel.app().run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(stops_of(&panel.app(), id), before, "activation leaves the new document untouched");
     panel.frame();
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     for index in [0, 1] {
         panel.app().run("document.activate", json!({"index": index})).unwrap();
-        assert_eq!(stops_of(&panel.app(), id), before, "X typed in the second document, entered after activating the first: document {index}");
+        assert_eq!(
+            &stops_of(&panel.app(), id),
+            if index == 1 { &previewed } else { &before },
+            "X typed in the second document, entered after activating the first: document {index}"
+        );
     }
 }
 
@@ -1581,29 +1860,33 @@ fn an_x_value_typed_before_the_type_tool_selection_changes_does_not_reach_other_
         app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
         let mut panel = crate::tests::panel_harness::Panel::new(app, show);
         draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+        let mut previewed = before.clone();
+        previewed[0][0].0 = 70.0;
+        assert_eq!(paragraph_stops(&panel.app(), id), previewed, "only the original paragraph previews on input");
         panel.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
         panel.frame();
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(
             paragraph_stops(&panel.app(), id),
-            before,
+            previewed,
             "X typed at the start of the text, entered with the Type tool's selection at {anchor}..{caret}"
         );
     }
 }
 
 /// An X value typed for the first-line marker and not yet entered is dropped when the ruler picks
-/// the left indent's box at the same position.
+/// the left indent's box. The first line keeps its previewed position; the left indent stays put.
 #[test]
 fn an_x_value_typed_before_another_indent_marker_is_picked_does_not_move_it() {
     let mut app = indent_app(0.0, 0.0);
     app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
     draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "20");
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, 20.0), "the first line previews on input");
     panel.app().ui.tabs_panel.marker = Some(RulerItem::LeftBox);
     panel.frame();
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(indent_values(&panel.app(), 0), (0.0, 0.0), "X typed for the first-line marker, entered after picking the left indent's box");
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, 20.0), "X typed for the first-line marker, entered after picking the left indent's box");
 }
 
 /// An X value typed and not yet entered is dropped when File › Revert restores the document, also
@@ -1628,7 +1911,11 @@ fn an_x_value_typed_before_file_revert_does_not_reach_the_restored_text() {
     let before = stops_of(&app, id);
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
     draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+    let mut previewed = before.clone();
+    previewed[0].0 = 70.0;
+    assert_eq!(stops_of(&panel.app(), id), previewed, "X previews before Revert");
     panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    assert_eq!(stops_of(&panel.app(), id), before, "Revert restores the previewed stop immediately");
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     panel.frame();
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
