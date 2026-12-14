@@ -768,6 +768,14 @@ fn structured_junk() {
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 1e308, "angle": -1e308, "shape": "star", "mode": "rgb"}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 300, "invert": true, "clip": false, "fromArt": true}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456", "target": 3}})),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 100, "seed": 999_999, "frequency": 300, "invert": true, "clip": false, "fromArt": true}}),
+        ),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 0, "frequency": 1e308, "mode": "cmyk"}}),
+        ),
         ("effect.apply", json!({"effect": "addon.color.duotone", "params": {"tones": "x", "skipSpot": "yes"}})),
         // Effect › SVG Filters: hostile filters are refused or drawn within their bounds.
         ("effect.apply", json!({"effect": "svg.filter", "params": {"xml": "<filter id=\"a\"><feTurbulence numOctaves=\"1e308\"/></filter>"}})),
