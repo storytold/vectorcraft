@@ -701,4 +701,23 @@ impl LayerTree for LayerRows {
             Some(_) => false,
         }
     }
+
+    /// Only layers lie at the top level: an object or a ruler guide dropped over any part of a top
+    /// row goes into that layer. In isolation mode nothing lies beside the isolated art, so a sublayer
+    /// dropped there goes into it too. A row inside another dragged row moves with it (`layer.move`
+    /// drops it), so only the outermost rows decide.
+    fn top_level_takes(&self, rows: &[LayerRowKey<RowId>]) -> bool {
+        let node = |key: &LayerRowKey<RowId>| match key {
+            LayerRowKey::Layer(RowId::Node(id)) => Some(*id),
+            _ => None,
+        };
+        let dragged: HashSet<NodeId> = rows.iter().filter_map(node).collect();
+        let carried =
+            |id: NodeId| self.doc.ancestry(id).is_some_and(|a| a.split_last().is_some_and(|(_, above)| above.iter().any(|x| dragged.contains(x))));
+        let layer = |key: &LayerRowKey<RowId>| match node(key) {
+            Some(id) => carried(id) || self.doc.node(id).is_some_and(Node::is_layer),
+            None => false,
+        };
+        self.root.is_none() && rows.iter().all(layer)
+    }
 }
