@@ -176,11 +176,16 @@ fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
 }
 
 fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
+    let Some(path) = glyph_path(glyph) else { return Ok(false) };
+    has_fill(&path)
+}
+
+pub(crate) fn glyph_path(glyph: &SimpleGlyph) -> Option<BezPath> {
     use craft_geom::Point;
     let mut path = BezPath::new();
     for contour in &glyph.contours {
         let points: Vec<_> = contour.iter().map(|p| (Point::new(f64::from(p.x), f64::from(p.y)), p.on_curve)).collect();
-        let Some(&(first, on)) = points.first() else { return Ok(false) };
+        let &(first, on) = points.first()?;
         let (last, end_on) = points[points.len() - 1];
         path.move_to(if on {
             first
@@ -201,7 +206,7 @@ fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
         }
         path.close_path();
     }
-    has_fill(&path)
+    Some(path)
 }
 
 pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
