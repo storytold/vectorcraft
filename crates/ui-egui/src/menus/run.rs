@@ -259,6 +259,16 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        "type.createFont" => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Create Font takes no parameters.".into()));
+            }
+            if app.session.active().is_none() {
+                return Some(Err("Open a document first.".into()));
+            }
+            app.ui.font_studio.get_or_insert_with(Default::default).open = true;
+            Ok(Value::Null)
+        }
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)
@@ -1284,6 +1294,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
                 json!({ "assets": ids })
             })
         }
+        // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
+        "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),
         "css.exportFile" => crate::panels::css_properties::export_file(app, p),
         // File → Print…: its dialog; with params, print (or save the job as a PDF) without it.

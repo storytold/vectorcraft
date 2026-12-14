@@ -109,6 +109,14 @@ pub(crate) fn holds_placed_document(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold a visible Pathfinder operation or a compound shape? Its viewport bounds can include
+/// unpainted result geometry that effect and export measurements omit.
+pub(crate) fn holds_pathfinder(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= effects::has_pathfinder(c));
+    holds
+}
+
 /// Is `n` a symbol instance, or does it hold one? Its cull bounds measure the instance by its
 /// symbol's art.
 pub(crate) fn holds_instance(n: &Node) -> bool {

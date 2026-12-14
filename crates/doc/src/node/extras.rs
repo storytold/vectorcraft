@@ -9,6 +9,9 @@ use craft_geom::Point;
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Temporary sampling exclusion: retain this source for shared 3D bounds, but omit its
+    /// generated wireframe edges. Documents do not save this flag.
+    pub exclude_effect_paint: bool,
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
@@ -129,10 +132,16 @@ pub struct NodeExtras {
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
+    /// Marked as the clipping path of the clip group or clipping layer that holds it, for an object
+    /// whose kind has no mark of its own: a compound path, type, or a group of the pieces a clipping
+    /// path's effects draw (a path keeps it in its kind). Read and set with
+    /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
+    pub clipping: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    exclude_effect_paint: false,
     mesh_ink_sources: None,
     mask: None,
     trace: None,
@@ -170,6 +179,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     image_quad: None,
     embedded_profile: false,
     generated: None,
+    clipping: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

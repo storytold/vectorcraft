@@ -860,17 +860,32 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     let sse = |a: &[Point], b: &[Point], k: f64, back: bool, z: (f64, f64)| {
         a.iter().enumerate().map(|(j, p)| at(b, k, j, back).distance_squared(mul(z, *p))).sum::<f64>()
     };
-    // Every start and direction of the longest pair, with its own best turn.
-    let (a0, b0) = (gpts(ga)?, spts(sa)?);
+    // Every start and direction of the longest pair, with its own best turn. The shape's second
+    // longest contour, when within a tenth of the longest's length, is tried against the glyph's
+    // longest too: contours of one length in the glyph (the bars of an =, the dots of a :) may come
+    // out a little apart in a traced shape, and the glyph's longest is then the other one.
+    let longest = s.lens.get(sa).copied().unwrap_or(0.0);
+    let a0 = gpts(ga)?;
     let mut firsts: Vec<(f64, (f64, f64))> = vec![];
-    for back in [false, true] {
-        for k in 0..m {
-            let (re, im, aa) = sums(a0, b0, k as f64, back);
-            if aa <= 0.0 || !aa.is_finite() {
-                return None;
+    for (i, &sc) in so.iter().take(2).enumerate() {
+        if i > 0 {
+            if s.lens.get(sc).copied().unwrap_or(0.0) < 0.9 * longest {
+                break;
             }
-            let z = (re / aa, im / aa);
-            firsts.push((sse(a0, b0, k as f64, back, z), z));
+            // Only with one round of fitting still left after it.
+            let Some(left) = work.checked_sub(first_cost).filter(|l| *l >= round_cost) else { break };
+            *work = left;
+        }
+        let b0 = spts(sc)?;
+        for back in [false, true] {
+            for k in 0..m {
+                let (re, im, aa) = sums(a0, b0, k as f64, back);
+                if aa <= 0.0 || !aa.is_finite() {
+                    return None;
+                }
+                let z = (re / aa, im / aa);
+                firsts.push((sse(a0, b0, k as f64, back, z), z));
+            }
         }
     }
     firsts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2097,6 +2112,30 @@ mod tests {
     /// [`fits_within`]'s first fit.
     fn nearest_upright(results: Vec<((f64, f64), f64)>, limit: f64) -> Option<((f64, f64), f64)> {
         fits_within(results, limit).into_iter().next()
+    }
+
+    #[test]
+    fn the_second_longest_contour_is_tried_only_with_a_round_of_fitting_left() {
+        use kurbo::Shape;
+        let bars = |a: kurbo::Rect, b: kurbo::Rect| {
+            let mut p = a.to_path(0.1);
+            p.extend(b.to_path(0.1).iter());
+            p
+        };
+        // An equals sign, and one traced with its lower bar a little longer.
+        let glyph = bars(kurbo::Rect::new(0.0, 0.0, 100.0, 10.0), kurbo::Rect::new(0.0, 30.0, 100.0, 40.0));
+        let shape = bars(kurbo::Rect::new(0.0, 0.0, 100.0, 10.0), kurbo::Rect::new(0.0, 30.0, 104.0, 40.0));
+        let (g, s) = (signature(&glyph).unwrap(), near_signature(&shape).unwrap());
+        let m = SAMPLES * NEAR_OVERSAMPLE;
+        let first_cost = (4 * m * SAMPLES) as u64;
+        let round_cost = ((2 * 3 * m + 40) * SAMPLES) as u64;
+        // Work for the longest pair and one round: the second contour is not tried, and the turn
+        // is still fitted.
+        let mut work = first_cost + round_cost;
+        assert!(near_turns(&g, &s, &mut work).is_some_and(|t| !t.is_empty()), "work left {work}");
+        // With enough for both, the turn is fitted too.
+        let mut work = u64::MAX;
+        assert!(near_turns(&g, &s, &mut work).is_some_and(|t| !t.is_empty()));
     }
 
     #[test]

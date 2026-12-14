@@ -35,6 +35,8 @@ pub struct PropertiesUi {
     measure_pending: bool,
     /// The selection whose Transform field should take the focus when the panel shows it.
     focus_selection: Option<SelectionFocus>,
+    /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
+    stroke_popover_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +126,7 @@ pub(crate) struct QuickAction {
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool, the document's with nothing selected).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.

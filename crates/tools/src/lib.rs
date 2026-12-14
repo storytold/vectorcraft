@@ -40,6 +40,7 @@ pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
+pub mod repeater;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -54,6 +55,7 @@ pub mod three_point_arc;
 pub mod touchtype;
 pub mod trace_split;
 pub mod typewidget;
+pub mod value_box;
 pub mod xform;
 
 use craft_geom::{BezPath, Point, Rect, Vec2};
@@ -87,13 +89,16 @@ pub enum Overlay {
     SelectionMarquee { rect: Rect, enclosed: bool, pointer: Point },
     /// A path preview (e.g. pen rubber band) in a colour (RGB).
     Path { path: BezPath, color: [u8; 3], width: f32, dashed: bool },
-    /// A path preview that later calls return again, as the same shared `path`, for as long as it
-    /// does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a long
-    /// drag's line). The host can keep what it built to draw it while `path` is the same allocation.
-    /// With `dash`, it is dashed as a dashed [`Overlay::Path`] is, from `dash` document units along
-    /// the dash pattern: the pieces of one line, each starting where the one before it ends, dash
-    /// as the whole line does.
-    SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32, dash: Option<f64> },
+    /// A hairline path preview that later calls return again, as the same shared `path`, for as long
+    /// as it does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a
+    /// long drag's line). The host can keep what it built to draw it while `path` is the same
+    /// allocation. With `dash`, it is dashed, from `dash` document units along the dash pattern: the
+    /// pieces of one line, each starting where the one before it ends, dash as the whole line does.
+    SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], dash: Option<f64> },
+    /// The area a round tip `width` screen points wide covers along the open polyline `path`: an opaque
+    /// line with round ends, so a piece that starts where another ends joins it without a gap. `path` is
+    /// shared from call to call as a [`Overlay::SharedPath`]'s is.
+    Band { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32 },
     /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
     /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
     /// a new `revision` when they do. The host strokes them again only when `revision` or the view
@@ -111,6 +116,10 @@ pub enum Overlay {
     Label { p: Point, text: String, color: [u8; 3] },
     /// Measurement pill near the cursor (grey box with white text).
     Measure { p: Point, text: String },
+    /// The on-canvas value box ([`value_box::ValueBox`]): the values of the shape being drawn along
+    /// the line from `from` to `to`. The UI shows it by the middle of the line, inside the circle
+    /// `room` (its center and radius) when it fits there, else beside `to`, clear of both points.
+    ValueBox { cells: Vec<value_box::ValueCell>, from: Point, to: Point, room: Option<(Point, f64)> },
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
@@ -120,6 +129,8 @@ pub enum Overlay {
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
     GridLine { a: Point, b: Point, color: [u8; 4] },
+    /// A short dotted guide on a gridline that a drawing or edit has reached.
+    GridSnapGuide { a: Point, b: Point, color: [u8; 3] },
     /// Hover text for the disc of `radius` (document units) around `center`: while the pointer
     /// rests there and nothing is being dragged, the UI shows `text`, an English UI string it
     /// translates, as a tooltip. Nothing is drawn for it.
@@ -175,6 +186,11 @@ pub trait Tool: Send {
     fn options(&self) -> Value {
         Value::Null
     }
+    /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
+    fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
@@ -250,8 +266,19 @@ pub trait Tool: Send {
     fn returns_to(&self) -> Option<&str> {
         None
     }
+    /// Typed text: for the tool's editor ([`Self::wants_text`]), or for its open value box
+    /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
+    }
+    /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
+    /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
+    fn value_box_open(&self) -> bool {
+        false
+    }
+    /// Would the open value box take a character of `text`?
+    fn value_box_takes(&self, _text: &str) -> bool {
+        false
     }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
@@ -426,6 +453,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| cropimage::create(other))
             .or_else(|| cut::create(other))
             .or_else(|| intertwine::create(other))
+            .or_else(|| repeater::create(other))
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
@@ -475,6 +503,25 @@ pub(crate) mod testutil {
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
         (d, id)
+    }
+
+    /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
+    /// box `r`; returns its id. Its file is never read.
+    pub fn add_linked_page(d: &mut Document, r: Rect, path: &str) -> NodeId {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(path) },
+            key: "linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: r.width(),
+            height: r.height(),
+            xf: craft_geom::Affine::translate((r.x0, r.y0)),
+            placement: Default::default(),
+        };
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        id
     }
 
     /// #8531: 21 polygons of 1000 sides at (40, 30)–(80, 70), 21,000 anchors (more than the
@@ -706,6 +753,7 @@ pub(crate) mod testutil {
             outline: false,
             smart_guides: true,
             guides: true,
+            guides_visible: true,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,
@@ -731,6 +779,7 @@ pub(crate) mod testutil {
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,
+            bare_numbers_are_points: true,
             stroke_unit: Unit::Points,
             paste_plain_text: false,
             typed_from_keyboard: false,

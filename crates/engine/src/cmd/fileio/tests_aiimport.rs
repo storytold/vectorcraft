@@ -673,6 +673,249 @@ fn a_ai_style_library_whose_styles_cant_be_read_is_refused() {
     assert!(r.to_string().contains(vectorcraft_eps::STYLES_UNREAD), "{r}");
 }
 
+#[test]
+fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading() {
+    let pattern = |name: &str, paint: &str| {
+        format!("%AI3_BeginPattern: ({name})\n({name}) 0 0 4 4\n%_{paint}\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n")
+    };
+    let paint = |name: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
+    let style =
+        |name: &str, pattern: &str| format!("/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{}\n0 1 Xd\n/Paint ;\n/Def ;\n", paint(pattern));
+    let source = |color: &str, extra_tiles: &str, extra_styles: &str, listed: &str| {
+        let dots = pattern("Dots", color);
+        let vector = style("Vector Tile", "Dots");
+        let setup = format!(
+            "{dots}{extra_tiles}%AI9_BeginArtStyles\n{vector}{extra_styles}%AI9_EndArtStyles\n\
+             %AI9_BeginArtStyleList\n(Vector Tile)\n{listed}%AI9_EndArtStyleList\n"
+        );
+        let data = ai::editing_data(200.0, 100.0, &setup);
+        ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 10 50 30 40 re f")
+    };
+    let placed = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let placed_tile = format!(
+        "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 0\n\
+         [1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n%%BeginDocument: /files/shape.eps\n{placed}\n%%EndDocument\n\
+         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n",
+        "\x7f\0\0\0".repeat(4)
+    );
+
+    let mut s = Session::new();
+    let simple = source("0 0 0 1 k", "", "", "(Undefined Style)\n");
+    let simple = json!({"dataBase64": vectorcraft_format::base64_encode(&simple), "name": "Simple.ai"});
+    let loaded = s.execute("graphicStyle.loadLibrary", &simple).unwrap();
+    assert_eq!(loaded["count"], 1);
+    let before = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+
+    let file = source("0 0 0 1 k", &placed_tile, &style("Placed Tile", "Placed Artwork"), "(Placed Tile)\n");
+    let mixed = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "Mixed.ai"});
+    let error = s.execute("graphicStyle.loadLibrary", &mixed).unwrap_err().to_string();
+    assert!(error.contains("graphic style `Placed Tile` uses pattern tile `Placed Artwork`") && error.contains("Open the source file"), "{error}");
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    let missing_file = source("0 0 0 1 k", "", &style("Missing Tile", "Missing Artwork"), "(Missing Tile)\n");
+    let missing = json!({"dataBase64": vectorcraft_format::base64_encode(&missing_file), "name": "Unread.ai"});
+    let unread = s.execute("graphicStyle.loadLibrary", &missing).unwrap_err().to_string();
+    assert!(unread.contains("`Missing Tile`") && unread.contains("`Missing Artwork`"), "{unread}");
+    let opened = load("Unread.ai", &missing_file).unwrap();
+    let warning = opened.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)).unwrap();
+    assert!(vectorcraft_eps::is_loss(warning));
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let add = |id: Value| json!({"library": id, "name": "Vector Tile", "apply": true, "ids": [rect]});
+    s.execute("graphicStyle.addFromLibrary", &add(loaded["library"].clone())).unwrap();
+    let alternate = json!({"dataBase64": vectorcraft_format::base64_encode(&source("0 1 0 0 k", "", "", "")), "name": "Alternate.ai"});
+    let alternate = s.execute("graphicStyle.loadLibrary", &alternate).unwrap();
+    let applied = s.execute("graphicStyle.addFromLibrary", &add(alternate["library"].clone())).unwrap();
+    assert_eq!(applied["added"], json!(["Vector Tile 2"]));
+    assert_eq!(applied["applied"], json!("Vector Tile 2"));
+    let d = &s.doc().unwrap().doc;
+    let alternate_art = &d.pattern("Dots 2").expect("different tile artwork gets its own pattern").art;
+    assert_eq!(alternate_art[0].appearance.fill_paint().color(), Some(vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+
+    open(&mut s, "Mixed.ai", &file, json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
+    let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
+    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
+
+    let error = s
+        .execute("graphicStyle.saveLibrary", &json!({"names": ["Placed Tile"]}))
+        .expect_err("a plain library cannot keep the newly imported tile artwork")
+        .to_string();
+    assert!(error.contains("Placed Tile") && error.contains("Placed Artwork") && error.contains("Save the drawing"), "{error}");
+}
+
+#[test]
+fn a_library_reports_a_scribbled_pattern_style_that_cannot_recreate_its_look() {
+    let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let paint = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n";
+    let plain = format!("/KnownStyle :\n(Plain Tile) /Name ,\n/SimpleStyle :\n0 O\n{paint}/Paint ;\n/Def ;\n");
+    let scribbled = format!(
+        "/KnownStyle :\n(Scribbled Tile) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n{paint}\
+         /Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+         /BasicFilter :\n(Adobe Scribble Fill) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         0.8 /Real (SpacingVariation) ,\n0.23 /Real (ScribbleVariation) ,\n4 /Real (EdgeOverlapVariation) ,\n67 /Real (Angle) ,\n\
+         2.3 /Real (StrokeWidth) ,\n-7 /Real (EdgeOverlap) ,\n0.17 /Real (Scribbliness) ,\n13 /Real (Spacing) ,\n; /Dict ;\n /Part ,\n;\n"
+    );
+    let another = scribbled.replace("Scribbled Tile", "Another Scribbled Tile");
+    let setup = format!(
+        "{tile}%AI9_BeginArtStyles\n{plain}{scribbled}{another}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Plain Tile)\n(Scribbled Tile)\n(Another Scribbled Tile)\n%AI9_EndArtStyleList\n"
+    );
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &setup).as_bytes()), "0 g 20 20 30 40 re f");
+    let mut s = Session::new();
+    let args = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "Styled.ai"});
+    let error = s.execute("graphicStyle.loadLibrary", &args).expect_err("the scribbled pattern needs a loss warning").to_string();
+    assert!(error.contains("`Scribbled Tile`") && error.contains("`Another Scribbled Tile`") && error.contains("Scribble on its pattern"), "{error}");
+
+    let opened = open(&mut s, "Styled.ai", &file, json!({})).unwrap();
+    assert!(opened["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("Scribbled Tile"))), "{opened}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.graphic_style("Plain Tile").is_some());
+    assert!(d.graphic_style("Scribbled Tile").is_none() && d.graphic_style("Another Scribbled Tile").is_none());
+    assert!(d.art_bounds().is_some());
+}
+
+#[test]
+fn a_fallback_ai_pattern_keeps_its_position_on_an_offset_bleed_box() {
+    let setup = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n\
+                 %AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                 (Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
+                 %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let board = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+                 %_/Dictionary :\n%_0 80 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n\
+                 %_180 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
+                 %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+    let private = compressed(ai::editing_data(180.0, 80.0, &format!("{board}{setup}")).as_bytes());
+    let boxes = "/TrimBox [10 10 190 90] /BleedBox [4 2 196 98]";
+    let page = "0 g 20 20 30 40 re f";
+    let file = ai::ai_with(&private, page, boxes);
+    let position = |file: &[u8], crop: &str| {
+        let mut s = Session::new();
+        open(&mut s, "Offset.ai", file, json!({"cropTo": crop})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let style = d.graphic_style("Tile Fill").expect("the fallback keeps the style");
+        let vectorcraft_color::Paint::Pattern { xf, .. } = style.appearance.fill_paint() else { panic!("expected the named fill") };
+        (d.artboards[0].rect.size(), xf)
+    };
+    let (trim, trim_tile) = position(&file, "trim");
+    let (bleed, bleed_tile) = position(&file, "bleed");
+    assert_eq!((trim.width, trim.height), (180.0, 80.0));
+    assert_eq!((bleed.width, bleed.height), (192.0, 96.0));
+    assert_eq!(bleed_tile, craft_geom::Affine::translate((6.0, 8.0)) * trim_tile);
+
+    let scaled = ai::ai_with(&private, page, &format!("{boxes} /UserUnit 10"));
+    let (trim, scaled_trim) = position(&scaled, "trim");
+    let (bleed, scaled_bleed) = position(&scaled, "bleed");
+    assert_eq!((trim.width, trim.height), (1800.0, 800.0));
+    assert_eq!((bleed.width, bleed.height), (1920.0, 960.0));
+    assert_eq!(scaled_trim, craft_geom::Affine::scale(10.0) * trim_tile);
+    assert_eq!(scaled_bleed, craft_geom::Affine::translate((60.0, 80.0)) * scaled_trim);
+
+    // A quarter turn must rotate the tile with the PDF art. The rotated bleed box starts
+    // eight points to the left and six points above the rotated trim box.
+    let rotated = ai::ai_with(&private, page, &format!("{boxes} /Rotate 90"));
+    let (trim, turned_trim) = position(&rotated, "trim");
+    let (bleed, turned_bleed) = position(&rotated, "bleed");
+    assert_eq!((trim.width, trim.height), (80.0, 180.0));
+    assert_eq!((bleed.width, bleed.height), (96.0, 192.0));
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 80.0, 0.0]);
+    assert_eq!(turned_trim, quarter_turn * trim_tile);
+    assert_eq!(turned_bleed, craft_geom::Affine::translate((8.0, 6.0)) * turned_trim);
+
+    let turned_and_scaled = ai::ai_with(&private, page, &format!("{boxes} /Rotate 90 /UserUnit 10"));
+    let (turned_trim_size, turned_scaled_trim) = position(&turned_and_scaled, "trim");
+    let (turned_bleed_size, turned_scaled_bleed) = position(&turned_and_scaled, "bleed");
+    assert_eq!((turned_trim_size.width, turned_trim_size.height), (800.0, 1800.0));
+    assert_eq!((turned_bleed_size.width, turned_bleed_size.height), (960.0, 1920.0));
+    assert_eq!(turned_scaled_trim, craft_geom::Affine::scale(10.0) * turned_trim);
+    assert_eq!(turned_scaled_bleed, craft_geom::Affine::scale(10.0) * turned_bleed);
+
+    let small_board = board.replace("0 80 /RealPoint", "0 8 /RealPoint").replace("180 0 /RealPoint", "18 0 /RealPoint");
+    let large_canvas = ai::editing_data(18.0, 8.0, &format!("%AI24_LargeCanvasScale: 10\n{small_board}{setup}"));
+    let large_file = ai::ai_with(&compressed(large_canvas.as_bytes()), page, boxes);
+    let (_, large_trim) = position(&large_file, "trim");
+    let (_, large_bleed) = position(&large_file, "bleed");
+    assert_eq!(large_trim.as_coeffs()[0], 10.0);
+    assert_eq!(large_bleed, craft_geom::Affine::translate((6.0, 8.0)) * large_trim);
+
+    let red_tile = setup.replace("%_0 0 0 1 k", "%_0 1 1 0 k");
+    let red_tile = compressed(ai::editing_data(180.0, 80.0, &format!("{board}{red_tile}")).as_bytes());
+    let second = ai::ai_with(&red_tile, page, boxes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 180, "height": 80})).unwrap();
+    let import = |s: &mut Session, name: &str, data: &[u8]| {
+        let load = s.execute("graphicStyle.loadLibrary", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(data)})).unwrap();
+        load["library"].clone()
+    };
+    let first = import(&mut s, "First.ai", &file);
+    let second = import(&mut s, "Second.ai", &second);
+    assert_eq!(s.execute("graphicStyle.addFromLibrary", &json!({"library": first})).unwrap()["added"], json!(["Tile Fill"]));
+    assert_eq!(s.execute("graphicStyle.addFromLibrary", &json!({"library": second})).unwrap()["added"], json!(["Tile Fill 2"]));
+    let undo = s.doc().unwrap().history.undo.len();
+    let repeated = s.execute("graphicStyle.addFromLibrary", &json!({"library": second})).unwrap();
+    assert_eq!(repeated["existing"], json!(["Tile Fill 2"]));
+    assert_eq!(repeated["added"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_fallback_ai_drawing_warns_when_its_pattern_style_has_no_common_page_orientation() {
+    let setup = "%AI3_BeginPattern: (Marks)\n(Marks) 0 0 8 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 2 L\n%_1 2 L\n%_f\nE\n%AI3_EndPattern\n\
+                 %AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                 (Marks) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                 /KnownStyle :\n(Solid Fill) /Name ,\n/SimpleStyle :\n0 O\n0 1 1 0 k\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                 %AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Fill)\n(Solid Fill)\n%AI9_EndArtStyleList\n";
+    let data = ai::editing_data(180.0, 80.0, setup);
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let first = PdfPage {
+        trim: Some([10.0, 10.0, 190.0, 90.0]),
+        bleed: Some([4.0, 2.0, 196.0, 98.0]),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2)),
+        ..PdfPage::new(200.0, 100.0, "1 0 0 rg 20 20 30 40 re f")
+    };
+    let second = PdfPage {
+        trim: Some([12.0, 8.0, 192.0, 88.0]),
+        bleed: Some([2.0, 4.0, 194.0, 100.0]),
+        ..PdfPage::new(200.0, 100.0, "0 0 1 rg 20 20 30 40 re f")
+    };
+    let same = pdf_with(&[first.clone(), second.clone()], &[&stream], None);
+    let mixed = pdf_with(&[first.clone(), PdfPage { rotate: 90, ..second.clone() }], &[&stream], None);
+    let scaled = pdf_with(&[first, PdfPage { entries: "/UserUnit 2".into(), ..second }], &[&stream], None);
+    let mut s = Session::new();
+    open(&mut s, "Same.ai", &same, json!({"cropTo": "trim"})).unwrap();
+    assert!(s.doc().unwrap().doc.graphic_style("Tile Fill").is_some());
+
+    let opened = open(&mut s, "Mixed.ai", &mixed, json!({"cropTo": "trim"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 2);
+    assert_eq!(doc.artboards[1].rect.size(), craft_geom::Size::new(80.0, 180.0));
+    assert!(doc.layers.iter().all(|layer| layer.children().is_some_and(|art| !art.is_empty())));
+    assert!(doc.graphic_style("Solid Fill").is_some());
+    assert!(doc.graphic_style("Tile Fill").is_none(), "a style cannot use the first page's orientation for both artboards");
+    assert!(
+        opened["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| {
+            vectorcraft_eps::is_graphic_style_tile_loss(w) && w.contains("Tile Fill") && w.contains("different orientations or scales")
+        })),
+        "{opened}"
+    );
+
+    let before = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    let result = s.execute("graphicStyle.loadLibrary", &json!({"dataBase64": vectorcraft_format::base64_encode(&mixed), "name": "Mixed.ai"}));
+    assert!(matches!(result, Err(e) if e.to_string().contains("Tile Fill")));
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    let opened = open(&mut s, "Scaled.ai", &scaled, json!({"cropTo": "trim"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[1].rect.size(), craft_geom::Size::new(360.0, 160.0));
+    assert!(doc.graphic_style("Tile Fill").is_none());
+    assert!(opened["warnings"].to_string().contains("different orientations or scales"), "{opened}");
+}
+
 /// A `.ai` graphic style library's styles that paint with one of the file's gradients by name (a
 /// fill style's, and the fill or stroke of a style of one paint) load with that gradient at the
 /// style's angle, fitted to the bounds of each object the style is applied to; one naming a gradient

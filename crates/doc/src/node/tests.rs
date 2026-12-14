@@ -838,7 +838,7 @@ const GUIDE_LAYER_GUIDES: usize = GUIDE_CHAIN as usize + 2 + 1;
 fn guide_layers() -> (Node, Arc<Node>, Arc<Node>) {
     let rect = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let guide = |id: u64| {
-        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, artboard: id.is_multiple_of(3).then_some(7) };
+        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, angle: 0.0, artboard: id.is_multiple_of(3).then_some(7) };
         let mut g = Node::new(NodeId(id), kind);
         g.locked = id.is_multiple_of(5);
         Arc::new(g)
@@ -963,8 +963,8 @@ fn mapping_ruler_guide_positions_looks_at_each_child_of_nested_layers_once() {
     let held = super::ops::held_guides(&n, &pick).unwrap();
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "each child of the layers is looked at once");
     let mut seen = vec![];
-    super::ops::map_held(&mut n, held, &mut |vertical, pos| {
-        seen.push((vertical, *pos));
+    super::ops::map_held(&mut n, held, &mut |vertical: &mut bool, pos: &mut f64, _: &mut f64| {
+        seen.push((*vertical, *pos));
         *pos = *pos * 2.0 + 1.0;
     });
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "changing looks at nothing again");
@@ -1137,4 +1137,37 @@ fn clipping_kind_transitions_normalize_marks() {
     path.set_clips(true);
     path.set_clips(false);
     assert_eq!(path, before, "unsupported kinds remain untouched");
+}
+
+#[test]
+fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
+    let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));
+    // A path keeps it in its kind, with no extras.
+    let mut p = (*rect(1, 0.0)).clone();
+    p.set_clipping_path(true);
+    assert!(p.is_clipping_path() && matches!(p.kind, NodeKind::Path { clipping: true, .. }) && p.extras_box().is_none());
+    p.set_clipping_path(false);
+    assert!(!p.is_clipping_path());
+    // A compound path keeps it in its extras, which go when it comes off; files don't write it.
+    let mut c = Node::new(NodeId(2), NodeKind::Compound { children: vec![rect(3, 0.0)], rule: FillRule::NonZero });
+    c.set_clipping_path(true);
+    assert!(c.is_clipping_path() && c.extras().clipping);
+    let back: Node = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert!(!back.is_clipping_path());
+    let mut group = Node::group(NodeId(5), vec![Arc::new(c.clone()), rect(6, 1.0)]);
+    group.set_clips(true);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
+    assert!(reopened.children().unwrap()[0].is_clipping_path());
+    assert!(!reopened.children().unwrap()[1].is_clipping_path());
+    c.set_clipping_path(false);
+    assert!(!c.is_clipping_path() && c.extras_box().is_none());
+    // A path that carries the mark in its extras (made from another object) is marked, and taking
+    // it off clears it there too.
+    let mut q = (*rect(4, 0.0)).clone();
+    q.extras_mut().clipping = true;
+    assert!(q.is_clipping_path());
+    let back: Node = serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+    assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
+    q.set_clipping_path(false);
+    assert!(!q.is_clipping_path() && q.extras_box().is_none());
 }
