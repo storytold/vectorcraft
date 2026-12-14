@@ -547,6 +547,11 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc);
                 n.bbox_angle = bbox_angle;
+            } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
+                // Lengthening a point creates new line geometry with no affine map from the old line.
+                let mut extras = n.extras_mut();
+                extras.port_frame = None;
+                extras.port_segment_delta = None;
             }
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));

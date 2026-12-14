@@ -788,6 +788,8 @@ pub(super) const DENIED: &[&str] = &[
     "conceptVector.insert",
     "conceptVector.providers",
     "conceptVector.results",
+    "connector.create",
+    "connector.get",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
     "object.blend.createSpine",

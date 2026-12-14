@@ -1653,6 +1653,20 @@ pub fn shaper_hides(parent: &Node, i: usize, scope: Option<NodeId>) -> bool {
     parent.extras().shaper.is_some() && (i == 0) != source_of(parent, scope)
 }
 
+/// Whether a Shaper ancestor hides an object, starting at the isolation root when it contains
+/// the object. For objects outside that scope, check the whole ancestry.
+pub fn shaper_hides_object(doc: &Document, object: NodeId, scope: Option<NodeId>) -> bool {
+    doc.ancestry(object).is_some_and(|chain| {
+        let start = scope.and_then(|id| chain.iter().position(|ancestor| *ancestor == id)).unwrap_or(0);
+        chain.windows(2).skip(start).any(|pair| {
+            doc.node(pair[0]).is_some_and(|parent| {
+                let index = usize::from(parent.children().and_then(|children| children.first()).is_none_or(|source| source.id != pair[1]));
+                shaper_hides(parent, index, scope)
+            })
+        })
+    })
+}
+
 /// A press on the outline of clipping path `clip` (a path or a compound path; type clips by its
 /// glyphs, which this crate cannot outline), within the tolerance.
 fn clip_outline(clip: &Node, p: Point, opt: HitOptions) -> Option<HitKind> {

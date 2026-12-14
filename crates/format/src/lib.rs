@@ -689,8 +689,13 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
-    doc.walk(|n| dimensions |= n.extras().dimension.is_some());
+    let mut connectors = false;
+    doc.walk(|n| {
+        dimensions |= n.extras().dimension.is_some();
+        connectors |= n.extras().connector.is_some();
+    });
     doc.dimensions = dimensions;
+    doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
     doc.fix_ruby();
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
