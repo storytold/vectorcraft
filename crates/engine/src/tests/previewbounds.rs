@@ -1002,6 +1002,37 @@ fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
 }
 
 #[test]
+fn default_box_sizing_refuses_a_conservative_symbol_box() {
+    let mut d = Document::new(400.0, 400.0);
+    let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
+    // The clip limits how much geometry the fixture has to measure at each placement.
+    // The work meter still counts the symbol's full subtree.
+    let art = (0..7_999).map(|_| Arc::new(Node::path(d.alloc_id(), triangle.clone(), Appearance::default_art()))).collect();
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children: art, clip: true });
+    d.symbols.push(Symbol { dynamic: false, name: "Triangle clip".into(), art: Arc::new(art) });
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let instances = (1..=2_001)
+        .map(|i| {
+            let scale = if i == 2_001 { 1.0 } else { f64::from(i) / 100_000.0 };
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle clip".into(), xf: turn * Affine::scale(scale) }))
+        })
+        .collect();
+    let mut group = Node::group(d.alloc_id(), instances);
+    group.bbox_angle = 15.0;
+    let id = group.id;
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    preview(&mut s, false);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+
+    let readout = s.transform_box(&[id]).unwrap();
+    let err = s.execute("object.setBounds", &json!({"height": readout.rect.height() * 2.0})).unwrap_err();
+    assert!(err.to_string().contains("exact bounds exceed the work limit"), "{err}");
+    assert_eq!(s.transform_box(&[id]).unwrap(), readout, "the rejected resize changed the box");
+}
+
+#[test]
 fn default_box_size_keeps_the_geometrically_empty_axis_fixed() {
     let mut s = session();
     let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));

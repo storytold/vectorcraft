@@ -258,7 +258,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     } else if by_glyphs {
         v
     } else {
-        scaling_box(d, &ids, &frame, page)?.unwrap_or(g)
+        scaling_box(d, &ids, &frame)?.unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -283,6 +283,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
     let measure = |sx: f64, sy: f64| {
+        if symbols.geometric_work_limit_hit() {
+            return None;
+        }
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let xf = keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))));
@@ -297,6 +300,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 n.transform(xf, sc);
             }
             bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(&symbols, &n, to_local, how));
+            if symbols.geometric_work_limit_hit() {
+                return None;
+            }
         }
         bounds
     };
@@ -468,7 +474,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         };
         (measure_art || page).then(measured).flatten().unwrap_or_else(|| closed_fit(kx, ky).2)
     };
-    if page && symbols.geometric_work_limit_hit() {
+    if symbols.geometric_work_limit_hit() {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -720,15 +726,16 @@ fn page_basis(p: &Value) -> Result<bool> {
 /// The box of objects `ids` in `d` measured by `how`: square to the page with `page`, else square to
 /// the objects' own shared angle.
 fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page: bool) -> Result<Option<OrientedBox>> {
-    if page {
-        effects::preview::checked_bounds_of_with(d, ids, how).map(|b| b.map(OrientedBox::aligned)).map_err(|_| symbol_geometry_limit())
+    let bounds = if page {
+        effects::preview::checked_bounds_of_with(d, ids, how).map(|b| b.map(OrientedBox::aligned))
     } else {
-        Ok(effects::preview::oriented_bounds_with(d, ids, how))
-    }
+        effects::preview::checked_oriented_bounds_with(d, ids, how)
+    };
+    bounds.map_err(|_| symbol_geometry_limit())
 }
 
 fn symbol_geometry_limit() -> EngineError {
-    bad("object.setBounds", "the exact page bounds exceed the work limit for transformed symbol art")
+    bad("object.setBounds", "the exact bounds exceed the work limit for transformed symbol art")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -809,14 +816,14 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
 /// symbol instances measured without the strokes in their art
 /// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
-fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, page: bool) -> Result<Option<Rect>> {
+fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Option<Rect>> {
     let symbols = d.symbol_boxes().without_art_strokes();
     let to_local = frame.to_doc().inverse();
     let bounds = ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
         craft_geom::union_opt(acc, b)
     });
-    if page && symbols.geometric_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }
+    if symbols.geometric_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }
 }
 
 #[cfg(test)]

@@ -11499,6 +11499,8 @@ Those numeric previews pass `clampPreview: false` so they can go below the handl
 With preview clamping enabled for whole-object sizing, page basis applies the minimum to the absolute size of a mirrored axis.
 Box basis applies it only to nonnegative scales.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
+For either basis, a whole-object edit is refused when measuring the exact bounds of transformed symbol art exceeds the
+work limit. Bounds readouts can still show a conservative estimate.
 When an object edit moves directly selected anchors without copying, it uses the page-aligned bounds of those anchors
 and any whole objects regardless of the requested basis.
 With `"page"`, an unlinked one-side edit scales along the page axes and slants art rotated away from them.

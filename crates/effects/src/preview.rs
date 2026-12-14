@@ -56,18 +56,7 @@ pub fn bounds_of(doc: &Document, ids: &[NodeId], preview: bool) -> Option<Rect> 
 /// The bounding box of `ids` square to their shared angle ([`Document::bbox_angle`]), measured as
 /// [`bounds_of`] measures them: [`Document::oriented_bounds`] with `preview` false.
 pub fn oriented_bounds(doc: &Document, ids: &[NodeId], preview: bool) -> Option<OrientedBox> {
-    if !preview {
-        return doc.oriented_bounds(ids, false);
-    }
-    let angle = doc.bbox_angle(ids);
-    if angle == 0.0 {
-        return bounds_of(doc, ids, true).map(OrientedBox::aligned);
-    }
-    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-    let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, drawn.next().bounds_in(n, to_local)))?;
-    Some(OrientedBox { angle, rect })
+    oriented_bounds_with(doc, ids, Measure { preview, glyphs: false })
 }
 
 /// With anchors selected with Direct Selection, the box around those anchors and the objects
@@ -137,16 +126,25 @@ fn bounds_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Op
 
 /// [`oriented_bounds`] measured by `m`.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    if !m.glyphs {
-        return oriented_bounds(doc, ids, m.preview);
-    }
+    oriented_using_symbols(&doc.symbol_boxes(), ids, m)
+}
+
+/// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
+/// had to fall back to conservative geometry.
+pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return oriented_bounds(doc, ids, m.preview);
-    }
+    let bounds = oriented_using_symbols(&symbols, ids, m);
+    if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
+}
+
+fn oriented_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
+    let doc = symbols.document();
     let angle = doc.bbox_angle(ids);
-    let to_local = if angle == 0.0 { Affine::IDENTITY } else { OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse() };
+    if angle == 0.0 {
+        return bounds_using_symbols(symbols, ids, m).map(OrientedBox::aligned);
+    }
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let drawn = Drawn::new(symbols);
     let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, to_local, m)))?;
     Some(OrientedBox { angle, rect })
 }
