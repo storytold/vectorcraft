@@ -225,6 +225,28 @@ fn slices_cover_everything_the_stroke_paints() {
     let sl_corner = slices(&sq, &corner_seam);
     let corner_hits = sl_corner.iter().filter(|s| s.shape.contains(Point::new(102.0, -2.0))).count();
     assert_eq!(corner_hits, 1, "corner seam slices must not overlap");
+
+    // Non-dyadic profile_start without endpoint knots still places a rib at the shifted seam and keeps incoming width.
+    let mut no_ends = stroke(12.0, StrokeGradientMode::Across);
+    no_ends.profile = Some(WidthProfile { points: vec![(0.2, 0.0, 0.0), (0.8, 1.0, 1.0)] });
+    no_ends.profile_start = 0.1171875;
+    assert_covered(&sq, &no_ends);
+    // Also verify the explicit seam rib splits the Across gradient at x = 46.875 instead of averaging across 0 and 1.
+    let mut no_ends_wide = stroke(100.0, StrokeGradientMode::Across);
+    no_ends_wide.profile = no_ends.profile.clone();
+    no_ends_wide.profile_start = 0.1171875;
+    let sl_no_ends = slices(&sq, &no_ends_wide);
+    assert!((param(&sl_no_ends, Point::new(45.0, -25.0)).unwrap() - 0.25).abs() < 0.05);
+    let mut taper_round = stroke(12.0, StrokeGradientMode::Across);
+    taper_round.profile = Some(WidthProfile::taper_start());
+    taper_round.profile_start = 0.123;
+    assert_covered(&sq, &taper_round);
+    let mut taper_round_wide = stroke(100.0, StrokeGradientMode::Across);
+    taper_round_wide.profile = taper_round.profile.clone();
+    taper_round_wide.profile_start = 0.123;
+    let sl_round = slices(&sq, &taper_round_wide);
+    // Just before x = 0.123 * 400 = 49.2 along top edge (normal = (0, -1)): at x = 48.0, y = -25 is halfway to outer edge (-50) -> param ~0.25.
+    assert!((param(&sl_round, Point::new(48.0, -25.0)).unwrap() - 0.25).abs() < 0.05);
 }
 
 #[test]

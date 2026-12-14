@@ -442,12 +442,25 @@ enum StrokeClosure {
 
 impl StrokeClosure {
     fn of(node: &Node) -> Self {
-        let Some((p, ..)) = node_path(node) else { return Self::Closed };
-        if p.subpaths.is_empty() {
-            return Self::Open;
+        let mut any = false;
+        let mut all = true;
+        let mut inspect = |pd: &PathData| {
+            for sp in &pd.subpaths {
+                any = true;
+                all &= sp.closed;
+            }
+        };
+        match &node.kind {
+            NodeKind::Path { path, .. } => inspect(path),
+            NodeKind::Compound { children, .. } => {
+                for c in children {
+                    if let Some(pd) = c.path_data() {
+                        inspect(pd);
+                    }
+                }
+            }
+            _ => return Self::Closed,
         }
-        let any = p.subpaths.iter().any(|sp| sp.closed);
-        let all = p.subpaths.iter().all(|sp| sp.closed);
         match (any, all) {
             (false, _) => Self::Open,
             (true, false) => Self::Mixed,
@@ -968,23 +981,28 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     }
 }
 
-/// Samples of width profile `p` reoriented along `o` (sampling spans at or split by `o.seam()`
-/// smoothly so endpoints retain the interior curve's slope when rotated).
+/// Samples of width profile `p` reoriented along `o` (sampling spans at or split by `o.seam()`,
+/// and boundary spans bordering held regions, smoothly so endpoints retain the curve's slope).
 fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
     let seam = o.seam();
     let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { 64 } else { 0 });
+    let last_idx = p.points.len().saturating_sub(1);
     for (idx, &(t, l, r)) in p.points.iter().enumerate() {
         pts.push((t, (l, r)));
         if seam > 0.0
             && let Some(&(next_t, _, _)) = p.points.get(idx + 1)
             && next_t - t > 1e-9
-            && t <= seam + 1e-9
-            && next_t >= seam - 1e-9
         {
-            const SAMPLES: usize = 32;
-            for k in 1..SAMPLES {
-                let f = t + (next_t - t) * k as f64 / SAMPLES as f64;
-                pts.push((f, p.at(f)));
+            let at_seam = t <= seam + 1e-9 && next_t >= seam - 1e-9;
+            // Held ends ([0, first] or [last, 1]) introduce slope-zero corners after rotation;
+            // sampling the bordering span keeps its interior slope.
+            let borders_hold = (idx == 0 && t > 1e-9) || (idx + 1 == last_idx && next_t < 1.0 - 1e-9);
+            if at_seam || borders_hold {
+                const SAMPLES: usize = 32;
+                for k in 1..SAMPLES {
+                    let f = t + (next_t - t) * k as f64 / SAMPLES as f64;
+                    pts.push((f, p.at(f)));
+                }
             }
         }
     }
@@ -997,8 +1015,7 @@ fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
 /// dashes, a gradient along the path or across it (whose sides swap when reversed). Its arrowheads
 /// stay as they are.
 fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
-    let ps = if o.closed { s.profile_start_norm() } else { 0.0 };
-    if o.is_identity() && (ps == 0.0 || s.profile.is_none()) {
+    if o.is_identity() {
         return;
     }
     if let Some(d) = &mut s.dash {
@@ -1024,6 +1041,7 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
         }
     }
     let same = |v: f64| v;
+    let ps = if o.closed { s.profile_start_norm() } else { 0.0 };
     if let Some(p) = &mut s.profile {
         let op = if ps > 0.0 { Orient { start: o.start - ps, ..o } } else { o };
         *p = reorient_profile_points(p, op);
@@ -1104,9 +1122,7 @@ fn fold_stroke(s: &mut StrokeLayer) {
 /// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
 /// its arrowheads swapped.
 fn reorient_strokes(n: &mut Node, o: Orient) {
-    let has_shifted_profile = o.closed
-        && n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(s) if s.profile.is_some() && s.profile_start_norm() > 0.0));
-    if o.is_identity() && !has_shifted_profile {
+    if o.is_identity() {
         return;
     }
     let lens: Vec<f64> =
@@ -1171,7 +1187,12 @@ pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
                     s.profile_start = new_start;
                 }
             } else {
+                let ps = s.profile_start_norm();
                 reorient_stroke(s, orient, &lens);
+                if ps > 0.0 && s.profile.is_some() && orient.reversed && orient.fold.is_none() && turns.iter().any(|t| t.closed) {
+                    let new_start = (orient.seam() - ps).rem_euclid(1.0);
+                    s.profile_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
+                }
             }
         }
     }
@@ -1582,6 +1603,7 @@ enum Shape {
 pub struct Lerp {
     a: Node,
     b: Node,
+    closure: (StrokeClosure, StrokeClosure),
     shape: Shape,
 }
 
@@ -1712,7 +1734,8 @@ impl Lerp {
             reorient_strokes(&mut a, pair.orient.0);
             reorient_strokes(&mut b, pair.orient.1);
         }
-        Self { a, b, shape }
+        let closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
+        Self { a, b, closure, shape }
     }
 
     /// The object at `t` (0 = `a`, 1 = `b`), with id 0.
@@ -1852,7 +1875,7 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
-        n.appearance = lerp_appearance_with_closure(&a.appearance, &b.appearance, tc, (StrokeClosure::of(a), StrokeClosure::of(b))).into();
+        n.appearance = lerp_appearance_with_closure(&a.appearance, &b.appearance, tc, self.closure).into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;
@@ -4806,6 +4829,33 @@ mod tests {
         let got = baked_half.profile.as_ref().unwrap().at(0.1).0;
         let want = WidthProfile::lens().at(0.6).0;
         assert!((got - want).abs() < 2e-3, "peak seam at 0.5 keeps smooth tangent: got {got}, want {want}");
+
+        // Equal offsets on identical closed keys keep profile_start and profile points intact without baking.
+        let held = keyed(square(100.0), &|s| {
+            s.profile = Some(WidthProfile { points: vec![(0.25, 1.0, 1.0), (0.75, 0.0, 0.0)] });
+            s.profile_start = 0.125;
+        });
+        let mid_held = stroke(&Lerp::new(&held, &held, (None, None)).at(0.5));
+        assert!((mid_held.profile_start - 0.125).abs() < 1e-9);
+        assert!((mid_held.profile.as_ref().unwrap().at(mid_held.profile_t(0.5, true)).0 - 0.75).abs() < 1e-6);
+
+        // Rotating a profile with held regions via shift preserves the linear ramp slope too.
+        let baked_held = stroke(&Lerp::new(&plain, &held, (None, None)).at(1.0));
+        assert!((baked_held.profile.as_ref().unwrap().at(0.5).0 - 0.75).abs() < 2e-3);
+
+        // Reversing a mixed path whose closed contour has seam 0 also shifts its closed offset.
+        let mut mixed_seam0 = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false),
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(0.0, 100.0), Point::new(0.0, 0.0)], true),
+            ]),
+            &|s| {
+                s.profile = Some(WidthProfile::lens());
+                s.profile_start = 0.25;
+            },
+        );
+        reverse_stroke_records(&mut mixed_seam0, &[true, true]);
+        assert!((stroke(&mixed_seam0).profile_start - 0.75).abs() < 1e-9);
     }
 
     #[test]

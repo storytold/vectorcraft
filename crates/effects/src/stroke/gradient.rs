@@ -94,10 +94,19 @@ struct Lay<'a> {
 
 impl Lay<'_> {
     /// Width profile factors `(before, after)` at subpath fraction `t`, accounting for
-    /// [`StrokeLayer::profile_start`] and closed-seam steps.
+    /// [`StrokeLayer::profile_start`] and closed-seam steps (using the outline's `1e-9` seam
+    /// tolerance so arc-length rounding near `profile_start` does not miss the step).
     fn around(&self, t: f64, closed: bool) -> ((f64, f64), (f64, f64)) {
         let Some(p) = &self.st.profile else { return ((1.0, 1.0), (1.0, 1.0)) };
-        let u = self.st.profile_t(t, closed);
+        let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
+        let u = if ps > 0.0 {
+            let s = (t - ps).rem_euclid(1.0);
+            if s >= 1.0 - 1e-9 || s <= 1e-9 { 0.0 } else { s }
+        } else if closed && (t <= 1e-9 || t >= 1.0 - 1e-9) {
+            0.0
+        } else {
+            t
+        };
         if closed && u == 0.0 { (p.around(1.0).0, p.around(0.0).1) } else { p.around(u) }
     }
 
@@ -220,7 +229,12 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                     continue;
                 }
                 let steps = if max_dt < 1.0 { (1.0 / max_dt).ceil() as usize } else { 1 };
-                let profile = st.profile.iter().flat_map(|p| p.points.iter().map(move |q| st.path_t(q.0, closed)));
+                let ps = if closed { st.profile_start_norm() } else { 0.0 };
+                let profile = st
+                    .profile
+                    .iter()
+                    .flat_map(|p| p.points.iter().map(move |q| st.path_t(q.0, closed)))
+                    .chain(std::iter::once(ps).filter(|_| st.profile.is_some() && ps > 0.0));
                 let heads = if closed { (0.0, 0.0) } else { heads };
                 // A tip-aligned arrowhead shortens the line it sits on, and the stroke's outline
                 // reads the width profile along the shortened line (`stroke_pieces`); the ribs

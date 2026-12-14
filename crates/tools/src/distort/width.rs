@@ -118,6 +118,9 @@ struct Drag {
     left: f64,
     right: f64,
     t: f64,
+    /// Unwrapped cumulative displacement (`t` - `spot.t`) for `Mode::Move` on closed paths, so
+    /// grouped moves crossing `profile_start` (or the seam) do not jump by `+-1.0`.
+    move_dt: f64,
     group: Option<Group>,
     /// The other width points of the subpath when the drag began, which a slid point snaps onto.
     others: Vec<WPoint>,
@@ -136,7 +139,7 @@ impl Drag {
     /// The planned group profile, shared by the preview and release selection.
     fn group_points(&self) -> Option<Vec<(f64, f64, f64)>> {
         let g = self.group.as_ref()?;
-        let (dt, dl, dr) = (self.t - self.spot.t, (self.left - self.spot.left) / g.half, (self.right - self.spot.right) / g.half);
+        let (dt, dl, dr) = (self.move_dt, (self.left - self.spot.left) / g.half, (self.right - self.spot.right) / g.half);
         let mut pts: Vec<(f64, f64, f64)> = g
             .points
             .iter()
@@ -618,7 +621,7 @@ impl WidthTool {
                     self.selected = Some((d.spot.owner, vec![d.t]));
                     return vec![Self::preview(&d), Action::Commit];
                 }
-                let dt = d.t - d.spot.t;
+                let dt = d.move_dt;
                 self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
                     // A click on one of several selected points selects just that one, even
                     // if there is only one movable point.
@@ -843,6 +846,7 @@ impl Tool for WidthTool {
                             left: w.left,
                             right: w.right,
                             t: w.t,
+                            move_dt: 0.0,
                             group,
                             others,
                             press: p,
@@ -865,6 +869,7 @@ impl Tool for WidthTool {
                             left: spot.left,
                             right: spot.right,
                             t: spot.t,
+                            move_dt: 0.0,
                             group: None,
                             others: vec![],
                             press: p,
@@ -903,15 +908,26 @@ impl Tool for WidthTool {
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
                         let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
                         let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(t, |st| st.profile_t(t, sp.closed));
-                        (d.t, d.spot.p, d.spot.n) = (prof_t, q, left_normal(tan));
+                        let mut next_t = prof_t;
+                        let (mut nq, mut nn) = (q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
                         // there, making a discontinuous point.
                         let tol = cx.tol(5.0);
                         if d.group.is_none()
                             && let Some(o) = d.others.iter().find(|o| o.p.distance(q) <= tol)
                         {
-                            (d.t, d.spot.p, d.spot.n) = (o.t, o.p, o.n);
+                            (next_t, nq, nn) = (o.t, o.p, o.n);
                         }
+                        if sp.closed {
+                            let mut step = (next_t - d.t).rem_euclid(1.0);
+                            if step > 0.5 {
+                                step -= 1.0;
+                            }
+                            d.move_dt += step;
+                        } else {
+                            d.move_dt = next_t - d.spot.t;
+                        }
+                        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
                     }
                 }
                 vec![Self::preview(d)]
@@ -2061,6 +2077,32 @@ mod tests {
         let gap = uh.p.lerp(uh.center(&c_unsel), 0.45);
         tu.pointer(&c_unsel, &ev(PointerKind::Move, gap.x, gap.y, Mods::default()));
         assert!(!tu.visible_start_handles(&c_unsel).is_empty(), "triangle remains visible while crossing gap");
+
+        // Grouped move across a shifted profile_start keeps continuous displacement instead of wrapping by +1.0.
+        let mut d_grp = Document::new(500.0, 500.0);
+        let lg = d_grp.layers[0].id;
+        let gid = d_grp.alloc_id();
+        let mut gap = Appearance::default_art();
+        {
+            let st = gap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0125, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+            st.profile_start = 0.125;
+        }
+        let sq2 = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_grp.insert(Some(lg), 0, Node::path(gid, sq2, gap)).unwrap();
+        let sg = Selection::default();
+        let cg = cx(&d_grp, &sg, &p);
+        let mut tg = WidthTool { selected: Some((gid, vec![0.0125, 0.5])), ..Default::default() };
+        assert!(!tg.pointer(&cg, &ev(PointerKind::Down, 210.0, 100.0, Mods::default())).is_empty());
+        let gdrag = tg.pointer(&cg, &ev(PointerKind::Drag, 190.0, 100.0, Mods::default()));
+        let [Action::Preview(gcmd, gval)] = gdrag.as_slice() else { panic!("expected group preview: {gdrag:?}") };
+        assert_eq!(gcmd, "stroke.widthProfile.set");
+        let pts: Vec<Vec<f64>> = serde_json::from_value(gval["points"].clone()).unwrap();
+        assert!(pts.iter().any(|pt| (pt[0] - 0.475).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "second point moves to 0.475: {pts:?}");
 
         // Open profiled path shows no starting-point triangle.
         let (mut d_open, oid) = doc_line();

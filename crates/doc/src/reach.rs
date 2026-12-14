@@ -97,15 +97,30 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
     out
 }
 
+fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
+    let s = if closed && start != 0.0 {
+        let wrapped = (u - start).rem_euclid(1.0);
+        if wrapped >= 1.0 - 1e-9 || wrapped <= 1e-9 { 0.0 } else { wrapped }
+    } else {
+        u
+    };
+    if closed && start != 0.0 && s == 0.0 {
+        let (bl, br) = profile.around(1.0).0;
+        let (al, ar) = profile.around(0.0).1;
+        (bl.max(al), br.max(ar))
+    } else {
+        profile.at(s)
+    }
+}
+
 /// (left, right) width factors where `p`'s nearest point on the subpath `segs` sits (segment `i`
 /// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
 /// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
 /// meeting point, which can lie outside the exact width all along the segment.
 fn profile_at((profile, start): (&WidthProfile, f64), segs: &[PathSeg], lens: &[f64], total: f64, closed: bool, i: usize, t: f64) -> (f64, f64) {
-    let shift = |u: f64| if closed && start != 0.0 { (u - start).rem_euclid(1.0) } else { u };
     let n = segs.len();
     let before = lens[..i].iter().sum::<f64>();
-    let mut w = profile.at(shift((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total));
+    let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
@@ -113,7 +128,7 @@ fn profile_at((profile, start): (&WidthProfile, f64), segs: &[PathSeg], lens: &[
     let end = if i + 1 == n { 0.0 } else { before + lens[i] };
     for (is, at) in [(starts, before), (ends, end)] {
         if is {
-            let (l, r) = profile.at(shift(at / total));
+            let (l, r) = profile_sample_at(profile, start, closed, at / total);
             w = (w.0.max(l), w.1.max(r));
         }
     }
@@ -708,7 +723,7 @@ impl StrokeLayer {
                         return true;
                     }
                     let tn = tangent(&seg, u);
-                    let (lf, rf) = pr.at(prof_f);
+                    let (lf, rf) = profile_sample_at(pr, ps, closed, frac);
                     let ln = Vec2::new(tn.y, -tn.x);
                     let c0 = at - ln * (half * rf.max(0.0));
                     let c1 = at + ln * (half * lf.max(0.0));
@@ -1175,17 +1190,16 @@ impl SubpathArcLen {
 
 /// O(1) prefix-indexed equivalent of [`profile_at`].
 fn profile_at_prefix(profile: &WidthProfile, start: f64, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
-    let shift = |u: f64| if closed && start != 0.0 { (u - start).rem_euclid(1.0) } else { u };
     let n = segs.len();
     let before = al.prefix[i];
-    let mut w = profile.at(shift((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total));
+    let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
     for (is, at) in [(starts, before), (ends, end)] {
         if is {
-            let (l, r) = profile.at(shift(at / al.total));
+            let (l, r) = profile_sample_at(profile, start, closed, at / al.total);
             w = (w.0.max(l), w.1.max(r));
         }
     }
@@ -1262,7 +1276,7 @@ impl SubpathCtx<'_> {
 fn shifted_ranges(lo: f64, hi: f64, ps: f64) -> [Option<(f64, f64)>; 2] {
     let lo = lo.clamp(0.0, 1.0);
     let hi = hi.clamp(0.0, 1.0);
-    if ps == 0.0 || hi <= lo {
+    if ps == 0.0 || hi < lo {
         return [Some((lo, hi)), None];
     }
     let len = (hi - lo).clamp(0.0, 1.0);
@@ -1331,6 +1345,10 @@ fn profile_step_hits_line(
                 end_k += 1;
             }
             if end_k > k {
+                if sub.closed && ps > 0.0 && (t_step <= 1e-9 || t_step >= 1.0 - 1e-9) {
+                    k = end_k + 1;
+                    continue;
+                }
                 let pf = if ps == 0.0 {
                     t_step
                 } else {
@@ -1990,6 +2008,32 @@ mod tests {
         assert!(
             st.hits_segment(&sq, FillRule::NonZero, Point::new(20.0, 104.0), Point::new(80.0, 104.0)),
             "segment crossing shifted peak at (52, 104) must hit"
+        );
+
+        // Unused duplicate endpoint group at profile 0 is excluded at the shifted seam.
+        let dup_end = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+            s.profile_start = 0.125;
+        });
+        assert!(!dup_end.hits(&sq, FillRule::NonZero, Point::new(50.0, -4.0), 0.1), "unused 0.0 group must not hit");
+        assert!(
+            !dup_end.hits_segment(&sq, FillRule::NonZero, Point::new(40.0, -4.0), Point::new(60.0, -4.0)),
+            "segment along unused 0.0 group must not hit"
+        );
+
+        // Perpendicular equal-end query (fa == fb) finds a shifted interior step face.
+        let step_shift = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile =
+                Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.0625, 0.0, 0.0), (0.0625, 1.0, 1.0), (0.125, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+            s.profile_start = 0.0625;
+        });
+        assert!(
+            step_shift.hits_segment(&sq, FillRule::NonZero, Point::new(50.0, -4.0), Point::new(50.0, -6.0)),
+            "equal-end query must hit shifted step face"
         );
     }
 }
