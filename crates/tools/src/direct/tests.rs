@@ -3183,6 +3183,29 @@ fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
 }
 
 #[test]
+fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
+    let (mut doc, fill) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let guide = doc.alloc_id();
+    let at = Point::new(150.0, 150.0);
+    let path = PathData::single(craft_geom::SubPath::polyline(&[at, Point::new(300.0, 150.0)], false));
+    let mut node = Node::path(guide, path, vectorcraft_doc::Appearance::default_art());
+    let NodeKind::Path { guide: is_guide, .. } = &mut node.kind else { unreachable!() };
+    *is_guide = true;
+    doc.insert(Some(layer), 1, node).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+
+    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    assert_eq!(DirectSelectionTool::new(false).pointer(&locked, &click), vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]);
+    let unlocked = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    assert_eq!(
+        DirectSelectionTool::new(false).pointer(&unlocked, &click),
+        vec![Action::Exec("select.anchors".into(), json!({"id": guide.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+}
+
+#[test]
 fn a_filled_intertwine_member_occludes_the_lone_anchor_where_it_is_raised() {
     use std::sync::Arc;
 

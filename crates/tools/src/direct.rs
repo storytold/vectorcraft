@@ -625,7 +625,7 @@ fn edits_anchors_of(n: &Node) -> bool {
 }
 
 /// The editable objects `f` accepts, topmost first.
-fn anchor_owners(cx: &ToolContext, f: fn(&Node) -> bool) -> Vec<NodeId> {
+fn anchor_owners(cx: &ToolContext, f: impl Fn(&Node) -> bool) -> Vec<NodeId> {
     let mut v = vec![];
     walk_pickable(cx.doc, cx.isolation, |n| {
         if f(n) {
@@ -936,7 +936,7 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
 /// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
 /// frames and type on a path within isolation mode's scope.
 fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
-    anchor_owners(cx, edits_anchors_of)
+    anchor_owners(cx, |n| edits_anchors_of(n) && (cx.guides || !n.is_guide()))
 }
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
