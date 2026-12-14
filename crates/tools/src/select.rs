@@ -581,7 +581,7 @@ struct Measured {
 }
 
 type HoverPoint = Option<(Point, &'static str)>;
-type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
+type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[Point]>);
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
@@ -779,7 +779,7 @@ pub(crate) fn selected_part_boxes(cx: &ToolContext, measure: impl FnOnce() -> st
 }
 
 /// The positions of anchors on one-point subpaths, sorted by x for a small hover search.
-pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::Arc<[(NodeId, Point)]>) -> std::sync::Arc<[(NodeId, Point)]> {
+pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::Arc<[Point]>) -> std::sync::Arc<[Point]> {
     remembered(
         cx,
         |m| {

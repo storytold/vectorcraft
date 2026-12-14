@@ -1743,42 +1743,26 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     {
         return Some(anchor);
     }
-    let painted = hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at);
     // A one-point subpath has no segment for the painted hit test to find. Cache its position so a
     // hover doesn't have to walk every path looking for it.
     let lone = crate::select::lone_anchors(cx, || {
         let mut points = vec![];
         walk_pickable(cx.doc, cx.isolation, |node| {
             if let Some(path) = node.path_data() {
-                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
+                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| part.anchors[0].p));
             }
         });
-        points.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         points.into()
     });
-    let first = lone.partition_point(|(_, a)| a.x.total_cmp(&(p.x - tol)).is_lt());
-    let last = lone.partition_point(|(_, a)| !a.x.total_cmp(&(p.x + tol)).is_gt());
-    if first == last {
-        return painted;
+    let first = lone.partition_point(|a| a.x.total_cmp(&(p.x - tol)).is_lt());
+    let last = lone.partition_point(|a| !a.x.total_cmp(&(p.x + tol)).is_gt());
+    // When a lone anchor is nearby, a path with no painted hit can still have an anchor in
+    // front of it. Use the press picker to order both candidates.
+    if lone[first..last].iter().any(|a| a.distance(p) <= tol) {
+        return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
-    let editable = cx.doc.editable();
-    lone[first..last]
-        .iter()
-        .copied()
-        .filter(|(id, a)| {
-            a.distance(p) <= tol
-                && editable(*id)
-                && in_scope(cx.doc, cx.isolation, *id)
-                && (cx.guides || cx.doc.node(*id).is_some_and(|n| !n.is_guide()))
-                && unoccluded_anchor(cx, *id, p, tol, hit)
-        })
-        .fold(painted, |best, (id, a)| {
-            if best.is_none_or(|(other, b)| if id == other { a.distance(p) < b.distance(p) } else { above(cx, p, id, other) }) {
-                at(id)
-            } else {
-                best
-            }
-        })
+    hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
 }
 
 /// The frame anchors of the selected area type and the path anchors of the selected type on a

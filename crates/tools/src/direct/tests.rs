@@ -3183,6 +3183,29 @@ fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
 }
 
 #[test]
+fn a_nearby_front_anchor_wins_hover_and_click_over_a_lone_anchor() {
+    let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
+    let layer = doc.layers[0].id;
+    let (lone, front) = (doc.alloc_id(), doc.alloc_id());
+    let at = Point::new(150.0, 150.0);
+    let front_anchor = Point::new(154.0, 150.0);
+    let lone_path = PathData::single(craft_geom::SubPath::polyline(&[at], false));
+    let front_path = PathData::single(craft_geom::SubPath::polyline(&[front_anchor, Point::new(220.0, 150.0)], false));
+    doc.insert(Some(layer), 0, Node::path(lone, lone_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    doc.insert(Some(layer), 1, Node::path(front, front_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { selection_tolerance: 1.0, ..cx(&doc, &selection, &paint) };
+
+    assert!(hit_test(&doc, at, c.selection_hit_options()).is_none());
+    let mut tool = DirectSelectionTool::new(false);
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": front.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+    assert_eq!(hovered_anchor(&c, at), Some((front, front_anchor)));
+}
+
+#[test]
 fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
     let (mut doc, fill) = doc_with_rect();
     let layer = doc.layers[0].id;
