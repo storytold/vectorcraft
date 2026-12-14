@@ -29,7 +29,7 @@ impl Node {
     pub fn clips_by_overlap(&self) -> bool {
         match &self.kind {
             NodeKind::Group { clip: false, .. } => self.extras().clip_intersect,
-            NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.clips_by_overlap()),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().is_some_and(|c| c.clips_by_overlap()),
             _ => false,
         }
     }
@@ -41,7 +41,7 @@ impl Node {
     /// is visible (it then clips to nothing). Anything else has one part, its shapes.
     pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
         match &self.kind {
-            NodeKind::Group { children, clip: true } if self.clips_by_overlap() => children.first().map(|c| c.clip_parts(text)).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } if self.clips_by_overlap() => self.clipping_path().map(|c| c.clip_parts(text)).unwrap_or_default(),
             NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
                 children.iter().filter(|c| c.visible).map(|c| c.clip_shapes(text)).collect()
             }
@@ -60,8 +60,8 @@ impl Node {
                 }
                 out.push((bp, *rule));
             }
-            NodeKind::Group { children, clip: true } => {
-                if let Some(c) = children.first() {
+            NodeKind::Group { clip: true, .. } => {
+                if let Some(c) = self.clipping_path() {
                     c.push_clip_shapes(text, out);
                 }
             }

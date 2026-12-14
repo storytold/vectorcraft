@@ -144,6 +144,8 @@ impl Serialize for Node {
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
 
 std::thread_local! {
+    /// Whether a read exhausted the active object budget, even if its caller skipped the error.
+    static NODES_EXCEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Objects the document being read on this thread may still have, and the budget they come
     /// from ([`with_node_budget`]).
     static NODES_LEFT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
@@ -153,14 +155,20 @@ std::thread_local! {
 /// more fails. A compressed file of repeated empty objects stays small while they take gigabytes
 /// once read, about 270 bytes each against some 50 in the file (#3587).
 pub fn with_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(usize, usize)>);
+    struct Restore(Option<(usize, usize)>, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             NODES_LEFT.set(self.0);
+            NODES_EXCEEDED.set(self.1);
         }
     }
-    let _restore = Restore(NODES_LEFT.replace(Some((max, max))));
+    let _restore = Restore(NODES_LEFT.replace(Some((max, max))), NODES_EXCEEDED.replace(false));
     f()
+}
+
+/// Whether a node read exceeded the active budget, including errors a library reader skipped.
+pub fn node_budget_exceeded() -> bool {
+    NODES_EXCEEDED.get()
 }
 
 /// A node's id, counting the node against [`with_node_budget`]. Every node has exactly one id, so
@@ -174,7 +182,10 @@ fn counted_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NodeId, D::Error
 /// Count one object against [`with_node_budget`].
 fn count_one<E: serde::de::Error>() -> Result<(), E> {
     if let Some((left, max)) = NODES_LEFT.get() {
-        let left = left.checked_sub(1).ok_or_else(|| E::custom(format!("the document has more than {max} objects")))?;
+        let left = left.checked_sub(1).ok_or_else(|| {
+            NODES_EXCEEDED.set(true);
+            E::custom(format!("the document has more than {max} objects"))
+        })?;
         NODES_LEFT.set(Some((left, max)));
     }
     Ok(())
@@ -542,11 +553,11 @@ impl From<NodeWire> for Node {
             // apart by Release.
             clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
             clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
+            // Non-path clipping marks are restored by the containing mask on read.
+            clipping: false,
             image_quad,
             embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
-            // Non-path clipping marks are restored by the containing mask on read.
-            clipping: false,
         };
         if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
             && let Some(mask) = children.first_mut()
