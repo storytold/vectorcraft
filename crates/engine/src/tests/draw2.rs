@@ -9325,3 +9325,279 @@ fn average_skips_locked_descendants_in_group() {
     assert_eq!(path(&s, b), orig_b);
     assert!(all_at(&anchor_points(&s, a), Point::new(50.0, 50.0)), "{:?}", anchor_points(&s, a));
 }
+
+#[test]
+fn selection_edge_drag_shears_and_keeps_the_opposite_edge_fixed() {
+    use vectorcraft_tools::Cursor;
+
+    let mut s = session();
+    let v = view();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", v).unwrap();
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    let tests = [
+        ((160.0, 92.0), (200.0, 92.0), Cursor::ShearH, true, 100.0),
+        ((160.0, 268.0), (200.0, 268.0), Cursor::ShearH, true, 260.0),
+        ((92.0, 155.0), (92.0, 195.0), Cursor::ShearV, false, 100.0),
+        ((308.0, 155.0), (308.0, 195.0), Cursor::ShearV, false, 300.0),
+    ];
+    let none = Mods::default();
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), none, v), Cursor::ResizeV, "the top size handle still resizes");
+    assert!(matches!(s.cursor(Point::new(93.0, 93.0), none, v), Cursor::RotateToward(_)));
+    for (start, end, cursor, horizontal, moving_edge) in tests {
+        assert_eq!(s.cursor(Point::new(start.0, start.1), none, v), cursor);
+        drag(&mut s, "selection", &[start, end], none);
+        let sheared = path(&s, id);
+        for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+            let expected = if horizontal && before.p.y == moving_edge {
+                Point::new(before.p.x + 40.0, before.p.y)
+            } else if !horizontal && before.p.x == moving_edge {
+                Point::new(before.p.x, before.p.y + 40.0)
+            } else {
+                before.p
+            };
+            assert!(after.p.distance(expected) < 1e-6, "expected {expected:?}, got {:?}", after.p);
+        }
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(path(&s, id), original);
+    }
+}
+
+#[test]
+fn selection_edge_drag_uses_the_center_when_alt_is_pressed_at_release() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+
+    drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods { alt: true, ..Mods::default() });
+    let sheared = path(&s, id);
+    for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+        let offset = if before.p.y == 100.0 { 40.0 } else { -40.0 };
+        assert!(near(after.p, Point::new(before.p.x + offset, before.p.y)), "anchor moved to {:?}", after.p);
+    }
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), original);
+}
+
+#[test]
+fn selection_edge_release_applies_its_position_and_modifiers() {
+    let releases = [
+        (Some(180.0), 200.0, false, false),
+        (Some(180.0), 200.0, false, true),
+        (None, 200.0, false, false),
+        (None, 160.0, false, true),
+        (Some(200.0), 200.0, true, false),
+        (Some(200.0), 200.0, false, true),
+        (Some(180.0), 160.0, false, false),
+        (Some(180.0), 161.0, false, false),
+        (None, 163.0, false, false),
+        (None, 157.0, false, true),
+    ];
+    for (intermediate, release_x, held_alt, alt) in releases {
+        let mut s = session();
+        let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+        s.select_tool("selection", view()).unwrap();
+        let original = path(&s, id);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+        if let Some(x) = intermediate {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, 92.0).with_mods(Mods { alt: held_alt, ..Mods::default() }), view()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, release_x, 92.0).with_mods(Mods { alt, ..Mods::default() }), view()).unwrap();
+        let result = path(&s, id);
+        for (before, after) in original.subpaths[0].anchors.iter().zip(&result.subpaths[0].anchors) {
+            let dx = if before.p.y == 100.0 {
+                release_x - 160.0
+            } else if alt {
+                160.0 - release_x
+            } else {
+                0.0
+            };
+            assert!(near(after.p, Point::new(before.p.x + dx, before.p.y)), "release {release_x}, alt {alt}: {:?}", after.p);
+        }
+        assert_eq!(undo_steps(&s), undo + usize::from(release_x != 160.0));
+        if intermediate.is_some_and(|x| x != 160.0) || release_x != 160.0 {
+            assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+        }
+        if release_x != 160.0 {
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_selects_art_or_empty_canvas_without_an_edit() {
+    for (under, stationary_drag) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 15.0));
+        let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+        let original = path(&s, id);
+        let undo = undo_steps(&s);
+        s.select_tool("selection", view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+        if stationary_drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 92.0), view()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0), view()).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>());
+        assert_eq!(path(&s, id), original);
+        assert_eq!(undo_steps(&s), undo);
+    }
+}
+
+#[test]
+fn selection_edge_escape_cancels_the_preview_and_allows_another_drag() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", view()).unwrap();
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 92.0), view()).unwrap();
+    assert_ne!(path(&s, id), original);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    assert_eq!(path(&s, id), original);
+    assert_eq!(undo_steps(&s), undo);
+    drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods::default());
+    assert_ne!(path(&s, id), original);
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
+#[test]
+fn selection_edge_targets_respect_modifiers_reach_and_degenerate_bounds() {
+    use vectorcraft_tools::Cursor;
+
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", view()).unwrap();
+    let edge = Point::new(160.0, 92.0);
+    assert_eq!(s.cursor(edge, Mods::default(), view()), Cursor::ShearH);
+    assert_eq!(s.cursor(edge, Mods { alt: true, ..Mods::default() }, view()), Cursor::ShearH);
+    for mods in [
+        Mods { cmd: true, ..Mods::default() },
+        Mods { ctrl: true, ..Mods::default() },
+        Mods { shift: true, ..Mods::default() },
+        Mods { space: true, ..Mods::default() },
+    ] {
+        assert!(!matches!(s.cursor(edge, mods, view()), Cursor::ShearH | Cursor::ShearV));
+    }
+    for y in [88.0 - 0.1, 95.0, 101.0] {
+        assert!(!matches!(s.cursor(Point::new(160.0, y), Mods::default(), view()), Cursor::ShearH | Cursor::ShearV));
+    }
+    line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    assert!(!matches!(s.cursor(edge, Mods::default(), view()), Cursor::ShearH | Cursor::ShearV));
+}
+
+#[test]
+fn selection_edge_jitter_stays_a_click_until_the_screen_threshold() {
+    for zoom in [1.0, 2.0] {
+        for drag_x in [None, Some(1.0), Some(-1.0)] {
+            for under in [false, true] {
+                let mut s = session();
+                let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 19.0));
+                let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+                let v = ViewInfo { zoom, ..view() };
+                let edge_y = 100.0 - 8.0 / zoom;
+                s.select_tool("selection", v).unwrap();
+                let original = path(&s, id);
+                let undo = undo_steps(&s);
+                s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, edge_y), v).unwrap();
+                if let Some(dx) = drag_x {
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0 + dx, edge_y), v).unwrap();
+                }
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, edge_y), v).unwrap();
+                assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>(), "zoom {zoom}, drag {drag_x:?}");
+                assert_eq!(path(&s, id), original);
+                assert_eq!(undo_steps(&s), undo);
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_keeps_the_press_modifiers() {
+    for press_alt in [false, true] {
+        for release_mods in
+            [Mods { shift: true, ..Mods::default() }, Mods { alt: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }, Mods::default()]
+        {
+            let mut s = session();
+            let behind = rect(&mut s, 140.0, 80.0, 40.0, 15.0);
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0).with_mods(Mods { alt: press_alt, ..Mods::default() }), view()).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0).with_mods(release_mods), view()).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![behind], "press Alt {press_alt}, release {release_mods:?}");
+            assert_eq!(path(&s, id), original);
+            assert_eq!(undo_steps(&s), undo);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_and_escape_preserve_an_existing_preview() {
+    for cancel in [false, true] {
+        for jitter in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.begin_interaction("External move").unwrap();
+            s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
+            let preview = path(&s, id);
+            assert_ne!(preview, original);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 112.0), view()).unwrap();
+            if jitter {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 161.0, 112.0), view()).unwrap();
+            }
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview, "cancel {cancel}, jitter {jitter}");
+            assert!(s.in_interaction());
+            assert_eq!(undo_steps(&s), undo);
+            s.cancel_interaction().unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_drag_preserves_an_external_preview() {
+    for cancel in [false, true] {
+        for send_drag in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.begin_interaction("External move").unwrap();
+            s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
+            let preview = path(&s, id);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 112.0), view()).unwrap();
+            if send_drag {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview);
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview);
+            assert!(s.in_interaction());
+            assert_eq!(undo_steps(&s), undo);
+            s.cancel_interaction().unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}
