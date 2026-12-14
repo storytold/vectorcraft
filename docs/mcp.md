@@ -183,8 +183,9 @@ points of the glyph. CFF measures from the visible edge of its outline.
 Open **OpenType features** in **Create Font** or pass a `features` object to
 `document.setFontSettings` or `document.exportFont`. An explicit object replaces
 the saved rules for the operation. Use `{}` to export without the features
-and use the artboard widths or fitted margins. Copy `glyphMetrics` into
-the override to keep the saved advances and bearings.
+and use the artboard widths or fitted margins. Copy `glyphMetrics` and
+`trueTypeBearings` from the saved features into the override to keep the
+imported advances and horizontal placement.
 When calling `document.setFontSettings`, include the existing
 `features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
 Omitting `features` or `glyphMetrics` clears those saved values.
