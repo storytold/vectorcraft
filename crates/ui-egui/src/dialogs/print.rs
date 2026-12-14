@@ -1330,12 +1330,13 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if let Some(ink) = sheet["ink"].as_str() {
         what.push(ink.to_string());
     }
+    let key = art_key(app.session.active()?, layers, area, plate.as_ref(), (order, grid.clone()))?;
     let (image, texture) =
-        marked_preview::picture(app, open, &pv["layout"], (index, paper), (image, grid.as_ref()), crate::print::PpdInstant::now, |doc| {
+        marked_preview::picture(app, open, &pv["layout"], (index, paper), (image, grid.as_ref(), Some(&key)), crate::print::PpdInstant::now, |doc| {
             order.apply(art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))))
         })
         .map(|marked| marked.sheet_image())
-        .or_else(|| art_texture(app, open, layers, area, plate, (order, grid)).map(|texture| (image, texture)))?;
+        .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
     let unit = app.session.general_unit();
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
@@ -1393,28 +1394,31 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until the document, layers, area, plate or copy grid changes.
-fn art_texture(
-    app: &mut VectorcraftApp,
-    open: &mut Open,
+/// Pixel inputs shared by the marked preview and its plain artwork fallback.
+fn art_key(
+    st: &vectorcraft_engine::DocState,
     layers: PrintLayers,
     area: DRect,
-    plate: Option<(PrintSettings, &str)>,
+    plate: Option<&(PrintSettings, &str)>,
     (order, copies): (PixelOrder, Option<CopyGrid>),
-) -> Option<egui::TextureHandle> {
-    let st = app.session.active()?;
+) -> Option<ArtKey> {
     // A plate also changes with the output and color settings it is separated with.
     let separated = match &plate {
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order, copies);
+    Some((st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order, copies))
+}
+
+/// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
+fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
+    let st = app.session.active()?;
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let mut image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
+    let mut image = key.6.apply(art_image(&st.doc, key.2, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
     if let Some(copies) = &key.7 {
         image = copies.paint(&image);
     }
@@ -2118,32 +2122,28 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
+        let texture = |app: &VectorcraftApp, open: &mut Open, set: &PrintSettings, ink: Option<&str>| {
+            let plate = ink.map(|ink| (set.clone(), ink));
+            let key = art_key(app.session.active()?, set.print_layers, area, plate.as_ref(), (PixelOrder::default(), None))?;
+            art_texture(app, open, area, plate, key).map(|texture| texture.id())
+        };
+        let cyan = texture(&app, &mut open, &set, Some("Cyan")).unwrap();
+        let same = texture(&app, &mut open, &set, Some("Cyan")).unwrap();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let magenta = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let color = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let output = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).unwrap().id();
+        let composite = texture(&app, &mut open, &set, None).unwrap();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).is_none(),
-            "no context cannot upload a new plate"
-        );
+        assert!(texture(&app, &mut open, &set, Some("Cyan")).is_none(), "no context cannot upload a new plate");
         app.session = Session::new();
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).is_none(),
-            "no document cannot reuse stale art"
-        );
+        assert!(texture(&app, &mut open, &set, None).is_none(), "no document cannot reuse stale art");
     }
 }
 

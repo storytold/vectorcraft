@@ -7,9 +7,9 @@ use egui::epaint::Mesh;
 use egui::{Color32, ColorImage, Context, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, ViewportId};
 use serde_json::Value;
 use vectorcraft_doc::{Document, NodeKind};
-use vectorcraft_pdf::{PreviewMarks, PrintImage, PrintSettings};
+use vectorcraft_pdf::{PreviewMarkJob, PreviewMarks, PrintImage, PrintSettings};
 
-use super::{ART_PX, CopyGrid, DRect, Open, VectorcraftApp, egui_rect};
+use super::{ART_PX, ArtKey, CopyGrid, DRect, Open, VectorcraftApp, egui_rect};
 use crate::print::{PPD_RETRY, PpdInstant, PpdStamp, ppd_retry_due};
 
 pub(super) struct MarkedTexture {
@@ -276,6 +276,8 @@ pub(super) struct Picture {
     layout: Value,
     ppd: Option<PpdStamp>,
     sheet: usize,
+    art_key: Option<ArtKey>,
+    job: Option<Arc<PreviewMarkJob>>,
     result: Result<Option<MarkedTexture>, PpdInstant>,
 }
 
@@ -289,28 +291,37 @@ pub(super) fn picture<'a>(
     open: &'a mut Open,
     layout: &Value,
     sheet: (usize, Vec2),
-    placement: (Rect, Option<&CopyGrid>),
+    (rect, grid, art_key): (Rect, Option<&CopyGrid>, Option<&ArtKey>),
     clock: impl Fn() -> PpdInstant,
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Option<&'a MarkedTexture> {
     let st = app.session.active()?;
     let document = (st.uid, st.revision);
     let now = clock();
-    let reusable = open.marked.as_ref().is_some_and(|cached| {
-        cached.document == document
-            && cached.layout == *layout
-            && cached.ppd == open.ppd_stamp
-            && cached.sheet == sheet.0
-            && !ppd_retry_due(cached.result.as_ref().err().copied(), now)
-    });
+    let same_job = open.marked.as_ref().is_some_and(|cached| cached.document == document && cached.layout == *layout && cached.ppd == open.ppd_stamp);
+    let reusable = same_job
+        && open.marked.as_ref().is_some_and(|cached| {
+            cached.sheet == sheet.0 && cached.art_key.as_ref() == art_key && !ppd_retry_due(cached.result.as_ref().err().copied(), now)
+        });
     if !reusable {
-        let result = compose(app, &st.doc, layout, sheet, placement, art).map_err(|()| clock());
+        let mut previous = open.marked.take();
+        let art_texture = previous.as_ref().and_then(|cached| {
+            let same_image = cached.layout["settings"]["output"]["image"] == layout["settings"]["output"]["image"];
+            if art_key.is_some() && cached.art_key.as_ref() == art_key && same_image && cached.ppd == open.ppd_stamp {
+                cached.result.as_ref().ok()?.as_ref().map(|picture| picture.art.1.clone())
+            } else {
+                None
+            }
+        });
+        let mut job = if same_job { previous.as_mut().and_then(|cached| cached.job.take()) } else { None };
+        let result = compose(app, &st.doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock());
         if result.is_err()
             && let Some(ctx) = &app.ui_ctx
         {
             ctx.request_repaint_after(PPD_RETRY);
         }
-        open.marked = Some(Picture { document, layout: layout.clone(), ppd: open.ppd_stamp.clone(), sheet: sheet.0, result });
+        open.marked =
+            Some(Picture { document, layout: layout.clone(), ppd: open.ppd_stamp.clone(), sheet: sheet.0, art_key: art_key.cloned(), job, result });
     }
     let cached = open.marked.as_ref()?;
     if reusable && let (Err(failed_at), Some(ctx)) = (&cached.result, &app.ui_ctx) {
@@ -325,15 +336,19 @@ fn compose(
     layout: &Value,
     sheet: (usize, Vec2),
     (image_box, grid): (Rect, Option<&CopyGrid>),
+    (job, retained_art): (&mut Option<Arc<PreviewMarkJob>>, Option<TextureHandle>),
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Result<Option<MarkedTexture>, ()> {
     let mut resolved: PrintSettings = serde_json::from_value(layout["settings"].clone()).map_err(|_| ())?;
     // PrintSettings skips the device's edges in its saved representation.
     resolved.imageable = serde_json::from_value(layout["imageable"].clone()).map_err(|_| ())?;
     let negative = resolved.output.image == PrintImage::Negative;
-    // Print preview includes artboard backgrounds when it measures or omits a sheet.
-    let filled = doc.with_artboard_fills(0..doc.artboards.len());
-    let marks = vectorcraft_pdf::preview_marks(filled.as_ref().unwrap_or(doc), &resolved, sheet.0).map_err(|_| ())?;
+    if job.is_none() && vectorcraft_pdf::printer_marks(&resolved.marks).any() {
+        // Print preview includes artboard backgrounds when it measures or omits a sheet.
+        let filled = doc.with_artboard_fills(0..doc.artboards.len());
+        *job = PreviewMarkJob::new(filled.as_ref().unwrap_or(doc), &resolved).map_err(|_| ())?.map(Arc::new);
+    }
+    let marks = job.as_ref().and_then(|job| job.sheet(sheet.0));
     let paper = marks.as_ref().map_or_else(|| DRect::new(0.0, 0.0, f64::from(sheet.1.x), f64::from(sheet.1.y)), |marks| marks.paper);
     let tile_clip = marks.as_ref().and_then(|marks| marks.tile_clip);
     let marks = marks.and_then(placed_marks);
@@ -342,29 +357,24 @@ fn compose(
     }
     let (marks_doc, ink) = marks.map_or((None, DRect::new(0.0, 0.0, 0.0, 0.0)), |(doc, ink)| (Some(doc), ink));
     let ctx = app.ui_ctx.as_ref().ok_or(())?;
-    let mut art = art(doc);
-    if art.pixels.is_empty() {
-        return Err(());
-    }
-    if negative {
-        invert_colors(&mut art);
-    }
-    let covered_paper = if let Some(grid) = grid {
-        art = grid.paint(&art);
-        if negative { Arc::from(grid.covered_paper(image_box)) } else { Arc::default() }
-    } else {
-        Arc::default()
+    let texture = match retained_art {
+        Some(texture) => texture,
+        None => {
+            let mut art = art(doc);
+            if art.pixels.is_empty() {
+                return Err(());
+            }
+            if negative {
+                invert_colors(&mut art);
+            }
+            if let Some(grid) = grid {
+                art = grid.paint(&art);
+            }
+            ctx.load_texture("print-preview-marked-art", art, TextureOptions::LINEAR)
+        }
     };
-    let mut picture = MarkedTexture {
-        art: (image_box, ctx.load_texture("print-preview-marked-art", art, TextureOptions::LINEAR)),
-        covered_paper,
-        paper,
-        tile_clip,
-        marks_doc,
-        ink,
-        raster: None,
-        negative,
-    };
+    let covered_paper = grid.filter(|_| negative).map_or_else(Arc::default, |grid| Arc::from(grid.covered_paper(image_box)));
+    let mut picture = MarkedTexture { art: (image_box, texture), covered_paper, paper, tile_clip, marks_doc, ink, raster: None, negative };
     picture.raster_for(ctx, Vec2::ZERO)?;
     // egui takes its pass-end hooks before drawing. Install before the next pass,
     // when the dialog first paints this picture.
@@ -432,6 +442,35 @@ mod tests {
 
     fn art(_: &Document) -> ColorImage {
         ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT])
+    }
+
+    #[test]
+    fn placement_changes_reuse_pixels_and_sheet_changes_reuse_the_marks_job() {
+        let (mut app, mut open) = app();
+        app.session.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap();
+        let mut settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": true}});
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+        let original = open.marked.as_ref().unwrap();
+        let original_job = original.job.as_ref().unwrap().clone();
+        let original_art = original.result.as_ref().unwrap().as_ref().unwrap().sheet_image();
+
+        settings["placement"] = json!({"x": 12});
+        let moved = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        print_sheet(&mut app, &mut open, &moved, 0, &settings).unwrap();
+        let moved = open.marked.as_ref().unwrap();
+        let moved_job = moved.job.as_ref().unwrap().clone();
+        let moved_art = moved.result.as_ref().unwrap().as_ref().unwrap().sheet_image();
+        assert!(!Arc::ptr_eq(&original_job, &moved_job));
+        assert_ne!(original_art.0.min, moved_art.0.min);
+        assert_eq!(original_art.1.id(), moved_art.1.id(), "placement leaves the artwork pixels unchanged");
+
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        assert_eq!(preview["sheets"].as_array().unwrap().len(), 2);
+        print_sheet(&mut app, &mut open, &preview, 1, &settings).unwrap();
+        let next = open.marked.as_ref().unwrap();
+        assert!(Arc::ptr_eq(next.job.as_ref().unwrap(), &moved_job), "sheet navigation reuses the resolved mark layout");
+        assert_ne!(next.result.as_ref().unwrap().as_ref().unwrap().art.1.id(), moved_art.1.id(), "another artboard uses its own pixels");
     }
 
     #[test]
@@ -868,10 +907,10 @@ mod tests {
         bad_layout["settings"] = Value::Null;
         let area = rect_of_art();
         let start = PpdInstant::now();
-        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None), || start, art).is_none());
+        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None, None), || start, art).is_none());
         assert!(delays.lock().unwrap().contains(&PPD_RETRY));
         delays.lock().unwrap().clear();
-        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None), || start + PPD_RETRY / 2, art).is_none());
+        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None, None), || start + PPD_RETRY / 2, art).is_none());
         assert!(delays.lock().unwrap().contains(&(PPD_RETRY / 2)), "an intervening frame keeps the original retry deadline armed");
     }
 
@@ -886,7 +925,7 @@ mod tests {
         let start = PpdInstant::now();
         let mut bad_layout = pv["layout"].clone();
         bad_layout["settings"] = Value::Null;
-        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None), || start, art).is_none());
+        assert!(picture(&app, &mut open, &bad_layout, (0, Vec2::ZERO), (area, None, None), || start, art).is_none());
         assert!(failed(&open));
 
         let gesture = GestureId::new(1);
@@ -894,7 +933,7 @@ mod tests {
         let update = [EditEvent::update(gesture, proposed)].into_iter().collect();
         prepare_frame(ctx, &mut open, &update);
         let rebuilt_area = area.translate(egui::vec2(5.0, 0.0));
-        assert!(picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (rebuilt_area, None), || start, art).is_some());
+        assert!(picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (rebuilt_area, None, None), || start, art).is_some());
 
         let painter = ctx.plugin_opt::<SheetPaint>().unwrap();
         let painted_position = || painter.lock().pending.take().unwrap().1.art_box.min;
@@ -957,7 +996,7 @@ mod tests {
         let settings = json!({"ppd": {"path": path}, "autoRotate": false, "marks": {"trim": true}});
         let pv = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
         let trim = egui_rect(&rect_of(&pv["sheets"][0]["trim"]).unwrap());
-        let baseline = picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (trim, None), PpdInstant::now, art).unwrap().ink;
+        let baseline = picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (trim, None, None), PpdInstant::now, art).unwrap().ink;
         assert!(
             egui_rect(&baseline).min.x < trim.min.x && egui_rect(&baseline).max.x > trim.max.x,
             "marks surround the artwork's trim on the resolved paper"
@@ -969,7 +1008,7 @@ mod tests {
             }
             open.marked = None;
             assert_eq!(
-                picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (trim, None), PpdInstant::now, art).unwrap().ink,
+                picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (trim, None, None), PpdInstant::now, art).unwrap().ink,
                 baseline,
                 "marks keep their position on the original preview"
             );
@@ -987,17 +1026,17 @@ mod tests {
         let image = rect_of_art();
         let start = PpdInstant::now();
         let ctx = app.ui_ctx.take();
-        assert!(picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), || start, art).is_none());
+        assert!(picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), || start, art).is_none());
         assert!(failed(&open));
         app.ui_ctx = ctx;
         assert!(
-            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), || start + PPD_RETRY / 2, art).is_none(),
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), || start + PPD_RETRY / 2, art).is_none(),
             "failed renders wait for the bounded retry interval"
         );
         let deadline = || start + PPD_RETRY;
-        let first = picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), deadline, art).unwrap().art.1.id();
+        let first = picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, art).unwrap().art.1.id();
         let cached =
-            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), deadline, |_| panic!("cached art is not rendered again"))
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, |_| panic!("cached art is not rendered again"))
                 .unwrap()
                 .art
                 .1
@@ -1006,13 +1045,17 @@ mod tests {
         assert!(!failed(&open));
         let pv = app.session.execute("print.preview", &json!({})).unwrap();
         assert!(
-            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), deadline, |_| panic!("disabled marks need no raster")).is_none()
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, |_| panic!("disabled marks need no raster"))
+                .is_none()
         );
         assert!(!failed(&open), "disabled marks are a successful empty result");
-        assert!(picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), deadline, |_| panic!("empty results stay cached")).is_none());
+        assert!(
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, |_| panic!("empty results stay cached"))
+                .is_none()
+        );
         app.session = Session::new();
         assert!(
-            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None), deadline, art).is_none(),
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, art).is_none(),
             "closed documents cannot reuse textures"
         );
     }
