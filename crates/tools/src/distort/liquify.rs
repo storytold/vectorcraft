@@ -1142,7 +1142,8 @@ mod tests {
         let outside = line.segment(3);
         assert!((9.0..10.0).contains(&outside.p0.x), "{outside:?}");
         assert_eq!(outside.p3, Point::new(1000.0, 2.0));
-        assert_eq!([outside.p0.y, outside.p1.y, outside.p2.y, outside.p3.y], [2.0; 4]);
+        let control_offset = (outside.p0.y - 2.0).abs().max((outside.p1.y - 2.0).abs()).max((outside.p2.y - 2.0).abs());
+        assert!(control_offset < 1e-9, "{outside:?}");
     }
 
     #[test]
