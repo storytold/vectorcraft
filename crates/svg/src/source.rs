@@ -214,7 +214,8 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             })
             .transpose()?;
         if id.is_some() || class.is_some() || path.is_some() {
-            for (attribute, changed) in [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())] {
+            let attribute_edits = [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
+            for (attribute, changed) in attribute_edits {
                 if changed {
                     patches.push(SourcePatch {
                         node,
