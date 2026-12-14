@@ -1717,6 +1717,22 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
+/// on.
+#[test]
+fn the_circle_tool_s_control_bar_has_round_sizes_and_the_size_from_a_center() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("circle");
+    let mut bar = control_shown(app);
+    bar.click("Round Sizes").settle();
+    assert_eq!(bar.app().session.tool_options()["roundSizes"], json!(true));
+    assert!(!bar.shows("Size:"));
+    bar.click("From Center").settle();
+    assert!(bar.shows("Size:"));
+}
+
 /// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
 /// unchecks it, and a second click turns it on again.
 #[test]
@@ -3293,7 +3309,7 @@ fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
 }
 
 /// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
-/// every width that shows the Character group, Opacity, Recolor Artwork and the Style picker show too, the Paragraph
+/// every width that shows the Character group, Opacity, Recolor Artwork and the Style chip show too, the Paragraph
 /// group leaves before the Character group, the Align buttons leave before the Paragraph group, and some width shows
 /// Opacity without them.
 #[test]
@@ -4033,11 +4049,11 @@ fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::Te
     face
 }
 
-/// The Control bar's Style picker is a swatch of the style the selection is linked to: the field shows that style's
+/// The Control bar's Style chip is a swatch of the style the selection is linked to: the chip shows that style's
 /// thumbnail, and white once the selection is linked to no style. It paints no style's name, and it keeps its width
 /// whether the selection is linked or not and when a style with a long name is added.
 #[test]
-fn the_control_bar_style_picker_is_a_swatch_of_the_linked_style() {
+fn the_control_bar_style_chip_is_a_swatch_of_the_linked_style() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -4232,8 +4248,12 @@ fn control_bar_panel_links_open_anchored_popovers() {
     let style_link = caption(&bar, "Style:").expect("Style: link");
     assert!(bar.find("Break Link to Graphic Style").is_none(), "Graphic Styles popover starts closed");
     bar.click_on(&style_link).settle();
-    let break_link = bar.find("Break Link to Graphic Style").unwrap_or_else(|| panic!("Graphic Styles popover opens: {:?}", bar.names()));
-    assert_anchored(&bar, &style_link, &break_link, "Style:");
+    assert!(bar.find("Break Link to Graphic Style").is_some(), "Graphic Styles popover opens: {:?}", bar.names());
+    // The footer's buttons sit at the popover's ends, so the popover itself is checked against the link.
+    let tree = bar.tree();
+    let popover = bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| tree.name_of(t.node) == Some("Graphic Styles"));
+    let popover = popover.unwrap_or_else(|| panic!("the Graphic Styles popover is a dialog: {:?}", bar.names()));
+    assert_anchored(&bar, &style_link, &popover, "Style:");
     bar.click_on(&style_link).settle();
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
@@ -4304,6 +4324,161 @@ fn control_bar_swatch_popovers_fit_their_swatches() {
         }
         assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
     }
+}
+
+/// The Control bar over a document with one selected rectangle, in a window with room for every member.
+fn style_bar() -> Shown {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 900.0)).settle();
+    bar
+}
+
+/// The Style chip after the "Style:" link: the control named Graphic Styles that is not its popover.
+fn style_chip(bar: &Shown) -> Target {
+    let tree = bar.tree();
+    tree.keys()
+        .into_iter()
+        .filter(|key| tree.name_of(*key) == Some("Graphic Styles") && tree.role_of(*key) != Some(Role::DIALOG))
+        .find_map(|key| bar.fixture.target(key))
+        .expect("the Style chip is shown")
+}
+
+/// The open popovers of the Style link and chip.
+fn style_popovers(bar: &Shown) -> Vec<egui::Rect> {
+    let tree = bar.tree();
+    bar.fixture.by_role(Role::DIALOG).into_iter().filter(|t| tree.name_of(t.node) == Some("Graphic Styles")).map(|t| t.rect).collect()
+}
+
+/// The Style link and the Style chip open the same popover, the Graphic Styles panel with its footer, under the chip.
+/// A second click on either closes it, and a press and click on the other one leaves it open where it is.
+#[test]
+fn the_style_link_and_chip_open_one_popover() {
+    let mut bar = style_bar();
+    let (link, chip) = (caption(&bar, "Style:").expect("the Style: link"), style_chip(&bar));
+    let mut opened = Vec::new();
+    for (name, first, other) in [("link", &link, &chip), ("chip", &chip, &link)] {
+        assert!(style_popovers(&bar).is_empty(), "{name}: the popover starts closed");
+        bar.click_on(first).settle();
+        let shown = style_popovers(&bar);
+        assert_eq!(shown.len(), 1, "{name}: one popover opens: {:?}", bar.names());
+        for control in ["Break Link to Graphic Style", "New Graphic Style (Alt-click to name it)"] {
+            let button = bar.find(control).unwrap_or_else(|| panic!("{name}: the panel's footer shows {control}: {:?}", bar.names()));
+            assert!(shown[0].contains_rect(button.rect), "{name}: {control} {:?} sits inside the popover {shown:?}", button.rect);
+        }
+        assert!(shown[0].top() >= chip.rect.bottom() - 2.0, "{name}: the popover {shown:?} opens below the chip {:?}", chip.rect);
+        assert!((shown[0].left() - chip.rect.left()).abs() < 1.0, "{name}: the popover {shown:?} starts where the chip {:?} does", chip.rect);
+        opened.push(shown.clone());
+
+        bar.fixture.press(other);
+        assert_eq!(style_popovers(&bar), shown, "{name}: a press on the other control leaves the popover as it is");
+        bar.fixture.release(other);
+        bar.advance(1.0).settle();
+        assert_eq!(style_popovers(&bar), shown, "{name}: a click on the other control leaves the popover open in place");
+        bar.click_on(other).advance(1.0).settle();
+        assert!(style_popovers(&bar).is_empty(), "{name}: a second click on that control closes it");
+
+        bar.click_on(first).settle();
+        bar.click_on(first).advance(1.0).settle();
+        assert!(style_popovers(&bar).is_empty(), "{name}: a second click on the control that opened it closes it");
+    }
+    assert_eq!(opened[0], opened[1], "the link and the chip open the popover at one place and size");
+}
+
+/// A click outside the popover and Escape close it, and Enter on the focused chip opens it again.
+#[test]
+fn the_style_popover_closes_outside_and_opens_by_key() {
+    let mut bar = style_bar();
+    let chip = style_chip(&bar);
+    bar.click_on(&chip).settle();
+    bar.click_at(egui::pos2(1200.0, 850.0)).advance(1.0).settle();
+    assert!(style_popovers(&bar).is_empty(), "a press outside closes the popover");
+    // It is closed for both controls: one click on either opens it.
+    bar.click_on(&chip).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "a click after a close outside opens it");
+    bar.key(egui::Key::Escape).advance(1.0).settle();
+    assert!(style_popovers(&bar).is_empty(), "Escape closes the popover");
+    bar.key(egui::Key::Enter).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "Enter on the chip, which has the focus again, opens it");
+}
+
+/// Escape gives the keyboard focus back to the control whose click opened the popover. A popover that is open when the
+/// selection goes away, and the Style controls with it, stays closed once art is selected again.
+#[test]
+fn the_style_popover_gives_focus_back_and_closes_with_its_controls() {
+    let mut bar = style_bar();
+    let link = caption(&bar, "Style:").expect("the Style: link");
+    bar.click_on(&link).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "the link opens the popover");
+    bar.key(egui::Key::Escape).advance(1.0).settle();
+    assert!(style_popovers(&bar).is_empty(), "Escape closes the popover");
+    let link = caption(&bar, "Style:").expect("the Style: link");
+    assert_eq!(bar.tree().focused_key(), link.node, "Escape gives the focus back to the link that opened the popover");
+
+    bar.click_on(&link).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "the link opens the popover again");
+    let selected = bar.app().session.active().unwrap().selection.objects.clone();
+    bar.app().run("select.set", json!({ "ids": [] })).unwrap();
+    bar.settle();
+    assert!(caption(&bar, "Style:").is_none() && style_popovers(&bar).is_empty(), "with nothing selected the Style controls go");
+    bar.app().run("select.set", json!({ "ids": selected })).unwrap();
+    bar.settle();
+    assert!(caption(&bar, "Style:").is_some(), "selecting the art again shows the Style controls");
+    assert!(style_popovers(&bar).is_empty(), "the popover stays closed until a click opens it");
+}
+
+#[test]
+fn both_style_controls_announce_the_same_open_state() {
+    let mut bar = style_bar();
+    let link = caption(&bar, "Style:").expect("the Style: link");
+    let assert_state = |bar: &Shown, open| {
+        let tree = bar.tree();
+        for target in [caption(bar, "Style:").expect("the Style: link"), style_chip(bar)] {
+            assert_eq!(tree.has_popup_of(target.node), Some(craft::ui::contract::PopupKind::Dialog));
+            assert_eq!(tree.expanded_of(target.node), Some(open));
+        }
+    };
+    assert_state(&bar, false);
+    bar.click_on(&link).settle();
+    assert_state(&bar, true);
+    bar.key(egui::Key::Escape).advance(1.0).settle();
+    assert_state(&bar, false);
+}
+
+/// The Graphic Styles popover is as tall as its styles and footer: a taller window leaves its height alone. A style
+/// clicked in it applies to the selection at once, in one undo step, and the popover stays open.
+#[test]
+fn the_style_popover_fits_its_styles_and_applies_one_at_once() {
+    let mut bar = style_bar();
+    let (link, chip) = (caption(&bar, "Style:").expect("the Style: link"), style_chip(&bar));
+    let mut heights = Vec::new();
+    for tall in [900.0, 1800.0] {
+        bar.room(egui::vec2(2400.0, tall)).settle();
+        bar.click_on(&link).settle();
+        heights.push(style_popovers(&bar)[0].height());
+        bar.click_on(&link).advance(1.0).settle();
+    }
+    assert!((heights[0] - heights[1]).abs() < 1.0, "a taller window leaves the popover's height alone: {heights:?}");
+
+    bar.click_on(&chip).settle();
+    let (name, before) = {
+        let app = bar.app();
+        let st = app.session.active().unwrap();
+        let style = st.doc.graphic_styles.iter().find(|g| g.name != vectorcraft_doc::DEFAULT_GRAPHIC_STYLE).expect("a new document has styles");
+        (style.name.clone(), st.history.undo.len())
+    };
+    bar.click(&name).settle();
+    {
+        let app = bar.app();
+        let linked = app.session.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked));
+        assert_eq!(linked, Some((name, true)), "the clicked style is applied");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1, "in one undo step");
+    }
+    assert_eq!(style_popovers(&bar).len(), 1, "the popover stays open");
 }
 
 /// The Stroke popover that the Control bar's Stroke: link and the Properties panel's Stroke link open is as wide as a
@@ -4402,15 +4577,13 @@ fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut eg
         bar.click(other).advance(1.0).settle();
         assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
     }
-    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
-    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
-    let closed = menus(&bar);
-    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    // The swatches have a footer with Show Swatch Kinds; the mixer has none.
+    let swatches = |bar: &Shown| bar.find("Show Swatch Kinds").is_some();
     bar.click("Fill").settle();
-    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    assert!(swatches(&bar), "{place}: a plain click opens the swatches");
     bar.fixture.hold(egui::Modifiers::SHIFT);
     bar.click("Fill").settle();
-    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && !swatches(&bar), "{place}: a Shift-click switches the open popover to the mixer");
     bar.click("Fill").advance(1.0).settle();
     bar.fixture.hold(egui::Modifiers::NONE);
     assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");

@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -464,7 +464,8 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
-/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. With
+/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. A
+/// size gives the circle from one point or a center ([`sized_circle`]). With
 /// `anchors: "points"` the circle is a plain path with an anchor at each point
 /// ([`shapes::circle_with_anchors_at`]); otherwise it is a live ellipse. One undo step, named as an
 /// Ellipse tool drag is.
@@ -472,6 +473,8 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.circleThroughPoints";
     const SAME: &str = "no circle passes through these points: two are the same or all three lie on one line";
     let (center, radius, points) = match p.get("center") {
+        // A size given as a number.
+        _ if SIZE_KEYS.iter().any(|k| crate::cmd::given(p, k).is_some()) => sized_circle(p, C)?,
         // From a center: the circle at `center` whose edge passes through the one point. A null
         // `center` is refused, as a null `points` with a center is.
         Some(c) => {
@@ -520,6 +523,42 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
     Ok(out)
+}
+
+/// The params that give a circle's size, or the direction it is drawn in, by number.
+const SIZE_KEYS: [&str; 3] = ["diameter", "radius", "angle"];
+
+/// The center, radius and points of the circle `p` gives `cmd` by its size: `diameter` from the one
+/// point in `points` in the direction `angle`, or `diameter` or `radius` around `center`, with its
+/// point on the outline at `angle`.
+fn sized_circle(p: &Value, cmd: &str) -> Result<(Point, f64, Vec<Point>)> {
+    use vectorcraft_tools::value_box::point_at;
+    let given = |key: &str| crate::cmd::given(p, key);
+    let size = |key: &str| super::pathops::length_given(p, key, cmd);
+    let angle = number_or(p, "angle", 0.0, cmd)?;
+    let (diameter, radius) = match (size("diameter")?, size("radius")?) {
+        (Some(d), None) => (d, d / 2.0),
+        (None, Some(r)) if given("center").is_some() => (r * 2.0, r),
+        (None, Some(_)) => return Err(bad(cmd, "`radius` needs `center`")),
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `diameter` or `radius`, not both")),
+        (None, None) => return Err(bad(cmd, "`angle` needs `diameter` or `radius`")),
+    };
+    if !(radius > 0.0 && diameter.is_finite() && angle.is_finite()) {
+        return Err(bad(cmd, "the circle's size must be greater than 0"));
+    }
+    if let Some(c) = given("center") {
+        if given("points").is_some() {
+            return Err(bad(cmd, "with `center`, give `points` or a size, not both"));
+        }
+        let c = pair(c).ok_or_else(|| bad(cmd, "`center` must be an [x, y] pair of numbers"))?;
+        return Ok((c, radius, vec![point_at(c, radius, angle)]));
+    }
+    let one = given("points").and_then(Value::as_array).and_then(|v| match v.as_slice() {
+        [q] => pair(q),
+        _ => None,
+    });
+    let a = one.ok_or_else(|| bad(cmd, "with `diameter`, `points` must hold one [x, y] pair of numbers, or give `center`"))?;
+    Ok((point_at(a, radius, angle), radius, vec![a, point_at(a, diameter, angle)]))
 }
 
 /// The point an `[x, y]` pair of finite numbers gives.

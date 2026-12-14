@@ -339,6 +339,12 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
+pub(crate) fn update_reply_status(reply: &Value) -> String {
+    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+}
+
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
 pub(crate) fn relinked_status_missed(n: usize, missed: &[&str]) -> String {
     if missed.is_empty() {
@@ -695,7 +701,7 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
     let any = !f.rows.is_empty();
     let editable = f.rows.iter().any(|r| r["linked"] == true && !status_is(r, "missing"));
     match act {
-        Act::Relink => any && file_asks::can(app, PickKind::Open),
+        Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
@@ -729,7 +735,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+            report(app, r, update_reply_status);
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),

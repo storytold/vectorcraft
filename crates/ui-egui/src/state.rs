@@ -312,6 +312,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),
+    (crate::panels::repeater::ID, "Repeater", "layout-grid"),
     ("stroke", "Stroke", "dc-stroke"),
     ("gradient", "Gradient", "dc-gradient"),
     ("transparency", "Transparency", "dc-transparency"),
@@ -1021,6 +1022,9 @@ pub struct UiState {
     /// row (#6617). Separate from the Color panel's.
     #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
     pub swatches_show_recent_colors: bool,
+    /// Show Recent Colors of the Swatches panel in a Fill/Stroke chip pop-up, whose menu sets it.
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub swatches_popup_show_recent_colors: bool,
     /// The SVG Options chosen last (`svg` object of the export/save commands; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
@@ -1185,6 +1189,9 @@ pub struct UiState {
     /// The panel parts a panel menu's Hide Options turned off. Not saved.
     #[serde(skip)]
     pub hidden_parts: BTreeSet<&'static str>,
+    /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
+    #[serde(skip)]
+    pub(crate) popup_views: crate::panels::popup_view::PopupViews,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
@@ -1708,6 +1715,7 @@ impl Default for UiState {
             new_swatch: None,
             color_wheel: Default::default(),
             swatches_show_recent_colors: true,
+            swatches_popup_show_recent_colors: true,
             svg_options: Value::Null,
             place_link: true,
             place_import_options: true,
@@ -1757,6 +1765,7 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
+            popup_views: Default::default(),
             paint_popover: None,
             paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),

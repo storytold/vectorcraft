@@ -9,6 +9,7 @@ use super::libraries::SwatchLibraries;
 use super::library_panel;
 use super::{View, active_paint, index_of, selected};
 use crate::VectorcraftApp;
+use crate::panels::popup_view;
 
 /// The selected swatches and groups that can be deleted: every color group in the document and
 /// every swatch that `Swatch::is_reserved` does not reserve (None and Registration). Names the
@@ -197,7 +198,16 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     rows
 }
 
-/// The enabled and checked state of the menu's rows.
+/// The rows of the panel's menu in a Fill/Stroke chip pop-up, which set what the pop-up shows: its view, Show Find
+/// Field and Show Recent Colors. The footer has its Show Swatch Kinds.
+pub(crate) fn popup_menu_rows() -> Vec<PanelRow> {
+    let row = |command| PanelRow::Command(popup_view::command(command));
+    let mut rows: Vec<PanelRow> = View::ALL.iter().map(|(v, _)| row(view_ref(*v))).collect();
+    rows.extend([PanelRow::Separator, row(CommandRef::new(id("showFind"))), row(CommandRef::new(id("showRecent")))]);
+    rows
+}
+
+/// The enabled and checked state of the menu's rows, and of [`popup_menu_rows`].
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let sel = selected(app);
     let index = if sel.is_empty() { Default::default() } else { index_of(app) };
@@ -223,6 +233,15 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(v == app.ui.swatches_view));
     }
+    let popup = &app.ui.popup_views.swatches;
+    let mut popup_row = |command, label, on| {
+        states.set(popup_view::command(command), CommandState::new().title(crate::i18n::t(label)).checked(on));
+    };
+    for (v, label) in View::ALL {
+        popup_row(view_ref(v), label, v == popup.view);
+    }
+    popup_row(CommandRef::new(id("showFind")), "Show Find Field", popup.show_find);
+    popup_row(CommandRef::new(id("showRecent")), "Show Recent Colors", app.ui.swatches_popup_show_recent_colors);
     let names = [
         ("newSwatch", "New Swatch…"),
         ("newColorGroup", "New Color Group…"),
@@ -246,9 +265,15 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     crate::panels::name_rows(states, names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label)).chain(views));
 }
 
-/// Runs panel menu row `id` (`ui.swatches.<row>`); `None` for another panel's id.
+/// Runs panel menu row `id` (`ui.swatches.<row>`), for the pop-up with the param `popup` true; `None` for another
+/// panel's id.
 pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result<Value, String>> {
     let row = row.strip_prefix(ROW)?.strip_prefix('.')?;
+    popup_view::run(app, params, |app| run_row(app, row, params)).unwrap_or_else(|e| Some(Err(e)))
+}
+
+/// [`run`] for the settings in place, the panel's or the pop-up's.
+fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result<Value, String>> {
     let sel = selected(app);
     let (del, opts, group) = (deletable(app, &sel), editable(app, &sel), selected_group(app, &sel));
     let done = Ok(Value::Null);
