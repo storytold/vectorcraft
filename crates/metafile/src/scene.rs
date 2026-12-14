@@ -306,6 +306,9 @@ impl<'a> Scene<'a> {
             return;
         };
         let paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         let outline = if self.clips {
             // Nothing to clip by hides the clipped art (as on the canvas).
             let Some((path, rule)) = vectorcraft_effects::clip_outline(first) else { return };
