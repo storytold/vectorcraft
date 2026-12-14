@@ -1,10 +1,12 @@
 use craft::automation::ControlChannel;
+use craft::color_ui::ui::InkDecimals;
 use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
+use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
@@ -12,6 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
+use craft::ui::runtime::cursor::ToolCursorSize;
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -74,6 +77,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
@@ -145,6 +149,8 @@ impl VectorcraftApp {
                 worker_started: false,
                 slices: None,
                 print_tiling: None,
+                print_tiling_failed: None,
+                print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
                 find_font: None,
                 missing_fonts: vec![],
@@ -162,6 +168,7 @@ impl VectorcraftApp {
                 selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
+                content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,
@@ -183,6 +190,9 @@ impl VectorcraftApp {
                 host_caps_lock: None,
                 theme_handle_side: None,
                 committed_preview: false,
+                value_keys: vec![],
+                value_said: None,
+                contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -196,6 +206,7 @@ impl VectorcraftApp {
                 trace_presets: None,
                 trace_target: None,
                 attributes_info: None,
+                repeater_info: None,
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -278,12 +289,15 @@ impl VectorcraftApp {
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
+            edit_previews: Default::default(),
+            settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
             cut_dialog: None,
+            canceled_cut_worker: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -513,6 +527,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        crate::canvas::value_box::note_keys(self, ctx, raw);
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -906,10 +921,13 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        crate::font_studio::show(self, &ctx);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        // The shell's current visibility is available only after its pass, including Tab hiding.
+        panels::properties::cancel_hidden_focus(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);
@@ -994,6 +1012,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);
+    // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
+    root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
@@ -1001,6 +1021,11 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
+    root.values.set(RulerStrip::Slim);
+    // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
+    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
+    root.values.set(InkDecimals::Hundredths);
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the

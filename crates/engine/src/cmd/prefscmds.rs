@@ -82,6 +82,16 @@ pub const UNITS: &[(&str, &str)] = &[
     ("yards", "Yards"),
     ("feet", "Feet"),
 ];
+/// The Type preference and workspace choices, including the unit for Japanese font sizes.
+pub const TYPE_UNITS: &[(&str, &str)] = &{
+    let mut out = [(Unit::Q.key(), Unit::Q.label()); UNITS.len() + 1];
+    let mut i = 0;
+    while i < UNITS.len() {
+        out[i] = UNITS[i];
+        i += 1;
+    }
+    out
+};
 /// What Units › East Asian Type offers, as (`Unit::key`, `Unit::label`): [`Unit::EAST_ASIAN`].
 pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     let mut out = [("", ""); Unit::EAST_ASIAN.len()];
@@ -161,6 +171,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
+    p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
@@ -237,7 +248,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
-    p!("unitsType", "Units", "", "Type", choice(UNITS)),
+    p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
@@ -454,6 +465,16 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
+    p!(
+        "transparencyGridSize",
+        "Guides & Grid",
+        "Transparency Grid",
+        "Grid Size",
+        choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+    ),
+    p!("transparencyGridColor1", "Guides & Grid", "Transparency Grid", "Grid Color 1", color),
+    p!("transparencyGridColor2", "Guides & Grid", "Transparency Grid", "Grid Color 2", color),
     // Object → Create Trim Marks, Effect → Crop Marks
     p!("japaneseCropMarks", "General", "Options", "Use Japanese Crop Marks", bool),
     // Appearance panel menu

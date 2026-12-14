@@ -981,6 +981,52 @@ fn a_changed_or_shared_own_save_as_writes_a_file() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 5][..]));
 }
 
+/// A `var` without a value that names the variable again leaves its value as it is (ECMA-262 3rd
+/// edition, section 10.1.3), so its `saveAs` stays the script's own, first, last or in the middle of
+/// the statement, and in a loop. A `for … in` that names it gives it another value, a use as a value
+/// in a call or an array may share it, and a function body's own `var` of that name is another
+/// variable: their calls write a file.
+#[test]
+fn a_var_without_a_value_keeps_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}}; var c = {saveAs: function () {}};\n",
+        "var d = {saveAs: function () {}}; var e = {saveAs: function () {}}; var g = {saveAs: function () {}};\n",
+        "var a;\n",
+        "a.saveAs(f);\n",
+        "var x = 1, b, y;\n",
+        "b.saveAs(f);\n",
+        "var y = 2, a;\n",
+        "a.saveAs(f);\n",
+        "var z = 3, b\n",
+        "b.saveAs(f);\n",
+        "while (again()) { g.saveAs(f); var g; }\n",
+        "for (var c in o) {}\n",
+        "c.saveAs(f);\n",
+        "function h() { var b; b.saveAs(f); }\n",
+        "var u = use(1, d);\n",
+        "d.saveAs(f);\n",
+        "var v = [1, e];\n",
+        "e.saveAs(f);\n",
+        "use(a);\n",
+        "a.saveAs(f);\n",
+        "var k = {saveAs: function () {}};\n",
+        "configure(options.var, k, 0);\n",
+        "k.saveAs(f);\n",
+        "var m = {saveAs: function () {}};\n",
+        "o.var\n",
+        "m;\n",
+        "m.saveAs(f);\n",
+        "var n = {saveAs: function () {}};\n",
+        "xml.(remember(@var, n, 0));\n",
+        "n.saveAs(f);\n",
+        "var q = {saveAs: function () {}};\n",
+        "var wrapper = {var: 0, q};\n",
+        "q.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[14, 15, 17, 19, 21, 24, 28, 31, 34][..]));
+}
+
 /// A variable assigned in a loop may hold a document when a later iteration calls its `saveAs`,
 /// before the assignment in the text: the call writes a file. One assigned only after a loop does
 /// not.

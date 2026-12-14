@@ -1739,6 +1739,100 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
     assert_eq!(d.graphic_styles, Document::new(1.0, 1.0).graphic_styles, "{warnings:?}");
 }
 
+/// A style that paints with a pattern whose tile uses Ink at half tint.
+fn fallback_pattern_with_spot(page: Document, other: &str, stroke: bool) -> Document {
+    let tile = "%AI3_BeginPattern: (Ink Tile)\n(Ink Tile) 0 0 4 4\n%_0 0 1 0 (Ink) 0.5 0 Xx\n\
+                %_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                  (Ink Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
+                  %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let styles = if stroke { styles.replace("0 1 Xd", "0 R\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd") } else { styles.to_string() };
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0);
+    assert!(!read, "the style comes in with the PDF part: {warnings:?}");
+    d
+}
+
+fn assert_fallback_tile_ink(d: &Document, expected_name: &str) {
+    use vectorcraft_color::{Color, Paint};
+
+    let style = d.graphic_style("Tile Fill").expect("the named pattern style is present");
+    let Paint::Pattern { pattern, .. } = style.appearance.fill_paint() else { panic!("expected the pattern fill") };
+    let tile = d.pattern(&pattern).expect("the style's tile is present");
+    let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let swatch = d.swatch(expected_name).expect("the named spot used only inside the tile must come along");
+    assert!(swatch.spot);
+    assert_eq!(swatch.paint, Paint::solid(ink));
+    assert_eq!(tile.art[0].appearance.fill_paint(), Paint::Solid { color: ink.tinted(0.5), swatch: Some(expected_name.into()), tint: 0.5 });
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_keeps_its_spot_ink() {
+    let d = fallback_pattern_with_spot(pdf_part(10.0, 86.0), "", false);
+    assert_fallback_tile_ink(&d, "Ink");
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_preserves_a_conflicting_page_ink() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let mut page = pdf_part(10.0, 86.0);
+    let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
+    let d = fallback_pattern_with_spot(page, "", true);
+    assert_eq!(d.swatch("Ink").unwrap().paint, page_ink);
+    assert_fallback_tile_ink(&d, "Ink 2");
+    let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let stroke = d.graphic_style("Tile Fill").unwrap().appearance.stroke_paint();
+    assert_eq!(stroke, Paint::Solid { color: ink.tinted(0.25), swatch: Some("Ink 2".into()), tint: 0.25 });
+}
+
+#[test]
+fn recovered_pattern_review_installs_an_undeclared_stroke_ink_beside_the_page_ink() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let tile = "%AI3_BeginPattern: (Process Tile)\n(Process Tile) 0 0 4 4\n%_0 g\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Stroke) /Name ,\n/SimpleStyle :\n(Process Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Stroke)\n%AI9_EndArtStyleList\n";
+    for conflict in [false, true] {
+        let mut page = pdf_part(10.0, 86.0);
+        let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        if conflict {
+            page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
+        }
+        let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), page, vec![], false, true, 1.0);
+        assert!(!read, "{warnings:?}");
+        let name = if conflict { "Ink 2" } else { "Ink" };
+        let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+        let swatch = d.swatch(name).expect("the stroke's full ink must be installed");
+        assert!(swatch.spot);
+        assert_eq!(swatch.paint, Paint::solid(ink));
+        assert_eq!(
+            d.graphic_style("Tile Stroke").unwrap().appearance.stroke_paint(),
+            Paint::Solid { color: ink.tinted(0.25), swatch: Some(name.into()), tint: 0.25 }
+        );
+        if conflict {
+            assert_eq!(d.swatch("Ink").unwrap().paint, page_ink);
+        }
+    }
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_shares_its_renamed_ink_with_symbols() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let mut page = pdf_part(10.0, 86.0);
+    let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink, global: true, spot: true });
+    let art = "0 0 1 0 (Ink) 0.5 0 Xx\n0 0 m\n4 0 L\n4 4 L\n0 4 L\nf\n";
+    let symbol = symbol_def("Ink Symbol", art, 1);
+    let symbols = format!("%AI5_Begin_NonPrinting\n{symbol}%AI5_End_NonPrinting--\n%AI24_BeginSymbolList\n(Ink Symbol)\n%AI24_EndSymbolList\n");
+    let d = fallback_pattern_with_spot(page, &symbols, false);
+    assert_fallback_tile_ink(&d, "Ink 2");
+    let symbol = d.symbols.iter().find(|s| s.name == "Ink Symbol").expect("the symbol is present");
+    let mut shared_ink = false;
+    vectorcraft_doc::swatches::node_colors(&symbol.art, &mut |_, link| shared_ink |= link == Some("Ink 2"));
+    assert!(shared_ink && d.swatch("Ink 3").is_none(), "the file's artwork shares a single imported ink");
+}
+
 /// A graphic style library whose artboard is its page in the units of a `UserUnit` of 10 comes in
 /// with its styles' stroke weights and effects ten times as large, as the page's art is; one whose
 /// artboard is the page in points keeps them. Without a `UserUnit`, a Large Canvas library whose
@@ -2024,6 +2118,32 @@ fn an_ai_symbol_librarys_symbols_bring_their_images_and_style_links() {
     }
     let named: Vec<&str> = linked.iter().filter_map(|id| d.graphic_styles.iter().find(|g| g.id == *id)).map(|g| g.name.as_str()).collect();
     assert_eq!(named, ["Thick"], "{linked:?}");
+}
+
+#[test]
+fn a_symbol_and_its_linked_style_use_the_same_trim_scale_on_a_larger_pdf_crop() {
+    let board = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+        %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
+        %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+    let path = "-2 -2 m\n-2 2 L\n2 2 L\n2 -2 L\n-2 -2 L\n";
+    let hidden: String = path.lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("0 Ae\nu\n0 0 0 0 0 0 1 XA\n0 J 0 j 3 w 10 M []0 d\n{path}S\nU\n{hidden}%_S\n1 (Thick) XW\n");
+    let symbols = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Line", &styled, 5));
+    let data = style_library(&format!("{board}{symbols}"));
+    let layers =
+        crate::AiLayers::decode(&private(&data)).with_pdf_crop_box().with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(1000.0, 1000.0)]));
+    let (d, warnings, read) = crate::layered_ai_from(layers, Document::new(1200.0, 1100.0), vec![], false, true, 10.0, Default::default());
+    assert!(!read, "the selected PDF crop is kept: {warnings:?}");
+    let style = d.graphic_style("Thick").unwrap();
+    assert_eq!(style.appearance.stroke_width(), 30.0);
+    let symbol = d.symbols.iter().find(|s| s.name == "Line").unwrap();
+    let mut linked_widths = Vec::new();
+    vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |node| {
+        if node.extras().graphic_style == Some(style.id) {
+            linked_widths.push(node.appearance.stroke_width());
+        }
+    });
+    assert_eq!(linked_widths, [style.appearance.stroke_width()], "the symbol retains the same stroke as its linked style");
 }
 
 /// The instances of a symbol library's symbols that would draw more than
@@ -2578,13 +2698,17 @@ fn a_pdf_of_its_second_artboard_is_compared_on_that_artboard() {
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(40.0, 20.0), "Hi", style);
     let (layer_id, id) = (pdf.layers[0].id, pdf.alloc_id());
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
-    assert!(read, "{w:?}");
-    assert_eq!(d.artboards.len(), 2, "both artboards are kept");
-    let texts = text_of(&d.layers[0]);
-    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
-    let [.., e, f] = texts[0].xf.as_coeffs();
-    assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    for explicit_crop in [false, true] {
+        let layers = crate::AiLayers::decode(&private(&art));
+        let layers = if explicit_crop { layers.with_pdf_crop_box() } else { layers };
+        let (d, w, read) = crate::layered_ai_from(layers, pdf.clone(), vec![], false, false, 1.0, crate::NameEncoding::default());
+        assert!(read, "{w:?}");
+        assert_eq!(d.artboards.len(), 2, "both artboards are kept");
+        let texts = text_of(&d.layers[0]);
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
+        let [.., e, f] = texts[0].xf.as_coeffs();
+        assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    }
 }
 
 /// Two 100-point artboards, the second 50 below the first (art space, y up), as the editing data
@@ -2608,6 +2732,26 @@ fn two_pages(second: Option<(f64, f64)>) -> Document {
         page.insert(Some(layer), 1, square).unwrap();
     }
     page
+}
+
+/// Every explicit crop page must match an editing artboard, including pages after the first.
+#[test]
+fn an_explicit_crop_box_checks_every_page_size() {
+    let art = private(&native(&(TWO_BOARDS.to_string() + &layer("Art", true, &square(10, 10)))));
+    let open = |page| crate::layered_ai_from(crate::AiLayers::decode(&art).with_pdf_crop_box(), page, vec![], false, true, 1.0, Default::default());
+    let page = two_pages(None);
+    let (_, notes, read) = open(page.clone());
+    assert!(read, "matching sizes accept trusted editing art: {notes:?}");
+    let mut mismatch = page;
+    mismatch.artboards[1].rect.x1 += 20.0;
+    let expected = mismatch.artboards.clone();
+    let (fallback, notes, read) = open(mismatch);
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.artboards, expected);
+    assert!(notes.iter().any(|n| n.contains("artboards do not match the PDF crop boxes")), "{notes:?}");
+    let (_, notes, read) = open(Document::new(120.0, 100.0));
+    assert!(!read, "a mismatched first page fails too: {notes:?}");
+    assert!(notes.iter().any(|n| n.contains("editing data is for a")), "{notes:?}");
 }
 
 /// The layers are compared with every page: art that they draw on the second artboard and its page
@@ -2956,6 +3100,53 @@ fn editing_data_for_the_page_at_another_scale_names_the_scale() {
     let large = art.replace(" 0 0 100 100", " 0 0 2000 2000");
     let (_, w, _) = crate::layered_ai(&private(&large), Document::new(2000.8, 2000.8), vec![], false, false, 1.0);
     assert!(w.iter().any(|w| w.contains("for a 2000 × 2000 pt page, not the file's 2000.8 × 2000.8 pt page)")), "{w:?}");
+}
+
+/// Page-size warnings use points even when comparison uses user-space or declared canvas units.
+#[test]
+fn scaled_page_size_mismatches_report_points_without_scaling_the_ratio() {
+    for (unit, canvas) in [(10.0_f64, 1.0), (1.0, 10.0), (1.0, 1.0)] {
+        for (width, height, suffix) in [(50.0, 50.0, "at 2:1"), (50.0, 40.0, "")] {
+            let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)))
+                .replace("BoundingBox: 0 0 100 100", &format!("BoundingBox: 0 0 {width} {height}"));
+            let scale = unit.max(canvas);
+            let page = Document::new(width * scale, height * scale);
+            let expected = page.clone();
+            let (doc, notes, read) = crate::layered_ai_from(
+                crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+                page,
+                vec![],
+                false,
+                true,
+                unit,
+                Default::default(),
+            );
+            assert!(!read, "{notes:?}");
+            assert_eq!(doc.artboards, expected.artboards);
+            assert_eq!(doc.layers, expected.layers);
+            let dimensions = format!(
+                "for a {} × {} pt page, {}the file's {} × {} pt page",
+                100.0 * scale,
+                100.0 * scale,
+                if suffix.is_empty() { "not " } else { "" },
+                width * scale,
+                height * scale,
+            );
+            assert!(notes.iter().any(|n| n.contains(&dimensions) && n.contains(suffix)), "{notes:?}");
+        }
+        // A matching scaled page still accepts its editable layers.
+        let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)));
+        let (_, notes, read) = crate::layered_ai_from(
+            crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+            Document::new(100.0 * unit.max(canvas), 100.0 * unit.max(canvas)),
+            vec![],
+            false,
+            true,
+            unit,
+            Default::default(),
+        );
+        assert!(read, "{notes:?}");
+    }
 }
 
 /// Editing data that can't be decompressed leaves the `.ai` as its PDF part, after its notes, with a
@@ -6996,6 +7187,81 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     assert_eq!(loose, [("Note".to_string(), true)], "{notes:?}");
 }
 
+/// Editing data with standalone layers that wait on the page for an envelope of type.
+fn standalone_envelope_file(family: &str) -> Vec<u8> {
+    let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let (drawn, _) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
+    let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
+    private(&native_with_text(&layer("Art", true, &art), &doc))
+}
+
+/// Selecting the PDF frame discards the saved standalone route, while the default can still
+/// recover its editing layers when the page differs.
+#[test]
+fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
+    let names = crate::NameEncoding::default();
+    let open = |page, crop| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        let layers = if crop { layers.with_pdf_crop_box() } else { layers };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+    };
+    // Without an explicit frame, the standalone layers remain the recovery route.
+    let (native, notes, read) = open(pdf_part(80.0, 80.0), false);
+    assert!(read, "{notes:?}");
+    // A matching page retains editable layers even with the explicit frame.
+    let (matched, notes, read) = open(native.clone(), true);
+    assert!(read, "{notes:?}");
+    assert_eq!(matched.artboards, native.artboards);
+    // A different Crop Box must keep the PDF frame and report the editing layers as unread.
+    let mut page = pdf_part(80.0, 80.0);
+    page.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 120.0, 120.0);
+    let expected = page.clone();
+    let (cropped, notes, read) = open(page, true);
+    assert!(!read, "{notes:?}");
+    assert_eq!(cropped.artboards, expected.artboards);
+    assert_eq!(cropped.layers, expected.layers);
+    assert!(notes.iter().any(|n| n.contains("editing data is for a")), "{notes:?}");
+    // Matching dimensions alone do not accept layers whose artwork differs from the page.
+    let page = pdf_part(80.0, 80.0);
+    let (fallback, notes, read) = open(page.clone(), true);
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.layers, page.layers);
+}
+
+/// A painted-bounds frame also invalidates the saved standalone route. An absent source keeps
+/// that route available, as it does for the default page frame.
+#[test]
+fn a_bounding_source_checks_layers_that_would_open_alone() {
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
+    let names = crate::NameEncoding::default();
+    let open = |page, source| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers.with_bounding_source(source), page, vec![], false, false, 1.0, names)
+    };
+    let (native, notes, read) = open(pdf_part(80.0, 80.0), None);
+    assert!(read, "{notes:?}");
+    let source = native.artboards[0].rect;
+    let crop = craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0);
+    let mut page = native;
+    page.artboards[0].rect = crop;
+    let (matched, notes, read) = open(page, Some(source));
+    assert!(read, "{notes:?}");
+    assert_eq!(matched.artboards[0].rect, crop);
+    let mut page = pdf_part(80.0, 80.0);
+    page.artboards[0].rect = crop;
+    let (fallback, notes, read) = open(page.clone(), Some(source));
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.artboards[0].rect, crop);
+    assert_eq!(fallback.layers, page.layers);
+}
+
 /// What `f` returns, with how many times it read a text document and scanned the text objects'
 /// frames of an editing copy on this thread; with `afresh`, each check and build reads them anew,
 /// keeping nothing for the next.
@@ -9094,6 +9360,25 @@ fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let art = &d.pattern("Pic").unwrap().art;
     assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+#[test]
+fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
+    let placed = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let tile = placed_eps_with_preview(placed);
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                  (Pic) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                  %AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let data = native(&format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{tile}E\n%AI3_EndPattern\n{styles}"));
+    let file = String::from_utf8(eps(&page_square(50, 90), &data)).unwrap().replacen("%%BoundingBox: 0 0 100 100", "%%BoundingBox: 30 80 130 180", 1);
+    let document = import(file.as_bytes()).unwrap().document;
+    let style = document.graphic_style("Tile Fill").expect("the editing data provides the style");
+    let vectorcraft_color::Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
+    assert_eq!(xf * craft_geom::Point::ZERO, craft_geom::Point::new(-30.0, 180.0 - 40.0));
+    let tile = document.pattern(&pattern).expect("the style's tile comes along");
+    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(&*document.images[&p.key].bytes, placed.as_bytes());
 }
 
 /// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.

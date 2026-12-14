@@ -285,6 +285,38 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
     }
 }
 
+/// A script may update the ratio while a person is typing in the Custom row. The same field
+/// keeps its caret and continues from the script's value.
+#[test]
+fn a_scripted_scale_keeps_the_focused_custom_ratio_field() {
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "scale", json!([3, 7])).unwrap();
+    panel.frame();
+
+    let real_world = "Real World:";
+    panel.click_role(real_world, Role::SPIN_BUTTON);
+    panel.key(Key::End, Modifiers::NONE);
+    assert!(panel.focused_role(real_world, Role::SPIN_BUTTON));
+    set(&mut panel.app(), "scale", json!([1, 2])).unwrap();
+    panel.frame();
+    assert_eq!(field(&panel.app(), "scale"), json!([1.0, 2.0]));
+    assert!(panel.shows(real_world), "the script's named ratio leaves the active editor visible");
+    assert!(panel.focused_role(real_world, Role::SPIN_BUTTON));
+    assert_eq!(panel.value_role(real_world, Role::SPIN_BUTTON).as_deref(), Some("2"));
+
+    panel.type_text("5");
+    assert_eq!(field(&panel.app(), "scale"), json!([1.0, 25.0]), "typing continues from the script's value");
+    panel.click_role("Scale:", Role::COMBO_BOX);
+    panel.key(Key::Home, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(field(&panel.app(), "scale"), json!([1.0, 1.0]));
+    assert!(!panel.shows(real_world), "a deliberately chosen named scale closes the ratio row");
+}
+
 /// In each Define Grid section the labels share one column, so every control starts at the same x whatever the length
 /// of its own label.
 #[test]
@@ -498,41 +530,319 @@ fn a_define_grid_preset_shows_its_own_scale() {
     assert_eq!(shown_scale(&panel), custom(["1", "2"]), "editing a loaded ratio keeps its fields");
 }
 
-/// The dialog's `scale` field, set as a script sets it: a named ratio hides Custom's fields, even while one is being
-/// typed in, another ratio shows them, and a refused value or another field leaves them.
+/// Save Grid as Preset keeps the Custom fields visible. Define Grid shows the saved preset's scale by its ratio.
+#[test]
+fn saving_a_grid_preset_shows_its_scale_in_define_grid() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    panel.click("Save Preset…");
+    panel.frame();
+    assert!(panel.shows("Name:"));
+    assert_eq!(shown_scale(&panel), custom(["1", "1"]));
+    let name = field(&panel.app(), "name");
+    panel.click("OK");
+    panel.frame();
+    assert!(panel.shows_role("Preset:", Role::COMBO_BOX));
+    assert_eq!(field(&panel.app(), "name"), name);
+    assert_eq!(shown_scale(&panel), named("1:1"));
+
+    choose_scale(&mut panel, "Custom");
+    type_scale(&mut panel, "Artboard:", "2");
+    type_scale(&mut panel, "Real World:", "3");
+    panel.click("Save Preset…");
+    panel.frame();
+    let name = field(&panel.app(), "name");
+    panel.click("OK");
+    panel.frame();
+    assert!(panel.shows_role("Preset:", Role::COMBO_BOX));
+    assert_eq!(field(&panel.app(), "name"), name);
+    assert_eq!(shown_scale(&panel), custom(["2", "3"]));
+}
+
+/// The dialog's `scale` field, set as a script sets it while no scale field has the focus: a named ratio hides Custom's
+/// fields, another ratio shows them, and a refused value or another field leaves them.
 #[test]
 fn setting_define_grids_scale_field_shows_that_scale() {
     let mut panel = scale_panel();
     choose_scale(&mut panel, "Custom");
-    type_scale(&mut panel, "Real World:", "7");
     assert!(set(&mut panel.app(), "scale", json!([0, 0])).is_err());
     set(&mut panel.app(), "opacity", json!(40)).unwrap();
     panel.frame();
-    assert_eq!(shown_scale(&panel), custom(["1", "7"]), "a refused scale and another field keep Custom");
+    assert_eq!(shown_scale(&panel), custom(["1", "1"]), "a refused scale and another field keep Custom");
     set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
     panel.frame();
     assert_eq!(shown_scale(&panel), named("1:4"), "a named ratio hides the fields");
-    assert_eq!(scale(&panel), json!([1.0, 4.0]), "the dropped typing sets nothing");
     set(&mut panel.app(), "scale", json!([2, 3])).unwrap();
     panel.frame();
     assert_eq!(shown_scale(&panel), custom(["2", "3"]));
 }
 
-/// A refused batch keeps every field and Custom's display mode, even after a scale change in the batch.
+/// A scripted named scale keeps both fields while either has focus. Committing a different ratio keeps them visible.
 #[test]
-fn a_refused_define_grid_batch_keeps_custom_scale_at_a_named_ratio() {
+fn a_scripted_named_scale_keeps_define_grids_focused_fields_until_focus_leaves_them() {
+    const HIDDEN: &str = "The Artboard and Real World scale fields are hidden.";
+    // What is done in Real World, and what it holds afterwards.
+    for (edit, real_world) in [("", "4"), ("2", "2"), ("4", "4"), ("7x", "4"), ("7 cleared", "4"), ("ArrowUp", "5")] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        type_scale(&mut panel, "Artboard:", "7");
+        set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+        panel.frame();
+        assert_eq!(shown_scale(&panel), custom(["1", "4"]), "the focused fields stay on the script's ratio");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+        assert_eq!(shown_scale(&panel), custom(["1", "4"]), "Tab between the two fields keeps them");
+        panel.key(Key::Tab, Modifiers::SHIFT);
+        assert!(panel.focused_role("Artboard:", Role::SPIN_BUTTON));
+        assert_eq!(shown_scale(&panel), custom(["1", "4"]), "Shift+Tab between the two fields keeps them");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.click_role("Artboard:", Role::SPIN_BUTTON);
+        panel.frame();
+        assert!(panel.focused_role("Artboard:", Role::SPIN_BUTTON));
+        assert_eq!(shown_scale(&panel), custom(["1", "4"]), "a click on the other field keeps them");
+        assert_eq!(scale(&panel), json!([1.0, 4.0]), "the typing before the script sets nothing");
+        panel.key(Key::Tab, Modifiers::NONE);
+        match edit {
+            "7x" => {
+                type_scale(&mut panel, "Real World:", "7");
+                assert_eq!(scale(&panel), json!([1.0, 7.0]), "typing proposes a ratio");
+                panel.type_text("x");
+            }
+            "7 cleared" => {
+                type_scale(&mut panel, "Real World:", "7");
+                assert_eq!(scale(&panel), json!([1.0, 7.0]), "typing proposes a ratio");
+                panel.key(Key::Backspace, Modifiers::NONE);
+            }
+            "ArrowUp" => panel.key(Key::ArrowUp, Modifiers::NONE),
+            "" => {}
+            value => type_scale(&mut panel, "Real World:", value),
+        }
+        assert!(!panel.announces(HIDDEN), "the fields still show");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let changed = real_world != "4";
+        let expected = if changed { custom(["1", real_world]) } else { named("1:4") };
+        assert_eq!(shown_scale(&panel), expected, "the fields once the focus has left them, with edit {edit:?}");
+        assert_eq!(scale(&panel), json!([1.0, real_world.parse::<f64>().unwrap()]));
+        assert_eq!(panel.announces(HIDDEN), !changed, "hiding the fields is announced");
+        panel.advance(0.5);
+        panel.frame();
+        assert!(!panel.announces(HIDDEN), "the announcement clears");
+        if changed {
+            type_scale(&mut panel, "Real World:", "7");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(shown_scale(&panel), custom(["1", real_world]), "a canceled edit goes back to the committed ratio");
+        }
+    }
+}
+
+/// A scripted scale discards a pending Artboard expression and keeps keyboard navigation through both fields.
+#[test]
+fn a_scripted_scale_discards_the_pending_artboard_expression() {
     let mut panel = scale_panel();
     choose_scale(&mut panel, "Custom");
-    assert_eq!(shown_scale(&panel), custom(["1", "1"]));
-    let before = host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
-    for ratio in [[1, 1], [1, 2]] {
-        let ctx = window(&panel.app());
-        let fields = vec![("scale".into(), json!(ratio)), ("opacity".into(), json!(40)), ("distance".into(), json!(-5))];
-        let result = host(&panel.app(), |h| h.set_json_fields(&ctx, dialog_id(super::perspective_grid::KIND), &fields));
-        assert!(result.is_err(), "the later invalid distance refuses the batch");
-        assert_eq!(host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields)), before, "the batch changes no fields");
+    type_scale(&mut panel, "Artboard:", "3+4");
+    assert_eq!(shown_scale(&panel), custom(["3+4", "1"]));
+    assert_eq!(scale(&panel), json!([1.0, 1.0]));
+
+    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    assert_eq!(scale(&panel), json!([1.0, 4.0]));
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(scale(&panel), json!([1.0, 4.0]));
+    assert_eq!(shown_scale(&panel), named("1:4"));
+}
+
+/// A scripted scale discards pending Real World text, including when the script sets the starting ratio.
+#[test]
+fn leaving_real_world_keeps_the_scripted_scale_over_a_pending_edit() {
+    for (scripted, shown) in [([1.0, 1.0], named("1:1")), ([1.0, 4.0], named("1:4")), ([2.0, 3.0], custom(["2", "3"]))] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        type_scale(&mut panel, "Real World:", "7");
+        assert_eq!(scale(&panel), json!([1.0, 7.0]));
+        set(&mut panel.app(), "scale", json!(scripted)).unwrap();
+        panel.key(Key::Tab, Modifiers::NONE);
         panel.frame();
-        assert_eq!(shown_scale(&panel), custom(["1", "1"]), "the refused batch keeps Custom and both scale fields");
+        assert_eq!(scale(&panel), json!(scripted), "the typing before the script sets nothing");
+        assert_eq!(shown_scale(&panel), shown, "the script's scale shows on blur");
+    }
+}
+
+/// Text that commits no number after a script set the scale leaves the script's scale, not the ratio typed before it.
+#[test]
+fn text_without_a_number_keeps_the_scripted_scale_over_the_earlier_typing() {
+    for (typed, scripted, clear) in [("7", 4.0, false), ("7", 4.0, true), ("4", 4.0, false), ("4", 4.0, true), ("4", 4.0001, false)] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        panel.click_role("Real World:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        set(&mut panel.app(), "scale", json!([1.0, scripted])).unwrap();
+        if clear {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        } else {
+            panel.type_text("x");
+        }
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(scale(&panel), json!([1.0, scripted]), "{typed} typed before the script, cleared after it: {clear}");
+    }
+}
+
+/// The Real World Edit menu preserves the proposed ratio. Both fields stay visible when Tab commits it.
+#[test]
+fn real_world_edit_menu_keeps_the_pending_scale() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    panel.click_role("Real World:", Role::SPIN_BUTTON);
+    assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+    panel.frame();
+    type_scale(&mut panel, "Real World:", "7");
+
+    panel.key(Key::F10, Modifiers::SHIFT);
+    panel.frame();
+    assert!(panel.shows_role("Select All", Role::MENU_ITEM));
+    assert!(!panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    assert_eq!(scale(&panel), json!([1.0, 7.0]));
+    assert_eq!(shown_scale(&panel), custom(["1", "7"]));
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Select All", Role::MENU_ITEM));
+    assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    assert_eq!(scale(&panel), json!([1.0, 7.0]));
+    assert_eq!(shown_scale(&panel), custom(["1", "7"]));
+}
+
+/// The Edit menu keeps both scale fields visible at a scripted named ratio, even with an empty Real World field.
+#[test]
+fn real_world_edit_menu_keeps_the_scripted_scale_until_tab() {
+    for clear in [false, true] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        panel.click_role("Real World:", Role::SPIN_BUTTON);
+        assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+        set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+        panel.frame();
+        if clear {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        assert_eq!(shown_scale(&panel), custom(["1", if clear { "" } else { "4" }]));
+
+        panel.key(Key::F10, Modifiers::SHIFT);
+        panel.frame();
+        assert!(panel.shows_role("Select All", Role::MENU_ITEM));
+        assert!(shown_scale(&panel).1.is_some());
+        assert!(!panel.focused_role("Real World:", Role::SPIN_BUTTON));
+
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.shows_role("Select All", Role::MENU_ITEM));
+        assert!(shown_scale(&panel).1.is_some());
+        assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(shown_scale(&panel), named("1:4"));
+        assert_eq!(scale(&panel), json!([1.0, 4.0]));
+    }
+}
+
+/// A named scale set while the Real World Edit menu holds focus keeps both fields visible until Tab moves focus away.
+#[test]
+fn scripting_a_named_scale_during_the_real_world_edit_menu_keeps_the_fields_until_tab() {
+    for opened_by in ["key", "right click", "screen reader"] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(shown_scale(&panel), custom(["1", "1"]));
+        match opened_by {
+            "key" => {
+                panel.click_role("Real World:", Role::SPIN_BUTTON);
+                assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+                panel.key(Key::F10, Modifiers::SHIFT);
+            }
+            "right click" => panel.secondary_click_role("Real World:", Role::SPIN_BUTTON),
+            _ => panel.show_context_menu("Real World:"),
+        }
+        panel.frame();
+        assert!(panel.shows_role("Select All", Role::MENU_ITEM), "the menu opens by {opened_by}");
+        assert!(!panel.focused_role("Real World:", Role::SPIN_BUTTON));
+        set(&mut panel.app(), "scale", json!([1, 8])).unwrap();
+        panel.frame();
+        assert!(panel.shows_role("Select All", Role::MENU_ITEM), "the menu opened by {opened_by} stays");
+        assert!(shown_scale(&panel).1.is_some());
+
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.shows_role("Select All", Role::MENU_ITEM));
+        assert!(shown_scale(&panel).1.is_some());
+        assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(shown_scale(&panel), named("1:8"));
+        assert_eq!(scale(&panel), json!([1.0, 8.0]));
+    }
+}
+
+/// A named scale set while another field's Edit menu is open keeps the rows in place under the menu, then shows itself
+/// once the menu closes.
+#[test]
+fn scripting_a_named_scale_under_another_fields_menu_shows_it_when_the_menu_closes() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    panel.secondary_click_role("Gridline every:", Role::SPIN_BUTTON);
+    panel.frame();
+    assert!(panel.shows_role("Select All", Role::MENU_ITEM));
+    set(&mut panel.app(), "scale", json!([1, 8])).unwrap();
+    panel.frame();
+    assert!(panel.shows_role("Select All", Role::MENU_ITEM));
+    assert_eq!(shown_scale(&panel), custom(["1", "8"]), "the rows stay under the open menu");
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Select All", Role::MENU_ITEM));
+    assert_eq!(shown_scale(&panel), named("1:8"), "the closed menu leaves the named scale");
+}
+
+/// A refused batch keeps every field, Custom's display mode, and pending scale text.
+#[test]
+fn a_refused_define_grid_batch_keeps_custom_scale_at_a_named_ratio() {
+    for pending in [false, true] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(shown_scale(&panel), custom(["1", "1"]));
+        if pending {
+            type_scale(&mut panel, "Artboard:", "3+4");
+        }
+        let before = host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+        for ratio in [[1, 1], [1, 2]] {
+            let ctx = window(&panel.app());
+            let fields = vec![("scale".into(), json!(ratio)), ("opacity".into(), json!(40)), ("distance".into(), json!(-5))];
+            let result = host(&panel.app(), |h| h.set_json_fields(&ctx, dialog_id(super::perspective_grid::KIND), &fields));
+            assert!(result.is_err(), "the later invalid distance refuses the batch");
+            assert_eq!(host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields)), before, "the batch changes no fields");
+            panel.frame();
+            let artboard = if pending { "3+4" } else { "1" };
+            assert_eq!(shown_scale(&panel), custom([artboard, "1"]), "the refused batch keeps Custom and both scale fields");
+        }
+        if pending {
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(scale(&panel), json!([7.0, 1.0]), "Tab commits the preserved expression");
+        }
     }
 }
 

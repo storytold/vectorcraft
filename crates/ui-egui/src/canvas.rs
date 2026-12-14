@@ -26,7 +26,7 @@ mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
-mod contour_bar;
+pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
@@ -46,10 +46,11 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
+pub(crate) mod value_box;
 mod widgets;
 
 pub(crate) use accessibility::SelectionDescription;
-pub(crate) use artboards::shows_transparency_grid;
+pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
@@ -587,7 +588,7 @@ fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
 pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     let (m, space) = ctx.input(|i| (i.modifiers, i.key_down(egui::Key::Space)));
-    mods(m, space)
+    tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool

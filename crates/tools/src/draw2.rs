@@ -18,7 +18,8 @@ use crate::{Action, PenPose, Tool, ToolContext};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
+    curvature_smooth,
 };
 pub use family::FamilyTool;
 pub use gesture::{GestureTool, can_smooth};
@@ -39,8 +40,11 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
 
-/// The coarsest document-space fit for a fixed Eraser cutter, equal to the closest Simplify slider setting.
-pub const ERASER_MAX_FIT_TOLERANCE: f64 = 1.0 / 32.0;
+/// How near (points) the other end of the path it continues a closing `path.freehand` stroke fitted
+/// at `fidelity` ends on that end: four Fidelities, at least 6 pt and at most 400 pt.
+pub fn closing_reach(fidelity: f64) -> f64 {
+    (fidelity * 4.0).clamp(6.0, 400.0)
+}
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;

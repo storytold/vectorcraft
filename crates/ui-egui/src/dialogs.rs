@@ -67,6 +67,7 @@ pub mod graph_design;
 pub mod graph_type;
 pub mod graphic_style_options;
 pub mod halftone;
+mod halftone_pictures;
 pub(crate) mod host;
 pub mod hpgl_options;
 pub mod hyphenation;
@@ -260,6 +261,9 @@ mod tests_psd;
 
 #[cfg(test)]
 mod tests_print;
+
+#[cfg(test)]
+mod tests_print_ppd;
 
 #[cfg(test)]
 mod tests_print_presets;

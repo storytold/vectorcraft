@@ -119,6 +119,8 @@ pub struct PageSummary {
     /// down (the first is where `transform` puts it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<[f64; 4]>,
+    /// The imageable area on the page, `[x0, y0, x1, y1]`: inside the margin, or the PPD's.
+    pub imageable: [f64; 4],
 }
 
 /// What a job prints, without printing it.
@@ -537,7 +539,7 @@ impl<'a> Job<'a> {
 /// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, false)?;
-    let sheets = job
+    let mut sheets: Vec<_> = job
         .sheets
         .iter()
         .filter_map(|(l, plate)| {
@@ -554,9 +556,13 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
                 area: [l.area.x0, l.area.y0, l.area.x1, l.area.y1],
                 trim: [l.page_trim.x0, l.page_trim.y0, l.page_trim.x1, l.page_trim.y1],
                 copies: l.copies.iter().map(|m| l.view.transform_rect_bbox(l.trim + *m)).map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+                imageable: [l.imageable.x0, l.imageable.y0, l.imageable.x1, l.imageable.y1],
             })
         })
         .collect();
+    if set.reverse {
+        sheets.reverse();
+    }
     Ok(PrintPreview {
         pages: job.sheets.len() * set.copies.max(1) as usize,
         sheets,
@@ -641,12 +647,17 @@ pub struct PrintPlan<'a> {
 
 /// Lay out printing `doc` as `opts` say, for a writer to draw.
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
     let job = Job::new(doc, set, opts.postscript)?;
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate(&i.name)).collect();
+    let plates: Vec<Document> = (0..job.plates.len())
+        .filter_map(|p| job.ink(Some(p)))
+        .map(|i| sep.plate_cancellable(&i.name))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PdfError::Cancelled)?;
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets
@@ -680,6 +691,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         })
         .collect();
     let order = job.order(set);
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     Ok(PrintPlan { plates, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc: job.doc })
 }
 
@@ -728,10 +740,12 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {
+        vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
     }
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -739,6 +753,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     }
     let (bytes, more, settings) = w.finish(left_out, false)?;
     let bytes = crate::forms::finish(bytes, doc, &pdf, false, overprinted, invisible)?;
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let mut warnings = plan.warnings;
     for m in more {
         if !warnings.contains(&m) {

@@ -20,6 +20,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{Axis, DockSide, IconId};
+use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
@@ -30,6 +31,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
+use craft::ui::runtime::env::Env;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::shell::chrome_state;
 use craft::ui::tabs::PanelTabLook;
@@ -246,6 +248,7 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    crate::panels::properties::cancel_inactive_focus(app);
 }
 
 /// Do the panels show: neither Tab nor Shift+Tab hides them in the main window, as its shell's
@@ -590,7 +593,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
 }
 
 /// The tab in front of the group that holds `panel` in a dock column collapsed to icons.
-fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
+pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout)
         .into_iter()
         .filter(|column| column.iconic)
@@ -1176,6 +1179,8 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
         // Tall enough to show every control above its Advanced section, and that section's heading.
         "imageTrace" => egui::vec2(260.0, 420.0),
+        // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
+        "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
         _ => egui::vec2(260.0, 360.0),
     }
@@ -1226,8 +1231,9 @@ pub(crate) fn place_floating(app: &mut VectorcraftApp, panel: &str, pos: egui::P
 
 /// What the dock reads of the app's panels besides their fixed names and icons: the language the
 /// names are in, the names of the toolbars made with New Toolbar, the titles of the library
-/// panels in the layout and the grids of its tool rails. Plain data, edited only when one of them
-/// changes ([`refresh_specs`]), so the dock reads no spec in a pass where none changed.
+/// panels in the layout, the grids of its tool rails and how far the Color panel grows. Plain data,
+/// edited only when one of them changes ([`refresh_specs`]), so the dock reads no spec in a pass
+/// where none changed.
 #[derive(Clone, Debug, Default, PartialEq, PlainData)]
 pub(crate) struct Specs {
     /// The UI language's code.
@@ -1239,10 +1245,12 @@ pub(crate) struct Specs {
     /// Each tool rail of the layout: its id and the grid its column steps in ([`crate::toolbar::dock_grid`]).
     #[plain_data(assume = "a dock grid is plain numbers")]
     grids: Vec<(String, DockGrid)>,
+    /// How much taller than its rows the Color panel's flyout may be made under the theme: what its spectrum grows by.
+    color_growth: f32,
 }
 
 impl Specs {
-    /// The specs as the app shows them now.
+    /// The specs as the app shows them now, without what the theme sets ([`refresh_specs`]).
     fn of(app: &VectorcraftApp) -> Specs {
         let libraries = layout_of(&app.ui)
             .panels()
@@ -1263,6 +1271,7 @@ impl Specs {
             toolbars: app.ui.custom_toolbars.iter().map(|bar| (bar.id, bar.name.clone())).collect(),
             libraries,
             grids,
+            color_growth: 0.0,
         }
     }
 
@@ -1303,6 +1312,7 @@ impl PanelSpecs<String> for Specs {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, height))),
         };
+        let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let icon = crate::state::rail_panel(panel)
             .map(|p| p.2)
             .or_else(|| crate::panels::library_panel::parse(panel).map(|_| "library"))
@@ -1320,8 +1330,9 @@ impl PanelSpecs<String> for Specs {
 
 /// Brings the dock's spec model and rail set up to date: each edited, which moves its revision,
 /// only when it changed.
-fn refresh_specs(app: &mut VectorcraftApp) {
-    let now = Specs::of(app);
+fn refresh_specs(app: &mut VectorcraftApp, ui: &egui::Ui) {
+    let color_growth = ColorPanel::growth(Env::of(ui).tokens.tokens());
+    let now = Specs { color_growth, ..Specs::of(app) };
     if *app.dock_rt.specs != now {
         app.dock_rt.specs.edit(|specs| *specs = now);
     }
@@ -1373,10 +1384,12 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
-        let Some(panel) = panels.get(active).filter(|p| sizes::has_sizes(p)) else { return };
-        // The command has no menu item, so its label comes from here: the button and its tooltip are named by it.
+        let Some(panel) = panels.get(active) else { return };
+        let Some((enabled, tooltip)) = sizes::button(self.app, panel) else { return };
         IconButton::command(IconId::new("dc-cycle-sizes"), CommandRef::with_params("window.panel.cycleOptions", json!({"panel": panel})))
             .label(tl!("Cycle Display Sizes"))
+            .enabled(enabled)
+            .tooltip(tooltip)
             .show(ui);
     }
 
@@ -1455,7 +1468,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
     if let Some(panel) = app.dock_rt.raise.take() {
         raise(app, &ctx, &panel);
     }
-    refresh_specs(app);
+    refresh_specs(app, ui);
     // The area shares the workspace's `Arc`, so panel bodies that read the layout in the pass
     // (`visible`, `showing`) see it; their changes go through `apply`.
     let mut workspace = Arc::clone(&app.ui.dock_workspace);

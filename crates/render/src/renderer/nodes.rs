@@ -5,8 +5,11 @@ use super::{
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, measures_three_d};
+use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
+
+/// Cached frame background, character fills and character strokes of a clipping path.
+type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
 /// bounds depend on besides `a`. For an object other than a path that is the mode it is measured in
@@ -24,10 +27,13 @@ fn geom_key(a: &Node) -> usize {
 
 const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three bits below a node's address");
 
+/// Whether `node`'s cull bounds come from 3D art: its own 3D effect, the 3D effect of the type
+/// path that type draws, or such art in a symbol an instance shows.
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
+        || matches!(node.kind, NodeKind::Text(_)) && holds_type_path_three_d(node)
         || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.symbol(symbol).is_some_and(
-            |s| holds_measured_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
+            |s| holds_measured_three_d(&s.art) || holds_type_path_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
         ))
 }
 
@@ -77,7 +83,36 @@ impl Renderer {
                         }
                     }
                 }
+                // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+                // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+                // and a placed document's file art can reach past its box.
+                if effects::has_pathfinder(a) {
+                    if patch.is_some_and(|f| {
+                        children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch()
+                    }) {
+                        return None;
+                    }
+                    acc = self.pathfinder_result_bounds(symbols, a, children, acc, patch);
+                    if patch.is_some_and(Frame::patch_rejected) {
+                        return None;
+                    }
+                }
                 acc
+            }
+            NodeKind::Layer { children, clip: true, .. } if effects::has_pathfinder(a) && !fx::has_object_fx(a) => {
+                if patch
+                    .is_some_and(|f| children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch())
+                {
+                    return None;
+                }
+                // The clip region and every visible result object contribute to viewport bounds.
+                let pad = brush_fx::pad(symbols, a);
+                let shown = fx::plain_cull_bounds(symbols, a).map(|b| b.inflate(pad, pad));
+                let b = self.pathfinder_result_bounds(symbols, a, children, shown, patch);
+                if patch.is_some_and(Frame::patch_rejected) {
+                    return None;
+                }
+                b
             }
             // A 3D effect's art, measured as this renderer draws and keeps it ([`Self::fx_art`]): one
             // build for the measure and the draw. Crop Marks and Vector Halftone draw other art, and
@@ -107,8 +142,34 @@ impl Renderer {
             }
             _ => self.kept_bounds(symbols, a).unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
+        if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
+            self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+        }
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
+    }
+
+    /// Unions `acc` with every visible object in the cached Pathfinder result of `a`.
+    fn pathfinder_result_bounds(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        children: &[Arc<Node>],
+        mut acc: Option<Rect>,
+        patch: Option<&Frame<'_>>,
+    ) -> Option<Rect> {
+        let items = self.live_expanded(symbols, a, true);
+        let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+        for c in items.iter().filter(|c| c.visible) {
+            let _mode = enter_layer(c);
+            // Members use cached bounds; generated pieces stay outside the geometry cache.
+            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            acc = craft_geom::union_opt(acc, b);
+            if patch.is_some_and(Frame::patch_rejected) {
+                return None;
+            }
+        }
+        acc
     }
 
     /// The kept path of long path or compound path `a` ([`KeptPath`]), made, or brought up to date
@@ -155,11 +216,39 @@ impl Renderer {
         })
     }
 
+    /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
+    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
+    /// that hold type, a placed document or a symbol instance when the fonts have changed
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
+    /// apply to bounds kept for a pass over artboards.
+    pub(crate) fn check_reads_and_fonts(&mut self) {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        if reads != self.placed_reads {
+            self.placed_reads = reads;
+            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+        }
+        let fonts = vectorcraft_text::layout_inputs();
+        if fonts != self.layout_fonts {
+            self.layout_fonts = fonts;
+            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+        }
+    }
+
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
     /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
+        self.check_reads_and_fonts();
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
@@ -171,7 +260,7 @@ impl Renderer {
         if let Some(was) = self.brush_library
             && self.brushes.library_key_now(doc, self.stamp) != was
         {
-            self.geom.retain(|_, e| !holds_measured_three_d(&e.node));
+            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_instance(&e.node));
             self.brush_library = None;
         }
     }
@@ -192,11 +281,12 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and of the objects that hold them, the regions of clipping paths that
+    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
-    /// `live::resources_key`).
+    /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
+    /// hold a plug-in effect, a symbol instance or a placed document.
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -215,9 +305,12 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_pieces.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node));
+            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
@@ -240,20 +333,21 @@ impl Renderer {
         region
     }
 
-    /// Cached fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
+    /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
     /// allocations between frames, so their own geometry stays cached.
-    fn clip_paint_of(&mut self, a: &Arc<Node>) -> (Option<Arc<Node>>, Option<Arc<Node>>) {
+    fn clip_paint_of(&mut self, a: &Arc<Node>) -> ClipPaintParts {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
+        if let Some((node, background, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
-            return (fill.clone(), stroke.clone());
+            return (background.clone(), fill.clone(), stroke.clone());
         }
         let paint = a.clip_paint();
-        let (fill, stroke) = (paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
-        let bytes = size_of::<ClipPaintEntry>() + [&fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
-        self.clip_paints.insert(key, (a.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
-        (fill, stroke)
+        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let bytes =
+            size_of::<ClipPaintEntry>() + [&background, &fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
+        self.clip_paints.insert(key, (a.clone(), background.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
+        (background, fill, stroke)
     }
 
     /// Cached BezPath of a path or compound path node (its bounds cached with it, see
@@ -481,8 +575,10 @@ impl Renderer {
         if let NodeKind::Text(t) = &a.kind
             && self.opacity_of(a) >= 1.0
             && a.blend == vectorcraft_color::BlendMode::Normal
+            && !a.isolate
             && !fx::has_fx(a)
         {
+            self.draw_type_path(ctx, f, a);
             let t = &*f.doc.inline_resolved(t);
             let (g, kept) = match f.text_snap(t) {
                 Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),
@@ -678,17 +774,25 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                if let Some(clip) = children.first() {
+                    let (background, _, _) = self.clip_paint_of(clip);
+                    if let Some(background) = &background {
+                        self.draw_arc(ctx, f, background);
+                    }
+                }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
                 // path's fill paints behind the clipped art and its stroke over it, unclipped.
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (fill, stroke) = self.clip_paint_of(clip);
+                    let (_, fill, stroke) = self.clip_paint_of(clip);
+
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
                         && let NodeKind::Image(im) = &image.kind
+                        && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !image.is_distorted_image()
                         && plain_image(image, im, &region.0)
                     {
@@ -986,7 +1090,18 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
-        for c in Node::knockout_elements(children) {
+        // Apply frame exclusions before neutral containers disappear during flattening.
+        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+            for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
+                match c.children() {
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
+                    _ => out.push(c),
+                }
+            }
+        }
+        let mut visible = Vec::with_capacity(children.len());
+        elements(f, children, &mut visible);
+        for c in visible {
             if self.skipped(f, c) {
                 continue;
             }

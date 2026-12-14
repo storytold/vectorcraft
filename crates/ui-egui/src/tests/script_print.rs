@@ -523,7 +523,8 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
-    std::fs::write(dir.join("b.jsx"), "throw new Error('The later startup script failed');").unwrap();
+    let authored = "a new document has no artboard";
+    std::fs::write(dir.join("b.jsx"), format!("throw new Error({authored:?});")).unwrap();
     app.session.attach_startup_scripts_dir(dir.clone());
     app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
     menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
@@ -543,7 +544,7 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     }
     assert!(!app.session.script_running());
     assert!(app.ui.startup_notes.is_empty(), "the startup round ended");
-    assert!(app.ui.status.contains("The later startup script failed"), "{}", app.ui.status);
+    assert!(app.ui.status.contains(authored), "{}", app.ui.status);
     let startup_notes = app.ui.status_notes.as_ref().unwrap().1.clone();
     crate::background::wait_all(&mut app);
     assert!(app.ui.status.contains("The printer Lab is offline"), "{}", app.ui.status);
@@ -552,6 +553,13 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     assert!(notes.len() > 1, "the hover lists both failures");
     assert!(notes.contains(status));
     assert!(startup_notes.iter().all(|note| notes.contains(note)), "{notes:?}");
+    use crate::i18n::LangExt as _;
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    assert_ne!(crate::i18n::message(swedish, authored), authored);
+    let index = notes.iter().position(|note| note.contains(authored)).expect("the hover keeps the startup note");
+    let protected = app.ui.status_startup_note_text[index].as_ref().expect("the print failure keeps the retained note's metadata");
+    let displayed = protected.localized(swedish, &notes[index]);
+    assert!(displayed.contains(authored) && !displayed.contains("(thrown)"), "{displayed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

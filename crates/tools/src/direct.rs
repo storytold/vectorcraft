@@ -34,6 +34,8 @@
 //! Both pick the key objects of a blend, and click or drag ruler guides ([`crate::rulerguide`]).
 //! A Cmd/Ctrl+Shift double-click with either one releases the ruler guide or guide path under the
 //! pointer ([`release_guide_at`]).
+//! Direct Selection also deletes a segment with Cmd/Ctrl+Alt-click and straightens it with
+//! Shift+Alt-click on a curve. Straight edges keep their Shift+Alt selection gesture.
 //! Direct Selection also edits a blend's spine: drag its points (Shift-click and, on a selected
 //! blend, the marquee pick several, which drag together; a key object on a point moves with it)
 //! and, once a point is clicked, its
@@ -47,7 +49,11 @@
 //! on a frame anchor or a marquee selects frame anchors (Shift toggles them). While the selection
 //! holds only area type with selected frame anchors, those show filled, a drag of one of them moves
 //! them all, and the arrow keys nudge them; otherwise the type is selected whole. Dragging an anchor of type on
-//! a path's path reshapes the path (`text.reshapePath`): the text reflows along it.
+//! a path's path reshapes the path (`text.reshapePath`): the text reflows along it. A press on the
+//! frame of area type, or on an anchor of its frame or of a path type's path, selects the type
+//! path (`select.typePath`; Shift adds it) unless that type is already selected (for an area's
+//! anchor, the one object selected), and so does Group
+//! Selection's click on the frame: the fill and stroke commands then paint the type path.
 //! Dragging the brackets of selected type on a path moves or flips it ([`crate::pathtype`]).
 //! A press on a selected object's centre point (Attributes panel › Show Center) selects the object
 //! whole, and a drag from it moves the object.
@@ -64,7 +70,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use craft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
+use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
@@ -120,6 +126,11 @@ struct HandlePress {
 #[derive(Clone, Debug)]
 enum State {
     Idle,
+    /// A modified press can edit a segment on a click or use ordinary selection on a drag.
+    SegmentEdit {
+        press: PointerEvent,
+        target: SegmentEdit,
+    },
     /// Dragging one of several picked direction handles: every picked handle moves by the same
     /// offset (`path.moveHandles`). `from` is where the pressed handle was, the point that snaps.
     Handles {
@@ -215,6 +226,7 @@ enum State {
         items: FrameAnchors,
         start: Point,
         began: bool,
+        deselect: Option<NodeId>,
     },
 }
 
@@ -242,9 +254,9 @@ const SNAPPED: f64 = 1e-9;
 
 /// Whether a drag step snapped: the snapped move `d` left where the pointer alone put it
 /// (`unsnapped`). With Shift the constraint (General › Constrain Angle) moves it too, so only a
-/// snap's guide tells then.
+/// smart-guide snap changes the arrow then. Dotted grid marks do not affect the cursor.
 fn snapped(d: Vec2, unsnapped: Vec2, shift: bool, guides: &[Overlay]) -> bool {
-    if shift { !guides.is_empty() } else { (d - unsnapped).hypot() > SNAPPED }
+    if shift { guides.iter().any(|guide| !matches!(guide, Overlay::GridSnapGuide { .. })) } else { (d - unsnapped).hypot() > SNAPPED }
 }
 
 pub struct DirectSelectionTool {
@@ -289,6 +301,7 @@ pub struct DirectSelectionTool {
     snapped: bool,
     /// The anchor under the pointer (Highlight anchors on mouse over): its path, where it is.
     hover: Option<(NodeId, Point)>,
+    segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
     /// The already selected anchor the press landed on: a click (no drag) selects it alone, as a
     /// drag moves every selected anchor with it.
@@ -324,6 +337,35 @@ pub struct DirectSelectionTool {
 }
 
 impl DirectSelectionTool {
+    fn segment_edit_at(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<SegmentEdit> {
+        let point = cx.point_tol();
+        if self.group
+            || self.cmd.lent
+            || SegmentOperation::from_mods(mods).is_none()
+            || hit_handle(cx, p, point).is_some()
+            || hit_anchor(cx, p, point).is_some()
+            || hit_center(cx, p, point).is_some()
+        {
+            return None;
+        }
+        // Match the controls that take Down before an ordinary path segment. This also
+        // keeps Cmd/Ctrl borrowing consistent with the preview.
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+            || (!over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some())
+            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
+            || self.mesh.hit(cx, &cx.selection.objects, p).is_some()
+            || hit_spine_point(cx, p, point).is_some()
+            || hit_frame_edge(cx, p, cx.pick_tol()).is_some()
+            || hit_spine_segment(cx, p, cx.pick_tol()).is_some_and(|(_, _, _, straight)| !straight)
+            || crate::rulerguide::guide_at(cx, p).is_some()
+        {
+            return None;
+        }
+        let hit = hit_test(cx.doc, p, cx.selection_hit_options())?;
+        SegmentEdit::at(cx, &hit, p, mods)
+    }
+
     /// Whether a handle drag with `ev`'s modifiers mirrors the opposite handle: Cmd/Ctrl held
     /// without Alt, unless it is still the press that lent this tool for one gesture while another
     /// tool, such as the Pen, is chosen.
@@ -350,6 +392,7 @@ impl DirectSelectionTool {
             partial_grid: None,
             snapped: false,
             hover: None,
+            segment_hover: None,
             guide: GuideEdit::default(),
             click: None,
             click_segment: None,
@@ -450,7 +493,7 @@ impl DirectSelectionTool {
 /// Whether `id` may be picked while `scope` is isolated: it is that object, or it sits inside it.
 /// With no isolation, everything may be picked.
 pub(crate) fn in_scope(doc: &vectorcraft_doc::Document, scope: Option<NodeId>, id: NodeId) -> bool {
-    scope.is_none_or(|scope| doc.ancestry(id).is_some_and(|anc| anc.contains(&scope)))
+    crate::in_isolation(doc, scope, id)
 }
 
 /// Visit the nodes Direct Selection may pick. In isolation mode that is the isolated object and
@@ -769,6 +812,11 @@ fn nearest_anchor(pd: &PathData, p: Point, tol: f64, picked: Option<&BTreeSet<An
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
 }
 
+/// `select.typePath` for `id` in `mode` (set, add or toggle).
+fn select_type_path(id: NodeId, mode: &str) -> Action {
+    Action::Exec("select.typePath".into(), json!({"ids": [id.0], "mode": mode}))
+}
+
 /// An edge of an area type frame under `p`, topmost first: (text, the edge's two anchors).
 fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<AnchorRef>)> {
     anchor_owners(cx, is_area_type).into_iter().find_map(|id| {
@@ -961,6 +1009,76 @@ struct SegmentHit {
     curved: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentOperation {
+    Delete,
+    Straighten,
+}
+
+impl SegmentOperation {
+    fn from_mods(mods: Mods) -> Option<Self> {
+        match mods {
+            Mods { alt: true, cmd: true, shift: false, space: false, .. } => Some(Self::Delete),
+            Mods { alt: true, cmd: false, ctrl: false, shift: true, space: false } => Some(Self::Straighten),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SegmentEdit {
+    id: NodeId,
+    subpath: usize,
+    segment: usize,
+    operation: SegmentOperation,
+    revision: (u64, u64),
+}
+
+impl SegmentEdit {
+    fn at(cx: &ToolContext, h: &Hit, p: Point, mods: Mods) -> Option<Self> {
+        let operation = SegmentOperation::from_mods(mods)?;
+        if !matches!(h.kind, HitKind::Stroke | HitKind::Outline) {
+            return None;
+        }
+        let tol = cx.pick_tol();
+        let id = cx.doc.node(h.leaf).and_then(|node| compound_part_at(node, p, tol)).unwrap_or(h.leaf);
+        if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) {
+            return None;
+        }
+        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
+        // Straight edges keep the existing Shift+Alt selection gesture.
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
+        if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
+            return None;
+        }
+        Some(Self { id, subpath, segment, operation, revision: cx.revision })
+    }
+
+    fn action(self) -> Action {
+        let operation = match self.operation {
+            SegmentOperation::Delete => "delete",
+            SegmentOperation::Straighten => "straighten",
+        };
+        Action::Exec("path.editSegment".into(), json!({"id": self.id.0, "subpath": self.subpath, "segment": self.segment, "operation": operation}))
+    }
+
+    fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
+        if self.revision != cx.revision {
+            return None;
+        }
+        let sp = cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?;
+        if self.segment >= sp.segment_count() {
+            return None;
+        }
+        let a = &sp.anchors[self.segment];
+        let b = &sp.anchors[(self.segment + 1) % sp.anchors.len()];
+        let mut path = BezPath::new();
+        path.move_to(a.p);
+        path.curve_to(a.h_out, b.h_in, b.p);
+        Some(Overlay::Path { path, color: cx.doc.layer_color(self.id), width: 2.5, dashed: false })
+    }
+}
+
 /// The group a Group Selection click on a selected object adds, given the object's `ancestry`
 /// (its layer and sublayers first, the object last). It walks up from the object and returns the
 /// first ancestor below the layer and its sublayers that is not yet selected. The walk stops at the
@@ -1062,9 +1180,10 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
 }
 
 impl Tool for DirectSelectionTool {
-    /// The pointer hovers nothing for the tool: no bracket is highlighted.
+    /// The pointer hovers nothing for the tool.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.bracket_hover = None;
+        self.segment_hover = None;
     }
 
     fn id(&self) -> &'static str {
@@ -1082,6 +1201,9 @@ impl Tool for DirectSelectionTool {
     }
     fn options(&self) -> Value {
         self.mesh.options()
+    }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.mesh.selection())
     }
     /// Direct Selection picks the gradient mesh points the tool chosen before held (`meshPoints`); Group
     /// Selection, which selects whole objects, does not.
@@ -1101,8 +1223,12 @@ impl Tool for DirectSelectionTool {
     /// box the lent Selection tool shows still goes to that tool, and so does a press anywhere else,
     /// including one that a press of the tool gives to something it checks before the handles (a
     /// corner widget, a bracket of type on a path, a gradient mesh point).
+    /// Cmd/Ctrl+Alt keeps a press on a segment for deletion.
     fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
-        if self.group || mods.alt || crate::select::bbox_handle_at(cx, p) {
+        if mods.alt {
+            return self.segment_edit_at(cx, p, mods).is_some();
+        }
+        if self.group || crate::select::bbox_handle_at(cx, p) {
             return false;
         }
         let point = cx.point_tol();
@@ -1216,9 +1342,11 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
                 self.hover = if self.group || !cx.highlight_anchors { None } else { hovered_anchor(cx, p) };
+                self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
                 vec![]
             }
             (PointerKind::Down, _) => {
+                self.segment_hover = None;
                 // A press anywhere but on a handle lets the picked handles go.
                 let picks = self.picked_handles(cx);
                 self.handles.clear();
@@ -1301,7 +1429,7 @@ impl Tool for DirectSelectionTool {
                     return out;
                 }
                 if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
-                    return self.press_object(cx, ev, p, tol, h);
+                    return self.press_segment_or_object(cx, ev, tol, h);
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
                     return out;
@@ -1313,6 +1441,7 @@ impl Tool for DirectSelectionTool {
                 self.state = State::Marquee { start: p, cur: p, toggle: ev.mods.shift, enclosed: false, whole: ev.mods.alt };
                 vec![]
             }
+            (_, State::SegmentEdit { press, target }) => self.continue_segment_edit(cx, ev, press, target),
             (PointerKind::Drag, State::MoveAnchors { start, grab, began, segment }) => {
                 self.drag_move_anchors(cx, ev, p, (start, grab, began, segment))
             }
@@ -1335,7 +1464,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
                 self.drag_move_object(cx, ev, p, (start, grab, hold, edge, began))
             }
-            (PointerKind::Drag, State::TypeArea { items, start, began }) => {
+            (PointerKind::Drag, State::TypeArea { items, start, began, deselect }) => {
                 let mut out = vec![];
                 let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
                 if !began {
@@ -1347,7 +1476,7 @@ impl Tool for DirectSelectionTool {
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
                 out.push(Action::Preview(cmd.into(), reshape_params(&items, d)));
-                self.state = State::TypeArea { items, start, began: true };
+                self.state = State::TypeArea { items, start, began: true, deselect };
                 out
             }
             (PointerKind::Drag, State::Handles { handle, from, start, items, began }) => {
@@ -1474,6 +1603,9 @@ impl Tool for DirectSelectionTool {
                 }
                 if let Some((id, p)) = self.hover.filter(|_| matches!(self.state, State::Idle)) {
                     out.push(Overlay::Anchor { p, color: cx.doc.layer_color(id), filled: false, size: 8.0 });
+                }
+                if let Some(target) = self.segment_hover.filter(|_| matches!(self.state, State::Idle)).and_then(|target| target.overlay(cx)) {
+                    out.push(target);
                 }
                 out.extend(self.guide.overlays(cx));
                 out
@@ -1642,17 +1774,23 @@ impl DirectSelectionTool {
         } else if !on {
             picked = BTreeMap::from([(id, BTreeSet::from([anchor]))]);
         }
-        // The selected objects follow: the type is selected while it has selected frame anchors,
-        // and a click that picks a new anchor without Shift selects that type alone.
+        // The selected objects follow: the type is selected while it has selected frame anchors, and
+        // a click that picks a new anchor without Shift selects that type's type path alone unless
+        // the type is the one object selected. Shift adds or takes away a type path among selected
+        // type paths, and the type itself among other selected objects (a marquee's).
         let mut out = vec![];
         let any = picked.contains_key(&id);
         if !shift && !on && cx.selection.objects != [id] {
-            out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
+            out.push(select_type_path(id, "set"));
         } else if shift && cx.selection.contains(id) != any {
-            out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+            out.push(if cx.selection.is_empty() || cx.selection.is_type_paths() {
+                select_type_path(id, "toggle")
+            } else {
+                Action::Exec("select.toggle".into(), json!({"id": id.0}))
+            });
         }
         let items: FrameAnchors = picked.iter().map(|(id, set)| (*id, set.iter().copied().collect())).collect();
-        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false } };
+        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false, deselect: None } };
         self.frame = picked;
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
@@ -1660,15 +1798,19 @@ impl DirectSelectionTool {
     }
 
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
-    /// on a path's path, of `id`: select the text and get ready to drag `items`.
+    /// on a path's path, of `id`: select its type path (Shift adds it to the selected type paths, or
+    /// the type to other selected objects) and get ready to drag `items`. Type already selected
+    /// keeps the selection on a plain click. A Shift-click removes a selected type path on release;
+    /// dragging keeps it selected and reshapes it.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
-        self.state = State::TypeArea { items, start: p, began: false };
+        let deselect = (shift && cx.selection.is_type_paths() && cx.selection.contains(id)).then_some(id);
+        self.state = State::TypeArea { items, start: p, began: false, deselect };
         if cx.selection.contains(id) {
             vec![]
-        } else if shift {
+        } else if shift && !cx.selection.is_empty() && !cx.selection.is_type_paths() {
             vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))]
         } else {
-            vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]
+            vec![select_type_path(id, if shift { "add" } else { "set" })]
         }
     }
 
@@ -1694,6 +1836,67 @@ impl DirectSelectionTool {
 mod tests;
 
 impl DirectSelectionTool {
+    /// Delay a modified segment click until release; other presses select normally.
+    fn press_segment_or_object(&mut self, cx: &ToolContext, ev: &PointerEvent, tol: f64, hit: Hit) -> Vec<Action> {
+        if !self.cmd.lent
+            && let Some(target) = SegmentEdit::at(cx, &hit, ev.pos, ev.mods)
+        {
+            self.state = State::SegmentEdit { press: *ev, target };
+            return vec![];
+        }
+        self.press_object(cx, ev, ev.pos, tol, hit)
+    }
+
+    /// Keep a modified press as a click until it moves beyond the normal drag threshold.
+    fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
+        // Segment indices and the fallback selection belong to the press snapshot.
+        if target.revision != cx.revision {
+            self.state = State::Idle;
+            return vec![];
+        }
+        let distance = ev.pos.distance(press.pos);
+        let threshold = cx.tol(3.0);
+        match ev.kind {
+            PointerKind::Drag if distance >= threshold => self.drag_pending_segment(cx, ev, press, target.operation),
+            PointerKind::Up => {
+                self.state = State::Idle;
+                if distance < threshold && SegmentOperation::from_mods(ev.mods) == Some(target.operation) { vec![target.action()] } else { vec![] }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// A segment press that becomes a drag follows the underlying selection gesture, including
+    /// its first movement. Gather snap targets for the selection that the fallback press will set.
+    fn drag_pending_segment(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, operation: SegmentOperation) -> Vec<Action> {
+        self.state = State::Idle;
+        let tol = cx.pick_tol();
+        let mut out = if operation == SegmentOperation::Delete {
+            self.press_group(cx, &press, press.pos, tol)
+        } else if let Some(hit) = hit_test(cx.doc, press.pos, cx.selection_hit_options()) {
+            self.press_object(cx, &press, press.pos, tol, hit)
+        } else {
+            vec![]
+        };
+        let State::MoveObject { start, grab, hold, edge, began, .. } = self.state else { return out };
+        let mut selection = cx.selection.clone();
+        for action in &out {
+            match action {
+                Action::Exec(cmd, args) if cmd == "select.set" => {
+                    let ids = args["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_u64().map(NodeId));
+                    selection.set(ids);
+                }
+                Action::Exec(cmd, args) if cmd == "select.toggle" => {
+                    selection.toggle_all(args["id"].as_u64().map(NodeId));
+                }
+                _ => {}
+            }
+        }
+        let adjusted = ToolContext { selection: &selection, ..*cx };
+        out.extend(self.drag_move_object(&adjusted, ev, ev.pos, (start, grab, hold, edge, began)));
+        out
+    }
+
     /// A press where a clipping mask hides the art of a selected object (picked in the Layers
     /// panel, say) grabs the selection by it, as a press on its visible part does; `None`
     /// elsewhere, and with Shift (a marquee then adds to the selection).
@@ -1705,6 +1908,8 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some(vec![])
     }
+    /// Pick a member or its enclosing group. Shift adds an area frame's type path among selected
+    /// type paths, or the whole type object among other selected objects.
     fn press_group(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Vec<Action> {
         self.click_group = None;
         if let Some(out) = self.guide.press(cx, ev) {
@@ -1733,9 +1938,14 @@ impl DirectSelectionTool {
             // not the next ancestor a plain click would add (#2441).
             if cx.selection.contains(h.leaf) {
                 deselect = Some(h.leaf);
+            } else if (cx.selection.is_empty() || cx.selection.is_type_paths()) && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf) {
+                out.push(select_type_path(h.leaf, "add"));
             } else {
                 out.push(Action::Exec("select.toggle".into(), json!({"id": h.leaf.0})));
             }
+        } else if !inside && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf) {
+            // A click on the frame of area type picks its type path, as with Direct Selection.
+            out.push(select_type_path(h.leaf, "set"));
         } else if !inside {
             out.push(Action::Exec("select.set".into(), json!({"ids": [h.leaf.0]})));
         } else if let Some(target) = next_group(cx, &h.ancestry) {
@@ -2245,9 +2455,10 @@ impl DirectSelectionTool {
         out.push(Action::Preview("object.transform".into(), params));
         out
     }
+    /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.
     fn release_move(&mut self, cx: &ToolContext, began: bool) -> Vec<Action> {
         let deselect = match self.state {
-            State::MoveObject { deselect, .. } => deselect,
+            State::MoveObject { deselect, .. } | State::TypeArea { deselect, .. } => deselect,
             _ => None,
         };
         // The frame anchors a drag moved stay selected.
@@ -2262,7 +2473,7 @@ impl DirectSelectionTool {
             self.frame = BTreeMap::from([(id, BTreeSet::from([anchor]))]);
             let mut out = vec![];
             if cx.selection.objects != [id] {
-                out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
+                out.push(select_type_path(id, "set"));
             }
             out.push(Action::Notify(FRAME_PICKED.into()));
             return out;
@@ -2270,6 +2481,7 @@ impl DirectSelectionTool {
         match (began, deselect, self.click.take(), self.click_segment.take()) {
             (true, ..) if frame => vec![Action::Commit, Action::Notify(FRAME_PICKED.into())],
             (true, ..) => vec![Action::Commit],
+            (false, Some(id), _, _) if cx.selection.is_type_paths() => vec![select_type_path(id, "toggle")],
             (false, Some(id), _, _) => vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))],
             (false, None, Some((id, si, ai)), _) => {
                 // The key anchor is on a path selected itself (`select.key`); a click on an anchor of
@@ -2374,6 +2586,7 @@ impl DirectSelectionTool {
         // the topmost such blend; with Shift they are toggled. The blend stays selected. A plain
         // marquee that holds none of them drops the points picked before.
         let mut spined: Option<NodeId> = None;
+        let mut hit_spine = false;
         if !self.group {
             let found = selected_spines(cx).into_iter().find_map(|(id, path)| {
                 let inside: BTreeSet<usize> = path.anchors().filter(|(s, _, a)| *s == 0 && r.contains(a.p)).map(|(_, i, _)| i).collect();
@@ -2381,6 +2594,7 @@ impl DirectSelectionTool {
             });
             match found {
                 Some((id, inside)) => {
+                    hit_spine = true;
                     let held = self.spine.filter(|(h, _)| toggle && *h == id);
                     let before: BTreeSet<usize> = held.map(|(_, a)| self.spine_more.iter().copied().chain([a]).collect()).unwrap_or_default();
                     let picked: BTreeSet<usize> = if toggle { before.symmetric_difference(&inside).copied().collect() } else { inside };
@@ -2449,7 +2663,22 @@ impl DirectSelectionTool {
         let segments = crossed
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
-        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
+        let guides = crate::rulerguide::marquee_select(cx, r, false);
+        // Direct Selection: a marquee that reaches only linked PDF pages, which it selects whole,
+        // says why it picks no anchor points.
+        let only_pages = !self.group
+            && !sel.is_empty()
+            && sel.iter().all(|(id, v)| v.is_empty() && crate::xform::is_linked_page(cx, *id))
+            && joined.is_empty()
+            && crossed.is_empty()
+            && meshed.is_empty()
+            && framed.is_empty()
+            && !hit_spine
+            && guides.is_none();
+        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(guides).collect();
+        if only_pages {
+            out.push(Action::Status(crate::xform::LINKED_PAGE.into()));
+        }
         if !self.frame.is_empty() {
             out.push(Action::Notify(FRAME_PICKED.into()));
         }

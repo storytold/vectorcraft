@@ -151,6 +151,8 @@ pub(crate) struct Page {
     pub body: String,
     pub custom: Vec<(String, [f32; 4])>,
     pub warnings: Vec<String>,
+    /// The setup contains Level 2 ASCII85 arrays for reused images.
+    pub has_image_arrays: bool,
     /// The glyphs shown through the print job's fonts ([`Scene::with_fonts`]).
     pub fonts: UsedGlyphs,
 }
@@ -406,6 +408,7 @@ impl<'a> Scene<'a> {
     }
 
     fn page(mut self) -> Page {
+        let mut has_image_arrays = false;
         if !self.placements.is_empty() {
             let level = self.o.level;
             let mut body = String::with_capacity(self.body.len().saturating_add(self.pending));
@@ -424,6 +427,7 @@ impl<'a> Scene<'a> {
             self.body = body;
             for (i, code) in self.codes.iter().enumerate().filter(|(_, c)| c.uses > 1) {
                 self.setup.push_str(&code.resource(i, level));
+                has_image_arrays |= level == Level::Two;
             }
         }
         let custom = self
@@ -432,7 +436,7 @@ impl<'a> Scene<'a> {
             .filter(|(n, ..)| n != vectorcraft_color::swatch::REGISTRATION)
             .map(|(_, colorant, cmyk)| (colorant.clone(), *cmyk))
             .collect();
-        Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, fonts: self.used }
+        Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, has_image_arrays, fonts: self.used }
     }
 
     fn warn(&mut self, w: &str) {
@@ -723,9 +727,12 @@ impl<'a> Scene<'a> {
     /// paint behind the art (clipped) and its strokes over it (not clipped).
     fn clip_group(&mut self, children: &[Arc<Node>]) {
         let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
         self.line("q");
         push_path(&mut self.body, &outline);
         self.body.push_str(clip_op(rule));
@@ -981,6 +988,13 @@ impl<'a> Scene<'a> {
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
+        }
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.note_losses(&shape);
+            self.shape(&shape, &path.to_bezpath(), *rule);
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);

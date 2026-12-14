@@ -28,6 +28,7 @@ use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, Preset
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::style::TypeRole;
@@ -93,17 +94,55 @@ pub(super) enum GridMode {
 pub(super) struct GridDraft {
     /// The grid as the dialog shows it.
     def: GridDefinition,
-    /// Whether Scale shows Custom even at a named scale's ratio.
-    custom_scale: bool,
+    /// When Scale shows Custom.
+    scale_row: ScaleRow,
+    /// For Artboard and Real World, how many times a script set the value the field already had or proposed. Each one
+    /// drops the pending text; another value replaces the text by itself and keeps the caret.
+    rewrites: [u32; 2],
+}
+
+/// When Scale shows Custom and its Artboard and Real World fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ScaleRow {
+    /// Only at a ratio that is none of [`SCALES`].
+    #[default]
+    AtOtherRatios,
+    /// At any ratio: Custom was chosen, or the fields showed or set a ratio of their own.
+    AtAnyRatio,
+    /// At any ratio while [`ScaleFields::held`], or a ratio typed in a field is not committed: a script set this scale
+    /// while the fields were held. Committing another ratio makes it [`ScaleRow::AtAnyRatio`].
+    WhileFocused([f64; 2]),
+}
+
+/// Visibility and keyboard focus for the Artboard and Real World scale fields in the last live pass.
+#[derive(Default)]
+struct ScaleFields {
+    /// The fields, while they show.
+    ids: [Option<egui::Id>; 2],
+    /// The values the fields were last shown with.
+    given: [f64; 2],
+    /// Whether they showed; none before the first pass.
+    shown: Option<bool>,
+    /// Whether one of the fields or a menu over the dialog had keyboard focus while the fields showed. The rows keep
+    /// their place under a menu that takes keyboard focus. A dropdown leaves focus on its opener.
+    held: bool,
+}
+
+impl ScaleFields {
+    fn has_focus(&self, ctx: &egui::Context) -> bool {
+        self.ids.iter().flatten().any(|id| focus::is_focused(ctx, *id))
+    }
 }
 
 impl GridDraft {
+    /// The entry of [`SCALES`] with the draft's ratio.
+    fn ratio_entry(&self) -> Option<usize> {
+        SCALES.iter().position(|(_, scale)| *scale == self.def.scale)
+    }
+
     /// The entry of [`SCALES`] that Scale shows; none when it shows Custom.
     fn named_scale(&self) -> Option<usize> {
-        if self.custom_scale {
-            return None;
-        }
-        SCALES.iter().position(|(_, scale)| *scale == self.def.scale)
+        self.ratio_entry().filter(|_| self.scale_row == ScaleRow::AtOtherRatios)
     }
 
     /// The type, 1 to 3.
@@ -187,8 +226,6 @@ pub(super) struct GridDialog {
     /// The document and loaded contents whose grid Define Grid edits.
     source_document: Option<(u64, u64)>,
     draft: GridDraft,
-    /// Whether the last settings pass showed the Artboard and Real World scale fields.
-    scale_fields_shown: Option<bool>,
     /// The presets the Preset row offers, as the document and the preferences have them.
     presets: Vec<GridDefinition>,
     /// The Preset row's rows, for `presets`.
@@ -200,6 +237,7 @@ pub(super) struct GridDialog {
     /// Numbers Without Units Are Points.
     bare_points: bool,
     picker: PresetState<String>,
+    scale_fields: ScaleFields,
     held: HeldAnswer<GridDefinition>,
     /// The grid the filed answer was refused for: the reason shows until the grid changes.
     refused_at: Option<GridDefinition>,
@@ -219,14 +257,14 @@ impl GridDialog {
             id: dialog_id(KIND),
             mode,
             source_document,
-            draft: GridDraft { def, custom_scale: false },
-            scale_fields_shown: None,
+            draft: GridDraft { def, scale_row: ScaleRow::AtOtherRatios, rewrites: [0; 2] },
             presets: Vec::new(),
             rows: Vec::new(),
             new_name,
             ppi,
             bare_points,
             picker: PresetState::default(),
+            scale_fields: ScaleFields::default(),
             held: HeldAnswer::new(),
             refused_at: None,
             open: true,
@@ -254,6 +292,7 @@ impl GridDialog {
     fn back_to_define(&mut self, name: String) {
         self.mode = GridMode::Define;
         self.draft.def.name = name;
+        self.draft.scale_row = ScaleRow::AtOtherRatios;
         self.held = HeldAnswer::new();
         self.refused_at = None;
     }
@@ -280,25 +319,19 @@ struct Pass<'p> {
     rows: &'p [PresetRow<String>],
     ppi: f64,
     bare_points: bool,
+    scale_fields: &'p mut ScaleFields,
     /// Why the app refused the last OK.
     refusal: Option<&'p Label>,
 }
 
 impl Pass<'_> {
     /// The rows; whether the draft can be accepted. `save` is set when Save Preset… was pressed.
-    fn body(
-        &self,
-        ui: &mut egui::Ui,
-        draft: &mut GridDraft,
-        picker: &mut PresetState<String>,
-        scale_fields_shown: &mut Option<bool>,
-        save: &mut bool,
-    ) -> bool {
+    fn body(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
         self.name(ui, draft, picker, save);
         // Each section's labels share one column, so its controls start at one x.
         crate::panels::section(word("Perspective Grid Settings"))
             .id_salt("settings")
-            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft, scale_fields_shown)));
+            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft)));
         crate::panels::section(word("Grid Color & Opacity"))
             .id_salt("colors")
             .show(ui, |ui, _| FieldGroup::new(word("Grid Color & Opacity")).show(ui, |ui, _| colors(ui, draft)));
@@ -313,7 +346,7 @@ impl Pass<'_> {
 
     /// The Name row: in Define Grid the Preset menu (choosing a preset loads its fields) and Save Preset…, else the
     /// preset's name.
-    fn name(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) {
+    fn name(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) {
         if *self.mode != GridMode::Define {
             let label = word("Name:");
             row(ui, &label, "name", |ui| {
@@ -329,14 +362,14 @@ impl Pass<'_> {
                 .placeholder(CUSTOM)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
-                *draft = GridDraft { def: preset.clone(), custom_scale: false };
+                *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, rewrites: draft.rewrites };
             }
             let button = Button::new(word("Save Preset…")).tooltip(word("Save these settings as a preset")).show(ui);
             *save |= clicked(&button);
         });
     }
 
-    fn settings(&self, ui: &mut egui::Ui, draft: &mut GridDraft, scale_fields_shown: &mut Option<bool>) {
+    fn settings(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft) {
         let kind = draft.kind();
         let types: Vec<Entry<u8>> = (1..=3).zip(TYPES).map(|(k, name)| Entry::new(k, word(name))).collect();
         choose(ui, "Type:", "type", &types, kind, |k| draft.def.kind = k);
@@ -345,41 +378,67 @@ impl Pass<'_> {
 
         let unit = draft.def.unit();
         let lengths = crate::fields::bare_points(LengthUnits::new(unit_kind(unit), unit_kind(unit), self.ppi), self.bare_points);
+        // A sizing or measuring pass leaves the record of the fields, and the row it decides, as they were.
+        let live = !ui.is_sizing_pass() && measure::effect(ui.ctx(), "Define Grid records its custom scale fields");
         let mut scales: Vec<Entry<usize>> = SCALES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
         scales.push(Entry::new(SCALES.len(), word("Custom")));
         // Custom starts from the scale shown.
         choose(ui, "Scale:", "scale", &scales, draft.named_scale().unwrap_or(SCALES.len()), |i| {
-            let named = SCALES.get(i);
-            draft.custom_scale = named.is_none();
-            if let Some((_, scale)) = named {
-                draft.def.scale = *scale;
-            }
+            draft.scale_row = match SCALES.get(i) {
+                Some((_, scale)) => {
+                    draft.def.scale = *scale;
+                    ScaleRow::AtOtherRatios
+                }
+                None => ScaleRow::AtAnyRatio,
+            };
         });
         let shown = draft.named_scale().is_none();
-        if measure::effect(ui.ctx(), "Define Grid records whether the scale fields show")
-            && scale_fields_shown.replace(shown).is_some_and(|before| before != shown)
-        {
-            let message = if shown {
-                tl!("The Artboard and Real World scale fields are shown.")
-            } else {
-                tl!("The Artboard and Real World scale fields are hidden.")
-            };
-            announce(ui.ctx(), message, Politeness::Polite);
+        if live {
+            self.scale_fields.ids = [None; 2];
+            if self.scale_fields.shown.replace(shown).is_some_and(|before| before != shown) {
+                let message = if shown {
+                    tl!("The Artboard and Real World scale fields are shown.")
+                } else {
+                    tl!("The Artboard and Real World scale fields are hidden.")
+                };
+                announce(ui.ctx(), message, Politeness::Polite);
+            }
         }
         let scale = draft.def.scale;
         if shown {
-            // The fields stay while the ratio typed into them passes through a named scale.
-            if measure::effect(ui.ctx(), "Define Grid keeps the custom scale fields shown") {
-                draft.custom_scale = true;
+            if live && draft.scale_row == ScaleRow::AtOtherRatios {
+                draft.scale_row = ScaleRow::AtAnyRatio;
             }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
-                    let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).show(ui);
-                    if let Some(v) = field.edit.events.landed().copied().flatten() {
+                    let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).edit_target(draft.rewrites[i]);
+                    let edit = field.show(ui).edit;
+                    if live {
+                        self.scale_fields.ids[i] = Some(edit.response.id);
+                        self.scale_fields.given[i] = scale[i];
+                    }
+                    if let Some(v) = edit.events.landed().copied().flatten() {
                         draft.def.scale[i] = v;
+                    }
+                    if let ScaleRow::WhileFocused(scripted) = draft.scale_row
+                        && edit.events.committed().copied().flatten().is_some_and(|v| v != scripted[i])
+                    {
+                        draft.scale_row = ScaleRow::AtAnyRatio;
                     }
                 }
             });
+        }
+        // This follows the fields, which commit their typing in the pass that moves the focus away.
+        if live {
+            self.scale_fields.held = shown && (self.scale_fields.has_focus(ui.ctx()) || popup_has_focus(ui));
+        }
+        if live
+            && let ScaleRow::WhileFocused(scripted) = draft.scale_row
+            && draft.def.scale == scripted
+            && !self.scale_fields.held
+        {
+            draft.scale_row = ScaleRow::AtOtherRatios;
+            ui.ctx().request_repaint();
         }
         length(ui, "Gridline every:", "gridline", &mut draft.def.gridline, lengths);
         if scale[0] != scale[1] {
@@ -411,6 +470,12 @@ impl Pass<'_> {
             });
         });
     }
+}
+
+/// Whether the keyboard focus is on a control in another layer than the one `ui` draws in: an open menu.
+fn popup_has_focus(ui: &egui::Ui) -> bool {
+    let focused = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+    focused.is_some_and(|control| control.layer_id != ui.layer_id())
 }
 
 /// Shows `body` in a field named `name`.
@@ -491,7 +556,7 @@ impl StackDialog for GridDialog {
 
     /// Sets a field as `GridDefinition::merged` reads it; `units` converts the lengths. The angle takes no input
     /// in a one-point grid, nor the third vanishing point outside a three-point one.
-    fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
+    fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         let known = serde_json::to_value(&self.draft.def).map_err(|e| e.to_string())?;
         if known.get(field).is_none() {
@@ -506,9 +571,22 @@ impl StackDialog for GridDialog {
             self.draft.set_units(unit);
             return Ok(());
         }
+        let before = self.draft.def.scale;
         self.draft.def = self.draft.def.merged(&json!({ field: value.clone() })).map_err(|_| rejects())?;
         if field == "scale" {
-            self.draft.custom_scale = false;
+            // The fields show three decimals. A field takes a value that reads the same as its own for no change.
+            let shown = |v: f64| (v * 1000.0).round();
+            for (i, rewrites) in self.draft.rewrites.iter_mut().enumerate() {
+                let scripted = shown(self.draft.def.scale[i]);
+                if scripted == shown(before[i]) || scripted == shown(self.scale_fields.given[i]) {
+                    *rewrites = rewrites.wrapping_add(1);
+                }
+            }
+            self.draft.scale_row = if self.scale_fields.held || self.scale_fields.has_focus(ctx) {
+                ScaleRow::WhileFocused(self.draft.def.scale)
+            } else {
+                ScaleRow::AtOtherRatios
+            };
         }
         Ok(())
     }
@@ -541,16 +619,16 @@ impl StackDialog for GridDialog {
         }
         let mut save = false;
         let title = self.title();
-        let pass = Pass {
+        let mut pass = Pass {
             mode: &self.mode,
             presets: &self.presets,
             rows: &self.rows,
             ppi: self.ppi,
             bare_points: self.bare_points,
+            scale_fields: &mut self.scale_fields,
             refusal: self.held.refusal().map(|(reason, _)| reason),
         };
         let picker = &mut self.picker;
-        let scale_fields_shown = &mut self.scale_fields_shown;
         let accepted = Cell::new(false);
         // OK files the answer and the dialog stays; it closes once the app accepted it.
         let shown = FormDialog::new(title, Bind::bound(&mut self.draft))
@@ -561,7 +639,7 @@ impl StackDialog for GridDialog {
                 if finish {
                     form.request_close_as(CloseReason::Activated);
                 }
-                let valid = pass.body(ui, draft, picker, scale_fields_shown, &mut save);
+                let valid = pass.body(ui, draft, picker, &mut save);
                 accepted.set(valid);
                 valid
             });

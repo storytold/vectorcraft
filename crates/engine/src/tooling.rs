@@ -162,6 +162,11 @@ impl Session {
         self.tool.id()
     }
 
+    /// Whether the active tool can carry a text selection, including one held by the Eyedropper.
+    pub fn tool_has_text_selection(&self) -> bool {
+        matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+    }
+
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
     /// `tool.selectLastSelection` chooses: the Selection tool until one is chosen.
     pub fn last_selection_tool(&self) -> &'static str {
@@ -638,6 +643,7 @@ impl Session {
             outline: view.outline,
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
+            guides_visible: view.guides,
             snap_to_grid: view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
@@ -665,6 +671,7 @@ impl Session {
             preview_memo: Some(&self.preview_memo),
             unit,
             stroke_unit,
+            bare_numbers_are_points: self.prefs.numbers_without_units_are_points,
             paste_plain_text: self.prefs.paste_text_formatting == "plain",
             typed_from_keyboard: self.keyboard_text,
             slices_hidden: self.menu.slices_hidden,
@@ -1103,6 +1110,10 @@ impl Session {
         }
         let ev = &ev;
         let lent = self.lender.is_some();
+        // Refuse an unavailable drawing target before Circle accepts its first point and values.
+        if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
+            self.doc()?.target_parent()?;
+        }
         let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
@@ -1399,6 +1410,7 @@ impl Session {
     }
 
     fn tool_key_now(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        self.tell_tool_history_moved();
         self.note_cmd_held(&mods);
         // 1–4 pick the active perspective plane while the grid is shown.
         if let Some(plane) = self.plane_key(key) {
@@ -1417,7 +1429,11 @@ impl Session {
         if acts.contains(&Action::Cancel) {
             self.keep_tool_settings();
         }
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        if self.lender.is_none() {
+            self.tool_step = self.history_step();
+        }
+        result
     }
 
     /// Typed text for the active tool (Type tool).
@@ -1425,9 +1441,14 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.tell_tool_history_moved();
         let acts = self.with_tool_cx(view, |t, cx| t.text_input(cx, text));
         self.take_tool_panic()?;
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        if self.lender.is_none() {
+            self.tool_step = self.history_step();
+        }
+        result
     }
 
     /// Text typed on the keyboard (a key or an IME commit) for the active tool: as
@@ -1444,6 +1465,20 @@ impl Session {
     /// Whether the active tool currently owns keyboard text input, as the Type tool does while editing.
     pub fn tool_wants_text(&self) -> bool {
         self.tool.wants_text()
+    }
+
+    /// Whether the active tool's on-canvas value box is open (see `Tool::value_box_open`): typed
+    /// digits then go to [`Self::tool_typed_text`].
+    pub fn tool_value_box_open(&mut self) -> bool {
+        self.tell_tool_history_moved();
+        self.tool.value_box_open()
+    }
+
+    /// Whether the active tool's open value box takes a character of `text` (see
+    /// `Tool::value_box_takes`).
+    pub fn tool_value_box_takes(&mut self, text: &str) -> bool {
+        self.tell_tool_history_moved();
+        self.tool.value_box_takes(text)
     }
 
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
@@ -1592,13 +1627,20 @@ impl Session {
 
     /// Does the active tool take `key` ahead of the shortcuts bound to it (see `Tool::claims_key`)?
     pub fn tool_claims_key(&mut self, key: ToolKey, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key(cx, key))
     }
 
     /// Does the active tool take `key`, pressed with `mods` held, ahead of the shortcuts bound to it
     /// (see `Tool::claims_key_with`)?
     pub fn tool_claims_key_with(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
+    }
+
+    /// The current state of a toggle the active tool can change with `key`.
+    pub fn tool_key_toggle_state(&mut self, key: ToolKey, view: ViewInfo) -> Option<bool> {
+        self.with_tool_cx(view, |t, cx| t.key_toggle_state(cx, key))
     }
 
     /// Has the active tool started something that Escape ends while no button is pressed (see
@@ -1687,6 +1729,12 @@ impl Session {
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }
+
+    /// The active tool's mesh point selection, when any points are picked.
+    pub fn tool_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+        self.tool.mesh_point_selection().filter(|points| !points.is_empty())
+    }
+
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
         // The active tool's edit being computed is applied with the options it was started with. A
         // failure to apply it was the edit's own, and the option is set all the same.
@@ -2071,6 +2119,7 @@ impl Session {
                     // typing left the document as it was.
                     let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
+                    self.preview_count += 1;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
                         if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
@@ -2085,14 +2134,37 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
+                            // A deferred preview replaces the shown preview and its direct edits,
+                            // just as an eager preview does. Commit applies the queued command once,
+                            // unless a direct edit replaces it before release.
+                            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+                            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
+                                st.revision += 1;
+                            }
+                            if undone.peek_next_id() > st.doc.peek_next_id() {
+                                st.rollbacks += 1;
+                            }
+                            st.selection.clone_from(&it.selection);
+                            let isolation = it.isolation;
+                            let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
+                            it.preview_queued = true;
+                            it.preview_commands.clear();
+                            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
+                            st.restore_isolation(isolation, &undone, isolation_changes);
+                            crate::cmd::globaledit::follow_history(st);
                         }
+                        self.sync_front_profiles();
+                        crate::cmd::compositefonts::sync(self);
+                        self.preview_count += 1;
                         continue;
                     }
                     if holds {
                         self.sampled_preview = Some((cmd, p));
+                        self.preview_count += 1;
                         continue;
                     }
                     // This preview replaces a held preview of the same command.
@@ -2223,9 +2295,17 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields = (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed);
+            let interaction_fields = (
+                it.preview.clone(),
+                it.copies.clone(),
+                it.perspective_again.clone(),
+                it.plane_placed,
+                it.preview_commands.clone(),
+                it.preview_queued,
+            );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
+        let preview_count = self.preview_count;
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
@@ -2248,9 +2328,13 @@ impl Session {
                 it.copies = interaction_fields.1;
                 it.perspective_again = interaction_fields.2;
                 it.plane_placed = interaction_fields.3;
+                it.preview_commands = interaction_fields.4;
+                it.preview_queued = interaction_fields.5;
             }
         }
         self.pending_paint = paint;
+        // A measurement for canvas feedback leaves the preview count as it was.
+        self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
     }
 }

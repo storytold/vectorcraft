@@ -178,6 +178,13 @@ pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<N
     })
 }
 
+/// Whether `id` is the object isolated by `isolation` (the document's isolated node) or inside it.
+/// Always true outside isolation mode. The editing layers of pattern, opacity mask and symbol
+/// editing count as isolated objects here.
+pub fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+    isolation.is_none_or(|iso| doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
+}
+
 /// The side (screen points) of the theme's standard handle, `size.handle.md`, that
 /// [`ToolContext::theme_handle_side`] holds when no window has read the theme (headless).
 pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
@@ -220,6 +227,8 @@ pub struct ToolContext<'a> {
     pub smart_guides: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
+    /// Whether guide paths are drawn, including locked guides.
+    pub guides_visible: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
@@ -299,6 +308,9 @@ pub struct ToolContext<'a> {
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
     /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
     pub typed_from_keyboard: bool,
+    /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
+    /// points ([`Self::bare_unit`]).
+    pub bare_numbers_are_points: bool,
     /// View → Hide Slices: the Slice Selection tool can't pick hidden slices.
     pub slices_hidden: bool,
     /// View → Lock Slices: the Slice Selection tool leaves locked slices alone.
@@ -435,6 +447,17 @@ impl ToolContext<'_> {
     pub fn snap_tol(&self) -> f64 {
         self.tol(self.snapping_tolerance)
     }
+    /// The unit a length typed without one is in, as in the General length fields: the General unit,
+    /// or points for picas with [`Self::bare_numbers_are_points`].
+    pub fn bare_unit(&self) -> Unit {
+        if self.bare_numbers_are_points && self.unit == Unit::Picas { Unit::Points } else { self.unit }
+    }
+    /// A position as measurement labels show it: `p` from the rulers' zero point, x then y, in the
+    /// General unit (`4.00 mm, -3.20 mm`).
+    pub fn position_label(&self, p: Point) -> String {
+        let d = p - self.ruler_origin;
+        format!("{}, {}", self.len(d.x), self.len(d.y))
+    }
     /// A length as measurement labels show it, in the General unit (`12.50 mm`).
     pub fn len(&self, v: f64) -> String {
         self.unit.readout(v)
@@ -520,6 +543,12 @@ impl ToolContext<'_> {
         // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
         let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && in_isolation(self.doc, self.isolation, id)
     }
     pub fn hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
         vectorcraft_doc::hit::HitOptions {

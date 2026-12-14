@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::EditEvent;
@@ -35,6 +35,7 @@ use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_tools::{Mods, ToolKey};
 
 // PLAN: assumed crate::edits::{apply_edits, apply_event, EditPath} (wg.A16, widgets-w13).
@@ -712,6 +713,9 @@ pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Doc
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
 fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
+    if !app.session.tool_has_text_selection() {
+        return None;
+    }
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
     let len = match &doc.node(id)?.kind {
@@ -879,46 +883,46 @@ fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Plain text of the last text copied inside the Type tool (paste from the native menu, which
-/// can't read the system clipboard).
-static CLIP: Mutex<String> = Mutex::new(String::new());
-static CLIP_RUNS: Mutex<Option<Value>> = Mutex::new(None);
-
 /// Copy the Type tool's selected text (with `cut`, for a Cut, whose caller then deletes it).
 pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
-    let Some((id, a, b)) = text_editing(app) else { return false };
+    // Validate deferred typing before settling: other commands cancel a failed preview, but
+    // Copy and Cut must leave it pending rather than read stale text or formatting.
+    if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
+        && let Some((cmd, p)) =
+            app.session.active().and_then(|st| st.interaction.as_ref().filter(|it| Arc::ptr_eq(&it.doc, &st.doc)).and_then(|it| it.preview.clone()))
+    {
+        match app.session.preview(&cmd, &p) {
+            Ok(v) => {
+                if let Some(warning) = v.get("warning").and_then(Value::as_str) {
+                    app.status(warning);
+                }
+            }
+            Err(e) => {
+                if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
+                    it.preview = Some((cmd, p));
+                }
+                app.status(e.to_string());
+                return false;
+            }
+        }
+    }
+    let Ok(Some((id, a, b))) = text_editing_kept(app) else { return false };
     let story = text_story(app);
     // An empty selection has nothing to copy, unless the story's text is in the other frames.
     if a == b && (story.is_none() || app.session.active().is_none_or(|st| st.doc.story_text(id).is_empty())) {
         return false;
     }
     // After Select All in threaded text: the whole story.
-    let range = if story.is_some() { json!({"id": id.0, "story": true}) } else { json!({"id": id.0, "start": a, "end": b}) };
-    let Ok(r) = app.session.execute("text.getRange", &range) else { return false };
-    let runs = r["runs"].clone();
-    app.session.set_tool_option("copy", &runs);
-    *CLIP_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs.clone());
-    let text = r["text"].as_str().unwrap_or("").to_string();
-    *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
-    if let Ok(parsed_runs) = serde_json::from_value::<Vec<vectorcraft_doc::TextRun>>(runs)
-        && !parsed_runs.is_empty()
-    {
-        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
-        t.runs = parsed_runs;
-        let node = vectorcraft_doc::Node::new(vectorcraft_doc::NodeId(1), vectorcraft_doc::NodeKind::Text(Box::new(t)));
-        let Ok(st) = app.session.doc() else { return false };
-        let clip = vectorcraft_engine::cmd::clipboard::Clipboard::from_node(st, node);
-        app.session.clipboard = clip;
-        // The desktop clipboard must own the same styled art as the internal clipboard. An egui
-        // plain-text copy would replace its formats, so let the publisher provide both text and
-        // rich art. Paste on the canvas can then keep the runs after Type editing ends.
-        if app.clipboard.readable_any_time() {
-            app.publish_clipboard(cut);
-            return true;
-        }
-    }
-    if let Some(ctx) = app.ui_ctx.clone() {
-        ctx.copy_text(text);
+    let range = story.is_none().then_some(a..b);
+    let Some(clip) = app.session.active().and_then(|st| Clipboard::of_type(st, id, range)) else { return false };
+    app.session.clipboard = clip;
+    // The desktop clipboard must own the same styled art as the internal clipboard. An egui
+    // plain-text copy would replace its formats, so let the publisher provide both text and
+    // rich art. Paste on the canvas can then keep the formatting after Type editing ends.
+    if app.clipboard.readable_any_time() {
+        app.publish_clipboard(cut);
+    } else if let Some(ctx) = app.ui_ctx.clone() {
+        ctx.copy_text(app.session.clipboard.text().unwrap_or_default());
     }
     true
 }
@@ -934,29 +938,24 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
     let s = match s {
         Some(text) => text,
         None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
-        None => CLIP.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        // The native menu can't read the system clipboard.
+        None => app.session.clipboard.text().unwrap_or_default(),
     };
+    // A paste owns the fragment for this input only, including an empty clipboard.
+    app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
-        let internal = app.type_paste_has_our_clipboard();
-        let mut styled = false;
-        if !plain
-            && internal
-            && let Some(runs) = CLIP_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        {
-            let clip_text: String =
-                serde_json::from_value::<Vec<vectorcraft_doc::TextRun>>(runs.clone()).unwrap_or_default().into_iter().map(|r| r.text).collect();
-            if clip_text == s {
-                app.session.set_tool_option("copy", &runs);
-                styled = true;
-            }
-        }
-        if !styled {
-            app.session.set_tool_option("copy", &json!([]));
+        // What the Type tool copied last, while the clipboard still holds it.
+        let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
+        // A clipboard may give line breaks back as CR LF.
+        if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
+            app.session.set_tool_option("copy", &json!(*f));
         }
         let v = app.view_info();
         if let Err(e) = app.session.tool_text(&s, v) {
             app.status(e.to_string());
         }
+        // Only this paste takes the copied formatting: typing the same text does not.
+        app.session.set_tool_option("copy", &json!([]));
     }
 }
 
@@ -1089,13 +1088,19 @@ fn number(v: f32) -> f64 {
 
 /// The unit the type lengths show in.
 pub(crate) fn type_unit(app: &VectorcraftApp) -> DocUnit {
-    doc_unit(app.session.type_unit())
+    input_unit(app, app.session.type_unit())
 }
 
 /// `unit` as the controls' length unit: pixels are points in the document.
 pub(crate) fn doc_unit(unit: vectorcraft_doc::Unit) -> DocUnit {
     // PLAN: assumed canvas::rulers::unit_kind(Unit) -> UnitKind (canvas-w15).
     DocUnit::new(crate::canvas::rulers::unit_kind(unit), 72.0)
+}
+
+/// Apply the picas bare-number preference without changing the displayed unit.
+fn input_unit(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> DocUnit {
+    let unit = doc_unit(unit);
+    if app.session.prefs.numbers_without_units_are_points && unit.kind == UnitKind::Picas { unit.bare_in(UnitKind::Points) } else { unit }
 }
 
 /// How many of `unit` a point is.
@@ -1327,6 +1332,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
+        .leading_unit(input_unit(app, app.session.east_asian_type_unit()))
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
@@ -1349,15 +1355,20 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
 }
 
+/// Whether the panel has a text context, including a text-editing caret or text in selected groups.
+pub(crate) fn has_text(app: &VectorcraftApp) -> bool {
+    text_style(app).is_some()
+}
+
 /// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
 pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
-    text_style(app).is_none() && !app.ui.snap_to_glyph_options
+    !has_text(app) && !app.ui.snap_to_glyph_options
 }
 
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if text_style(app).is_none() {
+    if !has_text(app) {
         app.character_focus = None;
         super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
@@ -1740,7 +1751,8 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
-    let lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    let mut lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    lengths.bare = unit.bare;
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS
@@ -1768,7 +1780,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     Divider::vertical().show(ui);
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
-    Popover::new(tl!("Character options"), Bind::kept()).overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Character options"), Bind::kept())
+        .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
+        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));
