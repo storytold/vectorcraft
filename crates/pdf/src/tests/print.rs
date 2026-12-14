@@ -271,6 +271,41 @@ fn fit_to_letter_scales_the_artboard_into_the_paper() {
 }
 
 #[test]
+fn fit_to_page_finds_the_largest_scale_that_fits_bleed_and_marks() {
+    let mut doc = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), rgb(1.0, 0.0, 0.0))]);
+    doc.setup.bleed = [49.0, 10.0, 60.0, 55.0];
+    for (marks, margin) in
+        [(json!({}), 5.0), (json!({"trim": true, "offset": 6, "kind": "roman"}), 5.0), (json!({"trim": true, "kind": "japanese"}), 5.0)]
+    {
+        let opts = json!({
+            "media": "custom", "width": 100, "height": 140, "autoRotate": false,
+            "scaling": "fit", "margin": margin, "marks": marks
+        });
+        let set = settings(opts.clone());
+        let pv = preview(&doc, &set).expect("the art and scaled bleed can shrink onto the sheet");
+        let sheet = &pv.sheets[0];
+        let s = sheet.scale[0] / 100.0;
+        assert_eq!(sheet.scale[0], sheet.scale[1]);
+        assert!(s > 0.0 && s < 1.0, "{opts}: {s}");
+        let trim = Rect::from_points((sheet.trim[0], sheet.trim[1]), (sheet.trim[2], sheet.trim[3]));
+        let bleed = doc.setup.bleed.map(|side| side * s);
+        let reach = printer_marks(&set.marks).reach(bleed);
+        let room = Rect::new(margin, margin, set.width - margin, set.height - margin);
+        let extent = vectorcraft_doc::marks::outset(trim, std::array::from_fn(|i| bleed[i].max(reach[i])));
+        assert!(room.inflate(0.000001, 0.000001).contains_rect(extent), "{opts}: {extent:?} fits {room:?}");
+        assert!((room.width() - extent.width()).abs() < 0.000001, "{opts}: {extent:?} fills {room:?}");
+        assert!(pv.warnings.is_empty(), "{opts}: {:?}", pv.warnings);
+        assert_eq!(job(&doc, opts).pages, 1);
+    }
+
+    let too_small = settings(json!({
+        "media": "custom", "width": 100, "height": 100, "autoRotate": false,
+        "scaling": "fit", "margin": 35, "marks": {"trim": true}
+    }));
+    assert!(matches!(preview(&doc, &too_small), Err(PdfError::BadSetting(_))), "fixed marks alone cannot fit");
+}
+
+#[test]
 fn placement_and_custom_scale() {
     let d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 100.0, 100.0), rgb(0.0, 0.0, 1.0))]);
     let at = |v| pages(&job(&d, v).bytes)[0].1[0].0;
