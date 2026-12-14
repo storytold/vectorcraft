@@ -1387,6 +1387,528 @@ fn mesh_create_reports_global_edit_conversions() {
     assert!(matches!(node(&s, c).kind, NodeKind::Path { .. }));
 }
 
+#[test]
+fn mesh_create_global_edit_samples_the_peers_fill() {
+    let mut s = session();
+    let [a, b, c] = mesh_dot_peers(&mut s);
+    for (id, color) in [(a, "#ff0000"), (c, "#0000ff")] {
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+    }
+    let peer_paint = node(&s, c).appearance.fill_paint();
+    let refused = node(&s, b);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    let r = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, c.0], "at": [50, 50]})).unwrap();
+    assert_eq!(r["ids"], json!([a.0, c.0]));
+    assert_eq!(node(&s, b), refused);
+    let mesh = mesh_of(&s, c);
+    assert!(!mesh.points.is_empty());
+    assert!(mesh.points.iter().all(|p| p.paint() == peer_paint));
+
+    sel(&mut s, &[]);
+    s.edit("Prepare the second conversion", |d, _| {
+        d.node_mut(b).unwrap().appearance.stroke_mut().unwrap().width = 1.0;
+        d.node_mut(c).unwrap().appearance.set_fill(peer_paint.clone());
+        Ok(())
+    })
+    .unwrap();
+    let already_converted = node(&s, c);
+    sel(&mut s, &[b]);
+    let r = s.execute("object.mesh.create", &json!({})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]));
+    assert_eq!(node(&s, c), already_converted);
+}
+
+#[test]
+fn mesh_create_global_edit_samples_a_turned_peers_gradient() {
+    let mut s = session();
+    let a = id_of(&s.execute("path.create", &json!({"d": "M0 0L100 0L80 60L0 40Z"})).unwrap());
+    let b = id_of(&s.execute("path.create", &json!({"d": "M200 0L300 0L280 60L200 40Z"})).unwrap());
+    s.execute("object.rotate", &json!({"ids": [b.0], "angle": 90, "origin": [200, 0]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [b.0], "gradient": {"kind": "linear"}})).unwrap();
+    let before = node(&s, b);
+    let Paint::Gradient(gradient) = before.appearance.fill_paint() else { panic!("expected a gradient") };
+    let bounds = before.path_data().unwrap().drawn_bounds(false).unwrap();
+    let sample = crate::cmd::expand::gradient_sampler(&gradient, bounds, &s.doc().unwrap().doc);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let placed = craft_geom::Affine::translate((200.0, 0.0)) * craft_geom::Affine::rotate(-std::f64::consts::FRAC_PI_2);
+    let model = mesh_of(&s, a);
+    let peer = mesh_of(&s, b);
+    assert!(!model.points.is_empty());
+    assert_eq!(model.points.len(), peer.points.len());
+    for (model, peer) in model.points.iter().zip(peer.points) {
+        assert!(peer.p.distance(placed * model.p) < 1e-6);
+        let (color, opacity) = sample(peer.p);
+        assert_eq!(peer.color.to_hex(), color.to_hex());
+        assert!((peer.opacity - opacity).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn mesh_global_edit_point_moves_preserve_peer_paint_after_redo() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Custom", "color": "#00ffff", "spot": true})).unwrap();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+    let peer_paints = {
+        let mut mesh = mesh_of(&s, b);
+        mesh.points[0].color = s.doc().unwrap().doc.global_color("Custom").unwrap().tinted(0.75);
+        mesh.points[0].opacity = 0.25;
+        mesh.points[0].swatch = Some("Custom".into());
+        mesh.points[0].tint = 0.75;
+        sel(&mut s, &[]);
+        s.edit("Set peer mesh point paint", |d, _| {
+            d.node_mut(b).unwrap().kind = NodeKind::Mesh(mesh.clone());
+            Ok(())
+        })
+        .unwrap();
+        mesh
+    };
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    sel(&mut s, &[a]);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("object.mesh.movePoints", &json!({"id": a.0, "points": [999], "dx": 12, "dy": 8})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("object.mesh.movePoints", &json!({"id": a.0, "points": [0], "dx": 12, "dy": 8})).unwrap();
+    let mut expected = peer_paints;
+    expected.points[0].p += craft_geom::Vec2::new(6.0, 4.0);
+    assert_eq!(mesh_of(&s, b), expected);
+    let model = mesh_of(&s, a);
+    let target = model.points[0].p + model.points[0].handles[0] + craft_geom::Vec2::new(4.0, 2.0);
+    s.execute("object.mesh.movePoint", &json!({"id": a.0, "index": 0, "handle": 0, "x": target.x, "y": target.y})).unwrap();
+    expected.points[0].handles[0] += craft_geom::Vec2::new(2.0, 1.0);
+    let actual = mesh_of(&s, b);
+    assert!((actual.points[0].handles[0] - expected.points[0].handles[0]).hypot() < 1e-6);
+    expected.points[0].handles[0] = actual.points[0].handles[0];
+    assert_eq!(actual, expected);
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "opacity": 0.5})).unwrap();
+    expected.points[0].opacity = 0.5;
+    assert_eq!(mesh_of(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_keeps_direct_moves_and_independent_grids() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let mut expected = mesh_of(&s, b);
+    sel(&mut s, &[a, b]);
+    let items = json!([{"id": a.0, "points": [0]}, {"id": b.0, "points": [1]}]);
+    s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 5, "dy": 0})).unwrap();
+    expected.points[1].p.x += 5.0;
+    assert_eq!(mesh_of(&s, b), expected);
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    assert!(mesh_of(&s, a).points.len() > expected.points.len());
+    assert_eq!(mesh_of(&s, b), expected);
+    s.execute("object.mesh.movePoints", &json!({"id": a.0, "points": [0], "dx": 1, "dy": 0})).unwrap();
+    assert_eq!(mesh_of(&s, b), expected);
+}
+
+fn mesh_global_edit_pair(s: &mut Session, angle: f64) -> (NodeId, NodeId) {
+    let a = rect(s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(s, 200.0, 0.0, 100.0, 100.0);
+    s.execute("object.rotate", &json!({"ids": [b.0], "angle": angle, "origin": [200, 0]})).unwrap();
+    sel(s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    (a, b)
+}
+
+#[test]
+fn mesh_global_edit_directly_requested_peers_share_a_grid_frame() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 90.0);
+    let r = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "rows": 2, "cols": 1})).unwrap();
+    assert_eq!(r["ids"], json!([a.0, b.0]));
+    let placement = craft_geom::Affine::translate((200.0, 0.0)) * craft_geom::Affine::rotate(-std::f64::consts::FRAC_PI_2);
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.movePoints", &json!({"id": a.0, "points": [0], "dx": 5, "dy": 0})).unwrap();
+    for (p, q) in mesh_of(&s, a).points.iter().zip(mesh_of(&s, b).points) {
+        assert!(q.p.distance(placement * p.p) < 1e-6);
+    }
+}
+
+#[test]
+fn mesh_global_edit_directly_requested_peers_report_the_committed_click_index() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 50.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    let result = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "at": [50, 50]})).unwrap();
+    let peer = mesh_of(&s, b);
+    let i = result["index"].as_u64().unwrap() as usize;
+    let at = peer.points[i].p;
+    assert!(at.x > 50.0 && at.x < 150.0 && at.y > 0.0 && at.y < 100.0);
+    assert!(at.distance(mesh_of(&s, a).points[i].p + craft_geom::Vec2::new(50.0, 0.0)) < 1e-6);
+}
+
+#[test]
+fn mesh_global_edit_reports_the_click_index_of_the_last_mapped_conversion() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    // Move the peer with neither member selected, so the session keeps the original placement.
+    // The model's center then maps to the peer's top-left corner.
+    sel(&mut s, &[]);
+    s.edit("Offset peer", |d, _| {
+        d.node_mut(b).unwrap().transform(craft_geom::Affine::translate((50.0, 50.0)), false);
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[a]);
+    let result = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "at": [50, 50], "tolerance": 0.01})).unwrap();
+    assert_eq!(result["ids"], json!([a.0, b.0]));
+    assert!(result.get("skipped").is_none());
+    let (model, peer) = (mesh_of(&s, a), mesh_of(&s, b));
+    assert!(model.points.len() > peer.points.len());
+    let i = result["index"].as_u64().unwrap() as usize;
+    let point = peer.points.get(i).expect("the point index belongs to the last converted mesh");
+    assert!(point.p.distance(Point::new(250.0, 50.0)) < 1e-6);
+}
+
+#[test]
+fn mesh_global_edit_refuses_a_direct_peer_when_its_mapped_click_misses() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, -20.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    // Change the unselected peer's outline after the placements were captured. The page
+    // click still hits both paths, but the click mapped 20 pt left misses the peer.
+    sel(&mut s, &[]);
+    s.edit("Offset peer", |d, _| {
+        d.node_mut(b).unwrap().transform(craft_geom::Affine::translate((8.0, 0.0)), false);
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[a]);
+    let before = node(&s, b);
+    let params = json!({"ids": [a.0, b.0], "at": [0, 50]});
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert_eq!(result["ids"], json!([a.0]));
+    assert_eq!(result["skipped"][0]["id"], b.0);
+    assert_eq!(result["skipped"][0]["reason"], result["warning"]);
+    assert!(result["warning"].as_str().unwrap().contains("point is outside the object"));
+    assert_eq!(node(&s, b), before);
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+    let i = result["index"].as_u64().unwrap() as usize;
+    assert!(mesh_of(&s, a).points[i].p.distance(Point::new(0.0, 50.0)) < 1e-6);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["active"], false);
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert_eq!(result["ids"], json!([a.0, b.0]));
+    assert!(result.get("warning").is_none());
+}
+
+#[test]
+fn mesh_global_edit_rotated_peer_keeps_its_mesh_box_frame() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 30.0);
+    let box_of = |s: &Session| s.doc().unwrap().doc.oriented_bounds(&[b], false).unwrap();
+    let before = box_of(&s);
+    assert!(before.angle.abs() > 0.1);
+    let result = s.execute("object.mesh.create", &json!({"rows": 2, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([a.0]));
+    assert_eq!(mesh_of(&s, b).points.len(), mesh_of(&s, a).points.len());
+    sel(&mut s, &[b]);
+    let after = box_of(&s);
+    assert!((after.angle - before.angle).abs() < 1e-6);
+    assert!((after.rect.width() - before.rect.width()).abs() < 1e-6);
+    assert!((after.rect.height() - before.rect.height()).abs() < 1e-6);
+}
+
+#[test]
+fn mesh_global_edit_pixel_perfect_transforms_an_independent_grid() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 10.25, 20.25, 100.0, 100.0);
+        let b = rect(&mut s, 210.25, 20.25, 100.0, 100.0);
+        let mut model = a;
+        if grouped {
+            sel(&mut s, &[b]);
+            s.execute("object.group", &json!({})).unwrap();
+            sel(&mut s, &[a]);
+            model = id_of(&s.execute("object.group", &json!({})).unwrap());
+        }
+        sel(&mut s, &[model]);
+        assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        s.execute("object.mesh.create", &json!({"ids": [a.0], "rows": 1, "cols": 1})).unwrap();
+        s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+        let mut expected = mesh_of(&s, b);
+        sel(&mut s, &[model]);
+        s.execute("object.makePixelPerfect", &json!({})).unwrap();
+        expected.transform(craft_geom::Affine::translate((-0.25, -0.25)));
+        assert_eq!(mesh_of(&s, b), expected);
+    }
+}
+
+#[test]
+fn mesh_global_edit_rearrange_transforms_an_independent_grid() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 150, "height": 150})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 150, "height": 150})).unwrap();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    let mut expected = mesh_of(&s, b);
+    s.execute("artboard.rearrange", &json!({"indices": [0], "at": [30, 20], "moveArtwork": false})).unwrap();
+    assert_eq!(mesh_of(&s, b), expected);
+    s.execute("artboard.rearrange", &json!({"indices": [0], "at": [60, 40]})).unwrap();
+    expected.transform(craft_geom::Affine::translate((30.0, 20.0)));
+    assert_eq!(mesh_of(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_transform_each_transforms_an_independent_grid() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    let mut expected = mesh_of(&s, b);
+    s.execute("object.transformEach", &json!({"moveH": 12, "copy": true})).unwrap();
+    assert_eq!(mesh_of(&s, b), expected);
+    sel(&mut s, &[a]);
+    s.execute("object.transformEach", &json!({"moveH": 12, "moveV": 8})).unwrap();
+    expected.transform(craft_geom::Affine::translate((12.0, 8.0)));
+    assert_eq!(mesh_of(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_transforms_the_peers_own_grid() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 90.0);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    let mut expected = mesh_of(&s, b);
+    let placement = craft_geom::Affine::translate((200.0, 0.0)) * craft_geom::Affine::rotate(-std::f64::consts::FRAC_PI_2);
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    expected.transform(craft_geom::Affine::translate((0.0, -5.0)));
+    let check = |s: &Session, expected: &vectorcraft_doc::live::GradientMesh| {
+        let actual = mesh_of(s, b);
+        assert_eq!(actual.points.len(), expected.points.len());
+        for (p, q) in actual.points.iter().zip(&expected.points) {
+            assert!(p.p.distance(q.p) < 1e-6);
+            assert!(p.handles.iter().zip(q.handles).all(|(h, k)| (*h - k).hypot() < 1e-6));
+            assert_eq!((p.paint(), p.opacity), (q.paint(), q.opacity));
+        }
+    };
+    check(&s, &expected);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 50, "origin": [0, 0]})).unwrap();
+    expected.transform(placement * craft_geom::Affine::scale_non_uniform(2.0, 0.5) * placement.inverse());
+    check(&s, &expected);
+    s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
+    expected.transform(craft_geom::Affine::translate((0.0, 10.0)));
+    check(&s, &expected);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("object.move", &json!({"dx": 0, "dy": vectorcraft_doc::MAX_COORD - 150.0})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn mesh_global_edit_replaced_lines_do_not_restore_correspondence() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+    let center = mesh_of(&s, a).idx(1, 1);
+    let expected = mesh_of(&s, b);
+    s.execute("object.mesh.deletePoint", &json!({"id": a.0, "index": center})).unwrap();
+    let r = s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 35, "y": 65})).unwrap();
+    assert_eq!(r["index"], json!(center));
+    assert_eq!(mesh_of(&s, a).points.len(), expected.points.len());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": center, "color": "#ff0000"})).unwrap();
+    assert_eq!(mesh_of(&s, b), expected);
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": center, "color": "#ff0000"})).unwrap();
+    assert_eq!(mesh_of(&s, b).points[center].paint(), mesh_of(&s, a).points[center].paint());
+}
+
+#[test]
+fn mesh_global_edit_expands_peers_using_their_own_art() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "color": "#1122ff"})).unwrap();
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    let expected = vectorcraft_doc::live::expanded_group(&node(&s, b), None);
+    let r = s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert_eq!(r["ids"], json!([a.0]));
+    let got = node(&s, b);
+    let children = got.children().expect("the peer expanded");
+    let expected = expected.children().unwrap();
+    assert!(!children.is_empty());
+    assert_eq!(children.len(), expected.len());
+    for (got, expected) in children.iter().zip(expected) {
+        assert_ne!(got.id, NodeId(0));
+        assert_eq!((&got.kind, &got.appearance), (&expected.kind, &expected.appearance));
+    }
+}
+
+#[test]
+fn mesh_global_edit_moves_the_peers_own_expanded_pieces() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "color": "#1122ff"})).unwrap();
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let mut expected = node(&s, b);
+    assert_ne!(node(&s, a).children().unwrap().len(), expected.children().unwrap().len());
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+    let got = node(&s, b);
+    assert_eq!(got.children().unwrap().len(), expected.children().unwrap().len());
+    assert_eq!(got, expected);
+    let saved = serde_json::to_value(&got).unwrap();
+    let loaded: Node = serde_json::from_value(saved).unwrap();
+    assert_eq!(loaded.extras().expanded_mesh_session, None);
+    assert_eq!(loaded.children().unwrap().len(), got.children().unwrap().len());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 50, "origin": [0, 0]})).unwrap();
+    let frame = craft_geom::Affine::translate((200.0, 0.0));
+    expected.transform(frame * craft_geom::Affine::scale_non_uniform(1.5, 0.5) * frame.inverse(), false);
+    assert_eq!(node(&s, b), expected);
+    sel(&mut s, &[a, b]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 4})).unwrap();
+    expected.transform(craft_geom::Affine::translate((3.0, 4.0)), false);
+    assert_eq!(node(&s, b), expected);
+    let piece = node(&s, a).children().unwrap()[0].id;
+    sel(&mut s, &[piece]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 4})).unwrap();
+    assert_eq!(node(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_moves_matching_regrouped_pieces_in_a_new_session() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["active"], false);
+    sel(&mut s, &[b]);
+    s.execute("object.ungroup", &json!({})).unwrap();
+    let b = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    for (model, peer) in [(a, b), (b, a)] {
+        let before = node(&s, peer);
+        sel(&mut s, &[model]);
+        s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+        let after = node(&s, peer);
+        let (before, after) = (before.children().unwrap(), after.children().unwrap());
+        assert_eq!(before.len(), after.len());
+        for (p, q) in before.iter().zip(after) {
+            assert_eq!(p.id, q.id);
+            let expected = p.geometric_bounds().unwrap().center() + craft_geom::Vec2::new(11.0, 7.0);
+            assert!(q.geometric_bounds().unwrap().center().distance(expected) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn mesh_global_edit_keeps_a_refused_path_and_expanded_meshes_independent() {
+    let mut s = session();
+    let [a, b, c] = mesh_dot_peers(&mut s);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    let path = node(&s, b);
+    s.execute("object.mesh.create", &json!({})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    s.execute("object.move", &json!({"dx": 7, "dy": 5})).unwrap();
+    assert_eq!(node(&s, b), path);
+    let expanded = [node(&s, a), node(&s, c)];
+    assert!(expanded.iter().all(|n| n.children().is_some()));
+    sel(&mut s, &[b]);
+    s.execute("object.move", &json!({"dx": 7, "dy": 5})).unwrap();
+    assert_eq!([node(&s, a), node(&s, c)], expanded);
+    s.execute("transparency.set", &json!({"opacity": 75})).unwrap();
+    assert!([a, b, c].into_iter().all(|id| node(&s, id).opacity == 0.75));
+}
+
+#[test]
+fn mesh_global_edit_step_and_repeat_moves_independent_grids_only_with_fill() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
+    let mut expected = mesh_of(&s, b);
+    s.execute("object.stepAndRepeat", &json!({"columns": 2})).unwrap();
+    assert_eq!(mesh_of(&s, b), expected);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let fill = json!({"fill": true, "sheet": {"x": 10, "y": 20, "width": 215, "height": 115}, "margin": 5});
+    let result = s.execute("object.stepAndRepeat", &fill).unwrap();
+    assert_eq!(result["columns"], 2);
+    assert_eq!(mesh_of(&s, a).points[0].p, Point::new(15.0, 25.0));
+    expected.transform(craft_geom::Affine::translate((15.0, 25.0)));
+    assert_eq!(mesh_of(&s, b).points[0].p, expected.points[0].p);
+    assert_eq!(mesh_of(&s, b), expected);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let extra = rect(&mut s, 5.0, 5.0, 24.0, 18.0);
+    sel(&mut s, &[a, extra]);
+    let result = s.execute("object.stepAndRepeat", &fill).unwrap();
+    assert_eq!(result["columns"], 2);
+    assert_eq!(s.doc().unwrap().doc.parent_of(a).unwrap().0, result["ids"][0].as_u64().unwrap());
+    assert_eq!(mesh_of(&s, b), expected);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    sel(&mut s, &[a]);
+    let before = s.doc().unwrap().doc.clone();
+    let far = json!({"fill": true, "sheet": {"x": vectorcraft_doc::MAX_COORD - 120.0, "y": 20, "width": 110, "height": 110}});
+    assert!(s.execute("object.stepAndRepeat", &far).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn mesh_global_edit_conversion_preserves_metadata() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    for (id, note) in [(a, "Model"), (b, "Peer")] {
+        sel(&mut s, &[id]);
+        s.execute("attributes.set", &json!({"note": note, "url": "https://example.com/mesh"})).unwrap();
+    }
+    sel(&mut s, &[]);
+    s.edit("Set peer compositing", |d, _| {
+        let peer = d.node_mut(b).unwrap();
+        peer.isolate = true;
+        peer.knockout_shape = true;
+        Ok(())
+    })
+    .unwrap();
+    let before = [node(&s, a), node(&s, b)];
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    for (old, note) in before.into_iter().rev().zip(["Peer", "Model"]) {
+        let attrs = old.extras().attrs.as_ref().unwrap();
+        assert_eq!(attrs.note, note);
+        assert_eq!(attrs.url, "https://example.com/mesh");
+        let now = node(&s, old.id);
+        assert!(matches!(now.kind, NodeKind::Mesh(_)));
+        assert_eq!(now.extras().attrs, old.extras().attrs);
+        assert_eq!((now.isolate, now.knockout_shape), (old.isolate, old.knockout_shape));
+        assert!(now.appearance.items.is_empty());
+        let saved = serde_json::to_value(&now).unwrap();
+        let loaded: Node = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.extras().attrs, old.extras().attrs);
+        assert_eq!(loaded.extras().mesh_grid, None);
+    }
+}
+
 fn mesh_dot_peers(s: &mut Session) -> [NodeId; 3] {
     use vectorcraft_doc::{LineCap, StrokeAlign};
     let a = rect(s, 0.0, 0.0, 100.0, 100.0);
@@ -1824,6 +2346,15 @@ fn create_gradient_mesh_takes_the_gradient_over_the_drawn_box() {
     let plain = colours(false);
     assert_ne!(plain.first(), plain.last(), "the gradient runs across the mesh: {plain:?}");
     assert_eq!(colours(true), plain);
+}
+
+#[test]
+fn mesh_create_keeps_lone_anchors_out_of_fallback_bounds() {
+    let mut s = session();
+    let a = id_of(&s.execute("path.create", &json!({"d": "M10 10H30"})).unwrap());
+    let b = id_of(&s.execute("path.create", &json!({"d": "M10 10H30 M100 100"})).unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(mesh_of(&s, a), mesh_of(&s, b));
 }
 
 /// A mesh point's `color` with an alpha part (`#rrggbbaa` or `#rgba`) is refused and changes

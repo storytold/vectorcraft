@@ -8,7 +8,7 @@ use super::edit::selected_roots;
 use super::object::group_nodes;
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
-use vectorcraft_doc::{Node, Scaling};
+use vectorcraft_doc::{Document, Node, Scaling};
 
 const CMD: &str = "object.stepAndRepeat";
 const MAX_CELLS: usize = 10_000;
@@ -136,7 +136,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (rows, cols) = if fill { (1, 1) } else { (count_param(p, "rows")?, count_param(p, "columns")?) };
     let sheet = sheet_param(p)?;
-    let mut roots = selected_roots(s)?;
+    let roots = selected_roots(s)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -273,21 +273,22 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         let t = Affine::translate(origin + Vec2::new(c.dx, c.dy));
         if c.turned { t * Affine::translate(center) * rotate_deg(180.0) * Affine::translate(-center) } else { t }
     };
-    let ids = s.edit("Step and Repeat", |d, sel| {
-        if roots.len() > 1 {
-            roots = vec![group_nodes(d, &roots)?];
-        }
+    let first = Affine::translate(origin);
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        (first != Affine::IDENTITY && roots.iter().any(|id| ancestors.contains(id))).then_some((first, sc))
+    };
+    let ids = s.edit_with_mesh_effect("Step and Repeat", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, sel| {
+        let roots = if roots.len() > 1 { vec![group_nodes(d, &roots)?] } else { roots.clone() };
         // Every copy is made first, and all of them go in with one insertion.
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
-        let mut first = Affine::IDENTITY;
         for c in &cells {
-            let m = place(c);
             if c.row == 0 && c.col == 0 {
-                first = m;
                 continue;
             }
+            let m = place(c);
             for ((_, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
                 n.transform(m, sc);

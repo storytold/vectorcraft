@@ -258,7 +258,11 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
-        let targets = s.edit(label, |d, sel| {
+        let transform_mesh = |doc: &Document, id| {
+            let ancestors = doc.ancestry(id)?;
+            (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
+        };
+        let targets = s.edit_with_mesh_effect(label, crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh), |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.

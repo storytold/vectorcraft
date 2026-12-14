@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
 use vectorcraft_tools::distort::project_node;
 
 use super::edit::{outermost, selected_roots};
@@ -420,7 +420,17 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((id, kind, why)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(|n| unwarpable(n, &pr, &symbols)) {
         return Err(unwarpable_error(id, kind, why));
     }
-    s.edit("Free Distort", |d, _| {
+    let transform_mesh = |doc: &Document, id| {
+        let n = doc.node(id)?;
+        // Whole expanded groups can use the affine map. A projective warp acts on
+        // each piece, and a warp of a single piece must not move its whole group.
+        let affine_group = !pr.is_projective() && matches!(n.kind, NodeKind::Group { .. }) && doc.ancestry(id)?.iter().any(|id| ids.contains(id));
+        if !matches!(n.kind, NodeKind::Mesh(_)) && !affine_group {
+            return None;
+        }
+        n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
+    };
+    s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 warp_node(n, &pr);
@@ -710,7 +720,12 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {
+    let label = if copy { "Duplicate Artboard" } else { "Move Artboard" };
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        (!copy && ids.iter().any(|id| ancestors.contains(id))).then_some((Affine::translate(dv), sc))
+    };
+    let (index, moved) = s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         let (mut index, mut moved) = (vec![], vec![]);
         for (i, art) in &arts {
             // A copy keeps the artboard (and its art) where they are and moves duplicates instead.

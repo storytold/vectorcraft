@@ -36,4 +36,4 @@ pub(crate) use blend::expand_blends;
 pub use commands::specs;
 pub(super) use common::fix_ids;
 pub(super) use envelope::expand_envelopes_under;
-pub(super) use mesh::mesh_peer_refusal;
+pub(crate) use mesh::{MeshCreate, expand_mesh, set_mesh};

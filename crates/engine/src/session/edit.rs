@@ -1,3 +1,9 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use craft_geom::Affine;
+
+use crate::cmd::globaledit::{MeshEffect, Propagation};
 use crate::swatch_state::Delivery;
 
 use super::{
@@ -92,22 +98,58 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], MeshEffect::None, f)).map(|(value, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.edit_with_propagation(label, f).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::None, f)).map(|(value, _)| value)
     }
 
-    /// Like [`Session::edit`], also returns the Global Edit outcome after a successful edit.
-    pub(crate) fn edit_with_propagation<T>(
+    /// Create meshes and use the same conversion settings for Global Edit peers.
+    pub(crate) fn edit_with_mesh_creation<T>(
         &mut self,
         label: &str,
+        settings: cmd::MeshCreate,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-    ) -> Result<(T, cmd::globaledit::Propagation)> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
+    ) -> Result<(T, Propagation)> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::Create(settings), f))
+    }
+
+    /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
+    pub(crate) fn edit_with_mesh_effect<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], effect, f)).map(|(value, _)| value)
+    }
+
+    /// Record the affine transform applied to each whole object during an edit, so
+    /// Global Edit can transform each peer's own mesh or expanded pieces.
+    pub(crate) fn edit_with_mesh_transforms<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
+    ) -> Result<T> {
+        let transforms = RefCell::new(BTreeMap::new());
+        let track = self.doc()?.global_edit.is_some();
+        let transform = |doc: &Document, id| {
+            let transforms = transforms.borrow();
+            if transforms.is_empty() {
+                return None;
+            }
+            doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
+        };
+        self.edit_with_mesh_effect(label, MeshEffect::Transform(&transform), |d, sel| {
+            f(d, sel, &mut |id, xf, scaling| {
+                if track {
+                    transforms.borrow_mut().insert(id, (xf, scaling));
+                }
+            })
+        })
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
@@ -120,7 +162,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, MeshEffect::None, f)).map(|(value, _)| value)
     }
 
     fn edit_unwatched<T>(
@@ -129,8 +171,9 @@ impl Session {
         rename: Option<(&str, &str)>,
         propagate_from_before: bool,
         check_ids: &[NodeId],
+        mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-    ) -> Result<(T, cmd::globaledit::Propagation)> {
+    ) -> Result<(T, Propagation)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -153,14 +196,15 @@ impl Session {
         let before_sel = st.selection.clone();
         let doc = Arc::make_mut(&mut st.doc);
         // The Global Edit members the edit reached besides the selection.
-        let mut spread = cmd::globaledit::Propagation::default();
+        let mut spread = Propagation::default();
         let mut dim_changed = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let result = match f(doc, &mut st.selection).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
-                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect);
+                st.selection.remove_all(spread.mesh_refusals.keys().copied());
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.

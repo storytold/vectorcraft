@@ -655,7 +655,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit(label, |d, sel| {
+    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
@@ -698,6 +698,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if objects && !copy {
+                    record(*id, m, sc);
+                }
             }
             if objects {
                 super::object::keep_compound_aligned(d, *id, sc);
@@ -2007,10 +2010,12 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids: Vec<NodeId> = art.iter().map(|(id, _)| *id).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    s.edit("Rearrange Artboards", |d, _| {
+    s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
-                n.transform(Affine::translate(*dl), sc);
+                let xf = Affine::translate(*dl);
+                n.transform(xf, sc);
+                record(*id, xf, sc);
                 super::object::keep_pixel_aligned(n, sc);
             }
         }

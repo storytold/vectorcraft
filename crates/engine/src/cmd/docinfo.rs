@@ -1131,7 +1131,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::selected_roots(s)?
     };
     let n = ids.len();
-    s.edit("Make Pixel Perfect", |d, _| {
+    s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1145,7 +1145,9 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if let Some(b) = node.geometric_bounds() {
-                node.transform(snap_xf(b, odd), false);
+                let xf = snap_xf(b, odd);
+                node.transform(xf, false);
+                record(*id, xf, Default::default());
             }
         }
         Ok(())

@@ -112,7 +112,11 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     if moves.iter().all(|(_, dv)| dv.x.abs() <= 1e-9 && dv.y.abs() <= 1e-9) && guides.is_empty() {
         return ok();
     }
-    s.edit(label, |d, _| {
+    let transform_mesh = |d: &Document, id| {
+        let ancestors = d.ancestry(id)?;
+        moves.iter().find(|(id, _)| ancestors.contains(id)).map(|(_, dv)| (Affine::translate(*dv), sc))
+    };
+    s.edit_with_mesh_effect(label, crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for (id, dv) in moves {
             if let Some(n) = d.node_mut(*id) {
                 n.transform(Affine::translate(*dv), sc);

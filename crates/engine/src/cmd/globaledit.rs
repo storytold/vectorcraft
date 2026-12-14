@@ -76,6 +76,10 @@
 //! later under a freed id is never edited. Already matched members can stay as meshes or groups
 //! containing meshes. After a partial mesh conversion, geometry edits stay with peers of the
 //! same geometry type. Shared properties such as opacity still reach both paths and meshes.
+//! A mesh point edit reaches peers whose grids were created together and still correspond.
+//! Adding or removing lines makes that grid independent, even if later edits restore its dimensions.
+//! Whole-object transforms and expansion still reach each peer and use its own grid.
+//! Affine transforms of expanded meshes act on each peer's own pieces.
 //!
 //! A member that is a group takes, of an edit made inside the model group, what changed about
 //! each object in it, given by the same rules to the object at the same place in the member (its
@@ -209,6 +213,7 @@ pub struct Highlights {
 
 /// The [`Highlights::revision`] the next set of outlines takes.
 static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
 static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
@@ -244,6 +249,8 @@ impl Highlights {
 /// A Global Edit in progress (per document; not saved, not an undo step).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalEdit {
+    /// Associates expansion markers in document history with this session.
+    pub(crate) id: u64,
     /// The objects edited together, the one selected at the start first, each with the transform
     /// (a move, a uniform scale and, for a turned copy, a turn) that maps that first object's
     /// outline onto its own.
@@ -720,7 +727,8 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<u64> = members.iter().map(|(id, _)| id.0).collect();
     let st = s.doc_mut()?;
-    st.global_edit = Some(GlobalEdit { members, outlines: Default::default() });
+    let id = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    st.global_edit = Some(GlobalEdit { id, members, outlines: Default::default() });
     st.revision += 1;
     Ok(json!({ "active": true, "count": ids.len(), "ids": ids }))
 }
@@ -991,25 +999,21 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
 /// Give member `n` what changed from `a` to `b` (the model before and after the edit), with the
 /// values of `m` (`b` placed on `n`): in a group that kept its objects (as many, the group still a
 /// group of the same kind), each object's change to the shown and unlocked object at its place;
-/// otherwise as one object, whose new children keep `n`'s ids in order.
-fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document, mesh_refusals: &mut std::collections::BTreeSet<&'static str>) {
+/// otherwise as one object, whose new children keep `n`'s ids in order. Mesh effects
+/// take precedence so independently expanded peers keep their artwork.
+fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>) {
     let mut changed = Changed::between(a, b);
-    if changed.outline {
-        let model_was_mesh = matches!(a.kind, NodeKind::Mesh(_));
-        let peer_is_mesh = matches!(n.kind, NodeKind::Mesh(_));
-        if !model_was_mesh
-            && !peer_is_mesh
-            && matches!(b.kind, NodeKind::Mesh(_))
-            && let Some(reason) = super::live::mesh_peer_refusal(n)
-        {
-            // A refused conversion preserves the peer's outline and appearance together.
-            mesh_refusals.insert(reason);
-            return;
-        }
-        if model_was_mesh != peer_is_mesh {
-            // Mixed peers keep their own geometry and still share non-outline changes.
-            changed.outline = false;
-        }
+    if changed.outline && ctx.apply_mesh_effect(a, b, n) {
+        return;
+    }
+    if changed.outline && (matches!(a.kind, NodeKind::Mesh(_)) || matches!(n.kind, NodeKind::Mesh(_))) {
+        give_mesh(a, b, &m, n, ctx);
+        changed.outline = false;
+    }
+    if ctx.expanded_here(a) != ctx.expanded_here(n) {
+        changed.outline = false;
+        changed.apply(m, n);
+        return;
     }
     let len = a.children().map(Vec::len);
     let kept = matches!((&a.kind, &b.kind, &n.kind), (NodeKind::Group { clip: x, .. }, NodeKind::Group { clip: y, .. }, NodeKind::Group { .. }) if x == y)
@@ -1018,7 +1022,7 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document, mesh_re
         if let (Some(ac), Some(bc), Some(mc), Some(nc)) = (a.children(), b.children(), m.children(), n.children_mut()) {
             for (((p, q), mq), t) in ac.iter().zip(bc).zip(mc).zip(nc.iter_mut()) {
                 if !std::sync::Arc::ptr_eq(p, q) && t.visible && !t.locked {
-                    give(p, q, (**mq).clone(), std::sync::Arc::make_mut(t), d, mesh_refusals);
+                    give(p, q, (**mq).clone(), std::sync::Arc::make_mut(t), ctx);
                 }
             }
         }
@@ -1026,19 +1030,147 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document, mesh_re
             n.bbox_angle = m.bbox_angle;
         }
         changed.outline = false;
+    } else if ctx.expanded_here(a) && ctx.expanded_here(b) && n.children().map(Vec::len) != len {
+        // There are no corresponding pieces at this level to receive an edit to the model's art.
+        changed.outline = false;
     } else if changed.outline {
         let own: Vec<NodeId> = n.children().map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default();
         if let Some(ch) = m.children_mut() {
-            renumber(ch, &own, d);
+            renumber(ch, &own, ctx.doc);
         }
     }
     changed.apply(m, n);
 }
 
+struct GiveContext<'a> {
+    before: &'a Document,
+    doc: &'a mut Document,
+    placement: Affine,
+    session_id: u64,
+    mesh_effect: MeshEffect<'a>,
+    result: &'a mut Propagation,
+}
+
+type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
+
+/// The mesh-specific part of an edit. Affine commands supply their transform so the
+/// same operation can be applied to a peer's own grid or expanded pieces.
+#[derive(Clone, Copy)]
+pub(crate) enum MeshEffect<'a> {
+    None,
+    Create(super::live::MeshCreate),
+    Expand,
+    Transform(&'a MeshTransform<'a>),
+}
+
+impl GiveContext<'_> {
+    fn expanded_here(&self, n: &Node) -> bool {
+        n.extras().expanded_mesh_session == Some(self.session_id) && matches!(n.kind, NodeKind::Group { .. })
+    }
+
+    fn peer_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
+        let MeshEffect::Transform(transform) = self.mesh_effect else { return None };
+        let (xf, scaling) = transform(self.before, id)?;
+        Some((self.placement * xf * self.placement.inverse(), scaling))
+    }
+
+    fn geometry_was_edited(&self, n: &Node) -> bool {
+        self.before.node(n.id).is_some_and(|before| before.kind != n.kind || before.bbox_angle != n.bbox_angle)
+    }
+
+    fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> bool {
+        match self.mesh_effect {
+            MeshEffect::Create(settings) if !matches!(before.kind, NodeKind::Mesh(_)) && matches!(after.kind, NodeKind::Mesh(_)) => {
+                self.convert_mesh_peer(settings, after, peer);
+                true
+            }
+            MeshEffect::Expand
+                if matches!((&before.kind, &after.kind, &peer.kind), (NodeKind::Mesh(_), NodeKind::Group { .. }, NodeKind::Mesh(_))) =>
+            {
+                *peer = super::live::expand_mesh(self.doc, peer, Some(self.session_id));
+                true
+            }
+            MeshEffect::Transform(_) if self.expanded_here(before) && self.expanded_here(after) && self.expanded_here(peer) => {
+                let Some((xf, scaling)) = self.peer_transform(before.id) else { return false };
+                if !self.geometry_was_edited(peer) {
+                    peer.transform(xf, scaling);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn convert_mesh_peer(&mut self, settings: super::live::MeshCreate, model: &Node, peer: &mut Node) {
+        let Some(source) = self.before.node(peer.id) else { return };
+        // Rebuild direct conversions in this edit in the same frame as the other peers.
+        if matches!(source.kind, NodeKind::Mesh(_)) {
+            return;
+        }
+        match settings.peer(self.doc, source, self.placement) {
+            Ok((mesh, index)) => {
+                if let Some(index) = index {
+                    self.result.mesh_indices.insert(peer.id, index);
+                }
+                super::live::set_mesh(peer, mesh, model.extras().mesh_grid);
+                peer.bbox_angle = vectorcraft_doc::orient::transformed_angle(model.bbox_angle, self.placement);
+            }
+            Err(reason) => {
+                self.result.mesh_refusals.insert(peer.id, reason);
+                // A direct conversion may have succeeded at the page point. The mapped
+                // conversion decides the outcome for this peer before the edit commits.
+                if matches!(peer.kind, NodeKind::Mesh(_)) {
+                    *peer = source.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Transfer point edits by grid index, keeping the peer's untouched geometry and paint.
+fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<'_>) {
+    if ctx.geometry_was_edited(n) {
+        return;
+    }
+    let same_grid = a.extras().mesh_grid.is_some() && a.extras().mesh_grid == b.extras().mesh_grid && a.extras().mesh_grid == n.extras().mesh_grid;
+    let (NodeKind::Mesh(before), NodeKind::Mesh(after), NodeKind::Mesh(peer)) = (&a.kind, &b.kind, &mut n.kind) else { return };
+    if let Some((xf, _)) = ctx.peer_transform(a.id) {
+        peer.transform(xf);
+        n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, xf);
+        return;
+    }
+    if a.bbox_angle != b.bbox_angle {
+        n.bbox_angle = placed.bbox_angle;
+    }
+    let grid = (before.rows, before.cols);
+    if !same_grid || [before, after, &*peer].into_iter().any(|m| (m.rows, m.cols) != grid || !m.is_valid()) {
+        return;
+    }
+    let vector = ctx.placement.with_translation(Vec2::ZERO);
+    let delta = |v: Vec2| (vector * (Point::ORIGIN + v)).to_vec2();
+    for ((a, b), p) in before.points.iter().zip(&after.points).zip(&mut peer.points) {
+        if a.p != b.p {
+            p.p += delta(b.p - a.p);
+        }
+        for ((a, b), h) in a.handles.iter().zip(&b.handles).zip(&mut p.handles) {
+            if a != b {
+                *h += delta(*b - *a);
+            }
+        }
+        if a.color != b.color || a.swatch != b.swatch || a.tint != b.tint {
+            p.set_paint(&b.paint());
+        }
+        if a.opacity != b.opacity {
+            p.opacity = b.opacity;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Propagation {
     pub edited: Vec<NodeId>,
-    pub mesh_refusals: std::collections::BTreeSet<&'static str>,
+    pub mesh_refusals: std::collections::BTreeMap<NodeId, &'static str>,
+    pub mesh_indices: std::collections::BTreeMap<NodeId, usize>,
 }
 
 /// After an edit made while Global Edit is on (`before` → `d`): the first member selected before
@@ -1046,7 +1178,7 @@ pub(crate) struct Propagation {
 /// member that is shown and unlocked gets what changed about it, placed by the members'
 /// transforms. → the members it changed so (which [`Session::edit`] checks stay within the canvas,
 /// as it checks the selection), and why any mesh conversions were refused.
-pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2]) -> Propagation {
+pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2], mesh_effect: MeshEffect<'_>) -> Propagation {
     let model = ge.members.iter().find_map(|(id, xf)| {
         let (a, b) = (before.node(*id)?, d.node(*id)?);
         if std::ptr::eq(a, b) || !Changed::between(a, b).any() || !selected.iter().any(|s| holds(a, s) || holds(b, s)) {
@@ -1062,9 +1194,13 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
             continue;
         }
         let Some(mut n) = d.node(*id).cloned() else { continue };
-        let mut placed = model.clone();
-        placed.transform(*xf * back, Scaling::default());
-        give(was, &model, placed, &mut n, d, &mut result.mesh_refusals);
+        let placement = *xf * back;
+        let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result };
+        if !ctx.apply_mesh_effect(was, &model, &mut n) {
+            let mut placed = model.clone();
+            placed.transform(placement, Scaling::default());
+            give(was, &model, placed, &mut n, &mut ctx);
+        }
         super::object::keep_pixel_aligned(&mut n, Scaling::default());
         if let Some(slot) = d.node_mut(*id) {
             *slot = n;

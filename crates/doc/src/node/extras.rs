@@ -15,6 +15,12 @@ pub struct NodeExtras {
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
+    /// Grids created together by Global Edit share this token until their lines are edited.
+    /// It is carried by undo snapshots and never written to files.
+    pub mesh_grid: Option<u64>,
+    /// The Global Edit session that expanded this mesh. Undo snapshots keep the token
+    /// so that session can preserve independently expanded artwork. Files omit it.
+    pub expanded_mesh_session: Option<u64>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -143,6 +149,8 @@ pub struct NodeExtras {
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
+    mesh_grid: None,
+    expanded_mesh_session: None,
     mask: None,
     trace: None,
     wrap: None,

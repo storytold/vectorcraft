@@ -2971,11 +2971,21 @@ the canvas's zoom-dependent minimum. A path stays unchanged if the dot check rea
 cannot determine which dots are visible. A gradient fill's colors are sampled over the bounds of the path's segments,
 excluding lone anchors.
 
-On success, `ids` lists the requested objects that converted. Global Edit preserves peers with multiple drawable
+On success, `ids` lists the requested objects that converted. With `at`, `index` identifies the point in the mesh
+for the last ID in that list, including a peer that converted at its mapped click. Global Edit preserves peers with multiple drawable
 subpaths or an inconclusive dot check during conversion. After a partial conversion, paths and meshes keep their own
 geometry when the other type is edited. Shared changes such as opacity scrubs still reach both.
-Global Edit can convert an eligible peer outside `at`. If that peer was requested, its entry goes in `ids` and its skip
-reason is dropped.
+Global Edit builds each eligible peer's mesh from its own outline and fill in the model's frame, including peers in
+the same request. It maps `at` to the peer and preserves object metadata such as notes, URLs, and compositing settings.
+The peer's bounding box follows the grid's rotation. A requested peer can convert at its mapped click even if the
+page click falls outside it. If a mapped click misses, the peer keeps its original outline and a requested peer
+appears in `skipped`. Later point edits reach peers with corresponding grids. A point
+or handle move keeps the peer's colors and opacity. Adding or removing a line makes that mesh's grid independent,
+even if later edits restore its dimensions. Whole-object transforms, including the move to the first cell in
+Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint. Affine transforms
+after expansion, including an affine Free Distort, keep each peer's own pieces and their appearance during
+the Global Edit session that expanded them. Paths that could not convert keep their own geometry after
+the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
 
 `skipped` lists paths and compound paths with multiple drawable subpaths, an inconclusive dot check, or no outline a mesh
 can follow, and distorted, linked, or unreadable images. With `at`, it also lists eligible paths, compound paths, and images

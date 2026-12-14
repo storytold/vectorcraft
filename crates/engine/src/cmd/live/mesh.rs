@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest};
 use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, PathSeg, Rect, Shape, Vec2};
@@ -29,103 +30,81 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?),
     };
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
+    let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
+    let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
-    let mut skipped = vec![];
-    let ((mut ids, index), propagation) = s.edit_with_propagation("Create Gradient Mesh", |d, sel| {
+    let mut skipped = BTreeMap::new();
+    let ((mut ids, direct_indices), propagation) = s.edit_with_mesh_creation("Create Gradient Mesh", settings, |d, sel| {
         let mut out = vec![];
-        let mut index = None;
+        let mut indices = BTreeMap::new();
         let mut refused = None;
-        skipped.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
-            let m = if let NodeKind::Image(im) = &n.kind {
+            let made = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
                     let status = "an image changed by Perspective Distort or Free Distort can't become a gradient mesh";
-                    skipped.push((*id, e.to_string(), Some(status)));
+                    skipped.insert(*id, (e.to_string(), Some(status)));
                     refused.get_or_insert(e);
                     continue;
                 }
                 // An embedded image: the points take the picture's colours there.
-                match image_mesh(d, im, rows, cols) {
-                    Ok(mut m) => {
-                        m.highlight(app, highlight);
-                        Some(m)
-                    }
-                    Err(why) => {
-                        let e = bad(C, why);
-                        skipped.push((*id, e.to_string(), None));
-                        refused.get_or_insert(e);
-                        continue;
-                    }
-                }
+                image_mesh(d, im, rows, cols).and_then(|mut m| {
+                    m.highlight(app, highlight);
+                    settings.place_lines(m)
+                })
             } else {
                 let Some(path) = outline_of(&n) else { continue };
-                if let Err(reason) = check_mesh_path(&n, &path) {
+                settings.path_mesh(d, &n, path, Affine::IDENTITY)
+            };
+            let (m, point) = match made {
+                Ok(m) => m,
+                Err(reason) => {
                     let e = bad(C, reason);
-                    skipped.push((*id, e.to_string(), None));
+                    skipped.insert(*id, (e.to_string(), None));
                     refused.get_or_insert(e);
                     continue;
                 }
-                match n.appearance.fill_paint() {
-                    // The points take the colours the gradient paints there, over the box the
-                    // renderer fits it to: the path's segments, without its lone anchors.
-                    Paint::Gradient(g) => path
-                        .drawn_bounds(false)
-                        .and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight)),
-                    p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
-                }
             };
-            let Some(mut m) = m else {
-                let e = bad(C, "the path has no outline a gradient mesh can follow");
-                skipped.push((*id, e.to_string(), None));
-                refused.get_or_insert(e);
-                continue;
-            };
-            if let Some(q) = at {
-                // A point the new mesh can't place its lines at leaves the object as it is.
-                match m.add_lines_at(q, tol) {
-                    Some(i) => index = Some(i),
-                    None => {
-                        let e = bad(C, "point is outside the object");
-                        skipped.push((*id, e.to_string(), None));
-                        refused.get_or_insert(e);
-                        continue;
-                    }
-                }
+            if let Some(point) = point {
+                indices.insert(*id, point);
             }
-            let mut mn = Node::new(n.id, NodeKind::Mesh(m));
-            mn.name = n.name.clone();
-            mn.opacity = n.opacity;
-            mn.blend = n.blend;
-            mn.locked = n.locked;
-            mn.visible = n.visible;
-            *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = mn;
+            let grid = global_edit.then(|| NEXT_MESH_GRID.fetch_add(1, Ordering::Relaxed));
+            set_mesh(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, m, grid);
             out.push(*id);
         }
         if out.is_empty() {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
         }
         sel.set(out.iter().copied());
-        Ok((out, index))
+        Ok((out, indices))
     })?;
-    // Global Edit runs after the edit closure and can convert a peer that the point excluded.
-    // Requested objects that became meshes belong in the result with the direct conversions.
+    ids.retain(|id| !propagation.mesh_refusals.contains_key(id));
+    // Reconcile requested results with the mapped conversion before reporting them.
+    // A peer outside the original page click may have converted at its mapped point.
     let doc = &s.doc()?.doc;
-    skipped.retain(|(id, _, _)| {
-        if doc.node(*id).is_some_and(is_mesh) {
-            ids.push(*id);
-            false
-        } else {
-            true
-        }
-    });
+    let skipped: Vec<_> = roots
+        .iter()
+        .filter_map(|id| {
+            if let Some(&reason) = propagation.mesh_refusals.get(id) {
+                return Some((*id, bad(C, reason).to_string(), None));
+            }
+            let (reason, status) = skipped.remove(id)?;
+            if doc.node(*id).is_some_and(is_mesh) {
+                ids.push(*id);
+                None
+            } else {
+                Some((*id, reason, status))
+            }
+        })
+        .collect();
+    let index = ids.last().and_then(|id| propagation.mesh_indices.get(id).or_else(|| direct_indices.get(id)));
     let mut r = ids_json(&ids);
-    if let Some(i) = index {
-        r["index"] = json!(i);
+    if let Some(index) = index {
+        r["index"] = json!(index);
     }
-    let peer_warnings: Vec<_> = propagation.mesh_refusals.into_iter().map(|reason| bad(C, reason).to_string()).collect();
+    let peer_warnings: Vec<_> = propagation.mesh_refusals.into_values().map(|reason| bad(C, reason).to_string()).collect();
     // The status bar shows each cause once, including refusals of peers outside the request.
     let mut seen = BTreeSet::new();
     let reasons: Vec<_> = skipped
@@ -143,10 +122,84 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// Global Edit matches peers with different strokes. Apply the same outline check
-/// to each peer so conversion preserves its path if it has or might have visible dots.
-pub(in crate::cmd) fn mesh_peer_refusal(n: &Node) -> Option<&'static str> {
-    check_mesh_path(n, &outline_of(n)?).err()
+#[derive(Clone, Copy)]
+pub(crate) struct MeshCreate {
+    rows: u32,
+    cols: u32,
+    app: MeshAppearance,
+    highlight: f64,
+    at: Option<Point>,
+    tol: f64,
+}
+
+static NEXT_MESH_GRID: AtomicU64 = AtomicU64::new(1);
+
+const NO_MESH_OUTLINE: &str = "the path has no outline a gradient mesh can follow";
+
+impl MeshCreate {
+    /// Use the peer's outline and paint. Build in the model's frame so rotated peers
+    /// have corresponding rows and columns, and interpret the click in that frame.
+    pub(crate) fn peer(self, d: &Document, n: &Node, placement: Affine) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        let path = outline_of(n).ok_or(NO_MESH_OUTLINE)?;
+        self.path_mesh(d, n, path, placement)
+    }
+
+    fn path_mesh(
+        self,
+        d: &Document,
+        n: &Node,
+        mut path: PathData,
+        placement: Affine,
+    ) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        check_mesh_path(n, &path)?;
+        let bounds = path.drawn_bounds(false);
+        // The mesh builder can fall back to the outline's bounds. Keep lone anchors
+        // out of that calculation as well as out of gradient sampling.
+        path.subpaths.retain(|sp| sp.anchors.len() > 1);
+        if placement != Affine::IDENTITY {
+            path.transform(placement.inverse());
+        }
+        let Self { rows, cols, app, highlight, .. } = self;
+        let mesh = match n.appearance.fill_paint() {
+            // Sample in the object's own coordinates, over the drawn bounds of its fill.
+            Paint::Gradient(g) => bounds.and_then(|b| {
+                let sample = gradient_sampler(&g, b, d);
+                GradientMesh::for_path_shaded(&path, rows, cols, &|p| sample(placement * p), app, highlight)
+            }),
+            p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
+        };
+        let (mut mesh, index) = self.place_lines(mesh.ok_or(NO_MESH_OUTLINE)?)?;
+        if placement != Affine::IDENTITY {
+            mesh.transform(placement);
+        }
+        Ok((mesh, index))
+    }
+
+    fn place_lines(self, mut mesh: GradientMesh) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        let index = self.at.map(|p| mesh.add_lines_at(p, self.tol).ok_or("point is outside the object")).transpose()?;
+        Ok((mesh, index))
+    }
+}
+
+pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<u64>) {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    n.kind = NodeKind::Mesh(mesh);
+    n.appearance = Default::default();
+    n.bbox_angle = 0.0;
+    if n.extras().graphic_style.is_some() || image || n.extras().mesh_grid != grid || n.extras().expanded_mesh_session.is_some() {
+        let mut e = n.extras_mut();
+        e.graphic_style = None;
+        e.mesh_grid = grid;
+        e.expanded_mesh_session = None;
+        if image {
+            e.pixelated = false;
+            e.color_mask = None;
+            e.colorize = None;
+            e.colorize_overprint = false;
+            e.colorize_opaque = false;
+        }
+    }
+    n.drop_marks_of_other_kinds();
 }
 
 fn check_mesh_path(n: &Node, path: &PathData) -> std::result::Result<(), &'static str> {
@@ -332,11 +385,9 @@ impl DotFill {
         if !meets_cap(edges.bounds, bounds) {
             return Ok(!inside);
         }
-        let translate = Affine::translate(-at.to_vec2());
         let rotate = if square { Affine::new([dir.x, -dir.y, dir.y, dir.x, 0.0, 0.0]) } else { Affine::IDENTITY };
         // Only painted regions count. An internal contour or a retraced edge can have the
         // same fill on both sides, so reaching an edge alone is insufficient.
-        let local = rotate * translate;
         let filled = |q| -> std::result::Result<bool, DotCheckError> {
             let winding = edges.winding(q, work);
             work.check()?;
@@ -345,14 +396,7 @@ impl DotFill {
                 FillRule::EvenOdd => winding % 2 != 0,
             })
         };
-        let mut curves = vec![];
-        edges.any_edge(bounds, work, &mut |seg| {
-            curves.push(local * seg);
-            false
-        });
-        if curves.iter().any(|curve| !curve.is_finite()) {
-            return Err(DotCheckError::Geometry);
-        }
+        let curves = edges.cap_curves(bounds, at, rotate, work)?;
         // Extrema also separate the branches of a self-intersecting cubic.
         let curves: Vec<_> = curves
             .into_iter()
@@ -363,7 +407,7 @@ impl DotFill {
         work.check()?;
         let mut indexed: Vec<_> = curves.iter().map(|&seg| DotEdge { bounds: edge_bounds(seg), seg, count: 1 }).collect();
         let local_edges = (!indexed.is_empty()).then(|| DotEdges::build(&mut indexed));
-        let back = local.inverse();
+        let back = Affine::translate(at.to_vec2()) * rotate.inverse();
         let probe = |curve: PathSeg| -> std::result::Result<bool, DotCheckError> {
             work.spend_checked()?;
             let Some(t) = cap_interior(curve, half, square) else { return Ok(false) };
@@ -545,7 +589,15 @@ fn edge_points(seg: PathSeg) -> ([Point; 4], usize) {
 
 fn edge_key(seg: PathSeg) -> (usize, [[u64; 2]; 4]) {
     let (points, len) = edge_points(seg);
-    (len, points.map(|p| [p.x, p.y].map(|v| if v == 0.0 { 0 } else { v.to_bits() })))
+    (len, points.map(point_key))
+}
+
+fn coordinate_key(v: f64) -> u64 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+fn point_key(p: Point) -> [u64; 2] {
+    [p.x, p.y].map(coordinate_key)
 }
 
 fn edge_bounds(seg: PathSeg) -> Rect {
@@ -683,6 +735,32 @@ impl DotEdges {
             }
     }
 
+    fn cap_curves(&self, bounds: Rect, at: Point, rotate: Affine, work: &DotWork) -> std::result::Result<Vec<PathSeg>, DotCheckError> {
+        let mut curves = vec![];
+        let mut x = BTreeMap::new();
+        let mut y = BTreeMap::new();
+        let mut points = BTreeMap::new();
+        let translate = Affine::translate(-at.to_vec2());
+        // A collapsed coordinate can hide a whole region between two edges. Check
+        // translation by axis and rotation by point before probing the cap's interior.
+        let mut collapsed = false;
+        self.any_edge(bounds, work, &mut |seg| {
+            let (controls, len) = edge_points(seg);
+            collapsed = controls[..len].iter().any(|&p| {
+                let moved = translate * p;
+                let turned = rotate * moved;
+                !turned.is_finite()
+                    || x.insert(coordinate_key(moved.x), p.x).is_some_and(|old| old != p.x)
+                    || y.insert(coordinate_key(moved.y), p.y).is_some_and(|old| old != p.y)
+                    || points.insert(point_key(turned), p).is_some_and(|old| old != p)
+            });
+            curves.push(rotate * (translate * seg));
+            collapsed
+        });
+        work.check()?;
+        if collapsed { Err(DotCheckError::Geometry) } else { Ok(curves) }
+    }
+
     fn winding(&self, at: Point, work: &DotWork) -> i64 {
         if !work.spend() {
             return 0;
@@ -807,7 +885,12 @@ fn edit_grid<T>(d: &mut Document, id: NodeId, cmd: &str, envelopes: bool, f: imp
 /// envelope (editing fills in the handles, and makes a warp a mesh envelope).
 fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut GradientMesh) -> Result<T>) -> Result<T> {
     if let NodeKind::Mesh(m) = &mut n.kind {
-        return f(m);
+        let dimensions = (m.rows, m.cols);
+        let result = f(m)?;
+        if (m.rows, m.cols) != dimensions && n.extras().mesh_grid.is_some() {
+            n.extras_mut().mesh_grid = None;
+        }
+        return Ok(result);
     }
     let start = envelope_grid_to_edit(n, cmd, envelopes)?;
     let mut m = start.clone();
@@ -1028,6 +1111,9 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
         if n.kind != orig.kind {
             return edit_node(n, C, true, add);
         }
+        if orig.extras().mesh_grid != node.extras().mesh_grid && n.extras().mesh_grid.is_some() {
+            n.extras_mut().mesh_grid = None;
+        }
         n.kind = node.kind;
         Ok(i)
     })?;
@@ -1045,18 +1131,31 @@ pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
-    let ids = s.edit("Expand Gradient Mesh", |d, sel| {
+    let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
+    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand, |d, sel| {
         let mut out = vec![];
         for m in &meshes {
             let Some(n) = d.node(*m).cloned() else { continue };
-            let mut g = live::expanded_group(&n, None);
-            fix_ids(d, &mut g);
-            out.extend(replace_with(d, *m, vec![g])?);
+            let expanded = expand_mesh(d, &n, session_id);
+            out.extend(replace_with(d, *m, vec![expanded])?);
         }
         sel.set(out.iter().copied());
         Ok(out)
     })?;
     Ok(ids_json(&ids))
+}
+
+pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session_id: Option<u64>) -> Node {
+    let mut expanded = live::expanded_group(n, None);
+    expanded.extras.clone_from(&n.extras);
+    {
+        let mut e = expanded.extras_mut();
+        e.mesh_grid = None;
+        e.expanded_mesh_session = session_id;
+        e.graphic_style = None;
+    }
+    fix_ids(d, &mut expanded);
+    expanded
 }
 
 #[cfg(test)]
@@ -1134,6 +1233,20 @@ mod dot_tests {
         // At this distance the cap is smaller than the spacing of its coordinates.
         assert_eq!(fill.shows(Point::new(1e18, 1e18), dir, 1.0, paint, rule, &DotWork::new()), Err(DotCheckError::Geometry));
         assert_eq!(fill.shows(Point::new(50.0, 50.0), dir, 1.0, paint, rule, &DotWork::new()), Ok(false));
+    }
+
+    #[test]
+    fn mesh_dot_reports_fill_edges_collapsed_by_translation() {
+        let corners = [Point::new(-1.0, 1e-20), Point::new(1.0, 1e-20), Point::new(1.0, 2e-20), Point::new(-1.0, 2e-20)];
+        let path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let fill = DotFill::new(&path, rule);
+            let dir = Vec2::new(1.0, 0.0);
+            let paint = (LineCap::Square, true);
+            assert_eq!(fill.shows(Point::new(0.0, 1.0), dir, 4.0, paint, rule, &DotWork::new()), Err(DotCheckError::Geometry));
+            assert_eq!(fill.shows(Point::new(0.0, 10.0), dir, 4.0, paint, rule, &DotWork::new()), Ok(false));
+            assert_eq!(fill.shows(Point::ORIGIN, dir, 4.0, paint, rule, &DotWork::new()), Ok(true));
+        }
     }
 
     #[test]
