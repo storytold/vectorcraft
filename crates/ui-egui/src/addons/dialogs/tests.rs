@@ -610,3 +610,22 @@ fn an_add_on_cancel_leaves_the_other_drawings_interaction_running() {
     assert_eq!(active.interaction.as_ref().map(|edit| edit.label.as_str()), Some("Other drawing's edit"));
     assert_eq!(active.doc, other);
 }
+
+#[test]
+fn unchanged_failed_font_sheet_preview_keeps_its_error() {
+    let mut app = new_app();
+    super::super::typetools::font_sheet::open(&mut app).unwrap();
+    let id = dialog_id(&app);
+    set(&app, id, "sizes", json!("12, 12"));
+    set(&app, id, "preview", json!(true));
+    frame(&mut app);
+    let error = app.ui.status.clone();
+    assert!(error.contains("sizes"), "{error}");
+    frame(&mut app);
+    assert_eq!(app.ui.status, error, "an unchanged failed preview still owns its error");
+    set(&app, id, "preview", json!(false));
+    frame(&mut app);
+    assert_eq!(app.ui.status, error, "turning Preview off does not validate the command");
+    cancel(&app, id);
+    frame(&mut app);
+}

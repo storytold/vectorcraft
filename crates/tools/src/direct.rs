@@ -49,7 +49,11 @@
 //! on a frame anchor or a marquee selects frame anchors (Shift toggles them). While the selection
 //! holds only area type with selected frame anchors, those show filled, a drag of one of them moves
 //! them all, and the arrow keys nudge them; otherwise the type is selected whole. Dragging an anchor of type on
-//! a path's path reshapes the path (`text.reshapePath`): the text reflows along it.
+//! a path's path reshapes the path (`text.reshapePath`): the text reflows along it. A press on the
+//! frame of area type, or on an anchor of its frame or of a path type's path, selects the type
+//! path (`select.typePath`; Shift adds it) unless that type is already selected (for an area's
+//! anchor, the one object selected), and so does Group
+//! Selection's click on the frame: the fill and stroke commands then paint the type path.
 //! Dragging the brackets of selected type on a path moves or flips it ([`crate::pathtype`]).
 //! A press on a selected object's centre point (Attributes panel › Show Center) selects the object
 //! whole, and a drag from it moves the object.
@@ -222,6 +226,7 @@ enum State {
         items: FrameAnchors,
         start: Point,
         began: bool,
+        deselect: Option<NodeId>,
     },
 }
 
@@ -805,6 +810,11 @@ fn nearest_anchor(pd: &PathData, p: Point, tol: f64, picked: Option<&BTreeSet<An
         .map(|(si, ai, a)| (si, ai, a.p))
         .filter(|(.., a)| a.distance(p) <= tol)
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
+}
+
+/// `select.typePath` for `id` in `mode` (set, add or toggle).
+fn select_type_path(id: NodeId, mode: &str) -> Action {
+    Action::Exec("select.typePath".into(), json!({"ids": [id.0], "mode": mode}))
 }
 
 /// An edge of an area type frame under `p`, topmost first: (text, the edge's two anchors).
@@ -1454,7 +1464,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
                 self.drag_move_object(cx, ev, p, (start, grab, hold, edge, began))
             }
-            (PointerKind::Drag, State::TypeArea { items, start, began }) => {
+            (PointerKind::Drag, State::TypeArea { items, start, began, deselect }) => {
                 let mut out = vec![];
                 let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
                 if !began {
@@ -1466,7 +1476,7 @@ impl Tool for DirectSelectionTool {
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
                 out.push(Action::Preview(cmd.into(), reshape_params(&items, d)));
-                self.state = State::TypeArea { items, start, began: true };
+                self.state = State::TypeArea { items, start, began: true, deselect };
                 out
             }
             (PointerKind::Drag, State::Handles { handle, from, start, items, began }) => {
@@ -1764,17 +1774,23 @@ impl DirectSelectionTool {
         } else if !on {
             picked = BTreeMap::from([(id, BTreeSet::from([anchor]))]);
         }
-        // The selected objects follow: the type is selected while it has selected frame anchors,
-        // and a click that picks a new anchor without Shift selects that type alone.
+        // The selected objects follow: the type is selected while it has selected frame anchors, and
+        // a click that picks a new anchor without Shift selects that type's type path alone unless
+        // the type is the one object selected. Shift adds or takes away a type path among selected
+        // type paths, and the type itself among other selected objects (a marquee's).
         let mut out = vec![];
         let any = picked.contains_key(&id);
         if !shift && !on && cx.selection.objects != [id] {
-            out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
+            out.push(select_type_path(id, "set"));
         } else if shift && cx.selection.contains(id) != any {
-            out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+            out.push(if cx.selection.is_empty() || cx.selection.is_type_paths() {
+                select_type_path(id, "toggle")
+            } else {
+                Action::Exec("select.toggle".into(), json!({"id": id.0}))
+            });
         }
         let items: FrameAnchors = picked.iter().map(|(id, set)| (*id, set.iter().copied().collect())).collect();
-        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false } };
+        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false, deselect: None } };
         self.frame = picked;
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
@@ -1782,15 +1798,19 @@ impl DirectSelectionTool {
     }
 
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
-    /// on a path's path, of `id`: select the text and get ready to drag `items`.
+    /// on a path's path, of `id`: select its type path (Shift adds it to the selected type paths, or
+    /// the type to other selected objects) and get ready to drag `items`. Type already selected
+    /// keeps the selection on a plain click. A Shift-click removes a selected type path on release;
+    /// dragging keeps it selected and reshapes it.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
-        self.state = State::TypeArea { items, start: p, began: false };
+        let deselect = (shift && cx.selection.is_type_paths() && cx.selection.contains(id)).then_some(id);
+        self.state = State::TypeArea { items, start: p, began: false, deselect };
         if cx.selection.contains(id) {
             vec![]
-        } else if shift {
+        } else if shift && !cx.selection.is_empty() && !cx.selection.is_type_paths() {
             vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))]
         } else {
-            vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]
+            vec![select_type_path(id, if shift { "add" } else { "set" })]
         }
     }
 
@@ -1888,6 +1908,8 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some(vec![])
     }
+    /// Pick a member or its enclosing group. Shift adds an area frame's type path among selected
+    /// type paths, or the whole type object among other selected objects.
     fn press_group(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Vec<Action> {
         self.click_group = None;
         if let Some(out) = self.guide.press(cx, ev) {
@@ -1916,9 +1938,14 @@ impl DirectSelectionTool {
             // not the next ancestor a plain click would add (#2441).
             if cx.selection.contains(h.leaf) {
                 deselect = Some(h.leaf);
+            } else if (cx.selection.is_empty() || cx.selection.is_type_paths()) && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf) {
+                out.push(select_type_path(h.leaf, "add"));
             } else {
                 out.push(Action::Exec("select.toggle".into(), json!({"id": h.leaf.0})));
             }
+        } else if !inside && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf) {
+            // A click on the frame of area type picks its type path, as with Direct Selection.
+            out.push(select_type_path(h.leaf, "set"));
         } else if !inside {
             out.push(Action::Exec("select.set".into(), json!({"ids": [h.leaf.0]})));
         } else if let Some(target) = next_group(cx, &h.ancestry) {
@@ -1974,8 +2001,18 @@ impl DirectSelectionTool {
         }
         // A path with all its anchors selected is stored whole (no partial entry), and so is each
         // path inside a selected group.
-        let already =
-            in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
+        // On a connector, a press on either endpoint picks the anchor even when the path is
+        // selected whole, so dragging the endpoint can release its binding immediately.
+        let connector_end = si == 0
+            && cx.selection.partial(id).is_none()
+            && cx.doc.node(id).is_some_and(|node| {
+                node.extras().connector.is_some()
+                    && node.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| ai == 0 || ai + 1 == part.anchors.len())
+            });
+        let already = !connector_end
+            && in_selection(cx, id)
+            && !cx.selection.segments.contains_key(&id)
+            && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
         // Paths all selected whole move as objects, held by this anchor, so Alt can turn
         // the copy on and off during the drag as with the Selection tool.
         self.state = if already && cx.selection.anchors.is_empty() {
@@ -2428,9 +2465,10 @@ impl DirectSelectionTool {
         out.push(Action::Preview("object.transform".into(), params));
         out
     }
+    /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.
     fn release_move(&mut self, cx: &ToolContext, began: bool) -> Vec<Action> {
         let deselect = match self.state {
-            State::MoveObject { deselect, .. } => deselect,
+            State::MoveObject { deselect, .. } | State::TypeArea { deselect, .. } => deselect,
             _ => None,
         };
         // The frame anchors a drag moved stay selected.
@@ -2445,7 +2483,7 @@ impl DirectSelectionTool {
             self.frame = BTreeMap::from([(id, BTreeSet::from([anchor]))]);
             let mut out = vec![];
             if cx.selection.objects != [id] {
-                out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
+                out.push(select_type_path(id, "set"));
             }
             out.push(Action::Notify(FRAME_PICKED.into()));
             return out;
@@ -2453,6 +2491,7 @@ impl DirectSelectionTool {
         match (began, deselect, self.click.take(), self.click_segment.take()) {
             (true, ..) if frame => vec![Action::Commit, Action::Notify(FRAME_PICKED.into())],
             (true, ..) => vec![Action::Commit],
+            (false, Some(id), _, _) if cx.selection.is_type_paths() => vec![select_type_path(id, "toggle")],
             (false, Some(id), _, _) => vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))],
             (false, None, Some((id, si, ai)), _) => {
                 // The key anchor is on a path selected itself (`select.key`); a click on an anchor of

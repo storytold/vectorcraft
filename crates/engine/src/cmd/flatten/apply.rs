@@ -1320,15 +1320,12 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
-    if n.is_container() {
+    // Compound paths own their paint, even though they have children.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         clear_transparency(n);
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                if c.is_container() {
-                    sanitize_container_transparency(Arc::make_mut(c));
-                }
-            }
-        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        sanitize_container_transparency(Arc::make_mut(c));
     }
 }
 
