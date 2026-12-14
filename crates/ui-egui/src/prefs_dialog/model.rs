@@ -11,18 +11,20 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamResult};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, folder_check, spec};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
 use crate::VectorcraftApp;
+use crate::dialogs::host::HeldOk;
 use crate::i18n::{Lang, LangExt as _};
 use craft::color_ui::ui::ColorPickerDialog;
-use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
+use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
 
 /// Preserve an explicit selection while its font is unavailable, without labeling it Auto or
 /// offering its unreadable native name. The placeholder is not another selectable language.
@@ -50,6 +52,26 @@ pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
 /// The row key of the Reset All Warning Dialogs button.
 const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
 const TRANSPARENCY_GRID_PREVIEW: &str = "transparencyGridPreview";
+
+/// The rows whose button opens an options dialog over the window: (row key, the button's English label, other words
+/// people search for it by). The dialog's OK applies its options at once, as it does when the dialog opens elsewhere.
+/// Reset Section does not reset them, and Cancel in Preferences does not undo them.
+pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
+    ("openEyedropperOptions", "Eyedropper Options…", "sample picks up applies"),
+    ("openPathfinderOptions", "Pathfinder Options…", "precision redundant points unpainted"),
+    ("openPerspectiveGridOptions", "Perspective Grid Options…", "plane switching widget"),
+    ("openPixelSnapOptions", "Pixel Snapping Options…", "snap snapping pixel"),
+    ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
+];
+
+/// The options dialog a row's button opened over the window.
+pub(super) struct OptionsAsked {
+    pub(super) id: DialogId,
+    /// The values it opened with: OK with the same values runs nothing.
+    opening: DialogFields,
+    /// What its OK runs.
+    ok: HeldOk<ParamResult>,
+}
 
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
@@ -326,6 +348,10 @@ impl Live<'_> {
         if let Some(sp) = spec(key) {
             return Some(self.spec_row(sp));
         }
+        if let Some(&(key, button, words)) = OPTION_DIALOGS.iter().find(|d| d.0 == key) {
+            // The button's label in the interface's language and in English.
+            return Some(self.row(key, "", intern(format!("{} {button} {words}", tl!(button))), RowKind::Custom));
+        }
         let (label, english, kind) = match key {
             placement::PREFS_FILE_KEY => ("", "export import reset preferences reset all preferences", RowKind::Custom),
             RESET_WARNINGS_KEY => ("", "Reset All Warning Dialogs don't show again", RowKind::Custom),
@@ -387,6 +413,72 @@ impl Live<'_> {
                 self.set_color(&done.key, done.picked.color);
             }
         }
+        self.take_options_answer();
+    }
+
+    /// Opens the options dialog of the row `key` ([`OPTION_DIALOGS`]) over the window, once.
+    pub(super) fn open_options(&mut self, key: &str) {
+        if self.w.options_asked.as_ref().is_some_and(|asked| self.w.nested.stack().contains(asked.id)) {
+            return;
+        }
+        let Some(ctx) = self.app.ui_ctx.clone() else { return };
+        use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
+        let opened = match key {
+            "openEyedropperOptions" => Some(eyedropper::dialog(self.app, &ctx)),
+            "openPathfinderOptions" => Some(pathfinder_options::dialog(self.app, &ctx)),
+            "openPerspectiveGridOptions" => perspective_options::dialog(self.app, &ctx),
+            "openPixelSnapOptions" => Some(pixel_snap_options::dialog(self.app, &ctx)),
+            "openGlyphSnapOptions" => Some(glyph_snap_options::dialog(self.app, &ctx)),
+            _ => None,
+        };
+        if let Some((dialog, ok)) = opened {
+            let opening = dialog.fields().clone();
+            let id = self.w.nested.open(dialog.held_ok());
+            self.w.options_asked = Some(OptionsAsked { id, opening, ok });
+        }
+    }
+
+    /// The answer of the open options dialog: OK with changed values applies them, and a refusal keeps the dialog open
+    /// with the reason. The options it changed then show in the draft as they are now, replacing a pending reset of
+    /// them, so OK in Preferences keeps them; the window's other changes stay as they were.
+    fn take_options_answer(&mut self) {
+        let Some(mut asked) = self.w.options_asked.take() else { return };
+        let id = asked.id;
+        if let Some(answer) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok) {
+            let before = self.app.session.prefs.to_json();
+            let verdict = if answer.fields == asked.opening { Ok(()) } else { (asked.ok)(self.app, &answer) };
+            let after = self.app.session.prefs.to_json();
+            for key in PREF_GROUPS {
+                if let Some(value) = after.get(*key)
+                    && before.get(*key) != Some(value)
+                    && self.w.draft.get::<Value>(key).is_some()
+                {
+                    self.w.read(key, value);
+                    self.w.opened.set(key, value);
+                }
+            }
+            if let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id) {
+                dialog.answer_ok(verdict.map_err(Into::into));
+            }
+        }
+        if self.w.nested.take_by_id::<HostedParamDialog>(id).is_none() {
+            self.w.options_asked = Some(asked);
+        }
+    }
+
+    /// Answers the open options dialog as its OK (`confirm`) or Cancel button would; false when none is open.
+    pub(super) fn answer_options(&mut self, ctx: &egui::Context, confirm: bool) -> bool {
+        let Some(id) = self.w.options_asked.as_ref().map(|asked| asked.id).filter(|id| self.w.nested.stack().contains(*id)) else {
+            return false;
+        };
+        if confirm {
+            // The dialog holds its OK: the answer is filed for the window, which runs the command.
+            self.w.nested.confirm_by_id(ctx, id);
+        } else {
+            self.w.nested.cancel_by_id(ctx, id);
+        }
+        self.take_answers();
+        true
     }
 
     /// A slider over `range` for the number row `key`, which writes `to_value` of its result.
@@ -451,6 +543,13 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn custom_row(&mut self, ui: &mut egui::Ui, key: &str) -> bool {
+        if let Some(&(_, button, _)) = OPTION_DIALOGS.iter().find(|d| d.0 == key) {
+            if Button::new(tl!(button)).show(ui).clicked() {
+                self.open_options(key);
+            }
+            // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
         match key {
             "uiScaling" => self.slider(ui, key, 0.75..=2.0, 0.05, Some(UnitKind::Times), |v| json!(v)),
             "anchorSize" => self.slider(ui, key, 1.0..=7.0, 1.0, None, |v| json!(v.round() as i64)),

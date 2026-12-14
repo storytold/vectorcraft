@@ -1842,6 +1842,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
 fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Result<Value, String> {
     let keys: &[&str] = if method == "ui.dialog.set" { &["dialog", "field", "value", "fields", "action"] } else { &["dialog"] };
     let p = Params(p).only(None, keys)?;
+    // An options dialog a row opened over the window takes the answer first, as it does the user's; its fields are
+    // not the window's.
+    if method != "ui.dialog.set" && crate::prefs_dialog::answer_options(app, method == "ui.dialog.confirm") {
+        return Ok(Value::Null);
+    }
+    if crate::prefs_dialog::options_open(app) {
+        return Err("an options dialog is open over Preferences: confirm or cancel it first".into());
+    }
     // The Reset question over the window takes the answer first, as it does the user's.
     let answer = match method {
         "ui.dialog.confirm" => Some(craft::ui::dialog::PromptChoice::Proceed),

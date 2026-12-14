@@ -2227,3 +2227,183 @@ fn search_finds_settings_by_section_title_and_other_words() {
     let words = model::keywords_in(de, "gridColor", "Color");
     assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
 }
+
+/// A row that opens an options dialog.
+struct OptionRow {
+    key: &'static str,
+    page: &'static str,
+    section: &'static str,
+    /// The preference group the dialog's OK sets.
+    group: &'static str,
+    /// A field of the dialog that the tests change.
+    field: &'static str,
+    /// The sample size the tests choose, for a field that is no flag; a flag is turned over.
+    size: Option<u64>,
+}
+
+const OPTION_ROWS: &[OptionRow] = &[
+    OptionRow {
+        key: "openEyedropperOptions",
+        page: "General",
+        section: "Objects and Transform",
+        group: "eyedropper",
+        field: "sampleSize",
+        size: Some(5),
+    },
+    OptionRow {
+        key: "openPathfinderOptions",
+        page: "General",
+        section: "Objects and Transform",
+        group: "pathfinder",
+        field: "removeRedundantPoints",
+        size: None,
+    },
+    OptionRow {
+        key: "openPerspectiveGridOptions",
+        page: "Guides & Grid",
+        section: "Perspective Grid",
+        group: "perspectiveWidget",
+        field: "show",
+        size: None,
+    },
+    OptionRow { key: "openPixelSnapOptions", page: "Smart Guides", section: "Snapping", group: "pixelSnap", field: "drawing", size: None },
+    OptionRow { key: "openGlyphSnapOptions", page: "Smart Guides", section: "Snapping", group: "glyphSnap", field: "baseline", size: None },
+];
+
+/// The options dialog of the row `key`, opened over the open window with the passes its host needs.
+fn open_options_dialog(a: &mut VectorcraftApp, key: &str) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    frame(a, &ctx);
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut *a, w: &mut w }.open_options(key);
+    a.prefs = Some(w);
+    frame(a, &ctx);
+}
+
+/// Answers the open options dialog: OK with `values` set in its fields, or Cancel without them.
+fn answer_options_dialog(a: &mut VectorcraftApp, values: Option<(&str, Value)>) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let mut w = a.prefs.take().expect("Preferences is open");
+    let id = w.options_asked.as_ref().expect("an options dialog is open").id;
+    match values {
+        Some((field, value)) => {
+            w.nested.set_json_fields(&ctx, id, &[(field.to_string(), value)]).expect("the dialog takes the value");
+            // The dialog holds its OK: the answer is filed for the window, which runs the command.
+            w.nested.confirm_by_id(&ctx, id);
+        }
+        None => assert!(w.nested.cancel_by_id(&ctx, id), "Cancel closes the dialog"),
+    }
+    a.prefs = Some(w);
+    // The window's pass runs OK's command, the next closes the dialog and the last takes its result.
+    for _ in 0..3 {
+        frame(a, &ctx);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.options_asked.is_none() && w.nested.is_empty()), "the dialog is closed");
+}
+
+/// Each options dialog has a row with a button on its page and opens over the window. Cancel changes nothing, OK sets
+/// its options at once, and in both cases the window keeps its own unapplied edit, which OK in Preferences applies.
+#[test]
+fn option_rows_open_their_dialogs_and_keep_the_window_edits() {
+    for &OptionRow { key, page, section, group, field: field_key, size } in OPTION_ROWS {
+        assert_eq!(placement::place(key).map(|(p, s)| (p.id, s.title)), Some((page, section)), "{key}");
+        let mut a = app();
+        a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+        open(&mut a, Some(page));
+        let shown = with_pages(&mut a, |pages| {
+            pages.iter().find(|p| p.id == page).is_some_and(|p| p.groups.iter().flat_map(|g| &g.rows).any(|r| r.key == key && r.visible))
+        });
+        assert!(shown, "{key}: a row on {page}");
+        set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+        let before = a.session.prefs.to_json()[group].clone();
+
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, None);
+        assert_eq!(a.session.prefs.to_json()[group], before, "{key}: Cancel changes nothing");
+        assert!(same(&field(&a, "keyboardIncrement"), &json!(7)), "{key}: Cancel keeps the window's edit");
+
+        // The dialog shows the sample size as a choice of text.
+        let flag = before[field_key].as_bool();
+        let value = size.map_or_else(|| json!(!flag.expect("a flag")), |n| json!(n.to_string()));
+        let want = size.map_or_else(|| json!(!flag.expect("a flag")), |n| json!(n));
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, Some((field_key, value)));
+        assert_eq!(a.session.prefs.to_json()[group][field_key], want, "{key}: OK sets the option at once");
+        assert!(same(&field(&a, "keyboardIncrement"), &json!(7)), "{key}: OK keeps the window's edit");
+        assert_eq!(a.session.prefs.keyboard_increment, 5.0, "{key}: the window's edit waits for OK in Preferences");
+
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{key}: OK in Preferences applies its edit");
+        assert_eq!(a.session.prefs.to_json()[group][field_key], want, "{key}: and keeps the option the dialog set");
+    }
+}
+
+/// Reset Section of the page that shows an options row leaves the dialog's options as they are.
+#[test]
+fn reset_section_leaves_the_options_of_an_options_row_alone() {
+    for &OptionRow { key, page, group, field: field_key, .. } in OPTION_ROWS {
+        let mut a = app();
+        let default = Prefs::default().to_json()[group].clone();
+        let changed = match &default[field_key] {
+            Value::Bool(on) => json!({ field_key: !on }),
+            _ => json!({ field_key: 3 }),
+        };
+        a.run("prefs.set", json!({"key": group, "value": changed})).unwrap();
+        let set = a.session.prefs.to_json()[group].clone();
+        assert_ne!(set, default, "{group}: set away from its default");
+        open(&mut a, Some(page));
+        reset_section(&mut a, page);
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.open_options(key);
+        let opened = w.options_asked.is_some();
+        a.prefs = Some(w);
+        assert!(opened, "{key}: its row opens a dialog");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[group], set, "{key}: Reset Section of {page} and OK keep the options");
+    }
+}
+
+/// Automation answers an options dialog open over the window, not the window: `ui.dialog.set` is refused while it is
+/// open, and `ui.dialog.confirm` gives the dialog OK and leaves Preferences open. The options it set then win over a
+/// pending Reset All Preferences, which still resets the other settings.
+#[test]
+fn an_options_dialog_takes_automation_and_wins_over_a_pending_reset() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    let on = a.session.prefs.to_json()["pixelSnap"]["drawing"].as_bool().expect("a flag");
+    open(&mut a, Some("Smart Guides"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": "keyboardIncrement", "value": 9}));
+    assert_eq!(r["ok"], false, "the window's fields wait for the dialog: {r}");
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let mut w = a.prefs.take().expect("Preferences is open");
+    let id = w.options_asked.as_ref().expect("an options dialog is open").id;
+    w.nested.set_json_fields(&ctx, id, &[("drawing".to_string(), json!(!on))]).expect("the dialog takes the value");
+    a.prefs = Some(w);
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(is_open(&a), "Preferences stays open");
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], json!(!on), "OK in the dialog sets the option");
+    frame(&mut a, &ctx);
+    assert!(!options_open(&a), "the dialog closes");
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], json!(!on), "the dialog's option wins over the reset");
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment, "the reset applies to the rest");
+}
+
+/// OK in an options dialog with the values it opened with runs nothing; OK with a changed value runs its command once.
+#[test]
+fn an_options_dialog_runs_nothing_when_its_values_are_unchanged() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let runs = |a: &VectorcraftApp| a.session.journal_for_action(0).iter().filter(|(id, _)| id == "object.pathfinder.options").count();
+    let before = runs(&a);
+    let current = a.session.prefs.to_json()["pathfinder"]["removeRedundantPoints"].clone();
+    open_options_dialog(&mut a, "openPathfinderOptions");
+    answer_options_dialog(&mut a, Some(("removeRedundantPoints", current.clone())));
+    assert_eq!(runs(&a), before, "OK with the opening values runs nothing");
+    open_options_dialog(&mut a, "openPathfinderOptions");
+    answer_options_dialog(&mut a, Some(("removeRedundantPoints", json!(!current.as_bool().expect("a flag")))));
+    assert_eq!(runs(&a), before + 1, "OK with a changed value runs the command once");
+}

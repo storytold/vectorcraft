@@ -63,6 +63,8 @@ pub struct PrefsWindow {
     /// The viewport the window drew in last pass: its own OS window, or the main window where it shows as a layer.
     viewport: Option<egui::ViewportId>,
     reset_asked: Option<DialogId>,
+    /// The options dialog a row's button opened over the window.
+    options_asked: Option<model::OptionsAsked>,
     /// The draft's text and choice values, which the model's rows borrow (the draft hands out owned values only).
     strings: std::collections::BTreeMap<String, String>,
     /// General › Script File Access: the file access kept with Always, read when the window opens; `None` where the
@@ -255,6 +257,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         nested: DialogHost::new(),
         viewport: None,
         reset_asked: None,
+        options_asked: None,
         strings: Default::default(),
         script_access,
         automated: false,
@@ -422,6 +425,21 @@ pub(crate) fn answer_reset(app: &mut VectorcraftApp, choice: PromptChoice) -> bo
     (Live { app: &mut *app, w: &mut w }).take_answers();
     app.prefs = Some(w);
     asked.is_some()
+}
+
+/// Answers the options dialog a row opened over the window as its OK (`confirm`) or Cancel button would; false when
+/// none is open.
+pub(crate) fn answer_options(app: &mut VectorcraftApp, confirm: bool) -> bool {
+    let Some(ctx) = app.ui_ctx.clone() else { return false };
+    let Some(mut w) = app.prefs.take() else { return false };
+    let answered = (Live { app: &mut *app, w: &mut w }).answer_options(&ctx, confirm);
+    app.prefs = Some(w);
+    answered
+}
+
+/// Whether an options dialog a row opened is open over the window.
+pub(crate) fn options_open(app: &VectorcraftApp) -> bool {
+    app.prefs.as_ref().is_some_and(|w| w.options_asked.as_ref().is_some_and(|asked| w.nested.stack().contains(asked.id)))
 }
 
 /// The file name Export Preferences… suggests.

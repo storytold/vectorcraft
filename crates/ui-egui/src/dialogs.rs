@@ -61,6 +61,7 @@ pub mod flattener_presets;
 pub(crate) mod form;
 pub(crate) mod free_distort;
 pub mod freehand;
+pub(crate) mod glyph_snap_options;
 pub(crate) mod gradient_stop;
 pub mod graph_data;
 pub mod graph_design;

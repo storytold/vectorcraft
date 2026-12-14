@@ -56,6 +56,17 @@ fn params() -> Vec<Param> {
 
 /// Open the dialog with the current options.
 pub fn open(app: &mut VectorcraftApp) {
+    let opened = app.ui_ctx.clone().and_then(|ctx| {
+        let (dialog, ok) = dialog(app, &ctx);
+        host::open_held(app, dialog, ok)
+    });
+    if opened.is_none() {
+        app.status(tl!("No window to show the dialog in.").to_string());
+    }
+}
+
+/// The dialog with the current options, and what its OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, host::HeldOk<ParamResult>) {
     let params = params();
     let mut options = json!(app.session.prefs.eyedropper);
     if let Some(size) = options.get("sampleSize").and_then(Value::as_u64) {
@@ -71,15 +82,9 @@ pub fn open(app: &mut VectorcraftApp) {
         }
         app.run("eyedropper.setOptions", Value::Object(values)).map(|_| ())
     };
-    let opened = app.ui_ctx.clone().and_then(|ctx| {
-        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
-            ParamDialog::new(KIND, tl!("Eyedropper Options"), shown.clone()).values(Bind::bound(f))
-        });
-        host::open_held(app, dialog, ok)
-    });
-    if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
-    }
+    let dialog =
+        HostedParamDialog::new(ctx, KIND, fields, move |f| ParamDialog::new(KIND, tl!("Eyedropper Options"), shown.clone()).values(Bind::bound(f)));
+    (dialog, Box::new(ok))
 }
 
 /// A flag or a branch of flags: `Some(on)` when every flag under it is `on`, `None` when mixed.
