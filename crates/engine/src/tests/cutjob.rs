@@ -125,7 +125,7 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
     assert_eq!(out["warnings"], json!([]));
     let out = s.execute("cut.export", &json!({"ids": [l], "machine": "generic-dmpl"})).unwrap();
     let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
-    assert_eq!(data, b";:\nEC1\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
+    assert_eq!(data, b";:\nEC1\nA\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
     assert_eq!(out["language"], "dmpl");
     let listed = s.execute("cut.machines", &json!({})).unwrap();
     let dmpl = listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == "dmpl").unwrap().clone();
