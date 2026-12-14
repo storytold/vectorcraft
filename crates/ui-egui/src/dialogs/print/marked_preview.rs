@@ -477,7 +477,7 @@ mod tests {
     fn print_preview_paints_and_drags_art_with_every_marked_copy() {
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
-        let shape = app.run("shape.rectangle", json!({"x": 15, "y": 15, "width": 70, "height": 70})).unwrap();
+        let shape = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 30, "height": 30})).unwrap();
         app.run("paint.setFill", json!({"color": "#e00000", "ids": [shape["id"]]})).unwrap();
         let settings = json!({
             "media": "custom", "width": 420, "height": 420, "autoRotate": false,
