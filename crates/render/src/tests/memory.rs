@@ -241,6 +241,9 @@ fn flat_layer_culling_preserves_pan_reentry_and_releases_old_geometry() {
     edited.node_mut(first).unwrap().visible = false;
     assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
     assert!(compact.flat_layer_bounds.is_none());
+    assert!(compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY) == original);
+    assert!(compact.flat_layer_bounds.is_some(), "undo restores compact bounds even when the old parent geometry is still warm");
+    assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
     drop(ordinary);
     drop(d);
     for _ in 0..5 {
