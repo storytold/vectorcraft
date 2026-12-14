@@ -340,6 +340,7 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1);
     assert_eq!(s.links_panel_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
+    assert_eq!(s.execute("addon.select.byLinkStatus", &json!({"status": "modified"})).unwrap()["selected"], json!([id.0]));
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
