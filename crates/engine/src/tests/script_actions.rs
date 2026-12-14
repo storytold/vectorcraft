@@ -533,3 +533,32 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     s.execute("artboard.delete", &json!({"index": 2})).unwrap();
     assert_eq!(add(&s, "artboard.fitToArt"), json!({"index": 1}));
 }
+
+#[test]
+fn review_script_batch_restrictions_validate_before_playback() {
+    for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        for outer in [false, true] {
+            for value in [json!(false), json!(true), json!(null), json!("invalid")] {
+                let mut batch = json!({"command": "command.batch", "params": {"commands": [rect(0)]}});
+                if outer {
+                    batch["params"][key] = value.clone();
+                } else {
+                    batch["params"]["commands"][0][key] = value.clone();
+                }
+                let actions = set(&[("Restricted", vec![batch])]);
+                let invalid = value.is_string() || (value.is_null() && key != "fileAccess");
+                assert_eq!(crate::script::actions::parse(Some(&actions)).is_err(), invalid, "{actions}");
+                let mut s = doc();
+                let before = objects(&s);
+                let result = run_with(&mut s, "app.doScript('Restricted', 'Set');", &actions);
+                if invalid {
+                    assert!(result.is_err());
+                    assert_eq!(objects(&s), before, "invalid restrictions run no drawing step");
+                } else {
+                    result.unwrap();
+                    assert!(objects(&s) > before, "file restrictions still allow drawing");
+                }
+            }
+        }
+    }
+}

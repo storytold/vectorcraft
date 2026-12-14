@@ -33,6 +33,19 @@ fn first_points(paths: &[craft_plotter::Path]) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn overlapping_roots_collect_each_path_at_its_first_visit() {
+    let left = Arc::new(square(1, 0.0, 0.0, 10.0));
+    let right = Arc::new(square(2, 20.0, 0.0, 10.0));
+    let group = Node::group(NodeId(3), vec![Arc::clone(&left), Arc::clone(&right)]);
+
+    let group_first = collect(&[&group, &right], 0.1).unwrap();
+    assert_eq!(group_first.paths, collect(&[&left, &right], 0.1).unwrap().paths);
+
+    let path_first = collect(&[&right, &group], 0.1).unwrap();
+    assert_eq!(path_first.paths, collect(&[&right, &left], 0.1).unwrap().paths);
+}
+
+#[test]
 fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_named() {
     let compound = node(
         3,
@@ -675,6 +688,23 @@ fn hpgl_leaves_out_the_job_origin_offsets() {
     assert_eq!(encoded(&plan, Language::Hpgl).0, plain);
 }
 
+#[test]
+fn hpgl_writes_only_requested_tool_settings_before_cutting() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let transcript = |tooling| {
+        let options = Options { tooling, ..Options::default() };
+        program(&plan(&[&line], &options).unwrap()).unwrap().0.transcript()
+    };
+    let set = transcript(Tooling { speed: Some(20), force: Some(80), blade_offset_mm: Some(0.9), ..Tooling::default() });
+    let select = set.iter().position(|line| line == "SP1;").unwrap();
+    let first_move = set.iter().position(|line| line.starts_with("PU")).unwrap();
+    assert_eq!(set.get(select + 1..first_move).unwrap(), ["VS20;", "FS80;", "FC36,0;"]);
+
+    let plain = transcript(Tooling::default());
+    assert!(plain.iter().any(|line| line.starts_with("PD")), "{plain:?}");
+    assert!(!plain.iter().any(|line| ["VS", "FS", "FC"].into_iter().any(|prefix| line.starts_with(prefix))), "{plain:?}");
+}
+
 /// `plan` encoded in `language`.
 fn encoded(plan: &Plan, language: Language) -> (Vec<u8>, Vec<String>) {
     encode(&Plan { language, ..plan.clone() }).unwrap()
@@ -761,9 +791,11 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { tool: Tool::AutoBlade, ..blade })));
     // Punch needs the second carriage; a job uses tool holder 1.
     assert!(refused(with("silhouette-cameo-4", cameo, Tooling { tool: Tool::Punch, ..blade })));
-    // HP-GL and DMPL set no speed.
+    // The generic HP-GL profile leaves speed on the panel. A machine with a speed range
+    // accepts values in that range. DMPL jobs cannot set speed.
     assert!(refused(with("generic-hpgl", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
-    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
+    assert!(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade }).is_ok());
+    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(256), ..blade })));
     assert!(with("generic-dmpl", Language::Dmpl, blade).is_ok());
     assert!(refused(with("generic-dmpl", Language::Dmpl, Tooling { speed: Some(5), ..blade })));
     assert!(refused(plan(&[&sq], &Options { language: Language::Dmpl, tooling: Tooling { speed: Some(5), ..blade }, ..Options::default() })));
@@ -1194,6 +1226,40 @@ fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
 }
 
 #[test]
+fn converted_forces_are_checked_against_the_target_generation() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
+        for force in [None, Some(20), Some(48)] {
+            let options = Options { tooling: Tooling { force, ..Tooling::default() }, machine: machine("graphtec-fc9000-100"), ..Options::default() };
+            let mut plan = plan(&[&line], &options).unwrap();
+            plan.language = Language::Silhouette(generation);
+            let result = program(&plan);
+            if force == Some(48) {
+                assert!(matches!(result, Err(Error::Invalid(m)) if m.contains("force 48")), "{generation:?}");
+            } else {
+                let lines = result.unwrap().0.transcript();
+                assert_eq!(lines.iter().any(|l| l.starts_with("FX20")), force.is_some(), "{lines:?}");
+            }
+        }
+    }
+    // A machine-specific range is retained only for the generation it was planned for.
+    let options = Options {
+        language: Language::Silhouette(Generation::Cameo4),
+        tooling: Tooling { tool: Tool::AutoBlade, force: Some(40), ..Tooling::default() },
+        machine: machine("silhouette-cameo-5"),
+        ..Options::default()
+    };
+    let mut plan = plan(&[&line], &options).unwrap();
+    assert!(program(&plan).is_ok());
+    // Changing an operation's force also requires validation, even in the same generation.
+    plan.job.operations[0].settings.force = Some(48);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 48")));
+    plan.job.operations[0].settings.force = Some(40);
+    plan.language = Language::Silhouette(Generation::Legacy);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 40")));
+}
+
+#[test]
 fn planning_a_silhouette_force_without_a_machine_checks_the_generation_range() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
@@ -1248,7 +1314,7 @@ fn a_graphtec_machine_takes_only_its_own_speeds_forces_accelerations_and_conditi
     assert!(gpgl("graphtec-ce8000-130", Tooling { condition: Some(8), ..t }).is_ok());
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(0), ..t })));
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(9), ..t })));
-    // HP-GL sets none of them, and the generic GP-GL machine selects no condition.
+    // HP-GL sets neither conditions nor acceleration, and the generic GP-GL machine selects no condition.
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, Tooling { condition: Some(1), ..t })));
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, pair(10, 1))));
     assert!(refused(gpgl("generic-gpgl", Tooling { condition: Some(1), ..t })));
@@ -1594,9 +1660,50 @@ fn a_camm_cut_at_the_top_edge_whose_height_rounds_up_still_exports() {
 }
 
 #[test]
-fn camm_refuses_registration_marks() {
+fn camm_refuses_silhouette_registration_marks() {
     let sq = square(1, 100.0, 100.0, 10.0);
     let mut plan = plan(&[&sq], &Options { language: Language::Camm(Camm::Gx24), ..Options::default() }).unwrap();
     plan.marks = Some(Marks::on_page(MarkSystem::Silhouette, 210.0, 297.0, 10.0).unwrap());
     assert!(matches!(program(&plan), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn camm_requests_the_roland_mark_search_before_cutting() {
+    let art = poly(1, &[(pt(50.0), pt(60.0)), (pt(60.0), pt(60.0))], false);
+    for (system, camm, count) in [(MarkSystem::RolandThree, Camm::Gx24, 3), (MarkSystem::RolandFour, Camm::GxPro, 4)] {
+        let options = Options { language: Language::Camm(camm), ..page_at(0.0, 0.0, system) };
+        let planned = plan(&[&art], &options).unwrap();
+        let output = String::from_utf8(encode(&planned).unwrap().0).unwrap();
+        let search = format!("@PJL DO CROPMARK 0,0,7200,10680,{count};\r\n");
+        assert!(output.contains(&format!("{search}@PJL ENTER LANGUAGE = CAMMGL3\r\nIN;\r\n")), "{output:?}");
+        assert!(output.contains("PU1600,9080;\r\nPD2000,9080;"), "{output:?}");
+        assert!(output.ends_with("!PG;\r\n\x1b%-12345X@PJL RESET\r\n@PJL ENTER LANGUAGE = RESET\r\n"), "{output:?}");
+        assert!(planned.warnings.iter().any(|warning| warning == ROLAND_MARKS_UNVERIFIED));
+    }
+}
+
+#[test]
+fn circle_marks_round_trip_and_refuse_invalid_layouts() {
+    for system in [MarkSystem::RolandThree, MarkSystem::RolandFour] {
+        let marks = Marks::on_page(system, 210.0, 297.0, 10.0).unwrap();
+        let mut shapes = marks.marks();
+        shapes.rotate_left(1);
+        assert_eq!(Marks::from_marks(&shapes).unwrap(), marks);
+        assert!(Marks::from_marks(&shapes[..2]).is_err());
+        let mut mixed = shapes.clone();
+        mixed[0] = marks::Mark::Square([10.0, 10.0, 15.0, 15.0]);
+        assert!(Marks::from_marks(&mixed).is_err());
+        for displacement in [1.0, f64::NAN, f64::INFINITY] {
+            let mut changed = shapes.clone();
+            let marks::Mark::Circle((x, y)) = &mut changed[0] else { panic!("circle expected") };
+            if displacement.is_finite() {
+                // Moving the bottom-right circle horizontally can define a valid three-circle width.
+                // Move it vertically to break its alignment with the bottom-left circle instead.
+                *y += displacement;
+            } else {
+                *x += displacement;
+            }
+            assert!(Marks::from_marks(&changed).is_err());
+        }
+    }
 }

@@ -643,6 +643,101 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
+/// Whether an opaque gray mesh triangle covers `point`, excluding degenerate triangles.
+pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
+    mesh.indices.as_chunks::<3>().0.iter().any(|indices| {
+        let vertices = [indices[0], indices[1], indices[2]].map(|index| mesh.vertices[index as usize]);
+        if vertices.iter().any(|v| v.color != Color32::from_rgb(128, 128, 128)) {
+            return false;
+        }
+        let [a, b, c] = vertices.map(|v| v.pos);
+        let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+        let area = cross(b - a, c - a);
+        if area == 0.0 {
+            return false;
+        }
+        [cross(b - a, point - a), cross(c - b, point - b), cross(a - c, point - c)].iter().all(|side| side * area >= 0.0)
+    })
+}
+
+/// Coverage requires a solid triangle with area, in either winding, and a point inside it.
+#[test]
+fn band_coverage_rejects_degenerate_and_transparent_triangles() {
+    let mut mesh = egui::Mesh::default();
+    for pos in [Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0), Pos2::new(0.0, 10.0)] {
+        mesh.colored_vertex(pos, Color32::from_rgb(128, 128, 128));
+    }
+    let inside = Pos2::new(2.0, 2.0);
+    assert!(!band_covers(&mesh, inside), "vertices without triangles cover nothing");
+    for indices in [[0, 1, 2], [2, 1, 0]] {
+        mesh.indices = indices.to_vec();
+        assert!(band_covers(&mesh, inside), "either winding covers the interior");
+        assert!(!band_covers(&mesh, Pos2::new(8.0, 8.0)), "inside the bounds but outside the triangle");
+    }
+    mesh.indices = vec![0, 0, 1];
+    assert!(!band_covers(&mesh, Pos2::new(2.0, 0.0)), "a degenerate triangle has no coverage");
+    mesh.indices = vec![0, 1, 2];
+    mesh.vertices[0].color = Color32::TRANSPARENT;
+    assert!(!band_covers(&mesh, inside), "an antialiased edge is not solid band coverage");
+}
+
+/// The gray band's bounds in the next canvas frame, checking that its triangles cover the drag's interior.
+fn eraser_band(app: &mut VectorcraftApp, ctx: &egui::Context, samples: &[Pos2]) -> egui::Rect {
+    let mut covered = egui::Rect::NOTHING;
+    let meshes: Vec<_> = shapes(app, ctx).into_iter().filter_map(|shape| if let Shape::Mesh(m) = shape { Some(m) } else { None }).collect();
+    for mesh in &meshes {
+        mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).for_each(|v| covered.extend_with(v.pos));
+    }
+    for point in samples {
+        assert!(meshes.iter().any(|mesh| band_covers(mesh, *point)), "the band leaves a gap at {point:?}");
+    }
+    covered
+}
+
+/// A long round Eraser drag shows a band as wide as a short one does, from the tip's edge before the press to its edge
+/// at the pointer, also when Size follows the pen. A step of the drag tessellates the piece it adds to, with the piece
+/// it fills when it starts another, and a frame in which the pointer stays tessellates none.
+#[test]
+fn a_long_eraser_drag_shows_a_band_as_wide_as_a_short_one() {
+    let built = || super::selection::tests::MESHES_BUILT.with(std::cell::Cell::get);
+    for size_mode in ["fixed", "pressure"] {
+        let (mut app, stylus, ctx) = pen_app();
+        app.canvas.worker_started = true; // every frame on this thread
+        app.ui.view.smart_guides = false;
+        app.select_tool("eraser");
+        // Half pressure is the middle of the range Size varies in: 20 pt, as the fixed size.
+        stylus.set(tip(0.5));
+        for (key, value) in [("size", json!(20)), ("sizeMode", json!(size_mode)), ("sizeVariation", json!(8))] {
+            app.session.set_tool_option(key, &value);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(100.0, 150.0));
+        let half = (10.0 * view.zoom) as f32;
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), press(start, true)]);
+        for step in 1..=140_u8 {
+            let at = start + vec2(1.5 * f32::from(step), 0.0);
+            let before = built();
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            assert!((1..=2).contains(&(built() - before)), "{size_mode}, {step} steps: {} meshes", built() - before);
+            // A drag of 64 points shows its line in one piece, one of 67 points or more in several.
+            if ![63, 66, 140].contains(&step) {
+                continue;
+            }
+            let before = built();
+            // Check between pointer samples, including where the long preview changes pieces.
+            let samples: Vec<_> = (0..step).map(|i| start + vec2(1.5 * (f32::from(i) + 0.5), half * 0.5)).collect();
+            let covered = eraser_band(&mut app, &ctx, &samples);
+            let want = egui::Rect::from_min_max(start - vec2(half, half), at + vec2(half, half));
+            assert!(
+                (covered.min - want.min).length() < 1.5 && (covered.max - want.max).length() < 1.5,
+                "{size_mode}, {step} steps: {covered:?}, not {want:?}"
+            );
+            assert_eq!(built(), before, "{size_mode}, {step} steps: the meshes are kept");
+        }
+    }
+}
+
 /// A drag with the Selection tool draws the moved object's marks in the frame the pointer moves: at the corner the
 /// object has after that frame's event, and none at the corner it had before it.
 #[test]
@@ -1434,6 +1529,57 @@ fn primary(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event 
 /// A press or release of Space.
 fn space_key(pressed: bool) -> egui::Event {
     egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn holding_space_pans_with_pointer_motion_alone() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let at = xf.rect.center();
+    let delta = vec2(40.0, -20.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let before = app.canvas_view().unwrap();
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    assert_eq!(app.canvas_view().unwrap().center, before.center);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    let moved = app.canvas_view().unwrap();
+    assert!((moved.center - (before.center - before.unmap_vec(delta))).length() < 1e-6, "the view follows the pointer");
+    assert_eq!(moved.zoom, before.zoom);
+    assert_eq!(app.session.tool_id(), "rectangle");
+
+    app_step(&mut app, &ctx, vec![space_key(false), egui::Event::PointerMoved(at)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center);
+    assert!(drawn_paths(&app).is_empty());
+
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center, "re-entering the canvas starts at the new pointer position");
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta * 2.0)]);
+    assert!((app.canvas_view().unwrap().center - (moved.center - moved.unmap_vec(delta))).length() < 1e-6, "panning resumes after re-entry");
+    app_step(&mut app, &ctx, vec![space_key(false)]);
+}
+
+#[test]
+fn space_pointer_pan_resets_its_anchor_outside_the_canvas_and_with_modifiers() {
+    for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let at = xf.rect.center();
+        let delta = vec2(20.0, 10.0);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(true)]);
+        let before = app.canvas_view().unwrap();
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at + delta)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "modified Space does not pan: {modifiers:?}");
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "clearing modifiers starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(-10.0, -10.0))]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "outside the canvas does not pan");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "returning starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+        assert!((app.canvas_view().unwrap().center - (before.center - before.unmap_vec(delta))).length() < 1e-6);
+        app_step(&mut app, &ctx, vec![space_key(false)]);
+        assert!(drawn_paths(&app).is_empty());
+    }
 }
 
 /// A tool drag ends with the modifiers held when its button went up. Shift let go after the

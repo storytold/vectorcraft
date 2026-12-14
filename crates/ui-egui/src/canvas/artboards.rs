@@ -2,11 +2,14 @@ use craft::behavior::{CanvasView, EditEvent};
 use craft::keymap::Mods;
 use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
 use craft::ui::contract::{Rename, Show as _};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::primitives::Checker;
 use craft::ui::style::DataColor;
 use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
+use vectorcraft_doc::GridSize;
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -25,10 +28,16 @@ fn closed(r: craft_geom::Rect) -> BezPath {
     path
 }
 
-/// The transparency grid's cells: the setup's two colors and its cell size.
-pub(super) fn checker_of(setup: &vectorcraft_doc::DocSetup) -> Checker {
-    let [light, dark] = setup.grid_colors.map(|c| DataColor::new(crate::panels::c32(&c)));
-    Checker::new().size(setup.grid_size.cell()).colors(light, dark)
+fn checker_of(size: GridSize, colors: [Color32; 2]) -> Checker {
+    let [light, dark] = colors.map(DataColor::new);
+    Checker::new().size(size.cell()).colors(light, dark)
+}
+
+/// A sample using the same cell size and first color as the visible canvas checkerboard.
+pub(crate) fn transparency_grid_preview(label: &'static str, size: GridSize, colors: [Color32; 2]) -> Picture<'static> {
+    let checker = checker_of(size, colors);
+    Picture::painter(label, ThumbAspect::new(14, 9), move |cx, rect| cx.checker_with(&checker, rect, egui::CornerRadius::ZERO))
+        .extent(PictureSize::Sample(ThumbSize::Medium))
 }
 
 /// The page frames of document `st` seen through `view`: one per artboard, named "01 - name" with the
@@ -41,6 +50,10 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
     let grid = shows_transparency_grid(st);
+    let checker = (!outline && grid).then(|| {
+        let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
+        checker_of(size, colors.map(|c| crate::panels::c32(&c)))
+    });
     let named = app.session.tool_id() == "artboard" || st.doc.artboards.len() > 1;
     st.doc
         .artboards
@@ -53,8 +66,8 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
             }
             if outline {
                 frame.fill(DataColor::new(Color32::WHITE))
-            } else if grid {
-                frame.checker(checker_of(setup))
+            } else if let Some(checker) = checker {
+                frame.checker(checker)
             } else {
                 frame.fill(DataColor::new(artboard_paper(ab, paper)))
             }

@@ -221,6 +221,9 @@ pub struct ImportReport {
     pub only_text: bool,
     /// The original frame of a single page with Illustrator editing data before bounding crop.
     pub bounding_source: Option<kurbo::Rect>,
+    /// The first imported page's unrotated trim frame in points, mapped into the document.
+    /// Absent when the imported pages use different rotations or scales for their art.
+    pub graphic_style_trim_transform: Option<kurbo::Affine>,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.

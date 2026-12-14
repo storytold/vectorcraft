@@ -3,7 +3,7 @@ use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect,
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
-use crate::images::SourceProfiles;
+use crate::images::{SourceProfiles, WrittenAlpha};
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
@@ -312,14 +312,16 @@ impl Exporter<'_> {
     /// with the mask's alpha multiplied by the shown pixels' alpha, so the hidden colors stay
     /// hidden; shown pixels that are CMYK are written themselves. `None` for other images and
     /// masks, and for shown pixels of another size; cached like [`Self::load_image`],
-    /// `interpolate` as there.
+    /// `interpolate` as there. With `retain_alpha`, the result includes the written soft mask
+    /// when it has a sample below 255.
     pub(super) fn masked_image(
         &mut self,
         im: &vectorcraft_doc::ImageObject,
         shown: &vectorcraft_doc::ImageObject,
         m: &vectorcraft_doc::OpacityMask,
         interpolate: bool,
-    ) -> Option<Image> {
+        retain_alpha: bool,
+    ) -> Option<(Image, WrittenAlpha)> {
         let art = &m.art;
         let NodeKind::Image(mi) = &art.kind else { return None };
         // A color-masked image in the mask's art masks with the pixels it shows.
@@ -340,7 +342,13 @@ impl Exporter<'_> {
             cache.push_str("\u{0}pixelated");
         }
         if let Some(i) = self.images.get(&cache) {
-            return i.clone();
+            if i.is_none() || !retain_alpha {
+                return i.clone().map(|i| (i, None));
+            }
+            if let Some(a) = self.mask_alphas.get(&cache) {
+                return i.clone().map(|i| (i, a.clone()));
+            }
+            // An earlier undistorted use cached the image without alpha for seam checks.
         }
         let doc = self.doc;
         // Pixels a color mask shows that are not CMYK carry the hidden colors as their alpha.
@@ -363,9 +371,13 @@ impl Exporter<'_> {
             if let (Some(w), Some(_)) = (r.warning, &r.image) {
                 self.warn(w);
             }
-            r.image
+            let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
+            r.image.map(|i| (i, written))
         });
-        self.images.insert(cache, img.clone());
+        if retain_alpha && let Some((_, a)) = &img {
+            self.mask_alphas.insert(cache.clone(), a.clone());
+        }
+        self.images.insert(cache, img.as_ref().map(|(i, _)| i.clone()));
         img
     }
 
@@ -378,19 +390,19 @@ impl Exporter<'_> {
         im: &vectorcraft_doc::ImageObject,
         m: &vectorcraft_doc::OpacityMask,
         expanded: &mut Option<Node>,
-    ) -> Option<Image> {
+    ) -> Option<(Image, WrittenAlpha)> {
         let interpolate = !n.extras().pixelated;
         // A color-masked image keeps the colors it hides hidden.
         let shown = self.doc.shown_image(n, im);
         if !n.is_distorted_image() {
-            return self.masked_image(im, &shown, m, interpolate);
+            return self.masked_image(im, &shown, m, interpolate, false);
         }
         let g = expanded.insert(vectorcraft_effects::expand_live_deep(Some(self.doc), n));
         let pieces = g.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
         let shared =
             self.warp_image_size(pieces).map(|s| SharedSize { key: shown.key.clone(), width: shown.width, height: shown.height, size: s.size });
         let outer = shared.map(|w| self.warp_size.replace(w));
-        let img = self.masked_image(im, &shown, m, interpolate);
+        let img = self.masked_image(im, &shown, m, interpolate, true);
         if let Some(outer) = outer {
             self.warp_size = outer;
         }
@@ -463,6 +475,26 @@ impl Exporter<'_> {
             }
         }
         shared.filter(|s| s.size.0.is_finite() && s.size.1.is_finite() && s.size.0 > 0.0 && s.size.1 > 0.0)
+    }
+}
+
+/// The image that the pieces of a distorted image draw while they are written, when its opacity
+/// mask is its own pixel grid ([`Exporter::masked_image`]).
+pub(super) struct PieceImage {
+    /// The key of the image as it is shown.
+    pub(super) key: String,
+    /// The image written with the mask as its alpha.
+    pub(super) image: Image,
+    /// The soft mask written into `image`.
+    pub(super) alpha: WrittenAlpha,
+}
+
+impl PieceImage {
+    /// The soft mask written into the image, for deciding how the pieces overlap; `None` when it
+    /// is opaque everywhere.
+    pub(super) fn piece_alpha(&self) -> Option<vectorcraft_effects::PieceAlpha<'_>> {
+        let (width, height, alpha) = self.alpha.as_ref()?;
+        Some(vectorcraft_effects::PieceAlpha { key: &self.key, width: *width, height: *height, alpha: alpha.as_slice() })
     }
 }
 
@@ -687,9 +719,10 @@ mod tests {
             let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image("alpha", scale))));
             let mask = vectorcraft_doc::OpacityMask::new(art, true);
             let inks = image("inks", scale);
-            assert!(exporter.masked_image(&inks, &inks, &mask, true).is_some(), "masked at {scale}");
+            assert!(exporter.masked_image(&inks, &inks, &mask, true, false).is_some_and(|(_, a)| a.is_none()), "masked at {scale}");
         }
         assert_eq!(exporter.images.len(), 2, "{:?}", exporter.images.keys().collect::<Vec<_>>());
+        assert!(exporter.mask_alphas.is_empty());
     }
 
     #[test]

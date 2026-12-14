@@ -313,7 +313,7 @@ fn sliders(ui: &mut Ui, d: &mut Draft, mode_pick: &mut Option<ColorPanelMode>, h
                     srgba(&color_of_values(&probe))
                 })
                 .collect();
-            let rule = super::whole_steps(lo..=hi);
+            let rule = if mode == ColorPanelMode::CmykSliders { super::ink_steps(ui, lo..=hi) } else { super::whole_steps(lo..=hi) };
             let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
             for event in row.events {
                 if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
@@ -1192,5 +1192,35 @@ mod tests {
         add_draft_to_swatches(&mut app);
         let g = app.session.doc().unwrap().doc.swatch_groups.last().expect("the group");
         assert_eq!(g.swatches.iter().filter_map(|w| w.paint.color()).collect::<Vec<_>>(), colors);
+    }
+
+    /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.
+    #[test]
+    fn a_cmyk_slider_takes_two_decimals_and_rgb_stays_whole() {
+        use crate::tests::panel_harness::Panel;
+
+        for (mode, name, typed, kept) in [(ColorPanelMode::CmykSliders, "C", "12.34", 12.34_f32), (ColorPanelMode::RgbSliders, "R", "12.34", 12.0)] {
+            let cmyk = mode == ColorPanelMode::CmykSliders;
+            let mut app = app();
+            if cmyk {
+                app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            }
+            five_colors(&mut app);
+            app.ui.color_themes_panel.mode = Some(mode);
+            let mut panel = Panel::new(app, show);
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.frame();
+            let held = panel.app().ui.color_themes_panel.held.clone().expect("the edit holds its numbers");
+            assert!((held.values.values[0] - kept).abs() < 1e-4, "{mode:?}: {typed} keeps {kept}, got {}", held.values.values[0]);
+            if cmyk {
+                let edited = draft(&mut panel.app()).colors.get(2).cloned().expect("the selected color");
+                assert!(matches!(edited, Color::Cmyk { .. }), "the edited color stays CMYK: {edited:?}");
+                let cyan = edited.to_cmyk()[0];
+                assert!((cyan - 0.1234).abs() < 2e-6, "the theme's color takes 12.34% cyan, got {cyan}");
+            }
+        }
     }
 }
