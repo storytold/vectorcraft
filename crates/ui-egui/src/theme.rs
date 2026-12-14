@@ -154,8 +154,8 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// spaces rows 6 points apart, the framework's comfortable row gap, and takes the reference app's other metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
-/// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
-/// edge with 28-point buttons at least 72 points wide.
+/// columns with 14-point column bars and 38-point icon columns, and dialogs 22 points inside their edge with 28-point
+/// buttons at least 72 points wide. Compact menu rows use the framework's row height independently of field height.
 /// Tool rail and icon column glyphs (`size.icon.lg`) are 20 points in the compact set and 22 in the comfortable set, in
 /// the framework's rail buttons (28-point tool buttons and 30-point icon cells in the compact set).
 /// Its type is the size the reference app draws: it set Inter at 92% of its nominal 13-point body, 12.5-point labels
@@ -192,7 +192,7 @@ const SIZES: &[u8] = br#"{
         "radius.window": 10,
         "size.dialog.button": 72,
         "size.dialog.button_height": 28,
-        "size.row.menu": 29,
+        "size.row.menu": 24,
         "space.pad.dialog": 22,
         "typography.body.size": 12,
         "typography.body.line_height": 17,
