@@ -69,6 +69,37 @@ fn brush_affects_reach_the_command() {
 }
 
 #[test]
+fn a_crystallize_click_changes_only_the_nearby_part_of_a_long_path() {
+    let mut s = session();
+    let created = s
+        .execute(
+            "path.create",
+            &json!({
+                "anchors": [{"x": 30, "y": 100}, {"x": 770, "y": 100}],
+                "closed": false
+            }),
+        )
+        .unwrap();
+    let id = NodeId(created["id"].as_u64().unwrap());
+    let before = path(&s, id);
+    assert_eq!(before.anchor_count(), 2);
+    s.select_tool("crystallize", ViewInfo::default()).unwrap();
+    s.set_tool_option("diameter", &json!(60));
+    stroke(&mut s, &[(150.0, 100.0), (150.0, 100.0)], 1.0);
+    let after = path(&s, id);
+    let anchors = &after.subpaths[0].anchors;
+    assert!(anchors.len() > 3, "the brush subdivides the nearby part of the line");
+    assert_eq!(anchors[0].p, Point::new(30.0, 100.0));
+    assert_eq!(anchors.last().unwrap().p, Point::new(770.0, 100.0));
+    let inserted = &anchors[1..anchors.len() - 1];
+    assert!(inserted.iter().all(|anchor| (119.999..=180.001).contains(&anchor.p.x)), "{inserted:?}");
+    let far = after.subpaths[0].segment(anchors.len() - 2);
+    assert!((far.p3.y - far.p0.y).abs() < 1e-6 && (far.p3.y - far.p2.y).abs() < 1e-6, "{far:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), before);
+}
+
+#[test]
 fn simplify_can_be_turned_off() {
     let run = |on: bool| {
         let mut s = session();
