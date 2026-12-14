@@ -1,12 +1,16 @@
 use craft_geom::{Affine, BezPath, PathEl, Point, Shape, kurbo};
 
 pub fn spacing(path: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
-    let bounds = path.bounding_box();
+    spacing_from_visible(path, path, margin)
+}
+
+pub(crate) fn spacing_from_visible(source: &BezPath, visible: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
+    let bounds = visible.bounding_box();
     let width = bounds.width().ceil() + 2. * f64::from(margin);
-    if !path.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. || width > 16000. {
+    if !visible.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. || width > 16000. {
         return Err("Use a nonempty outline and margins that fit a 16,000-unit advance.".into());
     }
-    let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * path.clone();
+    let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * source.clone();
     crate::font_design::validate_coordinates(&fitted)?;
     Ok((fitted, width as u16))
 }

@@ -162,9 +162,15 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
         return Err(bad(CMD, "Use an integer margin from 0 to 500."));
     }
     let st = session.doc()?;
-    let ArtboardMapping { mut letters, .. } =
-        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, OutlineUse::Output, &settings.features)
-            .map_err(|e| bad(CMD, e))?;
+    let ArtboardMapping { mut letters, .. } = map_artboards(
+        &st.doc.without_edit_modes(),
+        &settings.sequence,
+        settings.baseline,
+        settings.auto_space,
+        OutlineUse::Output,
+        &settings.features,
+    )
+    .map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
@@ -495,37 +501,49 @@ fn collect_outlines(
         shapes.entry(ch).or_default().push((pd, rule));
     }
     let preserve_metric_contours = if features.glyph_metrics.is_empty() { Default::default() } else { features.metric_contour_glyphs()? };
+    let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults);
     for (ch, paths) in shapes {
-        let outline = match paths.as_slice() {
-            // Bearing measurement needs the source master contours, even when their signed
-            // areas cancel. Validate the fill during outline conversion before comparing them.
-            [(p, FillRule::NonZero)] if preserve_metric_contours.contains(&ch) => p.to_bezpath(),
-            [(p, FillRule::NonZero)] if !auto_space && !matches!(use_for, OutlineUse::Kerning(_)) && p.to_bezpath().area() != 0. => p.to_bezpath(),
-            _ => {
-                let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
-                craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
-                    .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))?
-                    .to_bezpath()
-            }
+        let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
+        let in_sample = sampled.as_deref().is_none_or(|sample| sample.contains(ch));
+        let fit = auto_space && in_sample && !features.glyph_metrics.contains_key(&ch);
+        let resolve_fill = || {
+            let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
+            craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
+                .map(|fill| fill.to_bezpath())
+                .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))
         };
-        if let Some(entry) = letters.glyphs.get_mut(&ch) {
-            entry.0 = outline;
+        let (mut outline, visible_for_fit) = match paths.as_slice() {
+            // The reference used to initialize a bearing must match the source contour
+            // reference used once the glyph has explicit metrics. Fit the visible fill
+            // and move the source contours by the same amount, including for weight masters.
+            [(p, FillRule::NonZero)] if metric_defaults || preserve_metric_contours.contains(&ch) => {
+                (p.to_bezpath(), fit.then(resolve_fill).transpose()?)
+            }
+            [(p, FillRule::NonZero)] if !auto_space && !matches!(use_for, OutlineUse::Kerning(_)) && p.to_bezpath().area() != 0. => {
+                (p.to_bezpath(), None)
+            }
+            _ => (resolve_fill()?, None),
+        };
+        if visible_for_fit.as_ref().is_some_and(BezPath::is_empty) {
+            continue;
         }
-    }
-    if auto_space {
-        for (ch, _, _) in boards {
-            let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty()) else { continue };
-            if sampled.as_deref().is_some_and(|sample| !sample.contains(ch)) {
-                // An unsampled board is retained only to compare its outline with a measured master.
-                // Center an out-of-range outline horizontally without fitting an advance.
-                if crate::font_design::validate_coordinates(&glyph.0).is_err() {
-                    let center = glyph.0.control_box().center().x;
-                    glyph.0.apply_affine(Affine::translate((-center, 0.)));
-                }
-            } else if !features.glyph_metrics.contains_key(&ch) {
-                *glyph = crate::font_spacing::spacing(&glyph.0, margin).map_err(|e| format!("{e}\n{ch}"))?;
+        if auto_space && !outline.is_empty() {
+            if fit {
+                let fitted = match visible_for_fit {
+                    Some(visible) => crate::font_spacing::spacing_from_visible(&outline, &visible, margin),
+                    None => crate::font_spacing::spacing(&outline, margin),
+                };
+                *glyph = fitted.map_err(|e| format!("{e}\n{ch}"))?;
+                continue;
+            }
+            // An unsampled board is retained only to compare its outline with a measured master.
+            // Center an out-of-range outline horizontally without fitting an advance.
+            if !in_sample && crate::font_design::validate_coordinates(&outline).is_err() {
+                let center = outline.control_box().center().x;
+                outline.apply_affine(Affine::translate((-center, 0.)));
             }
         }
+        glyph.0 = outline;
     }
     Ok(letters)
 }
@@ -604,7 +622,7 @@ mod tests {
         glyph.extend(canceled.reverse_subpaths());
         let doc = metric_artboards([('A', glyph)])?;
         let mut features = Features::default();
-        let letters = collect_with_metrics(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
         let advance = letters[&'A'].1;
         let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
         let mut session = crate::Session::new();
