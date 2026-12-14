@@ -3134,6 +3134,54 @@ fn clicking_fill_of_open_path_in_front_never_selects_path_behind() {
     assert_eq!(acts, vec![Action::Exec("select.set".into(), json!({"ids": [front.0]}))]);
 }
 
+/// A move-only subpath has no stroke segment to hit, but its anchor is a Direct Selection target.
+#[test]
+fn hovering_a_lone_anchor_on_blank_art_shows_the_anchor_cursor() {
+    let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let at = Point::new(150.0, 150.0);
+    let point = PathData::single(craft_geom::SubPath::polyline(&[at], false));
+    doc.insert(Some(layer), 0, Node::path(id, point, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = cx(&doc, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+
+    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+    assert_eq!(hovered_anchor(&c, at), Some((id, at)));
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+}
+
+#[test]
+fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
+    let (mut doc, background) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let at = Point::new(150.0, 150.0);
+    let point = PathData::single(craft_geom::SubPath::polyline(&[at], false));
+    doc.insert(Some(layer), 1, Node::path(id, point, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = cx(&doc, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+    assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+
+    doc.move_node(background, Some(layer), 2).unwrap();
+    let c = cx(&doc, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+        vec![Action::Exec("select.set".into(), json!({"ids": [background.0]}))]
+    );
+}
+
 /// A selected path's Bézier direction handle positioned over a background filled rectangle
 /// can be hit and dragged without being occluded by the background fill.
 #[test]
