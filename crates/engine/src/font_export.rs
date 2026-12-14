@@ -162,7 +162,7 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
         return Err(bad(CMD, "Use an integer margin from 0 to 500."));
     }
     let st = session.doc()?;
-    let (mut letters, _) =
+    let ArtboardMapping { mut letters, .. } =
         map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None, &settings.features)
             .map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
@@ -306,6 +306,12 @@ pub fn collect_with_metrics(
 
 type GlyphBoard = (char, craft_geom::Rect, Affine);
 
+struct ArtboardMapping {
+    letters: Letters,
+    boards: Vec<GlyphBoard>,
+    sampled: Option<String>,
+}
+
 fn map_artboards(
     doc: &Document,
     sequence: &str,
@@ -313,7 +319,7 @@ fn map_artboards(
     auto_space: bool,
     sample: Option<&str>,
     features: &Features,
-) -> Result<(Letters, Vec<GlyphBoard>), String> {
+) -> Result<ArtboardMapping, String> {
     if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
         return Err("Enter one character for each artboard, in artboard order.".into());
     }
@@ -373,7 +379,7 @@ fn map_artboards(
             }
         }
     }
-    Ok((letters, boards))
+    Ok(ArtboardMapping { letters, boards, sampled })
 }
 
 fn collect_outlines(
@@ -389,7 +395,7 @@ fn collect_outlines(
         return Err("Use an integer margin from 0 to 500.".into());
     }
     let doc = &*doc.without_edit_modes();
-    let (mut letters, boards) = map_artboards(doc, sequence, baseline, auto_space, sample, features)?;
+    let ArtboardMapping { mut letters, boards, sampled } = map_artboards(doc, sequence, baseline, auto_space, sample, features)?;
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
     let symbols = doc.symbol_boxes();
@@ -477,7 +483,8 @@ fn collect_outlines(
     }
     if auto_space {
         for (ch, _, _) in boards {
-            if !features.glyph_metrics.contains_key(&ch)
+            if sampled.as_deref().is_none_or(|sample| sample.contains(ch))
+                && !features.glyph_metrics.contains_key(&ch)
                 && let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty())
             {
                 *glyph = crate::font_spacing::spacing(&glyph.0, margin).map_err(|e| format!("{e}\n{ch}"))?;

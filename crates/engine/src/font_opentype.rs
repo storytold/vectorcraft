@@ -57,8 +57,13 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
-    bearing_offsets: BTreeMap<char, i32>,
+    bearing_placements: BTreeMap<char, BearingPlacement>,
     pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+}
+
+struct BearingPlacement {
+    offset: i32,
+    point_bearing: Option<i16>,
 }
 
 use write_fonts::{
@@ -77,7 +82,7 @@ use write_fonts::{
 
 impl Plan {
     pub(crate) fn bearing_offset(&self, character: char) -> i32 {
-        self.bearing_offsets.get(&character).copied().unwrap_or_default()
+        self.bearing_placements.get(&character).map_or(0, |placement| placement.offset)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -236,7 +241,13 @@ impl Features {
                 continue;
             }
             let reference = self.bearing_reference(letters, ch, &plan.masters)?;
-            plan.bearing_offsets.insert(ch, i32::from(metric.left_bearing) - i32::from(reference));
+            plan.bearing_placements.insert(
+                ch,
+                BearingPlacement {
+                    offset: i32::from(metric.left_bearing) - i32::from(reference),
+                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+                },
+            );
         }
         self.apply_advances(letters);
         letters.plan = plan;
@@ -333,7 +344,12 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
     }
     let (a, b) = crate::font_design::masters(a, b)?;
     let a = crate::font_design::translate_glyph(a, letters.plan.bearing_offset(base))?;
-    let b = crate::font_design::translate_glyph(b, letters.plan.bearing_offset(master))?;
+    // Pairing can change the quadratic approximation and thus the heavy outline's point bounds.
+    let heavy_offset = letters.plan.bearing_placements.get(&master).map_or(0, |placement| match placement.point_bearing {
+        Some(bearing) => crate::font_design::bearing_translation(&b, bearing),
+        None => placement.offset,
+    });
+    let b = crate::font_design::translate_glyph(b, heavy_offset)?;
     if a.contours.len() != b.contours.len() {
         return Err(invalid());
     }
