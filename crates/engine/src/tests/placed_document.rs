@@ -292,18 +292,26 @@ fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     use std::sync::Arc;
 
     let dir = Folder::new("print-cold-placed-read");
-    let photo = dir.file("photo.png");
-    let card = dir.file("card.vectorcraft");
+    let photo = dir.file("primary/photo.png");
+    let card = dir.file("primary/card.vectorcraft");
+    let copy = dir.file("backup/card.vectorcraft");
     let pixels = crate::tests_links::png(600, 300, RED);
     write(&photo, &pixels);
     let mut source = session();
     crate::tests_links::place(&mut source, &photo);
     save(&mut source, &card);
+    write(&copy, &std::fs::read(&card).unwrap());
     std::fs::remove_file(&photo).unwrap();
 
     let mut job = session();
     let id = place(&mut job, &card);
+    let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let copy_id = place(&mut job, &copy);
+    job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
     let placement = placed(&job, id);
+    assert_eq!(placement.key, placed(&job, copy_id).key);
+
     let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
     let blob = doc.images.get_mut(&placement.key).unwrap();
     assert!(!blob.is_proxy(), "the outer placement must already hold its complete bytes");
@@ -311,7 +319,9 @@ fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     blob.bytes = Arc::new(blob.bytes.as_ref().clone());
     assert!(vectorcraft_doc::placed_document::read_cached_file(&placement, &blob.bytes).is_none());
 
-    write(&photo, &pixels);
+    // The normal canvas read searches from the primary card. Only output recovery tries the
+    // verified outer copy's folder, where this unchanged raster is now available.
+    write(&dir.file("backup/photo.png"), &pixels);
     let (full_size, warnings) = print_image_resolution(&mut job);
     assert!(full_size, "Print should recover the readable nested image: {warnings}");
     assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
@@ -329,7 +339,8 @@ fn print_checks_a_child_document_before_searching_for_a_missing_raster_beside_co
     let card = dir.file("live/card.vectorcraft");
     let saved = dir.file("parent.vectorcraft");
     star_source(&child, "print-primary-before-enclosing-copies-child");
-    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
     let mut source = session();
     place(&mut source, &child);
     crate::tests_links::place(&mut source, &photo);
@@ -356,16 +367,16 @@ fn print_checks_a_child_document_before_searching_for_a_missing_raster_beside_co
     }
 
     write(&card, &card_bytes);
-    let reply = job.execute("file.print", &json!({})).unwrap();
-    let warnings = reply["warnings"].to_string();
-    assert!(warnings.contains("linked image output as its preview"), "{warnings}");
-    assert!(!warnings.contains("placed document output as its preview"), "the existing child must be read first: {warnings}");
-
+    let warnings = job.execute("file.print", &json!({})).unwrap()["warnings"].to_string();
+    // With the raster now available, only the placed child needs to search beside copies.
+    write(&photo, &pixels);
     std::fs::remove_file(&child).unwrap();
-    let reply = job.execute("file.print", &json!({})).unwrap();
-    let warnings = reply["warnings"].to_string();
-    assert!(warnings.contains("placed document output as its preview: the source search reached its read limit"), "{warnings}");
-    assert!(!warnings.contains("placed document output as its preview: its file can't be found"), "{warnings}");
+    let exhausted = job.execute("file.print", &json!({})).unwrap()["warnings"].to_string();
+
+    let ordered = warnings.contains("linked image output as its preview") && !warnings.contains("placed document output as its preview");
+    let reported_limit = exhausted.contains("placed document output as its preview: the source search reached its read limit")
+        && !exhausted.contains("placed document output as its preview: its file can't be found");
+    assert_eq!((ordered, reported_limit), (true, true), "readable child: {warnings}; unchecked child: {exhausted}");
 }
 
 #[test]
