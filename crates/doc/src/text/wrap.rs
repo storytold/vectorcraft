@@ -304,6 +304,14 @@ fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize)
                             return None;
                         }
                         remaining = remaining.checked_sub(slots)?;
+                        // Obtaining the shared text node mutably clones its cached shapes.
+                        // The anchors remain shared, but their chunk tables and the subpath lists are copied.
+                        for shape in &text.wrap {
+                            remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                            for subpath in &shape.path.subpaths {
+                                remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
+                            }
+                        }
                         updates.push((frame.id, removed.clone()));
                     }
                 }

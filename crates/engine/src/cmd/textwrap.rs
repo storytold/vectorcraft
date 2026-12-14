@@ -418,7 +418,12 @@ mod tests {
         staged.node_mut(NodeId(middle)).unwrap().extras_mut().wrap = None;
         let mut rebuilt = staged.clone();
         super::refresh(&before, &mut rebuilt);
-        let mut budget = super::WrapRefreshBudget(3);
+        // Three cached shapes each have one copied subpath and one shared anchor chunk.
+        let mut too_little = super::WrapRefreshBudget(8);
+        let unchanged = staged.clone();
+        assert!(too_little.refresh_layers(&before, &mut staged).is_err());
+        assert_eq!(staged.node(text), unchanged.node(text));
+        let mut budget = super::WrapRefreshBudget(9);
         assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
         budget.refresh_layers(&before, &mut staged).unwrap();
         assert_eq!(budget.0, 0);

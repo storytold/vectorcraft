@@ -45,6 +45,11 @@ fn refresh_repeater_dependents(
         if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), baseline, Arc::make_mut(&mut st.doc)) {
             st.inline_resolved = Some((st.doc.clone(), m));
         }
+        // Changing sampled scale or rotation can change the geometry of a placed
+        // symbol. Refresh its dimension and connector dependents before the one
+        // layout pass below, so that pass also sees any changed connector paths.
+        cmd::dimension::refresh(&laid_out, Arc::make_mut(&mut st.doc))?;
+        let _ = reroute_connectors_after_art(&mut st.doc, &mut st.selection)?;
         let doc = Arc::make_mut(&mut st.doc);
         cmd::maskedit::discard_invalid_editor(doc);
         wrap.refresh_layers(&laid_out, doc)?;
@@ -70,8 +75,8 @@ fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Resul
     Ok((shaper_changed, dimension_changed))
 }
 
-fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<()> {
-    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(()) };
+fn reroute_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<Option<Arc<Document>>> {
+    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(None) };
     let first_route = before_route.clone();
     let mut remaining = None;
     loop {
@@ -100,6 +105,11 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
         *budget = budget.checked_sub(1).ok_or_else(|| EngineError::Other("Connector dependencies did not settle".into()))?;
         before_route = previous;
     }
+    Ok(Some(first_route))
+}
+
+fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<()> {
+    let Some(first_route) = reroute_connectors_after_art(doc, selection)? else { return Ok(()) };
     let current = Arc::make_mut(doc);
     wrap.refresh_layers(&first_route, current)?;
     if !current.text_threads.is_empty() {

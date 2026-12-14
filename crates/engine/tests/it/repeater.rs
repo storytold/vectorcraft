@@ -1135,6 +1135,34 @@ fn darken_backdrop_pattern(s: &mut Session) {
 }
 
 #[test]
+fn a_connector_follows_a_symbols_resampled_repeater_in_the_same_edit() {
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    let instance = s
+        .edit("Place sampled symbol", |d, _| {
+            let art = d.remove(repeater)?;
+            let symbol = String::from("Sampled");
+            d.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), dynamic: false, art });
+            let node = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            Ok(d.insert(d.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    let connector = id_of(&s.execute("connector.create", &json!({"start":{"object":instance.0,"port":"right"},"end":[95.0,80.0]})).unwrap());
+    let point_at_port = |s: &mut Session| {
+        let bounds = s.doc().unwrap().doc.bounds_of(&[instance], false).unwrap();
+        let endpoint = s.execute("connector.get", &json!({"id":connector.0})).unwrap()["points"][0].clone();
+        assert_eq!(endpoint, json!([bounds.x1, bounds.center().y]));
+        bounds.x1
+    };
+    let original = point_at_port(&mut s);
+    let undo = undo_steps(&s);
+    darken_backdrop_pattern(&mut s);
+    assert!(point_at_port(&mut s) > original, "darker cells enlarged the symbol");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(point_at_port(&mut s), original);
+}
+
+#[test]
 fn opening_rotated_symbol_edit_keeps_the_definition_and_history() {
     use vectorcraft_doc::repeater::BackdropSample;
     use vectorcraft_doc::{RepeatKind, Symbol};

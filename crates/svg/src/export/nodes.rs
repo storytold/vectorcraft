@@ -537,7 +537,7 @@ impl Writer<'_> {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                 let extras = n.extras();
                 let custom = !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some();
-                if nesting < MAX_SYMBOL_NEST
+                if nesting <= MAX_SYMBOL_NEST
                     && let Some(s) = self.symbol_lookup.symbol(symbol)
                 {
                     let key = if !custom {
@@ -567,7 +567,7 @@ impl Writer<'_> {
             stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
             false
         };
-        if visit(n, 0, &mut stack) {
+        if visit(n, self.symbol_nest, &mut stack) {
             return true;
         }
         while let Some((c, nesting)) = stack.pop() {
