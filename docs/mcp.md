@@ -108,8 +108,10 @@ the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
-to finish before requesting suggestions. The optional `features` object
-can supply custom glyph metrics for suggestions. You can save spacing settings while
+to finish before requesting suggestions. An explicit `features` object
+replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
+and `trueTypeBearings` into the override to keep imported advances and the
+bearing convention. You can save spacing settings while
 glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
@@ -130,8 +132,11 @@ filled area after rounding to font units.
    per artboard in **Characters**, in artboard order.
 3. Enter a family name. Each artboard scales to 1,000 units high. The baseline
    starts 800 units below the top. The artboard width sets the advance.
-   Move artwork horizontally to adjust the side bearings, or select
-   **Fit margins to visible outlines** and adjust **Margin on each side**.
+   For glyphs using artboard metrics, move artwork horizontally to adjust the
+   side bearings, or select **Fit margins to visible outlines** and adjust
+   **Margin on each side**. A saved custom or imported left bearing sets
+   the exported position. Change it in **Glyph metrics**, or reset that
+   glyph to use the artboard position or fitted margins again.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
