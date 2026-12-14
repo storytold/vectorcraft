@@ -646,29 +646,32 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
-    // A drawing that fails leaves the document, its selection and its undo and redo steps as they
-    // were: the shape command's own step goes with it.
-    let Ok(st) = s.doc_mut() else { return draw_on_plane(s, p) };
+    let req = DrawRequest::parse(s, p)?;
+    // Keep the pending text as a separate edit before taking the drawing's rollback snapshot.
+    if !s.previewing && crate::cmd::typing_in_progress(s) {
+        crate::cmd::settle_interaction(s)?;
+    }
+    let Ok(st) = s.doc_mut() else { return draw_on_plane(s, req) };
     let history = std::mem::take(&mut st.history);
     let before = st.clone();
     st.history = history;
+    // Inside a script's savepoint the mark is nested, so the savepoint keeps its own hold.
     let mark = st.history.mark();
-    let r = draw_on_plane(s, p);
+    let r = draw_on_plane(s, req);
     let st = s.doc_mut()?;
     if r.is_ok() {
         st.history.release(&mark);
         return r;
     }
-    let mut history = std::mem::take(&mut st.history);
-    history.put_back(mark);
-    // A drawing refused before it changed anything (a bad param) leaves the revision as it was.
+    st.history.put_back(mark);
+    // A drawing refused before it changed anything (a bad shape param) leaves the revision as it was.
     if st.revision == before.revision {
-        st.history = history;
         return r;
     }
     // Past the newest revision the drawing reached, so the restored document redraws; the node ID
     // the shape took may name another object later.
     let (revision, rollbacks, replaced) = (st.revision, st.rollbacks, !Arc::ptr_eq(&st.doc, &before.doc));
+    let history = std::mem::take(&mut st.history);
     *st = before;
     st.history = history;
     st.revision = st.revision.max(revision).saturating_add(1);
@@ -676,22 +679,42 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     r
 }
 
+/// The checked params of a `perspective.draw`.
+struct DrawRequest {
+    command: String,
+    params: Value,
+    g: PerspectiveGrid,
+    plane: Plane,
+    snap: bool,
+    /// The plane mapping of a click-to-size shape (`at`).
+    map: Option<Homography>,
+}
+
+impl DrawRequest {
+    /// Checks `p` without changing anything.
+    fn parse(s: &Session, p: &Value) -> Result<Self> {
+        const C: &str = "perspective.draw";
+        let command =
+            str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
+        let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+        let g = grid_of(&s.doc()?.doc);
+        let plane = plane_param(&g, p, C)?;
+        let snap = switch_or(p, "snap", g.snap, C)?;
+        // A click-to-size dialog's shape keeps its sizes in plane units from the click.
+        let map = match p.get("at") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let at = finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
+                Some(g.size_homography(plane, at, snap).ok_or_else(beyond_horizon)?)
+            }
+        };
+        Ok(DrawRequest { command, params, g, plane, snap, map })
+    }
+}
+
 /// [`persp_draw`] before a failure is put back.
-fn draw_on_plane(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "perspective.draw";
-    let command = str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
-    let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-    let mut g = grid_of(&s.doc()?.doc);
-    let plane = plane_param(&g, p, C)?;
-    let snap = switch_or(p, "snap", g.snap, C)?;
-    // A click-to-size dialog's shape keeps its sizes in plane units from the click.
-    let map = match p.get("at") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let at = finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
-            Some(g.size_homography(plane, at, snap).ok_or_else(beyond_horizon)?)
-        }
-    };
+fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
+    let DrawRequest { command, params, mut g, plane, snap, map } = req;
     let undo_before = s.doc()?.history.undo.len();
     let r = s.execute(&command, &params)?;
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
