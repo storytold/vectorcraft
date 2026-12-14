@@ -620,6 +620,47 @@ mod tests {
     }
 
     #[test]
+    fn cff_kerning_sample_skips_an_unneeded_open_weight_master() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, ch) in ['A', 'B', 'V'].into_iter().enumerate() {
+            let x = index as f64 * 640.;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = ch.to_string();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let path = if ch == 'B' {
+                let mut open = BezPath::new();
+                open.move_to((x + 20., 150.));
+                open.line_to((x + 210., 650.));
+                open.line_to((x + 320., 150.));
+                PathData::from_bezpath(&open)
+            } else {
+                shapes::rectangle(Rect::new(x + 20., 150., x + 340., 700.))
+            };
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad(command, error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let params = |sample, true_type| {
+            json!({"sample":sample,"autoSpace":true,"features":{
+                "trueTypeBearings":true_type,"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}
+            }})
+        };
+        let result = session.execute(command, &params("AV", false))?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+        for options in [params("AV", true), params("BV", false)] {
+            let error = session.execute(command, &options).expect_err("This output needs the open glyph B");
+            assert!(error.to_string().contains("Close all paths"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn variable_heavy_outline_uses_its_requested_left_bearing() -> Result<(), String> {
         use crate::font_opentype::GlyphMetrics;
 

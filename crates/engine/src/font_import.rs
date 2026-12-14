@@ -273,6 +273,57 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_degenerate_true_type_contour_keeps_the_visible_ink_origin() -> Result<(), String> {
+        use write_fonts::{
+            FontBuilder,
+            tables::glyf::{GlyfLocaBuilder, Glyph},
+            types::Tag,
+        };
+
+        let mut path = Rect::new(0., 0., 200., 400.).to_path(0.1);
+        path.extend(Rect::new(-100., 100., -99., 300.).to_path(0.1));
+        let source = export(&Letters::from([('A', (path.clone(), 520))]), "Contour Origin", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&source, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!(face.glyph_hor_side_bearing(id), Some(-100));
+
+        let mut glyph = crate::font_design::outline(&path)?;
+        let mut thin = Vec::from(std::mem::take(&mut glyph.contours[1]));
+        for point in &mut thin {
+            point.x = -100;
+        }
+        glyph.contours[1] = thin.into();
+        let mut glyf = GlyfLocaBuilder::new();
+        for _ in 0..id.0 {
+            glyf.add_glyph(&Glyph::Empty).map_err(|error| error.to_string())?;
+        }
+        glyf.add_glyph(&glyph).map_err(|error| error.to_string())?;
+        let (glyf, loca, format) = glyf.build();
+        assert_eq!(format as i16, face.tables().head.index_to_location_format as i16);
+        let raw = face.raw_face();
+        let mut font = FontBuilder::new();
+        for record in raw.table_records {
+            let tag = record.tag.to_bytes();
+            if !matches!(&tag, b"glyf" | b"loca") {
+                font.add_raw(Tag::new(&tag), raw.table(record.tag).ok_or("Missing source table")?);
+            }
+        }
+        font.add_table(&glyf).and_then(|font| font.add_table(&loca)).map_err(|error| error.to_string())?;
+        let bytes = font.build();
+        let doc = import(&bytes, "A")?;
+        let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+        let mut letters = collect(&doc, "", 800)?;
+        assert_eq!(letters[&'A'].0.subpaths().count(), 1);
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Contour Origin", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing exported A")?;
+        let bounds = face.glyph_bounding_box(id).ok_or("Missing exported outline")?;
+        assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (0, 200, Some(520)));
+        Ok(())
+    }
+
+    #[test]
     fn imported_true_type_source_exports_keep_the_outline_origin() -> Result<(), String> {
         let mut curve = BezPath::new();
         curve.move_to((40., 0.));
