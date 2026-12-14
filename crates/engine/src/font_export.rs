@@ -515,11 +515,13 @@ mod tests {
         }
         let mut session = crate::Session::new();
         session.add_document(doc, None);
-        let result = session.execute(
-            "document.suggestKerning",
-            &json!({"sample":"AV", "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
-        )?;
-        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")));
+        for auto_space in [false, true] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
         Ok(())
     }
 

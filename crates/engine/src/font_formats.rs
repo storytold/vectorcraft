@@ -408,6 +408,40 @@ mod tests {
         assert_eq!(face.glyph_bounding_box(id).map(|b| b.y_max), Some(900));
         Ok(())
     }
+
+    #[test]
+    fn custom_bearing_moves_the_same_outline_in_each_output() -> Result<(), String> {
+        use crate::font_export::{Features, GlyphMetrics};
+
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Q-100,200 0,0 Z").map_err(|error| error.to_string())?;
+        let original = Letters::from([('A', (path.clone(), 600))]);
+        let mut features = Features::default();
+        let initial = features.default_bearing(&original, 'A')?;
+        assert_eq!(initial, -100, "the control point extends beyond the drawn outline");
+        let export_left = |letters: &Letters, format: &str| -> Result<i16, String> {
+            let bytes = export(letters, "Proof", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            face.glyph_index('A').and_then(|id| face.glyph_bounding_box(id)).map(|bounds| bounds.x_min).ok_or("Missing A".into())
+        };
+        for offset in [0, 24] {
+            features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: initial + offset });
+            let mut letters = Letters::from([('A', (path.clone(), 600))]);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf"] {
+                assert_eq!(export_left(&letters, format)?, export_left(&original, format)? + offset, "{format} shift {offset}");
+            }
+            let expected = craft_geom::Affine::translate((f64::from(offset), 0.)) * &path;
+            let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|error| error.to_string())?;
+            assert!(svg.contains(&format!(r#"d="{}""#, expected.to_svg())), "SVG shift {offset}");
+            let data = export(&letters, "Proof", "", "ufoz")?;
+            let contents = crate::cmd::fileio::zip::entries(&data)?;
+            let (_, glyph) = contents.into_iter().find(|(name, _)| name == "Proof.ufo/glyphs/uni0041.glif").ok_or("Missing A")?;
+            let glyph = String::from_utf8(glyph).map_err(|error| error.to_string())?;
+            assert!(glyph.contains(&glif(&expected)), "UFO shift {offset}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn web_and_source_formats_preserve_glyphs() -> Result<(), String> {
         let bytes = |ext| export(&sample(), "Proof", "AA -20", ext);
