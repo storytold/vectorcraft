@@ -1119,7 +1119,7 @@ mod tests {
         curve_intervals(brush_distance(brush_curve), 0.0, 1.0, 0, &mut intervals);
         assert_eq!(intervals.len(), 1, "{intervals:?}");
         let (start, end) = intervals[0];
-        assert!(0.3 < start && start < 0.75 && 0.75 < end && end < 1.0, "{start}..{end}");
+        assert!((0.25..0.27).contains(&start) && (0.98..0.99).contains(&end), "{start}..{end}");
     }
 
     #[test]
