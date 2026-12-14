@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print",
             [],
             Some("Cmd+P"),
-            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings}; no path → {dataBase64, bytes, pages, format, warnings}. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device",
+            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings}; no path → {dataBase64, bytes, pages, format, warnings}. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device. A PDF or PostScript print job can stop while reading separated image plates or between output sheets. If the print job observes cancellation before file replacement, the existing output file stays intact.",
             has_doc,
             print
         ),
@@ -321,6 +321,7 @@ fn to_postscript(p: &Value) -> Result<bool> {
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
+    vectorcraft_doc::cancel::check()?;
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
     }
@@ -380,6 +381,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     // Those pages are counted on the artboards with no art, which is not prepared for the count.
     if max_pages.is_some() && by_artboards {
+        vectorcraft_doc::cancel::check()?;
         let mut bare = Document::new(0.0, 0.0);
         bare.artboards = doc.artboards.clone();
         bare.setup.bleed = doc.setup.bleed;
@@ -387,6 +389,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         bare.layers.clear();
         let pv = vectorcraft_pdf::preview(&bare, &set).map_err(|e| pdf_error(PRINT, e))?;
         if too_many(pv.pages) {
+            vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
         }
     }
@@ -408,6 +411,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         let laid_out = vectorcraft_pdf::preview(printed, &set).map_err(|e| pdf_error(PRINT, e))?;
         // `maxPages` is checked on the art as it prints, before the job is composed.
         if too_many(laid_out.pages) {
+            vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
         let typed = type_warnings(&full, which, &areas(&laid_out));
@@ -429,6 +433,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             reply["copies"] = json!(copies);
             reply["collate"] = json!(collate);
         }
+        vectorcraft_doc::cancel::check()?;
         return write_or_return(path, &r.bytes, reply);
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
@@ -471,6 +476,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = vectorcraft_pdf::plan(prepared.as_ref().unwrap_or(doc), &PrintOptions { settings: set, postscript: true, ..Default::default() })
         .map_err(|e| pdf_error(PRINT, e))?;
     if too_many(plan.order.len()) {
+        vectorcraft_doc::cancel::check()?;
         return Ok(json!({ "pages": plan.order.len(), "format": "postscript" }));
     }
     let pages: Vec<PrintPage> = plan
@@ -490,7 +496,9 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data };
-    let out = vectorcraft_eps::print(&pages, &plan.order, &job).map_err(|e| bad(PRINT, e))?;
+    let out = vectorcraft_eps::print(&pages, &plan.order, &job);
+    vectorcraft_doc::cancel::check()?;
+    let out = out.map_err(|e| bad(PRINT, e))?;
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -504,5 +512,6 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     warnings.extend(setting_notes);
+    vectorcraft_doc::cancel::check()?;
     write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
 }
