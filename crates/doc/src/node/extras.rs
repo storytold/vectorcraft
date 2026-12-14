@@ -99,6 +99,12 @@ pub struct NodeExtras {
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// Original stroke geometry for brush seeds when a mounted writer rebases the path.
+    pub mounted_stroke_path: Option<std::sync::Arc<craft_geom::BezPath>>,
+    /// Original transform of text and symbol instances in mounted output.
+    pub mounted_source_xf: Option<craft_geom::Affine>,
+    /// Source artwork for live geometry evaluated before the writer rebases it.
+    pub mounted_live_source: Option<std::sync::Arc<Node>>,
     /// As an envelope with margins in Edit Contents, the margins its strokes gave when Edit Contents
     /// began ([`crate::live::EnvelopeOptions::bounds_margin`]).
     pub envelope_edit_margin: Option<[f32; 4]>,
@@ -176,6 +182,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     symbol_overrides: Vec::new(),
     plate_override_strokes: None,
     plate_stain: None,
+    mounted_stroke_path: None,
+    mounted_source_xf: None,
+    mounted_live_source: None,
     envelope_edit_margin: None,
     pixel_aligned: false,
     color_mask: None,

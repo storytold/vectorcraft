@@ -104,6 +104,59 @@ fn postscript_print_resolves_brushes_in_their_own_document() {
 }
 
 #[test]
+fn a_mounted_art_brush_writes_only_the_selected_postscript_ink() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, store};
+    use vectorcraft_doc::placed_document::{PageBox, PlacedDocument, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, Symbol};
+
+    let mut d = Document::new(200.0, 100.0);
+    let frame = d.artboards[0].rect;
+    let mut linked = Document::new(200.0, 100.0);
+    let tip = Node::path(
+        linked.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 8.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let brush =
+        Brush { name: "Cyan ribbon".into(), kind: BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() }) };
+    store(&mut linked, std::slice::from_ref(&brush));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 2.0);
+    look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    store(&mut d, &[brush]);
+    let local = Node::path(d.alloc_id(), shapes::line((20.0, 75.0).into(), (180.0, 75.0).into()), look.clone());
+    d.insert(d.default_layer(), 0, local).unwrap();
+    let line = Node::path(linked.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+    linked.symbols.push(Symbol { name: "Ribbon".into(), art: Arc::new(line), dynamic: false });
+    let art = Node::new(linked.alloc_id(), NodeKind::SymbolInstance { symbol: "Ribbon".into(), xf: Affine::IDENTITY });
+    let placed = PlacedDocument {
+        link: LinkInfo::new("cyan-ribbon.vectorcraft"),
+        key: "mounted-cyan-ribbon-eps".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![47]);
+    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    d.images.insert(placed.key.clone(), blob);
+    let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    d.insert(d.default_layer(), 1, node).unwrap();
+    let (_, black) = separation(&d, "Black", Level::Three);
+    let back = crate::import(&black.bytes).unwrap().document;
+    let pixels = render_region(&back, frame, 1.0);
+    assert!(pixels.over_white(100, 50)[0] > 240, "the cyan brush leaves the Black plate blank");
+    assert!(pixels.over_white(100, 75)[0] > 240, "the local cyan brush also leaves the Black plate blank");
+    let (_, cyan) = separation(&d, "Cyan", Level::Three);
+    let back = crate::import(&cyan.bytes).unwrap().document;
+    let pixels = render_region(&back, frame, 1.0);
+    assert!(pixels.over_white(100, 50)[0] < 32, "the cyan brush deposits ink on Cyan");
+    assert!(pixels.over_white(100, 75)[0] < 32, "the local cyan brush also deposits ink on Cyan");
+}
+
+#[test]
 fn pages_follow_dsc_and_repeat_for_copies() {
     let d = doc();
     let mark =

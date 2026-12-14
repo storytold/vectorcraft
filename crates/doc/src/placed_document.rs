@@ -164,9 +164,7 @@ impl PlacedDocument {
         let mut art = (*read.art).clone();
         rename_resources(&mut art, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
         if origin != craft_geom::Vec2::ZERO {
-            let translate = Affine::translate(-origin);
-            let scaling = crate::Scaling { patterns: true, ..Default::default() };
-            crate::pattern::place_art(&mut art, translate, scaling);
+            rebase_mounted_art(&mut art, origin);
         }
         Some((art, transform, origin))
     }
@@ -200,6 +198,38 @@ impl PlacedDocument {
         let px = Affine::scale_non_uniform(self.width / w as f64, self.height / h as f64);
         Some(ImageObject { key: self.key.clone(), width: w, height: h, xf: self.xf * px, link: None, placement: Default::default(), pixels: None })
     }
+}
+
+/// Rebase source geometry for a writer, retaining the inputs used by coordinate-based brush seeds.
+pub fn rebase_mounted_art(art: &mut Node, origin: craft_geom::Vec2) {
+    if origin == craft_geom::Vec2::ZERO {
+        return;
+    }
+    each_mut(art, &mut |n| {
+        if n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()))
+            && let Some(path) = n.stroke_path()
+        {
+            n.extras_mut().mounted_stroke_path = Some(Arc::new(path));
+        }
+        let transform = match &n.kind {
+            NodeKind::SymbolInstance { xf, .. } => Some(*xf),
+            NodeKind::Text(text) => Some(text.xf),
+            _ => None,
+        };
+        if let Some(transform) = transform {
+            n.extras_mut().mounted_source_xf = Some(transform);
+        }
+        if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }) {
+            let source = Arc::new(n.clone());
+            n.extras_mut().mounted_live_source = Some(source);
+        }
+    });
+    crate::pattern::place_art(art, Affine::translate(-origin), crate::Scaling { patterns: true, ..Default::default() });
+}
+
+/// The original transform, when the writer still draws the geometry captured before rebasing.
+pub fn mounted_source_xf(n: &Node, xf: Affine, origin: craft_geom::Vec2) -> Option<Affine> {
+    n.extras().mounted_source_xf.filter(|source| Affine::translate(-origin) * *source == xf)
 }
 
 /// Rebase artwork materialized from a definition after its geometry has entered the mounted
@@ -497,6 +527,7 @@ pub struct ReadDocument {
 }
 
 type PlacementFiles = BTreeMap<String, Option<Arc<ReadDocument>>>;
+type MountedBrushArt = BTreeMap<String, BTreeMap<String, (String, Vec<Node>)>>;
 /// Placement dependencies of resources owned by a higher layer, such as stored brushes.
 pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 
@@ -504,6 +535,7 @@ pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 pub(crate) struct PlacedReads {
     files: Arc<PlacementFiles>,
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
+    brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
 }
 
@@ -514,7 +546,7 @@ impl PlacedReads {
 }
 
 #[derive(Clone)]
-pub struct PlacedBrushIdentity(Arc<PlacementFiles>);
+pub struct PlacedBrushIdentity(Arc<PlacementFiles>, Arc<MountedBrushArt>);
 
 impl PlacedBrushIdentity {
     fn reads(&self) -> impl Iterator<Item = (&str, Option<*const ReadDocument>)> {
@@ -524,7 +556,8 @@ impl PlacedBrushIdentity {
 
 impl PartialEq for PlacedBrushIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || (self.0.len() == other.0.len() && self.reads().eq(other.reads()))
+        (Arc::ptr_eq(&self.1, &other.1) || (self.1.is_empty() && other.1.is_empty()))
+            && (Arc::ptr_eq(&self.0, &other.0) || (self.0.len() == other.0.len() && self.reads().eq(other.reads())))
     }
 }
 
@@ -532,6 +565,7 @@ impl Eq for PlacedBrushIdentity {}
 
 impl std::hash::Hash for PlacedBrushIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (!self.1.is_empty()).then_some(Arc::as_ptr(&self.1)).hash(state);
         self.0.len().hash(state);
         for read in self.reads() {
             read.hash(state);
@@ -887,6 +921,11 @@ impl Document {
         self.placed_reads.files.get(&p.key)?.as_ref()
     }
 
+    /// Whether placement preparation visited this key, even if the file could not be read.
+    pub fn prepared_placement(&self, key: &str) -> bool {
+        self.placed_reads.files.contains_key(key)
+    }
+
     /// Source documents of the mounted placement namespaces.
     pub fn placed_resource_documents(&self) -> impl Iterator<Item = (&str, &Document)> {
         let scoped = self.placed_reads.brush_dependencies.is_some().then_some(&self.placed_reads.files);
@@ -899,10 +938,31 @@ impl Document {
         Some(&self.placed_reads.files.get(key)?.as_ref()?.doc)
     }
 
+    /// Replace the scoped art of one mounted brush for this prepared document.
+    pub fn set_mounted_brush_art(&mut self, key: &str, name: String, source: String, art: Vec<Node>) {
+        Arc::make_mut(&mut self.placed_reads.brush_art).entry(key.to_owned()).or_default().insert(name, (source, art));
+    }
+
+    pub fn mounted_brush_art(&self, key: &str, name: &str) -> Option<(&str, &[Node])> {
+        let (source, art) = self.placed_reads.brush_art.get(key)?.get(name)?;
+        Some((source, art))
+    }
+
+    pub fn mounted_brush_art_entries(&self, key: &str) -> impl Iterator<Item = (&str, &str, &[Node])> {
+        self.placed_reads.brush_art.get(key).into_iter().flatten().map(|(name, (source, art))| (name.as_str(), source.as_str(), art.as_slice()))
+    }
+
+    /// Copy a symbol's natural size to a transient resource name.
+    pub fn copy_symbol_natural_size(&mut self, source: &Document, from: &str, to: &str) {
+        if let Some(size) = source.symbol_size_metadata(from) {
+            Arc::make_mut(&mut self.placed_reads.symbol_sizes).insert(to.to_owned(), size.clone());
+        }
+    }
+
     /// Identity of the mounted brush library, shared by clones with the same reads.
     pub fn mounted_brush_identity(&self) -> Option<PlacedBrushIdentity> {
         self.placed_reads.brush_dependencies?;
-        Some(PlacedBrushIdentity(self.placed_reads.files.clone()))
+        Some(PlacedBrushIdentity(self.placed_reads.files.clone(), self.placed_reads.brush_art.clone()))
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
@@ -923,9 +983,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
         if !d.symbols.iter().any(|x| x.name == name) {
             let mut s = s.clone();
             rename_resources(Arc::make_mut(&mut s.art), prefix, brush_owner);
-            if let Some(size) = src.unknown.get(crate::SYMBOL_SIZES).and_then(|sizes| sizes.get(&s.name)) {
-                Arc::make_mut(&mut d.placed_reads.symbol_sizes).insert(name.clone(), size.clone());
-            }
+            d.copy_symbol_natural_size(src, &s.name, &name);
             d.symbols.push(Symbol { name, ..s });
         }
     }
@@ -1048,6 +1106,26 @@ mod tests {
         host.images.insert(invalid.key.clone(), blob);
         host.mount_placed_resources([invalid.clone()]);
         assert!(invalid.mounted_art(&host).is_none());
+    }
+
+    #[test]
+    fn mounted_strokes_retain_exact_source_coordinates_before_rebasing() {
+        let mut host = Document::new(100.0, 100.0);
+        let p = placed("mounted-stroke-source-coordinates");
+        let frame = Rect::new(-100_000.0, 0.0, 100.0, 100.0);
+        let start = craft_geom::Point::new((1.0_f64 / 128.0).next_down(), 10.0);
+        let path = craft_geom::shapes::line(start, (50.0, 10.0).into());
+        let mut look = crate::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Scatter".into());
+        let source = path.to_bezpath();
+        let art = Node::path(NodeId(1), path, look);
+        let blob = ImageBlob::new("application/json", b"mounted-stroke-source-coordinates".to_vec());
+        prime(&p, blob.bytes.clone(), (host.clone(), art, frame));
+        host.images.insert(p.key.clone(), blob);
+        host.mount_placed_resources([p.clone()]);
+        let (local, _, origin) = p.mounted_art(&host).unwrap();
+        assert_eq!(local.extras().mounted_stroke_path.as_deref(), Some(&source));
+        assert_ne!(Affine::translate(origin) * local.stroke_path().unwrap(), source);
     }
 
     /// Nested open checks skip both new and cached art, and restore ordinary reads afterward.

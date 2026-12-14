@@ -970,7 +970,8 @@ impl<'a> Scene<'a> {
         }
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
-        let art = vectorcraft_brush::stroke_pieces(doc, &b, bp, st);
+        let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
+        let (art, _) = vectorcraft_brush::drawing_pieces(doc, &b, bp, st, plate);
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
         for piece in &art {

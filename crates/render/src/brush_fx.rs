@@ -130,7 +130,9 @@ impl BrushCache {
         self.key = hash.finish();
 
         self.lib = index_brushes(vectorcraft_brush::library(doc));
-        self.mounted = vectorcraft_brush::mounted_libraries(doc).map(|(key, brushes)| (key.to_owned(), index_brushes(brushes))).collect();
+        self.mounted = vectorcraft_brush::mounted_libraries(doc)
+            .map(|(key, brushes)| (key.to_owned(), brushes.into_iter().map(|(name, brush)| (name, Arc::new(brush))).collect()))
+            .collect();
         let brushes = || self.lib.values().chain(self.mounted.values().flat_map(HashMap::values));
         self.plugins = brushes().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
         self.placed = brushes().any(|b| b.art().into_iter().any(crate::holds_placed_document));

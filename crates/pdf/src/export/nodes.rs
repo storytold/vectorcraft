@@ -514,7 +514,9 @@ impl Exporter<'_> {
                         &changed
                     };
                     let count = art.count() as u64;
-                    let map = doc.symbol_slice_map(symbol, *xf);
+                    let source = vectorcraft_doc::placed_document::mounted_source_xf(n, *xf, self.mounted_origin);
+                    let xf = source.unwrap_or(*xf);
+                    let map = doc.symbol_slice_map(symbol, xf);
                     let most = map.map_or(count, |m| m.most_placed(art, doc));
                     let within = self.symbol_nodes.saturating_add(most) <= self.symbol_limit;
                     let placed = within.then(|| {
@@ -523,11 +525,15 @@ impl Exporter<'_> {
                                 Some(m) => m.place(art, doc),
                                 None => {
                                     let mut a = art.clone();
-                                    a.transform(*xf, false);
+                                    a.transform(xf, false);
                                     a
                                 }
                             };
-                            vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, self.mounted_origin);
+                            if source.is_some() {
+                                vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
+                            } else {
+                                vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, self.mounted_origin);
+                            }
                             // As `most_placed`, placed art counts its opacity-mask art.
                             let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
                             (art, count)
@@ -555,7 +561,13 @@ impl Exporter<'_> {
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
                         vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                            vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                            if let Some(source) = &n.extras().mounted_live_source {
+                                let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO);
+                                vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
+                                art
+                            } else {
+                                vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                            }
                         })
                     });
                     // The pieces draw the image as it is shown, under its color mask's key.
@@ -707,6 +719,11 @@ impl Exporter<'_> {
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
         let bounds = bp.bounding_box();
+        let source = n
+            .extras()
+            .mounted_stroke_path
+            .as_deref()
+            .filter(|source| (Affine::translate(-self.mounted_origin) * (**source).clone()).elements() == bp.elements());
         for item in &n.appearance.items {
             match item {
                 AppearanceItem::Fill(fl) => {
@@ -738,7 +755,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, &path, r, st, page, bounds));
+                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, (bp, source), &path, r, st, page, bounds));
                 }
             }
         }
@@ -886,8 +903,17 @@ impl Exporter<'_> {
     /// Paint stroke `st` of the shape `bp` (`path`), whose geometric bounds `bounds` place its
     /// unplaced gradients.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stroke(&mut self, s: &mut Surface, bp: &BezPath, path: &Path, r: FillRule, st: &StrokeLayer, page: Rect, bounds: Rect) {
-        if !stroke::is_plain(st) && self.brush_art(s, bp, st, page) {
+    pub(super) fn stroke(
+        &mut self,
+        s: &mut Surface,
+        (bp, source): (&BezPath, Option<&BezPath>),
+        path: &Path,
+        r: FillRule,
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+    ) {
+        if !stroke::is_plain(st) && self.brush_art(s, bp, st, page, source) {
             return;
         }
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
@@ -1012,10 +1038,13 @@ impl Exporter<'_> {
 
     /// Paint stroke `st` of the shape `bp` with its brush art (the stroke's opacity and blend mode
     /// over all of it). False when it has no known brush.
-    fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect) -> bool {
+    fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect, source: Option<&BezPath>) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
-        let (art, blend_mode) = vectorcraft_brush::drawing_pieces_at(doc, &b, bp, st, self.brush_plate, self.mounted_origin);
+        let mut budget = vectorcraft_brush::BrushSymbolBudget { used: &mut self.symbol_nodes, limit: self.symbol_limit, left_out: false };
+        let (art, blend_mode) =
+            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
         let mut pushes = 0;
         if blend_mode != BlendMode::Normal {
             s.push_blend_mode(blend(blend_mode));
@@ -1334,6 +1363,56 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    #[test]
+    fn overprinting_brush_stamps_share_the_pdf_symbol_limit() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.discard_white_overprint = true;
+        let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let square =
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-8.0, -8.0, 8.0, 8.0)), Appearance::basic(black.clone(), Paint::None, 0.0));
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+        let mut stamp = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let brush =
+            Brush { name: "Symbol stamp".into(), kind: BrushKind::Scatter(Scatter { art: stamp.clone(), size: (25.0, 25.0), ..Default::default() }) };
+        store(&mut doc, &[brush]);
+        stamp.transform(Affine::translate((50.0, 15.0)), false);
+        let stamp_id = stamp.id;
+        doc.insert(doc.default_layer(), 0, stamp).unwrap();
+        let mut look = Appearance::basic(Paint::None, black, 4.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some("Symbol stamp".into());
+        stroke.overprint = true;
+        let lines = [40.0, 80.0].map(|y| {
+            let line = Node::path(doc.alloc_id(), shapes::line((10.0, y).into(), (90.0, y).into()), look.clone());
+            let id = line.id;
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            id
+        });
+        let plate = crate::print::plate_document(&doc, &Default::default(), "Black");
+        let bounds = plate.artboards[0].rect;
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&plate, &settings);
+        exporter.symbol_limit = 2;
+
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(page.surface(), 100.0);
+        for id in [stamp_id, lines[0], lines[1]] {
+            exporter.node(&mut surface, plate.node(id).unwrap(), bounds, false);
+        }
+        surface.finish();
+        page.finish();
+
+        let written = crate::import(&pdf.finish().unwrap()).unwrap();
+        let pixels = vectorcraft_testkit::raster::render_artboard(&written);
+        assert!(pixels.over_white(50, 15)[0] < 32, "the ordinary instance uses one symbol node");
+        assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
+        assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
+    }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same
     /// appearance changes ends the search for brushed strokes where the art comes round again,

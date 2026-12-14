@@ -1093,15 +1093,28 @@ pub fn library(doc: &Document) -> Vec<Brush> {
     stored_library(doc)
 }
 
-/// Libraries of linked files, keyed by placement. Their brush names stay local to each file.
-pub fn mounted_libraries(doc: &Document) -> impl Iterator<Item = (&str, Vec<Brush>)> {
+/// Libraries of linked files, keyed by placement and then by the local or private brush name.
+pub fn mounted_libraries(doc: &Document) -> impl Iterator<Item = (&str, std::collections::BTreeMap<String, Brush>)> {
     doc.placed_resource_documents().map(|(key, source)| {
-        let mut brushes = stored_library(source);
-        for brush in &mut brushes {
-            scope_brush(brush, key);
+        let mut brushes = std::collections::BTreeMap::new();
+        for mut brush in stored_library(source) {
+            scope_brush(&mut brush, key);
+            brushes.entry(brush.name.clone()).or_insert(brush);
+        }
+        for (name, original, art) in doc.mounted_brush_art_entries(key) {
+            if let Some(mut brush) = brushes.get(original).cloned() {
+                replace_brush_art(&mut brush, art);
+                brushes.insert(name.to_owned(), brush);
+            }
         }
         (key, brushes)
     })
+}
+
+fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
+    for (node, prepared) in brush.art_mut().into_iter().zip(art) {
+        node.clone_from(prepared);
+    }
 }
 
 fn scope_brush(brush: &mut Brush, key: &str) {
@@ -1137,8 +1150,13 @@ impl BrushLookup {
             .or_default()
             .entry(name.to_owned())
             .or_insert_with(|| {
-                let mut brush = stored_brush(source, name)?;
-                scope_brush(&mut brush, key);
+                let prepared = doc.mounted_brush_art(key, name);
+                let mut brush = stored_brush(source, prepared.map_or(name, |(original, _)| original))?;
+                if let Some((_, art)) = prepared {
+                    replace_brush_art(&mut brush, art);
+                } else {
+                    scope_brush(&mut brush, key);
+                }
                 Some(Arc::new(brush))
             })
             .clone()
@@ -1155,26 +1173,31 @@ fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::Pla
     if !doc.unknown.contains_key(DOC_KEY) {
         return Vec::new();
     }
-    let mut names = std::collections::BTreeSet::new();
-    for root in art {
-        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
-            for item in &node.appearance.items {
-                if let AppearanceItem::Stroke(stroke) = item
-                    && stroke.brush_placement.is_none()
-                    && let Some(name) = stroke.brush.as_deref()
-                {
-                    names.insert(name.to_owned());
-                }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = std::collections::BTreeSet::new();
+    let mut enqueue = |node: &Node, pending: &mut std::collections::BTreeSet<String>| {
+        for item in &node.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item
+                && stroke.brush_placement.is_none()
+                && let Some(name) = &stroke.brush
+                && seen.insert(name.clone())
+            {
+                pending.insert(name.clone());
             }
-        });
+        }
+    };
+    for root in art {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| enqueue(node, &mut pending));
     }
     let mut placements = Vec::new();
-    for brush in names.iter().filter_map(|name| stored_brush(doc, name)) {
+    while let Some(name) = pending.pop_first() {
+        let Some(brush) = stored_brush(doc, &name) else { continue };
         for root in brush.art() {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
                 if let NodeKind::PlacedDocument(placed) = &node.kind {
                     placements.push(placed.as_ref().clone());
                 }
+                enqueue(node, &mut pending);
             });
         }
     }
@@ -1348,7 +1371,7 @@ pub fn drawing_pieces(
     drawing_pieces_at(doc, brush, path, stroke, plate, craft_geom::Vec2::ZERO)
 }
 
-/// Evaluate a brush on geometry rebased by a writer. Its seed uses the original coordinates.
+/// Evaluate a brush on geometry rebased by a writer, using the offset when computing its seed.
 pub fn drawing_pieces_at(
     doc: &Document,
     brush: &Brush,
@@ -1357,8 +1380,43 @@ pub fn drawing_pieces_at(
     plate: Option<&vectorcraft_doc::BrushPlate>,
     origin: craft_geom::Vec2,
 ) -> (Vec<Node>, BlendMode) {
+    drawing_pieces_with_source(doc, brush, path, stroke, plate, origin, None)
+}
+
+/// Evaluate rebased geometry with the source path when the writer retained it.
+pub fn drawing_pieces_with_source(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    origin: craft_geom::Vec2,
+    source_path: Option<&BezPath>,
+) -> (Vec<Node>, BlendMode) {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget { used: &mut used, limit: vectorcraft_doc::MAX_SYMBOL_NODES, left_out: false };
+    drawing_pieces_with_budget(doc, brush, path, stroke, plate, (origin, source_path), &mut budget)
+}
+
+/// The writer's symbol budget for expanding the source art of brush stamps.
+pub struct BrushSymbolBudget<'a> {
+    pub used: &'a mut u64,
+    pub limit: u64,
+    pub left_out: bool,
+}
+
+/// Evaluate a brush stroke and charge the writer for any symbol art it expands.
+pub fn drawing_pieces_with_budget(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    geometry: (craft_geom::Vec2, Option<&BezPath>),
+    budget: &mut BrushSymbolBudget<'_>,
+) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), origin, plate)
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, budget)
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1368,7 +1426,7 @@ pub fn drawing_pieces_at(
 /// brush settings ([`StrokeLayer::brush_options`]) replace the brush's values
 /// ([`Brush::with_stroke_options`]); settings that do not read draw the brush as it is.
 pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer) -> Vec<Node> {
-    stroke_pieces_at(doc, brush, bp, stroke, craft_geom::Vec2::ZERO, None).0
+    drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
 fn stroke_pieces_at(
@@ -1376,8 +1434,9 @@ fn stroke_pieces_at(
     brush: &Brush,
     bp: &BezPath,
     stroke: &StrokeLayer,
-    origin: craft_geom::Vec2,
     plate: Option<&vectorcraft_doc::BrushPlate>,
+    (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
+    budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let edited;
     let brush = if stroke.brush_options.is_empty() {
@@ -1395,11 +1454,15 @@ fn stroke_pieces_at(
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key)).unwrap_or(doc);
     let name = brush.name.as_str();
     let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
+    let seed_of = |salt| match source_path {
+        Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
+        None => track::seed_of(bp, salt, origin),
+    };
     let seed = std::cell::OnceCell::new();
-    let scatter_seed = || *seed.get_or_init(|| track::seed_of(bp, seed_name, origin));
+    let scatter_seed = || *seed.get_or_init(|| seed_of(seed_name));
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, track::seed_of(bp, name, origin)),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, track::seed_of(bp, name, origin)),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin),
@@ -1453,6 +1516,14 @@ fn stroke_pieces_at(
         }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());
+    let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
+    if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
+        vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
+            for piece in &mut out {
+                materialize_brush_symbols(piece, doc, plate, budget, 0);
+            }
+        });
+    }
     // Stored brush art still has source-space patterns and unlinked masks. Calligraphic and
     // bristle pieces copy the stroke paint, whose pattern has already been rebased.
     if origin != craft_geom::Vec2::ZERO && !matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) {
@@ -1462,7 +1533,11 @@ fn stroke_pieces_at(
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {
-        if stroke.overprint && blend == BlendMode::Normal {
+        if overprints && plate.is_postscript() {
+            for piece in &mut out {
+                mark_brush_overprints(piece);
+            }
+        } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
             // separated, a color with no ink on this plate also looks like paper white.
             if out.iter().any(|piece| brush_has_knockout(piece, plate)) {
@@ -1478,6 +1553,68 @@ fn stroke_pieces_at(
         }
     }
     (out, blend)
+}
+
+fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_doc::BrushPlate, budget: &mut BrushSymbolBudget<'_>, depth: usize) {
+    if !n.visible || n.opacity <= 0.0 {
+        return;
+    }
+    if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+        && let Some(source) = plate.source_symbol_art(symbol)
+    {
+        let map = doc.symbol_slice_map(symbol, *xf);
+        let generated = map.map_or_else(|| source.count_with_masks() as u64, |map| map.most_placed(source, doc));
+        let most = if map.is_some() { generated } else { source.count() as u64 };
+        if depth >= vectorcraft_doc::MAX_DEPTH
+            || budget.used.saturating_add(most) > budget.limit
+            || generated > vectorcraft_doc::MAX_SYMBOL_NODES
+            || !vectorcraft_doc::live::charge_generated(generated as usize)
+        {
+            n.visible = false;
+            budget.left_out = true;
+            return;
+        }
+        if let Some(mut art) = vectorcraft_doc::charge_symbol_art(budget.used, most, || {
+            let art = vectorcraft_doc::symbol_overrides::instance_art(source, n);
+            let art = match map {
+                Some(map) => map.place(&art, doc),
+                None => {
+                    let mut art = art;
+                    art.transform(*xf, false);
+                    art
+                }
+            };
+            let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
+            (art, count)
+        }) {
+            materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
+        } else {
+            n.visible = false;
+            budget.left_out = true;
+        }
+        return;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, depth);
+    }
+}
+
+fn mark_brush_overprints(n: &mut Node) {
+    for item in &mut n.appearance.items {
+        if item.blend() == BlendMode::Normal {
+            *item.overprint_mut() = true;
+        }
+    }
+    if let NodeKind::Text(text) = &mut n.kind {
+        for run in &mut text.runs {
+            run.style.overprint_fill = true;
+            run.style.overprint_stroke = true;
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        mark_brush_overprints(Arc::make_mut(child));
+    }
 }
 
 /// Whether the brush draws any paper-white paint that must knock out.

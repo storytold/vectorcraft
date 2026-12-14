@@ -190,12 +190,45 @@ pub struct BrushPlate(Arc<BrushPlateData>);
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
+    symbols: BTreeMap<String, Arc<Node>>,
+    postscript: bool,
 }
 
 impl BrushPlate {
     /// Keep the ink conversion and source-ink overprint policy for deferred strokes.
     pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: Option<overprint::DiscardWhite>) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white }))
+        Self::with_source_symbols(convert, discard_white, Default::default())
+    }
+
+    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes.
+    pub fn with_source_symbols(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: Option<overprint::DiscardWhite>,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+    }
+
+    pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
+        self.0.symbols.get(name).map(Arc::as_ref)
+    }
+
+    pub fn has_source_symbols(&self) -> bool {
+        !self.0.symbols.is_empty()
+    }
+
+    /// Keep a converter for brush artwork drawn on PostScript plates.
+    pub fn postscript(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: overprint::DiscardWhite) -> Self {
+        Self(Arc::new(BrushPlateData {
+            convert: Box::new(convert),
+            discard_white: Some(discard_white),
+            symbols: Default::default(),
+            postscript: true,
+        }))
+    }
+
+    pub fn is_postscript(&self) -> bool {
+        self.0.postscript
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {

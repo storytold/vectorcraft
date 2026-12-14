@@ -3584,3 +3584,24 @@ fn rebased_brushes_preserve_random_seeds() {
         assert!(small.distance(large - origin) < 1e-7);
     }
 }
+
+#[test]
+fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
+    let d = Document::new(100.0, 100.0);
+    let origin = Vec2::new(-100_000.0, 0.0);
+    let x = (1.0_f64 / 128.0).next_down();
+    let source = line(x, 5.0, 90.0, 5.0);
+    let local = Affine::translate(-origin) * source.clone();
+    let stroke = stroke(4.0);
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(scatter) = &mut brush.kind else { panic!("scatter brush") };
+    scatter.scatter = (15.0, 100.0);
+    let original = stroke_pieces(&d, &brush, &source, &stroke);
+    let (rebased, _) = drawing_pieces_with_source(&d, &brush, &local, &stroke, None, origin, Some(&source));
+    assert!(!original.is_empty());
+    assert_eq!(original.len(), rebased.len());
+    for (original, rebased) in original.iter().zip(&rebased) {
+        let expected = original.geometric_bounds().unwrap().center() - origin;
+        assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
+    }
+}

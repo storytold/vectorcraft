@@ -303,6 +303,7 @@ impl Renderer {
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
             for (_, art) in colours.iter().filter(|(r, _)| *r == i) {
+                overprint(ctx, false);
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
             let path = g.run(i);
