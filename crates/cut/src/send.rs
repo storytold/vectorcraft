@@ -230,7 +230,11 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
         }
         if !asked {
             // Bytes that are not a reply to the query sent next.
-            port.discard_input().map_err(SendError::Read)?;
+            let discarded = port.discard_input();
+            if control.canceled() {
+                return Err(SendError::Canceled);
+            }
+            discarded.map_err(SendError::Read)?;
             port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
             asked = true;
             len = 0;
@@ -257,13 +261,18 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
 }
 
 /// Reads one reply into `buf` after the `len` bytes of it already read: until its ETX, until `buf`
-/// is full, or until a read times out. The length read so far. A cancel is seen before each read.
+/// is full, or until a read times out. Returns the length read so far. Checks for cancellation
+/// before and after each read.
 fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize, control: &Control) -> Result<usize, SendError> {
     while let Some(rest) = buf.get_mut(len..).filter(|rest| !rest.is_empty()) {
         if control.canceled() {
             return Err(SendError::Canceled);
         }
-        let n = port.read(rest).map_err(SendError::Read)?;
+        let read = port.read(rest);
+        if control.canceled() {
+            return Err(SendError::Canceled);
+        }
+        let n = read.map_err(SendError::Read)?;
         if n == 0 {
             break;
         }

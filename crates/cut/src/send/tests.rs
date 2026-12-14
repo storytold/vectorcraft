@@ -24,11 +24,15 @@ struct Mock {
     replies: VecDeque<&'static [u8]>,
     forever: Option<&'static [u8]>,
     fail_write: Option<usize>,
+    fail_read: bool,
+    fail_discard: bool,
     files: bool,
     /// Cancels this control after its first write.
     cancel_after_write: Option<std::sync::Arc<Control>>,
     /// Cancels this control after its first read.
     cancel_after_read: Option<std::sync::Arc<Control>>,
+    /// Cancels this control while the port drops unread input.
+    cancel_during_discard: Option<std::sync::Arc<Control>>,
     /// A reply that arrives after the first read that times out, and waits to be read.
     late: Option<&'static [u8]>,
     /// What has arrived and not been read.
@@ -75,10 +79,19 @@ impl Port for &mut Mock {
         if let Some(control) = &self.cancel_after_read {
             control.cancel();
         }
+        if self.fail_read {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
         Ok(reply.len())
     }
     fn discard_input(&mut self) -> io::Result<()> {
         self.arrived = None;
+        if let Some(control) = &self.cancel_during_discard {
+            control.cancel();
+        }
+        if self.fail_discard {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
         Ok(())
     }
     fn answers(&self) -> bool {
@@ -258,6 +271,56 @@ fn a_cancel_is_seen_between_the_pieces_of_a_status_reply() {
     assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
     assert_eq!(port.count(&Event::Read), 1, "no read after the cancel");
     assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn a_cancel_during_status_input_discard_closes_without_querying() {
+    let program = marked(None);
+    let control = std::sync::Arc::new(Control::default());
+    let mut port = Mock { cancel_during_discard: Some(std::sync::Arc::clone(&control)), ..Mock::default() };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.writes(), [INIT], "a canceled send must leave the input drain without issuing a new query");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn a_cancel_during_status_read_takes_priority_over_a_complete_reply() {
+    let program = marked(None);
+    let control = std::sync::Arc::new(Control::default());
+    let mut port = Mock { cancel_after_read: Some(std::sync::Arc::clone(&control)), ..Mock::answering(&[b"2\x03"]) };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.writes(), [INIT, STATUS], "cancellation must prevent the program from being sent");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn status_input_errors_are_reported_unless_the_send_is_canceled() {
+    let program = marked(None);
+    for cancel in [false, true] {
+        let control = std::sync::Arc::new(Control::default());
+        let mut port = Mock { fail_discard: true, cancel_during_discard: cancel.then(|| std::sync::Arc::clone(&control)), ..Mock::default() };
+        let result = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+        assert_status_input_error(result, cancel);
+        assert_eq!(port.writes(), [INIT]);
+        assert_eq!(port.events.last(), Some(&Event::Closed));
+
+        let control = std::sync::Arc::new(Control::default());
+        let mut port = Mock { fail_read: true, cancel_after_read: cancel.then(|| std::sync::Arc::clone(&control)), ..Mock::default() };
+        let result = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+        assert_status_input_error(result, cancel);
+        assert_eq!(port.writes(), [INIT, STATUS]);
+        assert_eq!(port.events.last(), Some(&Event::Closed));
+    }
+}
+
+fn assert_status_input_error(result: Result<usize, SendError>, cancel: bool) {
+    if cancel {
+        assert!(matches!(result, Err(SendError::Canceled)), "{result:?}");
+    } else {
+        assert!(matches!(&result, Err(SendError::Read(error)) if error.kind() == io::ErrorKind::BrokenPipe), "{result:?}");
+    }
 }
 
 #[test]

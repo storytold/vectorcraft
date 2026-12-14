@@ -100,6 +100,7 @@ const PANEL: &str = "__panel";
 /// The panel setting rows, which are not remembered.
 const PANEL_KEYS: [&str; 5] = ["panelBladeOffset", "panelForce", "panelQuality", "panelSmoothing", "panelAutoUnroll"];
 /// The `panelBladeOffset` value that leaves the panel's blade offset as it is.
+#[cfg(not(target_arch = "wasm32"))]
 const KEEP: &str = "keep";
 /// Why a panel button pressed by automation reads or writes nothing.
 const PANEL_BY_PERSON: &str = "Only the person at the keyboard can read or write a cutter's panel settings";
@@ -340,9 +341,12 @@ pub(crate) struct Open {
     panel_target: [Option<FieldValue>; 7],
 }
 
-/// What a panel request that ended well brought back.
+/// What a panel request that ended well brought back. The web build starts no panel request, so
+/// there the enum has no variants.
 enum PanelDone {
+    #[cfg(not(target_arch = "wasm32"))]
     Read(vectorcraft_cut::panel::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Wrote,
 }
 
@@ -1190,7 +1194,9 @@ fn show_panel(app: &mut VectorcraftApp) {
         }
     }
     let state = match result {
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Read(report)) => {
             let c = report.conditions;
             let mut unread = report.unread;

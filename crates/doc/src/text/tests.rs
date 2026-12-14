@@ -1,5 +1,25 @@
 use super::*;
 
+/// A type path's own fill and stroke are saved only when set, read back as saved, and point type,
+/// which has no type path, shows none.
+#[test]
+fn a_type_paths_paint_is_saved_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
+    let bare = serde_json::to_value(&t).unwrap();
+    assert!(bare.get("typePath").is_none());
+    assert!(serde_json::from_value::<TextObject>(bare).unwrap().type_path_paint.is_none());
+    let ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0);
+    t.type_path_paint = Some(Box::new(ap.clone()));
+    let saved = serde_json::to_value(&t).unwrap();
+    assert!(saved.get("typePath").is_some());
+    let back = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert_eq!(back.type_path_appearance(), Some(&ap));
+    assert!(back.type_path_outset() >= 1.0, "half the 2 pt stroke at least");
+    let point = TextObject { kind: TextKind::Point, ..back };
+    assert!(point.type_path_appearance().is_none() && point.type_path_outline().is_none());
+}
+
 /// Dynamic Text is off for new type and for type saved before it, and saved only when on.
 #[test]
 fn dynamic_text_is_saved_only_when_on() {
