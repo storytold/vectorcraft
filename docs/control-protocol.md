@@ -962,7 +962,9 @@ reverted, or after an Undo or Redo in it, the confirm is refused and the dialog 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
 `scope`: `each`/`selected`/`all`/`missingInFolder`, default `selected`, `path` and `paths`). With nothing selected and
-no `ids`, it fails with "select the images to relink, or pass ids". `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
+no `ids`, it fails with "select the images to relink, or pass ids". The web build cannot pick a file to link to, so
+there Relink… is dimmed in the Links panel and menus, the Contextual Task Bar and Production Preflight leave it out,
+and `ui.relinkDialog` fails. `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
 `links.relink {ids, path, scope}` as one undo step; without `path` a file is picked. With `scope: "each"`, each confirm
 takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
@@ -1162,8 +1164,10 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`screening`, `minDot`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one
-undo step. The `screening` field accepts `am` and `hybrid`; `minDot` (1 to 20 percent) shows only with `hybrid`.
+`screening`, `minDot`, `spread`, `seed`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the
+halftone as one undo step. The `screening` field accepts `am`, `hybrid` and `scattered`; `minDot` (1 to 20 percent) shows
+only with `hybrid`, and `spread` (0 to 100 percent) and `seed` (0 to 999999) only with `scattered`, which hides `style`,
+`shape` and `angle`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,
 `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`,
 `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides
@@ -1309,7 +1313,7 @@ Commands (`panel` and every panel parameter take a panel id in any case or its d
 | `window.panel.activate`, `.close`, `.closeGroup`, `.closeOthers` | `{panel}` | shows and selects, or hides |
 | `window.panel.minimize` | `{panel, minimized?}` | minimizes a dock group to its tabs, or a floating window to its title bar; omitted toggles |
 | `window.panel.collapse` | `{panel, collapsed?}` | `window.panel.minimize`; returns `{panel, collapsed, layout}` |
-| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does; a panel without sizes is an error; returns `{panel, size, sizes}` |
+| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does. If the panel cannot change size in the current context, returns an error and keeps its saved size. Otherwise returns `{panel, size, sizes}` |
 | `window.panel.iconic` | `{panel, iconic?}` | collapses the panel's dock column to icons, or expands it |
 | `window.panel.layout`, `ui.dock` | `{action}` | one craft-ui `Action`, externally tagged, e.g. `{"MoveFloating":{"panel":"swatches","rect":[44,66,360,450]}}` or `{"ResizeSplit":{"path":[],"size":{"Ratio":0.35}}}`; `ui.dock` also takes craft-ui's `{operation, …}` |
 

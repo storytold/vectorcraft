@@ -54,6 +54,7 @@ mod deblock;
 mod fit;
 mod gradient;
 mod group;
+mod level;
 mod logo;
 mod mosaic;
 mod opaque;
@@ -70,6 +71,7 @@ use serde::{Deserialize, Serialize};
 
 pub use contour::{Component, Loop, trace_mask};
 pub use gradient::TracedGradient;
+pub use level::{Cut, Level, LevelOutline};
 pub use mosaic::mosaic;
 pub use opaque::{ALPHA_MAX_DECODE_BYTES, OUTLINE_MAX_ANCHORS, OUTLINE_MAX_PIXELS, decode_alpha, opaque_outline};
 pub use quantize::{FULL_TONE_MAX, Quantized, TRANSPARENT, denoise, quantize};
@@ -82,7 +84,7 @@ mod params;
 mod pipeline;
 mod raster;
 
-use layers::parallel_map;
+pub use layers::parallel_map;
 #[cfg(test)]
 use layers::parallel_map_at_most;
 #[cfg(test)]
