@@ -163,7 +163,8 @@ and unsupported characters separately. Pass a single missing `character` to
 saved sequence, use `artboard.rename` to name each glyph artboard for its
 corresponding character, then save an empty sequence with
 `document.setFontSettings`. The command returns the new artboard's zero-based
-`index` and reports an error if no placement fits. The search checks around
+`index` and reports an error if no placement fits or the document already
+maps 65,000 glyphs. The limit counts mapped glyphs only. The search checks around
 the existing layout before sweeping the full canvas, avoids artboard overlap,
 and keeps existing artwork from being assigned to the new glyph.
 
@@ -184,7 +185,7 @@ sample preview. Each table row shows the glyph's draw origin, advance before
 and after shaping, and left and right bearings in font units. Monochrome
 glyphs use TrueType metrics, including off-curve points, so their bearings
 can differ from the fitted visible margins. Color glyphs use the combined
-visible layer bounds. **Gap before** shows an adjustment applied between
+visible layer bounds. **Before** shows an adjustment applied between
 shaping runs. For a ligature or mark,
 **Text** shows the part of the sample associated with that glyph.
 **Save spacing CSV** writes the table. Automation can set `format` to

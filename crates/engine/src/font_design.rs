@@ -192,6 +192,8 @@ pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
 }
 
 pub(crate) const MAX_PAIRS: usize = 10920;
+pub const MAX_MAPPED_GLYPHS: usize = 65_000;
+pub(crate) const GLYPH_LIMIT_ERROR: &str = "Map between 1 and 65,000 glyphs.";
 
 pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, String> {
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
@@ -259,8 +261,8 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
     if family.is_empty() || family.len() > 48 || !family.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') {
         return Err("Use 1 to 48 letters A to Z, digits, spaces or hyphens for the family.".into());
     }
-    if letters.is_empty() || letters.len() > 65000 {
-        return Err("Map between 1 and 65,000 glyphs.".into());
+    if letters.is_empty() || letters.len() > MAX_MAPPED_GLYPHS {
+        return Err(GLYPH_LIMIT_ERROR.into());
     }
     for (&ch, (_, width)) in letters.iter() {
         if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || *width > 16000 {

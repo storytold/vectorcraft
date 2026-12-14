@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Glyph Artboard",
             [],
             None,
-            "{character} adds one missing glyph by artboard name. To switch from a saved sequence, rename each glyph artboard to its corresponding character or U+ code, then save an empty sequence with document.setFontSettings. The new artboard matches the size of the first mapped character in Unicode order (or the first artboard if none are mapped), finds canvas space clear of other artboards and artwork centers, and returns {index}. Returns an error if no space fits.",
+            "{character} adds one missing glyph by artboard name. To switch from a saved sequence, rename each glyph artboard to its corresponding character or U+ code, then save an empty sequence with document.setFontSettings. The new artboard matches the size of the first mapped character in Unicode order (or the first artboard if none are mapped), finds canvas space clear of other artboards and artwork centers, and returns {index}. Returns an error if no space fits or the document already maps 65,000 glyphs.",
             has_doc,
             crate::font_export::add_glyph_artboard
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Font",
             [],
             None,
-            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. The CSV Estimated bearings column is true when a color glyph's bearings use unresolved outline bounds. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual and previewFeatures. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Choose a path other than an open drawing or omit path for dataBase64.",
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. A single-line PNG preview uses the first 80 characters. The CSV Estimated bearings column is true when a color glyph's bearings use unresolved outline bounds. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual and previewFeatures. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Choose a path other than an open drawing or omit path for dataBase64.",
             has_doc,
             crate::font_export::command
         ),

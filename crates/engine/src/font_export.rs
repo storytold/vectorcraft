@@ -1,5 +1,9 @@
-use crate::cmd::{bad, fileio};
-pub use crate::font_design::Letters;
+use crate::cmd::{
+    bad, fileio,
+    newdoc::{side_error, side_in_range},
+};
+use crate::font_design::GLYPH_LIMIT_ERROR;
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_opentype::Features;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
@@ -153,17 +157,22 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     if mapped.binary_search_by_key(&ch, |&(glyph, _)| glyph).is_ok() {
         return Err(bad(CMD, "An artboard already maps to this character."));
     }
+    if mapped.len() >= MAX_MAPPED_GLYPHS {
+        return Err(bad(CMD, GLYPH_LIMIT_ERROR));
+    }
     let index = mapped.first().map_or(0, |&(_, index)| index);
     let source = doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect);
-    let rect =
-        glyph_artboard_room(doc, source).ok_or_else(|| crate::EngineError::Other("There is no room on the canvas for the glyph artboard.".into()))?;
+    let rect = glyph_artboard_room(doc, source)?;
     let name = format!("U+{:04X}", u32::from(ch));
     crate::cmd::layer::artboard_new(session, &json!({"name": name, "x": rect.x0, "y": rect.y0, "width": source.width(), "height": source.height()}))
 }
 
-fn glyph_artboard_room(doc: &Document, source: Rect) -> Option<Rect> {
-    let doc = doc.without_edit_modes();
+fn glyph_artboard_room(doc: &Document, source: Rect) -> crate::Result<Rect> {
     let (width, height) = (source.width(), source.height());
+    if !side_in_range(width) || !side_in_range(height) {
+        return Err(side_error("artboard.new", doc.units));
+    }
+    let doc = doc.without_edit_modes();
     let at = |x, y| Rect::new(x, y, x + width, y + height);
     let mut obstacles: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
     // Export assigns artwork by its bounds center. Represent each center by the smallest
@@ -173,11 +182,13 @@ fn glyph_artboard_room(doc: &Document, source: Rect) -> Option<Rect> {
     obstacles.extend(
         outline_sources(&doc).map(|source| source.center).filter(|&p| canvas.contains(p)).map(|p| Rect::new(p.x, p.y, p.x.next_up(), p.y.next_up())),
     );
-    let in_canvas = |r: Rect| r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1;
+    let usable = |r: Rect| {
+        r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1 && side_in_range(r.width()) && side_in_range(r.height())
+    };
     let right = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max).unwrap_or(source.x1);
     let preferred = at(right + ARTBOARD_GAP, source.y0);
-    if in_canvas(preferred) && obstacles.iter().all(|r| !(preferred.x0 < r.x1 && preferred.x1 > r.x0 && preferred.y0 < r.y1 && preferred.y1 > r.y0)) {
-        return Some(preferred);
+    if usable(preferred) && obstacles.iter().all(|r| !(preferred.x0 < r.x1 && preferred.x1 > r.x0 && preferred.y0 < r.y1 && preferred.y1 > r.y0)) {
+        return Ok(preferred);
     }
     let neighbors = doc.artboards.iter().flat_map(|board| {
         let r = board.rect;
@@ -188,11 +199,13 @@ fn glyph_artboard_room(doc: &Document, source: Rect) -> Option<Rect> {
             ArtboardSide::Right => at(r.x1 + ARTBOARD_GAP, r.y0),
         })
     });
-    first_free_neighbor(&obstacles, neighbors.filter(|&r| in_canvas(r)), width, height).or_else(|| {
-        // Look within one glyph size and the usual gap of the source before sweeping the canvas.
-        let nearby = source.inflate(width + ARTBOARD_GAP, height + ARTBOARD_GAP).intersect(canvas);
-        first_free_artboard_rect(&obstacles, nearby, width, height).or_else(|| first_free_artboard_rect(&obstacles, canvas, width, height))
-    })
+    first_free_neighbor(&obstacles, neighbors.filter(|&r| usable(r)), width, height)
+        .or_else(|| {
+            // Look within one glyph size and the usual gap of the source before sweeping the canvas.
+            let nearby = source.inflate(width + ARTBOARD_GAP, height + ARTBOARD_GAP).intersect(canvas);
+            first_free_artboard_rect(&obstacles, nearby, width, height).or_else(|| first_free_artboard_rect(&obstacles, canvas, width, height))
+        })
+        .ok_or_else(|| crate::EngineError::Other("There is no room on the canvas for the glyph artboard.".into()))
 }
 
 fn first_free_neighbor(obstacles: &[Rect], candidates: impl Iterator<Item = Rect>, width: f64, height: f64) -> Option<Rect> {
@@ -314,11 +327,36 @@ impl GlyphColumnSweep {
     }
 }
 
+fn glyph_span_lower_bound(min: f64, size: f64) -> f64 {
+    if min >= 0. || min + size > min {
+        return min;
+    }
+    // A side can round up when it reaches at least half the gap to the next float.
+    // That gap never grows as negative starts approach zero, so binary search
+    // the ordered bit patterns of their magnitudes.
+    let (mut low, mut high) = (0, (-min).to_bits());
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let x = -f64::from_bits(mid);
+        if x.next_up() - x <= 2. * size {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    -f64::from_bits(low)
+}
+
 fn first_free_artboard_rect(obstacles: &[Rect], area: Rect, width: f64, height: f64) -> Option<Rect> {
-    // A free rectangle can slide left and then up until it reaches the search area's edge
-    // or an obstacle edge. Only those positions need to be considered.
+    // Sweep the area and obstacle ends, advancing each start past any rounding collapse.
     let candidates = |min, max, edge: fn(&Rect) -> f64, size| {
-        let mut starts: Vec<_> = std::iter::once(min).chain(obstacles.iter().map(edge)).filter(|&x| x >= min && x + size <= max).collect();
+        let lower = glyph_span_lower_bound(min, size);
+        let mut starts: Vec<_> = std::iter::once(lower)
+            .chain(obstacles.iter().map(edge).filter(|&x| x > lower))
+            // At a midpoint, rounding to even can collapse one start and advance the next.
+            .map(|x| if x + size == x { x.next_up() } else { x })
+            .filter(|&x| x + size <= max && side_in_range((x + size) - x))
+            .collect();
         starts.sort_unstable_by(f64::total_cmp);
         starts.dedup();
         starts
@@ -593,10 +631,7 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
     } else {
         None
     };
-    let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
-    if lines.len() > 20 || lines.iter().any(|line| line.chars().take(81).count() > 80) {
-        return Err("Use 1 to 20 proof lines of up to 80 characters each.".into());
-    }
+    let lines = proof_lines(sample, false)?;
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
     for (index, line) in lines.into_iter().enumerate() {
@@ -675,13 +710,26 @@ pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
     output.into_bytes()
 }
 
-pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+fn proof_lines(sample: &str, truncate_single_line: bool) -> Result<Vec<&str>, String> {
     let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
-    if lines.len() == 1 {
-        return proof(bytes, lines[0], letters, features);
+    if truncate_single_line && lines.len() == 1 {
+        return Ok(lines);
     }
     if lines.len() > 20 || lines.iter().any(|line| line.chars().take(81).count() > 80) {
         return Err("Use 1 to 20 proof lines of up to 80 characters each.".into());
+    }
+    Ok(lines)
+}
+
+/// Checks the PNG proof's sample limits before a save destination is chosen.
+pub fn validate_png_sample(sample: &str) -> Result<(), String> {
+    proof_lines(sample, true).map(|_| ())
+}
+
+pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let lines = proof_lines(sample, true)?;
+    if lines.len() == 1 {
+        return proof(bytes, lines[0], letters, features);
     }
     let mut sheet = tiny_skia::Pixmap::new(840, 180 * lines.len() as u32).ok_or("Cannot allocate the proof sheet.")?;
     for (index, line) in lines.iter().enumerate() {
@@ -1153,6 +1201,113 @@ mod tests {
         session.execute("document.setFontSettings", &by_name).unwrap();
         assert_eq!(session.execute("document.fontCoverage", &coverage).unwrap(), before);
         assert!(session.execute("document.addGlyphArtboard", &add).is_ok());
+    }
+
+    #[test]
+    fn glyph_artboard_skips_slots_that_round_to_zero() {
+        let mut doc = Document::new(1e-12, 1e-12);
+        doc.artboards[0].name = "A".into();
+        let mut reference = doc.artboards[0].clone();
+        reference.id = doc.next_artboard_id();
+        reference.name = "Reference".into();
+        reference.rect = Rect::new(1_000_000., 0., 1_000_100., 100.);
+        doc.artboards.push(reference);
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        let added = doc.artboards[2].rect;
+        assert!(added.width() > 0. && added.height() > 0.);
+        assert!(added.intersect(doc.artboards[0].rect).area() <= 0.);
+        assert!(added.x0 < doc.artboards[1].rect.x0);
+
+        let width = 1e-12;
+        let height = 1e-12;
+        let area = Rect::new(-1_000_000., -1_000_000., 100., 100.);
+        let obstacle = Rect::new(area.x0, area.y0, 0., 0.);
+        let fallback = first_free_artboard_rect(&[obstacle], area, width, height).unwrap();
+        assert!(fallback.width() > 0. && fallback.height() > 0.);
+        assert!(fallback.intersect(obstacle).area() <= 0.);
+        assert!(first_free_artboard_rect(&[], area, width, height).is_some());
+        assert!(first_free_artboard_rect(&[], Rect::new(-1_000_000., -1_000_000., -900_000., -900_000.), width, height).is_none());
+        assert!(glyph_artboard_room(doc, Rect::new(0., 0., 0., height)).is_err());
+    }
+
+    #[test]
+    fn glyph_artboard_fallback_finds_tiny_space_beyond_the_origin() {
+        for transpose in [false, true] {
+            let mut doc = Document::new(1e-12, 1e-12);
+            doc.artboards[0].name = "A".into();
+            for (start, end) in [(-30., 0.), (0., 1_000_000.)] {
+                let mut reference = doc.artboards[0].clone();
+                reference.id = doc.next_artboard_id();
+                reference.name = "Reference".into();
+                reference.rect =
+                    if transpose { Rect::new(-1_000_000., start, 1_000_000., end) } else { Rect::new(start, -1_000_000., end, 1_000_000.) };
+                doc.artboards.push(reference);
+            }
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+
+            session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+            let doc = &session.doc().unwrap().doc;
+            let added = doc.artboards.last().unwrap().rect;
+            assert!(side_in_range(added.width()) && side_in_range(added.height()));
+            assert!(doc.artboards[..3].iter().all(|board| added.intersect(board.rect).area() <= 0.));
+            assert!(if transpose { added.y1 <= -30. } else { added.x1 <= -30. });
+        }
+    }
+
+    #[test]
+    fn glyph_artboard_fallback_advances_past_a_rounded_obstacle_edge() {
+        let edge = 1024_f64;
+        let end = edge.next_up().next_up();
+        let width = (edge.next_up() - edge) / 2.;
+        let area = Rect::new(edge - 1., 0., end + 1., 1.);
+        let obstacles = [Rect::new(area.x0, area.y0, edge, area.y1), Rect::new(end, area.y0, area.x1, area.y1)];
+        let added = first_free_artboard_rect(&obstacles, area, width, 1.).unwrap();
+        assert!(added.x0 >= edge && added.x1 <= end && added.width() > 0.);
+    }
+
+    #[test]
+    fn glyph_artboard_limit_counts_only_mapped_characters() {
+        let mut doc = Document::new(10., 10.);
+        let template = doc.artboards[0].clone();
+        let limit = 65_000;
+        for (i, ch) in ('A'..).filter(|&ch| supported_glyph(ch)).take(limit - 1).enumerate() {
+            let mut board = template.clone();
+            board.id = (i + 2) as u32;
+            board.name = format!("U+{:04X}", u32::from(ch));
+            doc.artboards.push(board);
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let add = |ch| json!({"character": ch});
+        session.execute("document.addGlyphArtboard", &add('!')).unwrap();
+        let undo_steps = session.journal.len();
+        let error = session.execute("document.addGlyphArtboard", &add('?')).unwrap_err().to_string();
+        assert!(error.contains("65,000"), "{error}");
+        assert_eq!(session.journal.len(), undo_steps);
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), limit + 1);
+    }
+
+    #[test]
+    fn glyph_artboard_reports_invalid_source_dimensions() {
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        // There is room under the source, but its width exceeds the artboard creation limit.
+        let width = 3_999_900.;
+        session.execute("artboard.setProps", &json!({"index": 0, "width": width})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
+        let undo_steps = session.journal.len();
+        let error = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap_err().to_string();
+        assert!(error.contains("width and height must be more than 0 and at most"), "{error}");
+        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
+        assert_eq!(session.journal.len(), undo_steps);
     }
 
     #[test]

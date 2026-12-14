@@ -11,11 +11,9 @@ use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::table::Table;
-#[cfg(test)]
-use vectorcraft_engine::font_export::Letters;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs,
-    require_saved_artboard_name_mapping,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, collect_spaced, export, glyph_artboards,
+    glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_png_sample,
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -261,6 +259,14 @@ impl Studio {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
         }
+        if ext == "csv" && app.files_host().files().browser_saves() {
+            let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
+            file_asks::save(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |_, _| Ok(serde_json::Value::Null));
+            return Ok(());
+        }
+        if ext == "png" {
+            validate_png_sample(&self.sample)?;
+        }
         if ext == "kern" {
             let params = serde_json::json!({
                 "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
@@ -319,27 +325,26 @@ impl Studio {
             self.checked_format = Some("TTF");
             return Ok(());
         }
+        self.save_font(app, ext, &letters)
+    }
+
+    fn save_font(&self, app: &mut VectorcraftApp, ext: &str, letters: &Letters) -> Result<(), String> {
         letters.check_format(ext)?;
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
         } else if ext == "csv" {
-            PickRequest::save("font spacing proof").file_name("font-spacing.csv").suggested_extension("csv").filter("CSV", &["csv"])
+            spacing_csv_request()
         } else {
             PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext])
         };
         if app.files_host().files().browser_saves() {
-            let bytes = if matches!(ext, "png" | "csv") {
-                let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
+            let bytes = if ext == "png" {
+                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                if ext == "csv" {
-                    let rows = vectorcraft_engine::font_export::spacing_proof(&bytes, sample, &letters, &self.features)?;
-                    vectorcraft_engine::font_export::spacing_csv(&rows)
-                } else {
-                    let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
-                    image.encode_png().map_err(|e| e.to_string())?
-                }
+                let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
+                image.encode_png().map_err(|e| e.to_string())?
             } else {
-                export(&letters, &self.family, &self.pairs, ext)?
+                export(letters, &self.family, &self.pairs, ext)?
             };
             file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
         } else {
@@ -363,6 +368,10 @@ impl Studio {
         }
         Ok(())
     }
+}
+
+fn spacing_csv_request() -> PickRequest {
+    PickRequest::save("font spacing proof").file_name("font-spacing.csv").suggested_extension("csv").filter("CSV", &["csv"])
 }
 
 fn coverage_ui(
@@ -397,20 +406,23 @@ fn coverage_ui(
             }
         }
         if !missing.is_empty() {
-            let can_add = studio.sequence.is_empty() && require_saved_artboard_name_mapping(doc).is_ok();
-            if !can_add {
-                ui.label(tr(ARTBOARD_NAME_MAPPING_GUIDANCE));
+            let by_name = studio.sequence.is_empty() && require_saved_artboard_name_mapping(doc).is_ok();
+            let at_capacity = glyphs.len() >= MAX_MAPPED_GLYPHS;
+            let unavailable = if !by_name {
+                Some(ARTBOARD_NAME_MAPPING_GUIDANCE)
+            } else if at_capacity {
+                Some("The font already has the maximum number of mapped glyphs.")
+            } else {
+                None
+            };
+            if let Some(reason) = unavailable {
+                Notice::new(Tone::Neutral, tr(reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
             ui.push_id("missing-glyphs", |ui| {
                 let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
                 ui.horizontal_wrapped(|ui| {
                     for &ch in &missing[page] {
-                        if ui
-                            .push_id(ch, |ui| ui.add_enabled(can_add, egui::Button::new(glyph_label(ch))))
-                            .inner
-                            .on_hover_text(tr("Add glyph artboard"))
-                            .clicked()
-                        {
+                        if glyph_button(ui, ch, tr("Add glyph artboard"), unavailable.is_none()).clicked() {
                             add = Some(ch);
                             coverage_input.request_focus();
                         }
@@ -428,8 +440,7 @@ fn coverage_ui(
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
                 for &(ch, index) in &matching[page] {
-                    let label = glyph_label(ch);
-                    if ui.button(label).on_hover_text(tr("Go to glyph artboard")).clicked() {
+                    if glyph_button(ui, ch, tr("Go to glyph artboard"), true).clicked() {
                         jump = Some(index);
                     }
                 }
@@ -461,6 +472,26 @@ fn glyph_page(ui: &mut egui::Ui, count: usize, page: &mut usize, lang: crate::i1
 
 fn glyph_label(ch: char) -> String {
     format!("{ch}  U+{:04X}", u32::from(ch))
+}
+
+fn glyph_button(ui: &mut egui::Ui, ch: char, action: &str, enabled: bool) -> egui::Response {
+    let label = glyph_label(ch);
+    let id = ui.make_persistent_id(ch);
+    // Allocate directly in the wrapping row so the whole button moves to the next line.
+    let response = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        let style: egui::widget_style::ButtonStyle = ui.widget_style(id, &Default::default());
+        let button = egui::WidgetAtom::new(&label).id(id).sense(egui::Sense::click());
+        let response = style.atom_layout.apply(button).show(ui).response;
+        if let Some(cursor) = ui.visuals().interact_cursor
+            && response.hovered()
+        {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+        response
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(format!("{label} {action}")));
+    response.on_hover_text(action)
 }
 
 fn matches_glyph(ch: char, filter: &str) -> bool {
@@ -959,6 +990,204 @@ mod tests {
         assert_eq!(studio.pairs, "AA -20");
         assert!(studio.spacing.is_none() && studio.preview.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn png_proof_checks_the_sample_before_asking_for_a_file() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A\n".repeat(21), ..Default::default() };
+        studio.perform_action(&mut app, "png");
+        assert_eq!(studio.error, "Use 1 to 20 proof lines of up to 80 characters each.");
+        assert!(picker.requests().is_empty());
+
+        studio.sample = format!("A\n{}", "é".repeat(81));
+        studio.perform_action(&mut app, "png");
+        assert!(!studio.error.is_empty());
+        assert!(picker.requests().is_empty());
+
+        studio.sample = format!("{}{}", "A\r\n".repeat(19), "é".repeat(80));
+        studio.perform_action(&mut app, "png");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 1);
+        picker.cancel();
+        file_asks::poll(&mut app);
+        assert!(picker.written().is_empty());
+
+        studio.sample = "A".repeat(81);
+        studio.perform_action(&mut app, "png");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_csv_saves_the_displayed_rows() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let shape = shapes::rectangle(Rect::new(20., 50., 230., 200.));
+        let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let picker = crate::tests::picks::scripted_web(&mut app);
+        let mut studio = Studio { family: "Proof".into(), sample: "A".into(), ..Default::default() };
+        studio.build(&mut app, "spacing")?;
+        let expected = vectorcraft_engine::font_export::spacing_csv(studio.spacing.as_deref().ok_or("Missing spacing rows")?);
+        // A different sample would produce different bytes if this action rebuilt the proof.
+        studio.sample = "AA".into();
+        studio.build(&mut app, "csv")?;
+        picker.answer_saved("spacing.csv", None);
+        file_asks::poll(&mut app);
+        assert_eq!(picker.file("spacing.csv"), Some(expected));
+
+        studio.build(&mut app, "csv")?;
+        picker.fail("Could not save spacing.csv");
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Could not save spacing.csv");
+        assert!(studio.spacing.is_some());
+
+        studio.spacing = None;
+        assert!(studio.build(&mut app, "csv").is_err());
+        assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_names_navigation_and_addition_in_the_tree() {
+        use egui::accesskit::Role;
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        for disabled in [false, true] {
+            if disabled {
+                doc.unknown.insert(KEY.into(), serde_json::json!({"sequence": "A"}));
+            }
+            let mut studio = Studio { coverage: "AB".into(), ..Default::default() };
+            let mut harness = Harness::builder().build_ui(|ui| {
+                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+            });
+            harness.get_by_label("Glyph coverage").click();
+            harness.run();
+            for (label, is_disabled) in [("A  U+0041 Go to glyph artboard", false), ("B  U+0042 Add glyph artboard", disabled)] {
+                let button = harness.get_by_label(label);
+                assert_eq!(button.accesskit_node().role(), Role::Button);
+                assert_eq!(button.accesskit_node().is_disabled(), is_disabled);
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_coverage_focus_follows_the_character_when_mappings_change() -> Result<(), String> {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut app = app_with_artboards(&[]);
+        let d = add_glyph_artboard(&mut app, 'D')?;
+        let mut studio = Studio { coverage: "ABCD".into(), ..Default::default() };
+        let action = std::cell::Cell::new((None, None));
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, app: &mut VectorcraftApp| {
+                let doc = &app.session.active().unwrap().doc;
+                let next = coverage_ui(ui, &mut studio, doc, crate::i18n::Lang::EN);
+                if next != (None, None) {
+                    action.set(next);
+                }
+            },
+            app,
+        );
+        harness.get_by_label("Glyph coverage").click();
+        harness.run();
+
+        let add_b = "B  U+0042 Add glyph artboard";
+        harness.get_by_label(add_b).focus();
+        harness.run();
+        assert!(harness.get_by_label(add_b).is_focused());
+        add_glyph_artboard(harness.state_mut(), 'B')?;
+        harness.run();
+        let c_inherited_focus = harness.get_by_label("C  U+0043 Add glyph artboard").is_focused();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        let after_addition = action.take();
+
+        let go_to_d = "D  U+0044 Go to glyph artboard";
+        harness.get_by_label(go_to_d).focus();
+        harness.run();
+        assert!(harness.get_by_label(go_to_d).is_focused());
+        add_glyph_artboard(harness.state_mut(), 'C')?;
+        harness.run();
+        let d_kept_focus = harness.get_by_label(go_to_d).is_focused();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(!c_inherited_focus, "C inherited focus from the removed Add B button");
+        assert_eq!(after_addition, (None, None));
+        assert!(d_kept_focus, "Go to D lost focus when C entered the list before it");
+        assert_eq!(action.get(), (Some(d), None));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_wraps_whole_buttons() {
+        let context = egui::Context::default();
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            for (action, enabled) in [("Go to glyph artboard", true), ("Add glyph artboard", false)] {
+                ui.push_id(action, |ui| {
+                    let (first, second) =
+                        ui.horizontal_wrapped(|ui| (glyph_button(ui, 'A', action, enabled).rect, glyph_button(ui, 'B', action, enabled).rect)).inner;
+                    let narrow_width = first.width() + ui.spacing().item_spacing.x + second.width() * 0.65;
+                    ui.push_id("narrow", |ui| {
+                        ui.set_max_width(narrow_width);
+                        ui.horizontal_wrapped(|ui| {
+                            let first = glyph_button(ui, 'A', action, enabled).rect;
+                            let wrapped = glyph_button(ui, 'B', action, enabled).rect;
+                            assert!(wrapped.top() >= first.bottom(), "{action}: the second button should start a new row");
+                            assert!(wrapped.width() >= second.width() - 1.0, "{action}: the button should keep its full width");
+                            assert!(wrapped.height() <= second.height() + 1.0, "{action}: the label should stay on one line");
+                        });
+                    });
+                });
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn glyph_coverage_disables_addition_at_the_mapped_limit() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut doc = Document::new(275., 275.);
+        let template = doc.artboards[0].clone();
+        let limit = 65_000;
+        for (i, ch) in ('A'..).filter(|ch| !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}')).take(limit).enumerate()
+        {
+            let mut board = template.clone();
+            board.id = (i + 2) as u32;
+            board.name = format!("U+{:04X}", u32::from(ch));
+            doc.artboards.push(board);
+        }
+        let last = doc.artboards.pop().unwrap();
+        for at_limit in [false, true] {
+            if at_limit {
+                doc.artboards.push(last.clone());
+            }
+            let mut studio = Studio { coverage: "!".into(), coverage_filter: "A".into(), ..Default::default() };
+            let mut harness = Harness::builder().build_ui(|ui| {
+                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+            });
+            harness.get_by_label("Glyph coverage").click();
+            harness.run();
+            let add = harness.get_by_label("!  U+0021 Add glyph artboard");
+            assert_eq!(add.accesskit_node().is_disabled(), at_limit);
+            assert!(!harness.get_by_label("A  U+0041 Go to glyph artboard").accesskit_node().is_disabled());
+            if at_limit {
+                harness.get_by_label("The font already has the maximum number of mapped glyphs.");
+            }
+        }
     }
 
     #[test]
