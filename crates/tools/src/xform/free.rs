@@ -8,9 +8,9 @@
 //! corner on the diagonal through the opposite corner. After a rotation the box stays turned with
 //! the selection, as the Selection tool's does: its handles scale, shear and distort along the selection's own sides.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
@@ -111,6 +111,21 @@ pub fn shear_for_side(r: Rect, h: Handle, d: Vec2, from_center: bool) -> Affine 
         }
     };
     Affine::translate(o.to_vec2()) * m * Affine::translate(-o.to_vec2())
+}
+
+/// The displayed shear angle in degrees, with the same sign as the Shear tool.
+pub(crate) fn shear_angle(handle: Handle, a: Affine) -> f64 {
+    let [_, vertical, horizontal, ..] = a.as_coeffs();
+    let slope = if matches!(handle, Handle::Top | Handle::Bottom) { horizontal } else { vertical };
+    0.0 - slope.atan().to_degrees()
+}
+
+/// The shear cursor along the handle's edge at its angle on screen.
+pub(crate) fn shear_cursor(handle: Handle, shown: f64) -> Cursor {
+    match screen_handle(handle, shown) {
+        Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
+        _ => Cursor::ShearV,
+    }
 }
 
 /// Corner index (TL, TR, BR, BL) for a corner handle.
@@ -239,11 +254,7 @@ impl FreeTransformTool {
             }
             Op::Shear(h) => {
                 let a = shear_for_side(bx.rect, h, local, m.alt);
-                // The shear's slope, read from the matrix the preview applies, labeled with the
-                // angle the Shear tool shows for the same slant.
-                let [_, vertical, horizontal, ..] = a.as_coeffs();
-                let k = if matches!(h, Handle::Top | Handle::Bottom) { horizontal } else { vertical };
-                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", 0.0 - k.atan().to_degrees())));
+                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(h, a))));
                 bx.conjugate(a)
             }
             Op::Rotate => {
@@ -359,10 +370,7 @@ impl Tool for FreeTransformTool {
         match self.drag.map(|d| d.op).or_else(|| self.classify(cx, &bx, p, m)) {
             Some(Op::Rotate) => Cursor::rotate_about_in_view(bx.center(), p, cx.view_angle()),
             Some(Op::Move) => Cursor::Move,
-            Some(Op::Shear(h)) => match screen_handle(h, shown) {
-                Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
-                _ => Cursor::ShearV,
-            },
+            Some(Op::Shear(h)) => shear_cursor(h, shown),
             Some(Op::Scale(h)) => handle_cursor(h, shown),
             Some(Op::Corners(..)) => Cursor::Crosshair,
             None => Cursor::Arrow,
@@ -465,7 +473,7 @@ mod tests {
         let mut add = |r: Rect| {
             let id = d.alloc_id();
             let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
-            d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
             id
         };
         let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));

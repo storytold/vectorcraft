@@ -1,38 +1,160 @@
-//! Keeps the custom title bar's undecorated window truly borderless on Windows (#1758).
+//! Resolves startup title bars and keeps undecorated windows borderless.
 //!
-//! winit 0.30 gives an undecorated window the `WS_CAPTION | WS_BORDER` styles and hides the
-//! non-client area by spreading the client rect over it (`WM_NCCALCSIZE`). On some systems the
-//! desktop compositor still reserves that frame for the window surface: the content is drawn
-//! offset by the caption and border while the pointer keeps the un-offset client coordinates, so
-//! it no longer points at what is drawn under it (rust-windowing/winit#2419; PhotoCraft fixed the
-//! same in storytold/photocraft#2401). [`service`] strips the two styles and has Windows
-//! recalculate the frame; winit puts them back whenever it changes the window flags (maximize,
-//! restore, …), so the returned guard runs every frame.
+//! winit 0.30 gives an undecorated window the `WS_CAPTION | WS_BORDER` styles, and on some systems
+//! the desktop compositor still reserves that frame for the window surface: the content is drawn
+//! offset by the caption and border while the pointer keeps the un-offset client coordinates
+//! (rust-windowing/winit#2419). `craft::window::native::NativeWindow::keep_borderless` takes the two styles
+//! off and keeps a maximize clear of the taskbar on every edge (#1977, #3242, #3723), one pixel
+//! short of an auto-hidden taskbar's edge, and leaves a full-screen window alone. winit puts the
+//! styles back whenever it changes the window flags (maximize, restore, …), so [`service`]'s guard
+//! runs every frame.
 //!
-//! Windows sizes a maximize by the frame its styles describe, so a window maximized while its
-//! caption is gone is sized without one: its rect covers the whole monitor, taskbar included, and
-//! the shell reads a caption-less window covering its monitor as a full-screen app (#1977). With
-//! the taskbar on the top or a side edge, the strip between the window's edge and the client area
-//! that winit pins to the work area (`WM_NCCALCSIZE`) is drawn as a classic title bar (#3242,
-//! #3723). The guard therefore also moves a parked maximize's rect back inside the work area on
-//! every edge, plus its own frame, clear of the taskbar wherever it is, and repaints the window, as
-//! PhotoCraft does (storytold/photocraft#3308, storytold/photocraft#5237).
-//!
-//! An auto-hidden taskbar reserves no work area, so that move leaves a maximize covering the whole
-//! monitor. In PhotoCraft the taskbar then did not show when the pointer reached its edge
-//! (storytold/photocraft#4845). On each edge with an auto-hidden taskbar the guard stops the window
-//! one pixel short of the monitor instead, as PhotoCraft does (storytold/photocraft#6878).
+//! Floating panels and dialogs that draw their own title bar (Preferences, a floating Color panel)
+//! are undecorated winit windows as well, and on the same systems their content was drawn offset
+//! by the caption and border too (#10797). `Hooks` records those windows as eframe makes them and
+//! runs the same guard on each one in each of its frames.
 
-/// Run once per frame; a no-op once the window is borderless.
-pub type WindowFrameFn = Box<dyn FnMut()>;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use craft::host::target::{Os, Runtime, WindowKind};
+use craft::window::policy::{Backend, CaptionFamily, Decision, DesktopKind, Frame, LayoutWatch, TitleBarPref, decide};
+use craft::window::{Layout, Prefix};
+use serde_json::Value;
+
+/// Resolve the saved main-window preferences. On Linux and the BSDs, the app-drawn frame on
+/// desktops that supply their own is an opt-in. The shared policy supplies captions and overrides.
+pub(crate) fn startup_titlebar(
+    backend: Backend,
+    desktop_titlebar_preference: bool,
+    engine_pref: impl Fn(&str) -> Option<Value>,
+    read_env: impl Fn(&str) -> Option<String>,
+    shared_policy: impl FnOnce(TitleBarPref) -> Decision,
+) -> (Decision, bool) {
+    let enabled = |key| engine_pref(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let pref = if enabled("systemTitleBar") { TitleBarPref::System } else { TitleBarPref::Integrated };
+    let mut decision = shared_policy(pref);
+    if !desktop_titlebar_preference {
+        return (decision, false);
+    }
+
+    let desktop_keeps_frame = backend != Backend::Wayland || decision.desktop.ssd != Some(false) || decision.desktop.kind == DesktopKind::Tiling;
+    if decision.overridden.is_none() && pref == TitleBarPref::Integrated {
+        let app_titlebar = enabled("appTitleBar");
+        if !app_titlebar && desktop_keeps_frame {
+            decision.frame = Frame::Native;
+        } else if app_titlebar && decision.desktop.kind == DesktopKind::Tiling {
+            decision.frame = opted_into_tiling_frame(backend, &decision, read_env);
+        }
+    }
+    (decision, desktop_keeps_frame)
+}
+
+/// The shared policy only integrates the frame on a tiling desktop when forced. Reuse that
+/// decision for the saved opt-in while preserving the caption settings the normal launch reads.
+fn opted_into_tiling_frame(backend: Backend, decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Frame {
+    let mut frame = decide(Os::Linux, Runtime::Native, backend, &decision.desktop, WindowKind::Main, TitleBarPref::Integrated, Some("app")).frame;
+    if let Frame::Integrated(captions) = &mut frame {
+        captions.layout = LayoutWatch::new(decision).layout().clone();
+        let app = Prefix::new("VECTORCRAFT");
+        let shared = Prefix::default();
+        let env = |app: String, shared: String| read_env(&app).or_else(|| read_env(&shared));
+        if let Some(family) = env(app.caption_style_var(), shared.caption_style_var()).as_deref().and_then(CaptionFamily::parse) {
+            captions.family = family;
+        }
+        if let Some(layout) = caption_layout(read_env) {
+            captions.layout = layout;
+        }
+    }
+    frame
+}
+
+fn caption_layout(read_env: impl Fn(&str) -> Option<String>) -> Option<Layout> {
+    read_env(&Prefix::new("VECTORCRAFT").caption_layout_var())
+        .or_else(|| read_env(&Prefix::default().caption_layout_var()))
+        .as_deref()
+        .map(Layout::parse)
+        .filter(|l| !l.left.is_empty() || !l.right.is_empty())
+}
+
+/// Install after the shared runtime. Keep the app's explicit layout through desktop refreshes,
+/// and record focus loss as well as gain so later desktop layout changes still reach the frame.
+pub(crate) fn install_caption_layout(ctx: &egui::Context, read_env: impl Fn(&str) -> Option<String>) {
+    let host = craft::ui::runtime::windows::WindowHost::of(ctx);
+    if let Some(desktop) = host.desktop() {
+        let decision = Decision { frame: host.frame(), overridden: None, desktop };
+        ctx.add_plugin(CaptionLayout { layouts: LayoutWatch::new(&decision), explicit: caption_layout(read_env), focused: false });
+    }
+}
+
+/// The host also forwards input when a hidden window runs logic without a UI pass.
+pub(crate) fn caption_layout_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if let Some(layouts) = ctx.plugin_opt::<CaptionLayout>() {
+        egui::Plugin::input_hook(&mut *layouts.lock(), ctx, raw);
+    }
+}
+
+struct CaptionLayout {
+    layouts: LayoutWatch,
+    explicit: Option<Layout>,
+    focused: bool,
+}
+
+impl egui::Plugin for CaptionLayout {
+    fn debug_name(&self) -> &'static str {
+        "vectorcraft.caption_layout"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        let focused = raw.viewports.get(&egui::ViewportId::ROOT).and_then(|info| info.focused).unwrap_or(raw.focused);
+        let gained = focused && !self.focused;
+        // Record loss too, even though only a gain rereads desktop settings.
+        self.focused = focused;
+        if gained {
+            self.layouts.on_focus();
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        use craft::ui::runtime::windows::WindowHost;
+
+        let ctx = ui.ctx();
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        let layout = self.explicit.as_ref().unwrap_or(self.layouts.layout());
+        let host = WindowHost::of(ctx);
+        if let Frame::Integrated(mut captions) = host.frame()
+            && captions.layout != *layout
+            && let Some(desktop) = host.desktop()
+        {
+            captions.layout = layout.clone();
+            host.set_root_frame(Decision { frame: Frame::Integrated(captions), overridden: None, desktop });
+        }
+    }
+}
+
+/// Run once per frame with whether the window is in full screen; a no-op once the window is
+/// borderless.
+pub type WindowFrameFn = Box<dyn FnMut(bool)>;
+
+/// Whether the main window is in full screen, read from a frame's input. eframe runs the input
+/// hook for floating panels and dialogs too, and their own viewport's state is not the main
+/// window's.
+pub fn main_window_fullscreen(raw: &egui::RawInput) -> bool {
+    raw.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.fullscreen).unwrap_or(false)
+}
+
+#[cfg(all(windows, feature = "wgpu"))]
+pub use platform::Hooks;
 pub use platform::service;
 
 #[cfg(all(windows, feature = "wgpu"))]
 mod platform {
-    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-    use winsafe::prelude::Handle;
-    use winsafe::{AtomStr, HWND, HwndPlace, POINT, SIZE, co};
+    use craft::window::native::NativeWindow;
 
     /// A guard that keeps the window borderless each frame, or `None` with the system title bar
     /// (the window is decorated) or when its handle can't be found.
@@ -40,108 +162,40 @@ mod platform {
         if !custom_titlebar {
             return None;
         }
-        let target = match cc.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Win32(h) => h.hwnd.get(),
-            _ => return None,
-        };
-        let hwnd = find_window(target)?;
-        reapply(&hwnd);
-        Some(Box::new(move || reapply(&hwnd)))
+        let window = NativeWindow::of_handle(cc)?;
+        window.keep_borderless(false);
+        Some(Box::new(move |fullscreen| {
+            window.keep_borderless(fullscreen);
+        }))
     }
 
-    /// One pass of the per-frame guard: the styles winit put back come off again, and a parked
-    /// maximize stays clear of the taskbar.
-    fn reapply(hwnd: &HWND) {
-        strip(hwnd);
-        keep_clear_of_the_taskbar(hwnd);
-    }
+    /// The undecorated windows of floating panels and dialogs, which [`Hooks`] records.
+    static SECONDARY: std::sync::LazyLock<super::Viewports<NativeWindow>> = std::sync::LazyLock::new(super::Viewports::default);
 
-    /// The top-level window with the given raw handle: `EnumWindows` hands out real `HWND`s, so
-    /// this needs no `unsafe` to wrap a raw one.
-    fn find_window(target: isize) -> Option<HWND> {
-        let mut found = None;
-        let _ = winsafe::EnumWindows(|hwnd| {
-            if hwnd.ptr() as isize == target {
-                found = Some(hwnd);
-                false
-            } else {
-                true
-            }
-        });
-        found
-    }
+    /// Keeps the undecorated windows of floating panels and dialogs borderless, as [`service`]
+    /// keeps the main window: the guard runs when eframe makes such a window and before each of its
+    /// frames. Set as [`eframe::NativeOptions::viewport_hooks`].
+    pub struct Hooks;
 
-    /// Removes `WS_CAPTION` (which includes `WS_BORDER`) and has Windows recalculate the frame;
-    /// the sizing border stays, so edge resizing and snapping keep working.
-    fn strip(hwnd: &HWND) {
-        let style = hwnd.style();
-        let without = style & !(co::WS::CAPTION | co::WS::BORDER);
-        if without.raw() == style.raw() {
-            return;
+    impl eframe::ViewportHooks for Hooks {
+        fn window_created(&self, viewport: egui::ViewportId, window: &winit::window::Window) {
+            SECONDARY.created(viewport, window.is_decorated(), NativeWindow::of_handle(window));
+            let fullscreen = window.fullscreen().is_some();
+            SECONDARY.with(viewport, |w| {
+                w.keep_borderless(fullscreen);
+            });
         }
-        hwnd.set_style(without);
-        let _ = hwnd.SetWindowPos(
-            HwndPlace::None,
-            POINT::new(),
-            SIZE::new(),
-            co::SWP::FRAMECHANGED | co::SWP::NOCOPYBITS | co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
-        );
-    }
 
-    /// [`super::clamped_rect`] for this frame's window: move a maximized window whose rect runs
-    /// under a taskbar on any edge back inside the work area plus its frame, and repaint it. A
-    /// maximized window that covers its whole monitor instead stops one pixel short of each edge
-    /// with an auto-hidden taskbar ([`super::short_of_autohide_taskbars`]). No-op otherwise.
-    fn keep_clear_of_the_taskbar(hwnd: &HWND) {
-        if !hwnd.IsZoomed() {
-            return;
+        fn window_destroyed(&self, viewport: egui::ViewportId) {
+            SECONDARY.destroyed(viewport);
         }
-        let (Ok(r), Ok(mi)) = (hwnd.GetWindowRect(), hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo()) else {
-            return;
-        };
-        let (m, w) = (mi.rcMonitor, mi.rcWork);
-        let (rect, monitor, work) = ((r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom), (w.left, w.top, w.right, w.bottom));
-        // The taskbars are looked up (a few `FindWindowEx` calls) only while the window covers its
-        // whole monitor, which it no longer does once trimmed.
-        let Some((left, top, right, bottom)) = super::clamped_rect(rect, monitor, work).or_else(|| {
-            super::covers(rect, monitor).then(|| super::short_of_autohide_taskbars(rect, monitor, work, &taskbar_edges(monitor))).flatten()
-        }) else {
-            return;
-        };
-        let (Some(width), Some(height)) = (right.checked_sub(left), bottom.checked_sub(top)) else {
-            return;
-        };
-        // The frame moves while winit keeps the client rect on the work area: `NOCOPYBITS` and the
-        // invalidation have the whole window drawn again instead of the old frame's pixels being
-        // copied into the custom title bar.
-        let _ = hwnd.SetWindowPos(
-            HwndPlace::None,
-            POINT { x: left, y: top },
-            SIZE { cx: width, cy: height },
-            co::SWP::FRAMECHANGED | co::SWP::NOCOPYBITS | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
-        );
-        let _ = hwnd.InvalidateRect(None, false);
-    }
 
-    /// The edges of `monitor` that have a taskbar, shown or auto-hidden: the primary monitor's
-    /// `Shell_TrayWnd` window and the other monitors' `Shell_SecondaryTrayWnd` windows.
-    fn taskbar_edges(monitor: super::Rect) -> Vec<super::Edge> {
-        let mut edges = Vec::new();
-        for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
-            let mut after: Option<HWND> = None;
-            // A monitor has at most one taskbar; the bound ends the walk if the shell keeps
-            // returning windows.
-            for _ in 0..64 {
-                let Ok(Some(tray)) = HWND::NULL.FindWindowEx(after.as_ref(), AtomStr::from_str(class), None) else {
-                    break;
-                };
-                if let Ok(r) = tray.GetWindowRect() {
-                    edges.extend(super::taskbar_edge((r.left, r.top, r.right, r.bottom), monitor));
-                }
-                after = Some(tray);
-            }
+        fn raw_input(&self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+            let fullscreen = raw_input.viewports.get(&raw_input.viewport_id).and_then(|v| v.fullscreen).unwrap_or(false);
+            SECONDARY.with(raw_input.viewport_id, |w| {
+                w.keep_borderless(fullscreen);
+            });
         }
-        edges
     }
 }
 
@@ -152,214 +206,148 @@ mod platform {
     }
 }
 
-/// How far a parked maximize reaches past a monitor or work-area edge: the resize border (about
-/// 8 pt at 100 %, more with DPI). Past that, a maximized window's rect is not parked but being
-/// dragged or snapped, and is left alone.
-const FRAME: i32 = 32;
-
-/// The rect to move a maximize to so it stays inside the work area on every edge, plus the resize
-/// border it was parked with, or `None` when it already does or `rect` (`left, top, right,
-/// bottom`, desktop coordinates) is not parked at its maximize place. `monitor` is the monitor's
-/// full rect and `work` its work area (the monitor less the taskbar) in the same coordinates. The
-/// border is read from the edges that have no taskbar, and every edge must sit that far outside
-/// either the monitor (where Windows puts a caption-less maximize) or the work area (where the
-/// guard puts it), so a rect it already moved is left alone. Platform-neutral so it is tested
-/// everywhere.
+/// The windows of the undecorated floating panels and dialogs, by viewport, while eframe holds
+/// them. A record holds `None` while [`Viewports::with`] has its window out. Platform-neutral so
+/// it is tested everywhere.
 #[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-fn clamped_rect(rect: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32), work: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
-    let (l, t, r, b) = rect;
-    let (ml, mt, mr, mb) = monitor;
-    let (wl, wt, wr, wb) = work;
-    if ml >= mr || mt >= mb || wl < ml || wt < mt || wr > mr || wb > mb || wl >= wr || wt >= wb {
-        return None;
+struct Viewports<H>(Mutex<HashMap<egui::ViewportId, Option<H>>>);
+
+impl<H> Default for Viewports<H> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
     }
-    // On an edge with a taskbar, the offsets from the monitor and from the work area can both
-    // look like a border, so only the edges without one are read.
-    let border = [
-        (ml == wl).then(|| ml.checked_sub(l)).flatten(),
-        (mt == wt).then(|| mt.checked_sub(t)).flatten(),
-        (mr == wr).then(|| r.checked_sub(mr)).flatten(),
-        (mb == wb).then(|| b.checked_sub(mb)).flatten(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|n| (0..=FRAME).contains(n))
-    .min()?;
-    let parked = |monitor: Option<i32>, work: Option<i32>| monitor == Some(border) || work == Some(border);
-    if !parked(ml.checked_sub(l), wl.checked_sub(l))
-        || !parked(mt.checked_sub(t), wt.checked_sub(t))
-        || !parked(r.checked_sub(mr), r.checked_sub(wr))
-        || !parked(b.checked_sub(mb), b.checked_sub(wb))
-    {
-        return None;
-    }
-    let corrected = (wl.checked_sub(border)?, wt.checked_sub(border)?, wr.checked_add(border)?, wb.checked_add(border)?);
-    (corrected != rect).then_some(corrected)
 }
 
-/// A rect in desktop coordinates: `(left, top, right, bottom)`, right and bottom exclusive.
 #[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-type Rect = (i32, i32, i32, i32);
-
-/// A monitor edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-enum Edge {
-    Left,
-    Top,
-    Right,
-    Bottom,
-}
-
-/// Whether `rect` reaches every edge of `monitor`, which the shell treats as a full-screen app.
-#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-fn covers(rect: Rect, monitor: Rect) -> bool {
-    rect.0 <= monitor.0 && rect.1 <= monitor.1 && rect.2 >= monitor.2 && rect.3 >= monitor.3
-}
-
-/// The edge of `monitor` that a taskbar with the rect `taskbar` sits on: the edge nearest the
-/// taskbar's center, or `None` when the taskbar does not overlap the monitor. An auto-hidden
-/// taskbar is parked mostly past its edge with a sliver left on the monitor, so its center can lie
-/// outside the monitor.
-#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-fn taskbar_edge(taskbar: Rect, monitor: Rect) -> Option<Edge> {
-    let (tl, tt, tr, tb) = (i64::from(taskbar.0), i64::from(taskbar.1), i64::from(taskbar.2), i64::from(taskbar.3));
-    let (ml, mt, mr, mb) = (i64::from(monitor.0), i64::from(monitor.1), i64::from(monitor.2), i64::from(monitor.3));
-    if tl >= tr || tt >= tb || ml >= mr || mt >= mb || tr <= ml || tl >= mr || tb <= mt || tt >= mb {
-        return None;
+impl<H> Viewports<H> {
+    /// eframe made `viewport`'s window, with `handle`. It is recorded when it is an undecorated
+    /// window other than the main one, which [`service`] keeps; otherwise any earlier record of the
+    /// viewport is removed, so a window made again with the system title bar is left alone.
+    fn created(&self, viewport: egui::ViewportId, decorated: bool, handle: Option<H>) {
+        let mut windows = self.lock();
+        match handle {
+            Some(handle) if viewport != egui::ViewportId::ROOT && !decorated => windows.insert(viewport, Some(handle)),
+            _ => windows.remove(&viewport),
+        };
     }
-    // The center and the distances are doubled, so nothing is rounded.
-    let (cx, cy) = (tl + tr, tt + tb);
-    [(Edge::Left, cx - 2 * ml), (Edge::Top, cy - 2 * mt), (Edge::Right, 2 * mr - cx), (Edge::Bottom, 2 * mb - cy)]
-        .into_iter()
-        .min_by_key(|&(_, distance)| distance)
-        .map(|(edge, _)| edge)
-}
 
-/// A maximize that covers its monitor, trimmed to stop one pixel short of the monitor on each of
-/// the `taskbars` edges where the work area reaches the monitor's edge (the taskbar there is
-/// auto-hidden). `None` when `rect` does not cover the monitor or nothing is trimmed.
-#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
-fn short_of_autohide_taskbars(rect: Rect, monitor: Rect, work: Rect, taskbars: &[Edge]) -> Option<Rect> {
-    if !covers(rect, monitor) {
-        return None;
+    /// eframe dropped `viewport`'s window.
+    fn destroyed(&self, viewport: egui::ViewportId) {
+        self.lock().remove(&viewport);
     }
-    let (mut l, mut t, mut r, mut b) = rect;
-    for edge in taskbars {
-        match edge {
-            Edge::Left if work.0 == monitor.0 => l = monitor.0.checked_add(1)?,
-            Edge::Top if work.1 == monitor.1 => t = monitor.1.checked_add(1)?,
-            Edge::Right if work.2 == monitor.2 => r = monitor.2.checked_sub(1)?,
-            Edge::Bottom if work.3 == monitor.3 => b = monitor.3.checked_sub(1)?,
-            _ => {}
+
+    /// Runs `f` on `viewport`'s recorded window, if any. The window is taken out of its record
+    /// while `f` runs, so window messages that `f` sends and that reach the hooks again do not wait
+    /// on the lock. It goes back only if the record is still there and empty: a window dropped or
+    /// made again for the viewport in the meantime wins.
+    fn with(&self, viewport: egui::ViewportId, f: impl FnOnce(&H)) {
+        let Some(handle) = self.lock().get_mut(&viewport).and_then(Option::take) else {
+            return;
+        };
+        f(&handle);
+        if let Some(slot @ None) = self.lock().get_mut(&viewport) {
+            *slot = Some(handle);
         }
     }
-    let trimmed = (l, t, r, b);
-    (l < r && t < b && trimmed != rect).then_some(trimmed)
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<egui::ViewportId, Option<H>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Edge, clamped_rect, short_of_autohide_taskbars, taskbar_edge};
+    use super::Viewports;
 
     #[test]
-    fn a_maximize_covering_the_taskbar_is_trimmed_to_the_work_area() {
-        // 1920 × 1080 with a 34 px taskbar: a caption-less maximize covers the whole monitor,
-        // taskbar included (#1977). Trimmed so the rect ends at the work area plus the frame the
-        // window was parked with.
-        let monitor = (0, 0, 1920, 1080);
-        let work = (0, 0, 1920, 1046);
-        assert_eq!(clamped_rect((-7, -7, 1927, 1087), monitor, work), Some((-7, -7, 1927, 1046 + 7)));
+    fn caption_layout_without_an_installed_desktop_keeps_the_embedded_frame() {
+        use craft::host::target::{Os, ShellInfo, WindowChrome, WindowInfo, WindowKind};
+        use craft::ui::runtime::windows::WindowHost;
+
+        let ctx = egui::Context::default();
+        let shell = ShellInfo::default().os(Os::Linux).window(WindowInfo::new(WindowKind::Main).chrome(WindowChrome::Integrated));
+        craft::ui::install(&ctx, craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::window::system::NoWindows))).unwrap();
+        let host = WindowHost::of(&ctx);
+        let before = host.frame();
+        assert!(matches!(before, super::Frame::Integrated(_)));
+        super::install_caption_layout(&ctx, |key| (key == "VECTORCRAFT_CAPTION_LAYOUT").then(|| "close:".into()));
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        super::caption_layout_input(&ctx, &mut raw);
+        let _ = ctx.run_logic(&raw, |_| {});
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        assert_eq!(host.desktop(), None);
+        assert_eq!(host.frame(), before, "an embedded frame has no desktop decision to replace");
     }
 
-    #[test]
-    fn a_maximize_already_clear_of_the_taskbar_is_left_alone() {
-        // What Windows sizes a framed maximize to: the work area plus the frame.
-        assert_eq!(clamped_rect((-8, -8, 1928, 1054), (0, 0, 1920, 1080), (0, 0, 1920, 1046)), None);
+    fn viewport(name: &str) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(name)
     }
 
-    #[test]
-    fn a_maximize_stays_clear_of_a_taskbar_on_any_edge() {
-        // A taskbar on the top or a side edge (#3242, #3723): the rect moves inside the work area
-        // there and keeps its frame on the other edges. Once moved, it is left alone.
-        let monitor = (0, 0, 1920, 1080);
-        let rect = (-8, -8, 1928, 1088);
-        for (work, expected) in [
-            ((0, 0, 1920, 1046), (-8, -8, 1928, 1054)),
-            ((0, 48, 1920, 1080), (-8, 40, 1928, 1088)),
-            ((0, 2, 1920, 1080), (-8, -6, 1928, 1088)),
-            ((0, 0, 1920, 1078), (-8, -8, 1928, 1086)),
-            ((48, 0, 1920, 1080), (40, -8, 1928, 1088)),
-            ((0, 0, 1872, 1080), (-8, -8, 1880, 1088)),
-        ] {
-            assert_eq!(clamped_rect(rect, monitor, work), Some(expected), "work area {work:?}");
-            assert_eq!(clamped_rect(expected, monitor, work), None, "already moved, work area {work:?}");
-        }
+    /// The windows `with` reaches for each viewport, in order.
+    fn reached(windows: &Viewports<u32>, viewports: &[egui::ViewportId]) -> Vec<Option<u32>> {
+        viewports
+            .iter()
+            .map(|&id| {
+                let mut seen = None;
+                windows.with(id, |&h| seen = Some(h));
+                seen
+            })
+            .collect()
     }
 
+    /// Floating panels and dialogs with their own title bar are kept borderless (#10797); the main
+    /// window, which `service` keeps, and windows with the system title bar are not recorded.
     #[test]
-    fn a_top_taskbar_is_cleared_on_any_monitor_and_at_any_frame_size() {
-        // A monitor above and left of the primary one, at frame sizes up to the limit.
-        let monitor = (-1920, -1080, 0, 0);
-        let work = (-1920, -1032, 0, 0);
-        for border in [0, 8, 16, 32] {
-            let rect = (-1920 - border, -1080 - border, border, border);
-            let expected = (-1920 - border, -1032 - border, border, border);
-            assert_eq!(clamped_rect(rect, monitor, work), Some(expected), "border {border}");
-            assert_eq!(clamped_rect(expected, monitor, work), None, "border {border}");
-        }
+    fn undecorated_floating_windows_are_recorded_until_dropped() {
+        let windows = Viewports::default();
+        let (prefs, color, hang) = (viewport("Preferences"), viewport("Color"), viewport("Not responding"));
+        windows.created(egui::ViewportId::ROOT, false, Some(1));
+        windows.created(prefs, false, Some(7));
+        windows.created(color, false, Some(9));
+        windows.created(hang, true, Some(11));
+        assert_eq!(reached(&windows, &[egui::ViewportId::ROOT, prefs, color, hang]), [None, Some(7), Some(9), None]);
+        // Each frame reaches the window again.
+        assert_eq!(reached(&windows, &[prefs]), [Some(7)]);
+        windows.destroyed(prefs);
+        assert_eq!(reached(&windows, &[prefs, color]), [None, Some(9)]);
+        // A window made again with the system title bar, or without a handle, is left alone.
+        windows.created(color, true, Some(13));
+        assert_eq!(reached(&windows, &[color]), [None]);
+        windows.created(color, false, Some(15));
+        windows.created(color, false, None);
+        assert_eq!(reached(&windows, &[color]), [None]);
     }
 
+    /// A window dropped or made again while the guard runs on the old one is not brought back.
     #[test]
-    fn a_maximize_without_a_reserved_taskbar_is_left_alone() {
-        let monitor = (0, 0, 1920, 1080);
-        assert_eq!(clamped_rect((-8, -8, 1928, 1088), monitor, monitor), None);
+    fn a_window_dropped_or_made_again_during_the_guard_wins() {
+        let windows = Viewports::default();
+        let prefs = viewport("Preferences");
+        windows.created(prefs, false, Some(7));
+        windows.with(prefs, |_| windows.destroyed(prefs));
+        assert_eq!(reached(&windows, &[prefs]), [None]);
+        windows.created(prefs, false, Some(7));
+        windows.with(prefs, |_| windows.created(prefs, false, Some(8)));
+        assert_eq!(reached(&windows, &[prefs]), [Some(8)]);
+        // The guard can reach the hooks again for the same viewport without waiting on itself.
+        let mut inner = None;
+        windows.with(prefs, |_| windows.with(prefs, |&h| inner = Some(h)));
+        assert_eq!(inner, None);
+        assert_eq!(reached(&windows, &[prefs]), [Some(8)]);
     }
 
+    /// A floating panel's frame reports the main window's full-screen state, not its own.
     #[test]
-    fn a_maximize_being_dragged_away_is_left_alone() {
-        let monitor = (0, 0, 1920, 1080);
-        let work = (0, 0, 1920, 1046);
-        assert_eq!(clamped_rect((100, 200, 1100, 900), monitor, work), None, "moved");
-        assert_eq!(clamped_rect((-500, -7, 1427, 1087), monitor, work), None, "resized");
-        let work = (0, 48, 1920, 1080);
-        assert_eq!(clamped_rect((-500, -8, 1428, 1088), monitor, work), None, "resized under a top taskbar");
-        assert_eq!(clamped_rect((0, 48, 960, 1080), monitor, work), None, "snapped to half the screen");
-    }
-
-    #[test]
-    fn a_maximize_stops_a_pixel_short_of_an_auto_hidden_taskbar_edge() {
-        // An auto-hidden taskbar reserves no work area, so the work area is the whole monitor.
-        let monitor = (0, 0, 1920, 1080);
-        let rect = (-8, -8, 1928, 1088);
-        for (edge, expected) in [
-            (Edge::Bottom, (-8, -8, 1928, 1079)),
-            (Edge::Top, (-8, 1, 1928, 1088)),
-            (Edge::Left, (1, -8, 1928, 1088)),
-            (Edge::Right, (-8, -8, 1919, 1088)),
-        ] {
-            assert_eq!(short_of_autohide_taskbars(rect, monitor, monitor, &[edge]), Some(expected), "{edge:?}");
-            assert_eq!(short_of_autohide_taskbars(expected, monitor, monitor, &[edge]), None, "already trimmed, {edge:?}");
-            assert_eq!(clamped_rect(expected, monitor, monitor), None, "left alone on the next frame, {edge:?}");
-        }
-        assert_eq!(short_of_autohide_taskbars(rect, monitor, monitor, &[]), None, "no taskbar");
-        // A taskbar that reserves its work area is moved clear of by `clamped_rect` instead.
-        assert_eq!(short_of_autohide_taskbars(rect, monitor, (0, 0, 1920, 1032), &[Edge::Bottom]), None, "shown taskbar");
-        assert_eq!(short_of_autohide_taskbars((0, 0, 960, 1080), monitor, monitor, &[Edge::Bottom]), None, "half-screen");
-        // A monitor above and left of the primary one.
-        let monitor = (-1920, -1080, 0, 0);
-        assert_eq!(short_of_autohide_taskbars((-1928, -1088, 8, 8), monitor, monitor, &[Edge::Top]), Some((-1928, -1079, 8, 8)));
-    }
-
-    #[test]
-    fn a_taskbar_sits_on_the_monitor_edge_nearest_its_center() {
-        let monitor = (0, 0, 1920, 1080);
-        assert_eq!(taskbar_edge((0, 1032, 1920, 1080), monitor), Some(Edge::Bottom), "shown");
-        assert_eq!(taskbar_edge((0, 1078, 1920, 1126), monitor), Some(Edge::Bottom), "auto-hidden");
-        assert_eq!(taskbar_edge((0, -46, 1920, 2), monitor), Some(Edge::Top));
-        assert_eq!(taskbar_edge((-60, 0, 2, 1080), monitor), Some(Edge::Left));
-        assert_eq!(taskbar_edge((1918, 0, 1980, 1080), monitor), Some(Edge::Right));
-        assert_eq!(taskbar_edge((1920, 1032, 3840, 1080), monitor), None, "other monitor");
-        assert!(taskbar_edge((i32::MIN, i32::MIN, i32::MAX, i32::MAX), monitor).is_some(), "no overflow");
+    fn a_floating_panel_frame_reads_the_main_window_full_screen() {
+        let prefs = viewport("Preferences");
+        let mut raw = egui::RawInput { viewport_id: prefs, ..Default::default() };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { fullscreen: Some(true), ..Default::default() });
+        raw.viewports.insert(prefs, egui::ViewportInfo { fullscreen: Some(false), ..Default::default() });
+        assert!(super::main_window_fullscreen(&raw), "the main window is in full screen");
+        raw.viewport_id = egui::ViewportId::ROOT;
+        assert!(super::main_window_fullscreen(&raw));
+        raw.viewports.clear();
+        assert!(!super::main_window_fullscreen(&raw), "no state: not full screen");
     }
 }

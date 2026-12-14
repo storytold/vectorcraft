@@ -195,7 +195,7 @@ impl Mac {
 
     /// Where the document's point (`x`, `y`) is on the screen.
     fn on_canvas(&self, x: f64, y: f64) -> Pos2 {
-        self.app.canvas_view().expect("the canvas was shown").to_screen(vectorcraft_geom::Point::new(x, y))
+        self.app.canvas_view().expect("the canvas was shown").to_screen(craft_geom::Point::new(x, y))
     }
 
     /// The canvas's rectangle on the screen.
@@ -401,6 +401,22 @@ fn fonts_that_load_read_the_menus_again() {
     assert!(m.fake.synced() > synced, "the menus were read again");
 }
 
+/// A font used for the first time is in Type › Recent Fonts at the end of the frame that used it.
+#[test]
+fn a_font_used_first_is_listed_the_same_frame() {
+    let mut m = Mac::new(true);
+    m.app.ui.recent_fonts = vec!["Font A".into()];
+    m.frame(vec![]);
+    let lists = |m: &Mac, id: &str| m.fake.last().items().into_iter().any(|it| it.command.id == id);
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font A");
+    assert!(!lists(&m, "type.recentFont2"));
+    // The font is used after the frame's menus were built, and the native menu is brought up to date after it.
+    m.app.ui.recent_fonts.insert(0, "Font B".into());
+    menus::native::sync(&mut m.app, &m.ctx);
+    assert!(lists(&m, "type.recentFont2"), "the new row is listed");
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font B");
+}
+
 /// The font menu previews each font it highlights on the selected type, in one interaction: the
 /// menus are read as the preview begins and as it ends, and not for the fonts between.
 #[test]
@@ -420,7 +436,7 @@ fn the_font_menu_preview_reads_the_menus_when_it_ends() {
         m.app.run("select.none", json!({})).unwrap();
         m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
         m.frame(vec![]);
-        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()));
+        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()), None);
         assert_eq!(read(m, &shows("Source Serif 4")), 1, "the menus were read as the preview began");
         let between = read(m, &shows("Source Sans 3")) + read(m, &shows("Inter"));
         let ended = read(m, &|app| end_previews(app, &[owner]));
@@ -478,4 +494,21 @@ fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
         m.frame(vec![]);
         assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} was applied once");
     }
+}
+
+/// Moving or resizing a floating panel's window leaves the menus' state as it was, so the menu bar
+/// isn't built again at every step of the drag; hiding a panel changes it, as the Window menu's
+/// checks follow which panels show.
+#[test]
+fn moving_a_floating_panel_leaves_the_menus_as_they_are() {
+    // The menus' key also hashes the fonts and plug-ins, which tests running alongside change.
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let mut app = app(true);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(100.0, 100.0), 240.0).unwrap();
+    let floated = menus::model::state_key(&app, None);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(160.0, 130.0), 260.0).unwrap();
+    assert_eq!(menus::model::state_key(&app, None), floated, "moved and resized");
+    crate::toolbar::set_shown(&mut app, false);
+    assert_ne!(menus::model::state_key(&app, None), floated, "the toolbar hidden");
 }

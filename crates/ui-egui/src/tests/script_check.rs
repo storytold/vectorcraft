@@ -222,3 +222,21 @@ fn every_id_a_report_holds_has_a_label() {
         assert!(problem_label(code).is_some(), "{code}");
     }
 }
+
+/// `ui.checkScript` with a script opens the report that `ui.inspect` lists with key null and the fields its params text
+/// names.
+#[test]
+fn params_text_matches_what_ui_inspect_lists() {
+    const COMMAND: &str = "ui.checkScript";
+    let doc = menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let mut app = app();
+    menus::run_ui_command(&mut app, COMMAND, &json!({"data": "var a = 1;", "name": "Clean.jsx"})).unwrap().unwrap();
+    let ui = crate::control::inspect(&app, &window(&app));
+    let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+    assert!(entry["key"].is_null(), "{COMMAND}: {entry}");
+    assert!(doc.contains("with key null"), "{COMMAND} opens a dialog with key null, which its params text does not say");
+    for field in ["lines", "notes", "groups"] {
+        assert!(entry["fields"].get(field).is_some(), "{COMMAND}: ui.inspect does not list `{field}`");
+        assert!(doc.contains(&format!("`{field}`")), "{COMMAND}: its params text does not name `{field}`");
+    }
+}

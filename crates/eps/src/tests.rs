@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -36,6 +36,91 @@ fn opts(d: &Document) -> EpsOptions {
 
 fn text(out: &EpsOutput) -> String {
     String::from_utf8(sections(&out.bytes).unwrap().0.to_vec()).unwrap()
+}
+
+#[test]
+fn editable_eps_marker_requires_adjacent_complete_lines() {
+    for newline in ["\n", "\r\n"] {
+        let eps = |body: &str| format!("%!PS-Adobe-3.0 EPSF-3.0{newline}{body}{newline}"); // brand-ok: DSC EPS header
+        let markers = format!("%AI9_PrintingDataEnd{newline}%AI9_PrivateDataBegin");
+        assert!(has_editable_eps_data(eps(&markers).as_bytes()));
+        for body in [
+            format!("prefix{markers}"),
+            format!("{markers}suffix"),
+            format!("%AI9_PrintingDataEnd{newline}other{newline}%AI9_PrivateDataBegin"),
+            "%AI9_PrivateDataBegin".into(),
+        ] {
+            assert!(!has_editable_eps_data(eps(&body).as_bytes()), "{body:?}");
+        }
+    }
+    assert!(!has_editable_eps_data(b"not an EPS"));
+}
+
+#[test]
+fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
+    let board = Rect::new(0.0, 0.0, 200.0, 200.0);
+    editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+#[test]
+fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
+    let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
+    let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
+    editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
+    use craft_geom::SubPath;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let points = [Point::new(40.0, 40.0), Point::new(165.0, 40.0), Point::new(148.0, 98.0), Point::new(25.0, 98.0)];
+    let mut d = doc_with(|d| {
+        let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
+        text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    });
+    d.artboards[0].rect = board;
+    Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
+    d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
+
+    let options = EpsOptions { region: page, origin, ..opts(&d) };
+    let ordinary = export(&d, &options, None, None).unwrap();
+    let (editing, write_warnings) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&editable.bytes).is_none());
+
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let imported = read.document;
+    let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
+    let children = layer.children().expect("the imported layer holds artwork");
+    let [node] = children.as_slice() else {
+        panic!("expected one live text object in the named layer; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
+    let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
+    let TextKind::Area { frame } = &value.kind else { panic!("expected a live Area Type frame") };
+    assert_eq!(value.plain_text(), "Editable area");
+    let [path] = frame.subpaths.as_slice() else { panic!("expected one frame contour") };
+    assert!(path.closed);
+    assert_eq!(path.anchors.len(), points.len());
+    // The reader can move the document origin. Match every corner relative to its bounds.
+    let relative_corners = |mut points: Vec<Point>| {
+        let x = points.iter().map(|p| p.x).reduce(f64::min).unwrap();
+        let y = points.iter().map(|p| p.y).reduce(f64::min).unwrap();
+        let mut relative: Vec<_> = points.drain(..).map(|p| p - Point::new(x, y)).collect();
+        relative.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        relative
+    };
+    let actual = relative_corners(path.anchors.iter().map(|anchor| anchor.p).collect());
+    let expected = relative_corners(points.to_vec());
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).hypot() < 0.001);
+    }
+    assert!(imported.swatches.iter().any(|swatch| swatch.name == "Test ink"));
+
+    let output = text(&editable);
+    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
+    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
+    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
 }
 
 fn page_of(d: &Document, o: &EpsOptions) -> String {
@@ -263,11 +348,11 @@ fn diamond_gradients_are_four_linear_gradients_clipped_to_quadrants() {
 fn spread_gradients_are_written_with_their_stops_repeated() {
     use vectorcraft_color::{GradientGeom, GradientSpread};
     let c = Point::new(100.0, 100.0);
-    let around = GradientGeom { start: c, end: c + vectorcraft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
+    let around = GradientGeom { start: c, end: c + craft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
     let cases = [
         (GradientKind::Linear, GradientGeom { start: Point::new(70.0, 80.0), end: Point::new(150.0, 110.0), aspect: 1.0, focal: None }),
         (GradientKind::Radial, around),
-        (GradientKind::Radial, GradientGeom { focal: Some(c + vectorcraft_geom::Vec2::new(-15.0, 12.0)), ..around }),
+        (GradientKind::Radial, GradientGeom { focal: Some(c + craft_geom::Vec2::new(-15.0, 12.0)), ..around }),
         (GradientKind::Conic, around),
         (GradientKind::Diamond, around),
     ];
@@ -491,6 +576,71 @@ fn transparency_is_written_opaque_with_a_warning() {
     let out = export(&d, &opts(&d), None, None).unwrap();
     assert!(text(&out).contains("1 0 0 rg"), "drawn, opaque");
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = red_rect(d);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
+/// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
+/// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
+/// them is (a square, and the same type with an opaque fill of its own).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let type_at = |d: &mut Document, y: f64, items: Vec<AppearanceItem>| {
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), "AB", style))));
+        n.appearance.items = items;
+        n
+    };
+    let mut d = doc_with(|d| {
+        let mut items = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::None, Paint::None, 0.0);
+        items.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+            AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 4.0) }),
+        ];
+        let mut object = path(d, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), Paint::None, 0.0);
+        object.opacity = 0.0;
+        let opaque = path(d, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None, 0.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(opaque)]);
+        group.opacity = 0.0;
+        let clear_type = type_at(
+            d,
+            150.0,
+            vec![
+                AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+                AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 2.0) }),
+            ],
+        );
+        let blue_type = type_at(d, 190.0, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))]);
+        vec![red_rect(d), items, object, group, clear_type, blue_type]
+    });
+    let clear = d.add_layer(Some("Clear"));
+    let on_clear = path(&mut d, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None, 0.0);
+    d.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = d.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("1 0 0 rg"), "the opaque square is painted: {page}");
+    assert!(page.contains("0 0 1 rg"), "the type's opaque fill of its own is painted: {page}");
+    assert!(!page.contains("0 1 0 rg"), "nothing at opacity 0 is painted: {page}");
 }
 
 #[test]
@@ -1240,6 +1390,21 @@ fn binary_colorized_images_are_ink_stencils_at_both_levels() {
     }
 }
 
+/// An opaque colorized image is an image of its ink's tints at both levels, black and white pixels
+/// included: no stencil, no color key and no transparency warning, so its white pixels knock out.
+#[test]
+fn an_opaque_colorized_image_writes_every_pixel_as_a_sample() {
+    let mut d = colorized_doc(vec![0, 255, 128], Some(Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some("Ink".into()), tint: 1.0 }));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for level in [Level::Two, Level::Three] {
+        let (ps, samples, warnings) = colorized_samples(&d, level);
+        assert!(!ps.contains("imagemask") && ps.contains("/ImageType 1") && !ps.contains("/MaskColor"), "{level:?}: {ps}");
+        assert_eq!(samples, vec![255, 0, 127], "{level:?}");
+        assert!(warnings.is_empty(), "{level:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn one_bit_source_uses_the_same_stencil_coverage() {
     let mut d = colorized_doc(vec![0, 255, 255], Some(Paint::solid(Color::rgb8(0, 0, 255))));
@@ -1899,7 +2064,7 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     // A many-sided shape whose stroke passes the limit after its fill's field was placed.
     let big = |d: &mut Document, stroke: Paint| {
         let paint = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
-        path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), paint, stroke, 1.0)
+        path(d, many_sided_outline(), paint, stroke, 1.0)
     };
     let filled = doc_with(|d| vec![big(d, Paint::None)]);
     let stroked = doc_with(|d| vec![big(d, Paint::solid(Color::rgb(0.0, 0.0, 0.0)))]);
@@ -2032,10 +2197,18 @@ fn pic_pattern(d: &mut Document, pic: Pic) -> Paint {
     Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
 }
 
-/// A 2000-sided shape filled with each of `fills` in turn, and stroked in black when `stroked`.
+/// Two overlapping 1000-sided contours, enough stroke data to cross the rollback tests' page limit. Each polygon
+/// stays within the shape builder's side limit.
+fn many_sided_outline() -> PathData {
+    let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
+    outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
+    outline
+}
+
+/// A shape with two many-sided contours filled with each of `fills` in turn, and stroked in black when `stroked`.
 fn many_sided(d: &mut Document, fills: &[Paint], stroked: bool) -> Node {
     let stroke = if stroked { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
-    let mut n = path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), fills[0].clone(), stroke, 1.0);
+    let mut n = path(d, many_sided_outline(), fills[0].clone(), stroke, 1.0);
     let Some(AppearanceItem::Fill(first)) = n.appearance.items.first().cloned() else { panic!("a filled shape") };
     for (k, paint) in fills.iter().enumerate().skip(1) {
         let mut fill = first.clone();
@@ -2391,7 +2564,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
             "compound path" => {
                 let mut c = Node::new(
                     vectorcraft_doc::NodeId(0),
-                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: vectorcraft_geom::FillRule::NonZero },
+                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: craft_geom::FillRule::NonZero },
                 );
                 c.appearance = line.appearance;
                 c
@@ -2553,4 +2726,97 @@ fn edit_payloads_and_bounded_malformed_inputs_preserve_benign_fixtures() {
     // Unterminated PostScript string at EOF is refused cleanly.
     let unterminated = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n(unterminated";
     assert!(import_with(unterminated, false).is_err());
+}
+
+/// Process tint midtones are converted after mixing in their source model.
+#[test]
+fn opaque_process_tints_mix_before_eps_color_conversion() {
+    // GUARDS: Lab midtones were mixed between converted output endpoints.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    let mut d = colorized_doc(vec![127, 255, 0], Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let want: Vec<_> =
+        [128.0 / 255.0, 0.0, 1.0].into_iter().flat_map(|t| color.tinted(t).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+    for level in [Level::Two, Level::Three] {
+        let (_, samples, warnings) = colorized_samples(&d, level);
+        assert_eq!(samples, want, "{level:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+/// RGB process tints flatten alpha after conversion, as explicit RGB pixels do at both levels.
+#[test]
+fn opaque_process_alpha_flattens_in_the_output_color_space() {
+    // GUARDS: source alpha changed Lab tint conversion instead of mixing the converted tint with paper.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    for alpha in [96, 255] {
+        let mut d = colorized_doc(vec![0, 127, 255], Some(Paint::solid(color)));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(3, 1, vec![0, alpha, 127, alpha, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("gray".into(), ImageBlob::png(png));
+        let mut control = d.clone();
+        control.node_mut(id).unwrap().extras_mut().colorize = None;
+        let rgba: Vec<_> = [255u8, 128, 0]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(3, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        control.images.insert("gray".into(), ImageBlob::png(png));
+        for level in [Level::Two, Level::Three] {
+            let (_, actual, _) = colorized_samples(&d, level);
+            let (_, expected, _) = colorized_samples(&control, level);
+            assert_eq!(actual.len(), 9);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{level:?} alpha {alpha}: {actual:?} vs {expected:?}");
+        }
+    }
+}
+
+/// Selected process plates use the converted source tint before alpha is flattened.
+#[test]
+fn opaque_overprint_process_tints_are_converted_before_plate_selection() {
+    // GUARDS: process overprint passes scaled converted endpoints instead of converting each tint.
+    use vectorcraft_color::cms;
+    let intent = cms::active().settings().intent;
+    for color in [Color::lab(50.0, 20.0, 30.0), Color::gray(0.7), Color::cmyk(0.2, 0.8, 0.4, 0.1)] {
+        let full = color.to_cmyk_managed(intent);
+        let channels: Vec<_> = (0..4).filter(|&i| full[i] > 0.0).collect();
+        assert!(!channels.is_empty());
+        for alpha in [96, 255] {
+            let mut d = colorized_doc(vec![127], Some(Paint::solid(color)));
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            let node = d.node_mut(id).unwrap();
+            node.extras_mut().colorize_opaque = true;
+            node.extras_mut().colorize_overprint = true;
+            let mut png = Vec::new();
+            image::GrayAlphaImage::from_raw(1, 1, vec![127, alpha])
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            d.images.insert("gray".into(), ImageBlob::png(png));
+            let converted = color.tinted(128.0 / 255.0).to_cmyk_managed(intent);
+            for level in [Level::Two, Level::Three] {
+                let (_, actual, _) = colorized_samples(&d, level);
+                let selected = if level == Level::Two { &channels[..1] } else { channels.as_slice() };
+                let expected: Vec<_> = selected.iter().map(|&i| (converted[i] * f32::from(alpha)).round() as u8).collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{color:?} {level:?} alpha {alpha}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
 }

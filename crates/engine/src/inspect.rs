@@ -1,13 +1,18 @@
 //! Agent-friendly document summaries and view-models for panels.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
-pub(crate) fn rect_json(r: Option<vectorcraft_geom::Rect>) -> Value {
+/// The new-art paint state before the running preview, or its current value without a preview.
+pub fn new_art_paint_before_preview(s: &Session) -> &vectorcraft_tools::PaintDefaults {
+    s.active().and_then(|st| st.interaction.as_ref()).map_or(&s.paint, |it| &it.paint)
+}
+
+pub(crate) fn rect_json(r: Option<craft_geom::Rect>) -> Value {
     match r {
         Some(r) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),
         None => Value::Null,
@@ -481,16 +486,21 @@ fn name_of<T: PartialEq>(table: &[(T, &'static str)], v: T) -> &'static str {
 /// else the topmost stroke of its own (groups and layers too). None without a stroke.
 pub fn node_stroke(n: &Node) -> Option<StrokeLayer> {
     match &n.kind {
-        NodeKind::Text(t) => {
-            let mut st = t.runs.first().map_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer(), |r| r.style.stroke_layer());
-            // Character strokes are drawn in text space: report the document-space weight.
-            if let Some(k) = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite()) {
-                scale_layer(&mut st, k);
-            }
-            Some(st)
-        }
+        NodeKind::Text(t) => Some(text_strokes(t).next().unwrap_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer())),
         _ => n.appearance.stroke().cloned(),
     }
+}
+
+/// Returns every text run's character stroke with weight and dash lengths in document space.
+pub(crate) fn text_strokes(t: &vectorcraft_doc::TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
+    t.runs.iter().map(move |r| {
+        let mut st = r.style.stroke_layer();
+        if let Some(k) = scale {
+            scale_layer(&mut st, k);
+        }
+        st
+    })
 }
 
 /// Scale a stroke's weight and dash lengths by `s`.

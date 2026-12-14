@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use crate::*;
 

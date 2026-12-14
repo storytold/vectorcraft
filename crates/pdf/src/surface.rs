@@ -10,12 +10,12 @@
 use std::ops::{Deref, DerefMut};
 
 use craft::pdf::write::backend as krilla;
+use craft_geom::Affine;
 use krilla::blend::BlendMode;
 use krilla::geom::{Path, Transform};
 use krilla::mask::Mask;
 use krilla::num::NormalizedF32;
 use krilla::paint::FillRule;
-use vectorcraft_geom::Affine;
 
 pub(crate) fn xf(a: Affine) -> Transform {
     let c = a.as_coeffs();

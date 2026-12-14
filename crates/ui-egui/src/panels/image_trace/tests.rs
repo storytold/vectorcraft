@@ -657,6 +657,60 @@ fn an_unfinished_divider_value_is_dropped_when_another_object_is_selected() {
     assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "A keeps its divider");
 }
 
+/// Saves the traced object of `app` to a file in `dir`, makes an unsaved change for File › Revert to undo, and selects
+/// the traced object again.
+fn saved_trace(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> NodeId {
+    let id = first_selected(app).unwrap().id;
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Trace.vectorcraft")})).unwrap();
+    app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 10, "height": 10})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    id
+}
+
+/// File › Revert drops a value typed into the Divider and not finished, though the reverted document has the same
+/// Image Trace object, with the same divider, selected again before the next frame: Enter afterwards leaves the
+/// divider as saved.
+#[test]
+fn an_unfinished_divider_value_is_dropped_by_file_revert() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    app.run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("trace-divider-revert");
+    let id = saved_trace(&mut app, &dir);
+    let mut panel = panel_over(app);
+    panel.frame();
+    type_unfinished(&mut panel, "Divider", "8");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    let steps = undo(&panel.app());
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "the divider stays as saved");
+    assert_eq!(undo(&panel.app()), steps, "no undo step");
+}
+
+/// File › Revert drops a value typed into a settings slider and not finished, though the reverted document has the
+/// same Image Trace object, with the same settings, selected again before the next frame: Enter afterwards leaves
+/// the setting as saved.
+#[test]
+fn an_unfinished_slider_value_is_dropped_by_file_revert() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    let dir = vectorcraft_testkit::TempDir::new("trace-slider-revert");
+    let id = saved_trace(&mut app, &dir);
+    let mut panel = panel_over(app);
+    panel.frame();
+    let threshold = param(&panel.app(), "threshold");
+    type_unfinished(&mut panel, "Threshold", "3");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    let steps = undo(&panel.app());
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "the threshold stays as saved");
+    assert_eq!(undo(&panel.app()), steps, "nothing was traced");
+}
+
 /// Properties shows the Divider slider of the selected Image Trace object in the Split view only,
 /// with its name and value for screen readers.
 #[test]
@@ -1271,6 +1325,29 @@ fn the_preset_list_is_read_once_for_each_change_of_the_saved_presets() {
     let both = settled(&mut panel);
     assert!(!Arc::ptr_eq(&both, &replaced));
     assert_eq!(shown_preset(&panel), "D");
+}
+
+/// The Preset row's list names each preset, one under the other: the presets have no pictures, so a grid of tiles would
+/// not tell them apart.
+#[test]
+fn the_preset_list_shows_each_preset_by_name() {
+    let mut app = traced_app_with_ink(100);
+    trace_and_open(&mut app, "Default");
+    let mut panel = panel_over(app);
+    let names = ["6 Colors", "16 Colors", "Technical Drawing"];
+    for name in names {
+        assert!(panel.painted(preset_label(name)).is_empty(), "{name} shows only in the open list");
+    }
+    panel.click("Preset");
+    let mut rows: Vec<egui::Rect> =
+        names.iter().map(|name| *panel.painted(preset_label(name)).first().unwrap_or_else(|| panic!("the open list shows {name} by name"))).collect();
+    rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    for pair in rows.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "the names are rows, one under the other: {rows:?}");
+        assert!((pair[1].left() - pair[0].left()).abs() < 1.0, "and start at the same edge: {rows:?}");
+    }
+    panel.click(preset_label("16 Colors"));
+    assert_eq!(selected_trace(&panel.app()).unwrap().0, "16 Colors", "a click on a name chooses that preset");
 }
 
 #[test]

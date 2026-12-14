@@ -33,6 +33,13 @@ use pattern::Mode;
 /// enough for a 1 MiB stack.
 pub(crate) const MAX_DEPTH: u32 = 600;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the top-level function names that deciding the variables of block functions has
+    /// gathered or looked up.
+    pub(crate) static FUN_DECL_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Why code could not be compiled.
 #[derive(Debug)]
 pub(crate) enum CompileFail {
@@ -409,6 +416,7 @@ impl<'a> FnCompiler<'a> {
                 | Stmt::DefaultXmlNamespace(_) => {}
             }
         }
+        let mut top_names: Option<HashSet<&Key>> = None;
         for (k, scope, id) in annex {
             let mut cur = Some(scope);
             let mut clash = params.contains(&k) || *k == *key_of("arguments");
@@ -422,7 +430,18 @@ impl<'a> FnCompiler<'a> {
             }
             if !clash {
                 self.annex.insert(id);
-                if !seen.contains(&k) && !out.fun_decls.iter().any(|(name, _)| *name == k) && annex_seen.insert(k.clone()) {
+                if seen.contains(&k) {
+                    continue;
+                }
+                // The top-level function names, gathered the first time a block function needs them.
+                let top = top_names.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    FUN_DECL_CHECKS.with(|c| c.set(c.get() + out.fun_decls.len() as u64));
+                    out.fun_decls.iter().map(|(name, _)| name).collect::<HashSet<&Key>>()
+                });
+                #[cfg(test)]
+                FUN_DECL_CHECKS.with(|c| c.set(c.get() + 1));
+                if !top.contains(&k) && annex_seen.insert(k.clone()) {
                     out.annex_vars.push(k);
                 }
             }

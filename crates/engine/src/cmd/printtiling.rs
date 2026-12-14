@@ -3,9 +3,9 @@
 //! (`print.tiling`), and where the tool put them ([`vectorcraft_pdf::TileOrigin`], saved with
 //! the print settings).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
@@ -60,7 +60,7 @@ pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
 
 fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let set = settings(C, doc, p)?;
+    let (set, _) = super::print::laid_out(C, settings(C, doc, p)?)?;
     let pv = vectorcraft_pdf::preview(doc, &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorcraft_pdf::tiling(&pv, &set))
 }

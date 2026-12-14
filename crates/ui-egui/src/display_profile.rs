@@ -1,4 +1,4 @@
-//! Preferences › Performance › Use Monitor Profile for Canvas: the canvas's art, its artboards'
+//! Preferences › User Interface › Use Monitor Profile for Canvas: the canvas's art, its artboards'
 //! paper and the transparency grid are converted from sRGB into the ICC profile of the display
 //! that shows most of the main window, as the last step before they are drawn. Translucent art
 //! and the anti-aliased edges of art over the paper or the grid are blended with it in sRGB first,
@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use craft::cms::Profile;
 use craft::color_ui::display::{DisplayTransform, check_monitor};
 use craft::color_ui::ui::ProfileWords;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 // `ProfileWords::english` is a `WordSet` method.
 use craft::i18n::WordSet as _;

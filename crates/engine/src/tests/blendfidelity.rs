@@ -2,10 +2,10 @@
 //! and symbols interpolating, knockout on the canvas, and Expand / Release keeping what the
 //! blend carries.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Knockout, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -164,7 +164,7 @@ fn expand_and_release_keep_what_the_blend_carries() {
     let g = make(&mut s, &[a, b], 2);
     s.execute("object.setProps", &json!({"ids": [g.0], "name": "Fade", "opacity": 40, "isolate": true})).unwrap();
     s.edit("mask", |d, _| {
-        let art = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 10.0)), Default::default());
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 10.0)), Default::default());
         let mask = vectorcraft_doc::OpacityMask::new(art, false);
         d.node_mut(g).unwrap().extras_mut().mask = Some(Box::new(mask));
         Ok(())

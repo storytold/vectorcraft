@@ -32,16 +32,24 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             }
         }
         for (par, mut group) in by_parent {
-            // In a clip group or a clipping layer the bottom child is the clipping path: it stays
-            // there, and the art above it never goes below it (#3188).
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(vectorcraft_doc::Node::clips));
+            // In a clip group or a clipping layer the bottom child is the clipping path, and in a
+            // Shaper Group it is the group's original shapes: it stays there, and the art above it
+            // never goes below it (#3188).
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.clips() || n.extras().shaper.is_some()));
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
+            // A Repeater's boundary stays last, outside the slots Arrange can reorder.
+            let boundary = par.and_then(|p| d.node(p)).and_then(|n| match &n.kind {
+                NodeKind::Repeat(r) => r.boundary().map(|b| b.id),
+                _ => None,
+            });
+            group.retain(|id| Some(*id) != boundary);
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
                 // The parent's art, without the ruler guides that stay above it.
                 let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
+                let len = len.saturating_sub(usize::from(boundary.is_some()));
                 if len <= floor {
                     continue;
                 }
@@ -129,6 +137,10 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
         return Err(bad(C, format!("{} is not a layer or group", parent.0)));
     }
+    // A Shaper group rebuilds its contents from the source art it holds first.
+    if n.extras().shaper.is_some() {
+        return Err(bad(C, format!("{} is a Shaper group, whose contents are made from its source art", parent.0)));
+    }
     if !d.is_editable(parent) {
         return Err(bad(C, "the layer or group is hidden or locked"));
     }
@@ -142,7 +154,7 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
         let clips = d.node(parent).is_some_and(Node::clips);
         let index = if clips { index.max(1) } else { index };
         let node = if compound {
-            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: vectorcraft_geom::FillRule::NonZero })
+            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
         } else {
             Node::group(gid, Vec::new())
         };
@@ -178,14 +190,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             };
             let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
+            for c in children {
                 let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
+                // The clipping path keeps its paint (none, unless painted after Make) and loses the
+                // mark only a clip holds.
+                if *clip {
+                    c.set_clipping_path(false);
                 }
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);
@@ -412,7 +422,7 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
     let st = s.doc_mut()?;
-    st.isolation = Some(isolation);
+    st.choose_isolation(Some(isolation));
     st.selection.clear();
     // New art on a locked artboard, now deselected, is protected.
     st.sync_new_art();
@@ -455,8 +465,9 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
-        st.isolation = Some(layer);
+        st.choose_isolation(Some(layer));
         st.selection.set([left]);
+        st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
         return ok();
     }
@@ -494,12 +505,14 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, i);
         let target = st.doc.parent_of(left).filter(|p| st.doc.node(*p).is_some_and(|n| n.extras().shaper.is_some())).unwrap_or(left);
         st.selection.set([target]);
+        st.selections = st.selections.wrapping_add(1);
         // A guide path isolated while Lock Guides is on isn't selected (#1534).
         crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
         // The art on a locked artboard can't be selected.
         st.protect_locked_artboards(&[], &Default::default(), None);
     }
     let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
 }

@@ -204,6 +204,8 @@ fn relative(f: &DialogFields) -> bool {
 
 /// Largest scale (%) the fields take (as `object.transformEach` and the Transform effect).
 const MAX_SCALE: f64 = 100_000.0;
+/// The most decimals a percent Scale field shows and keeps (99.8%).
+const SCALE_DECIMALS: usize = 3;
 /// Largest width or height (pt) the Scale fields take with Absolute (as `object.transformEach`).
 const MAX_ABSOLUTE: f64 = 1.0e7;
 /// The Scale sliders' rails: percentages, and points with Absolute (the fields take values past
@@ -334,7 +336,7 @@ fn side(
                 .value()
                 .copied();
             let field = match measure {
-                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent),
+                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent).max_decimals(SCALE_DECIMALS),
                 Measure::Length(lengths) => NumberField::length(name.clone(), Bind::given(shown), lengths),
             };
             let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.events.landed().cloned().flatten();

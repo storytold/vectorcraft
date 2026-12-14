@@ -73,6 +73,17 @@ fn sizes_parse_as_factor_width_height_or_resolution() {
 }
 
 #[test]
+fn sizes_read_digits_of_other_scripts() {
+    assert_eq!(ScreenSize::parse("२x"), Some(ScreenSize::Scale(2.0)));
+    assert_eq!(ScreenSize::parse("૧૦૦W"), Some(ScreenSize::Width(100.0)));
+    assert_eq!(ScreenSize::parse("१४४ppi"), Some(ScreenSize::Ppi(144.0)));
+    // One digit set per number, and the same grammar as ASCII digits.
+    for bad in ["1२x", "१.5x", "-२x", "०w"] {
+        assert_eq!(ScreenSize::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn a_width_or_height_row_gives_that_many_pixels() {
     let mut s = session(1);
     let r = export(

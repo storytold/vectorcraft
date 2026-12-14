@@ -61,6 +61,11 @@ install -m 755 "$BIN/vectorcraft" "$BIN/vectorcraft-cli" "$STAGE/bin/"
 strip "$STAGE/bin/vectorcraft" "$STAGE/bin/vectorcraft-cli" 2>/dev/null || true
 # The desktop entry, MIME type and metainfo are the freedesktop files the Linux packages use.
 install -m 644 "$LINUX/$APP_ID.desktop" "$STAGE/share/applications/$APP_ID.desktop"
+# The aarch64 build has no DWG decoder (`DECODES` in crates/cad/src/dwg.rs), so its entry doesn't list DWG types.
+if [[ "$ARCH" = aarch64 ]]; then
+  sed -e 's#image/vnd.dwg;##' -e 's#image/x-dwg-standards;##' -e 's#image/x-dwg-template;##' \
+    "$LINUX/$APP_ID.desktop" >"$STAGE/share/applications/$APP_ID.desktop"
+fi
 install -m 644 "$LINUX/$APP_ID.mime.xml" "$STAGE/share/mime/packages/$APP_ID.xml"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$VECTORCRAFT_BUILD_DATE/g" \
   "$LINUX/$APP_ID.metainfo.xml.in" >"$STAGE/share/metainfo/$APP_ID.metainfo.xml"

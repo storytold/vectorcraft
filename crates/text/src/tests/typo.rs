@@ -2,9 +2,9 @@
 //! hyphenation, OpenType features, area type options.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -503,6 +503,84 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs.len(), 1);
     assert!(runs[0].text.is_empty());
     assert_eq!(runs[0].style.size, 12.0);
+}
+
+/// Type with `text`, its paragraphs' left indents counting up from `first`.
+fn indented(text: &str, first: f64) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+    let styles = (0..t.paragraph_count()).map(|i| vectorcraft_doc::ParaStyle { left_indent: first + i as f64, ..Default::default() }).collect();
+    t.set_paragraph_styles(styles);
+    t
+}
+
+#[test]
+fn a_pasted_paragraph_keeps_its_attributes_unless_it_joins_text() {
+    let copied = edit::copy_range(&indented("one\ntwo\nthree", 10.0), 0, 13);
+    // The target's text, the bytes replaced, does its last paragraph go on in the next frame, and
+    // the indents then.
+    for (text, at, continues, want) in [
+        ("", 0..0, false, vec![10.0, 11.0, 12.0]),
+        ("", 0..0, true, vec![10.0, 11.0, 1.0]),
+        ("old", 0..3, false, vec![10.0, 11.0, 12.0]),
+        ("old", 3..3, false, vec![1.0, 11.0, 12.0]),
+        ("old", 0..0, false, vec![10.0, 11.0, 1.0]),
+        ("old", 1..2, false, vec![1.0, 11.0, 1.0]),
+        ("a\nb\nc", 0..4, false, vec![10.0, 11.0, 3.0]),
+        ("a\nb\nc", 1..4, false, vec![1.0, 11.0, 3.0]),
+        ("a\n\nb", 2..2, false, vec![1.0, 10.0, 11.0, 12.0, 3.0]),
+    ] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &copied, continues);
+        let got: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+        assert_eq!(got, want, "{text:?} {at:?} {continues}");
+    }
+    // A word keeps its paragraph's attributes only where no other text is in the paragraph.
+    let word = edit::copy_range(&indented("one\ntwo", 10.0), 4, 6);
+    assert_eq!(word.paras.len(), 1);
+    for (text, at, want) in [("ab", 1..1, 1.0), ("ab", 2..2, 1.0), ("", 0..0, 11.0), ("a\nbc", 0..2, 2.0), ("a\nbc", 1..2, 1.0)] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &word, false);
+        assert_eq!(t.para.left_indent, want, "{text:?} at {at:?}");
+    }
+    // The paragraph after a copied line end is not copied with it.
+    let line = edit::copy_range(&indented("one\ntwo", 10.0), 0, 4);
+    let mut t = indented("", 1.0);
+    edit::paste_range(&mut t, 0, 0, &line, false);
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 1.0]);
+}
+
+#[test]
+fn copied_ruby_goes_where_its_text_is_pasted() {
+    let mut source = TextObject::point(Point::ZERO, "x漢字y", CharStyle::default());
+    source.ruby = vec![vectorcraft_doc::RubySpan::new(1, 7, "かんじ")];
+    assert!(edit::copy_range(&source, 4, 8).ruby.is_empty(), "part of the base text takes no reading");
+    let copied = edit::copy_range(&source, 1, 7);
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    t.ruby = vec![
+        vectorcraft_doc::RubySpan::new(0, 1, "before"),
+        vectorcraft_doc::RubySpan::new(1, 3, "over"),
+        vectorcraft_doc::RubySpan::new(3, 4, "after"),
+    ];
+    edit::paste_range(&mut t, 1, 3, &copied, false);
+    assert_eq!(t.plain_text(), "a漢字d");
+    let ruby: Vec<_> = t.ruby.iter().map(|r| (r.start, r.end, r.text.as_str())).collect();
+    assert_eq!(ruby, [(0, 1, "before"), (1, 7, "かんじ"), (7, 8, "after")]);
+}
+
+#[test]
+fn copies_of_a_storys_frames_join_into_one() {
+    let mut all = vectorcraft_doc::TypeFragment::default();
+    // "two" goes on in the second frame; the third starts a paragraph.
+    for (text, first) in [("", 1.0), ("one\ntw", 10.0), ("o\n", 20.0), ("three", 30.0)] {
+        let mut t = indented(text, first);
+        if text == "three" {
+            t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 5, "3")];
+        }
+        all.append(edit::copy_range(&t, 0, usize::MAX));
+    }
+    assert_eq!(all.text(), "one\ntwo\nthree");
+    assert_eq!(all.paras.iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 11.0, 30.0]);
+    assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
 }
 
 /// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
@@ -1795,7 +1873,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
 /// glyph without its rotation.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
-    let slanted = vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
+    let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
     for on_path in [false, true] {
         for rotation in [0.0, 45.0, 85.0, 90.0, 95.0, -90.0] {
             let at = |shift: f64| {
@@ -1829,7 +1907,9 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
             let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
         }
     }
 }
@@ -2150,4 +2230,65 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
+}
+
+#[test]
+fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    let valid = vectorcraft_doc::RubySpan::new(1, 3, "reading");
+    t.ruby = vec![valid.clone(), vectorcraft_doc::RubySpan::new(0, 2, "partial"), vectorcraft_doc::RubySpan::new(usize::MAX, 0, "invalid")];
+    let fragment = crate::edit::copy_range(&t, 1, 3);
+    assert_eq!(fragment.text(), "bc");
+    assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
+    assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
+}
+
+/// Copying scales the implicit grid, including the stops beyond an explicit stop.
+#[test]
+fn fragment_scaling_keeps_default_tab_positions() {
+    for explicit in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "\tb\tc\td", style(12.0));
+        if explicit {
+            t.para.tabs.push(vectorcraft_doc::TabStop { position: 20.0, align: Default::default(), leader: String::new(), align_on: '.' });
+        }
+        t.xf = Affine::scale(2.0);
+        let f = edit::copy_range(&t, 0, usize::MAX);
+        let shown = t.fragment_to_document(f.clone());
+        let mut pasted = TextObject::point(Point::ZERO, "", style(12.0));
+        pasted.runs = shown.runs.clone();
+        pasted.set_paragraph_styles(shown.paras.clone());
+        let positions = |t: &TextObject| {
+            layout(db(), t).glyphs.iter().filter(|g| g.len > 0 && (g.byte == 1 || g.byte == 3 || g.byte == 5)).map(|g| g.origin.x).collect::<Vec<_>>()
+        };
+        let original = positions(&t);
+        let copied = positions(&pasted);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copied.len(), original.len());
+        for (a, b) in original.iter().zip(&copied) {
+            assert!((a * 2.0 - b).abs() < 1e-6, "{original:?} -> {copied:?}");
+        }
+        // The implicit interval also controls wrapping, not only final tab placement.
+        pasted.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 140.0, 300.0).to_path(0.1)) };
+        let scaled_lines = layout(db(), &pasted).lines.len();
+        pasted.para.default_tab_interval = None;
+        assert!(scaled_lines > layout(db(), &pasted).lines.len(), "the larger implicit grid wraps sooner");
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
 }

@@ -9,7 +9,7 @@
 //! Visibility is a painter's algorithm, as for Revolve: faces of a closed solid that face away
 //! from the viewer are left out, the rest are drawn back to front.
 
-use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Vec2};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Vec2};
 
 use crate::{MAX_FACES, MAX_SOLID_FACES, Revolve, V3, eye_distance, perspective_scale};
 
@@ -91,6 +91,11 @@ impl View {
     pub fn has_colored_lights(self) -> bool {
         let view = self.revolve();
         view.lights.map_or(view.light_color != [1.0; 3], |lights| lights.iter().any(|light| light.color != [1.0; 3]))
+    }
+
+    /// The directional lights the view shades with ([`Revolve::active_lights`]).
+    pub fn active_lights(self) -> Vec<crate::Light> {
+        self.revolve().active_lights()
     }
 
     /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also

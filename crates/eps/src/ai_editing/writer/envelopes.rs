@@ -16,15 +16,15 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
     Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
     envelope_grid, envelope_stroke_margin, warp_grid,
 };
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData};
 
-use super::{MAX_NEST, Writer, Xy, hide};
+use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
 use crate::ps;
 
@@ -178,8 +178,7 @@ fn as_read(m: &GradientMesh) -> Option<(u32, u32, Vec<GridPoint>)> {
 
 /// Does the reader lay out grid `pts` (`rows`×`cols` patches) as it is written?
 fn reads_as_written(rows: usize, cols: usize, pts: &[GridPoint]) -> bool {
-    let points =
-        pts.iter().map(|(p, handles)| MeshPoint { p: *p, color: vectorcraft_color::Color::BLACK, opacity: 1.0, handles: *handles }).collect();
+    let points = pts.iter().map(|(p, handles)| MeshPoint::new(*p, vectorcraft_color::Color::BLACK, 1.0, *handles)).collect();
     let mesh = GradientMesh { rows: rows as u32, cols: cols as u32, points };
     envelope_upright(&mesh).is_some_and(|(r, c, read)| (r as usize, c as usize) == (rows, cols) && read == pts)
 }
@@ -445,11 +444,13 @@ impl Writer<'_> {
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
     /// they are in its dictionary, where the reader reads a copy of each text object.
     fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
-        let level = self.contents_level.replace((self.hidden, self.nest, copied));
+        let previous = self.contents_level;
+        let level = (self.hidden, self.nest);
         for c in content {
+            self.contents_level = Some(EnvelopeContents { level, copied, member: c.id });
             self.node(c);
         }
-        self.contents_level = level;
+        self.contents_level = previous;
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its

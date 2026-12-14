@@ -1,5 +1,5 @@
-//! Desktop printer transport. VectorCraft composes every page and copy before submission;
-//! craft-print owns discovery and spooling.
+//! Desktop printer transport. VectorCraft composes the sheets; craft-print owns discovery and spooling.
+//! CUPS jobs leave repeated copies to the queue. Windows and direct-PDF jobs embed every copy.
 use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
@@ -33,6 +33,9 @@ impl PrintService for SystemPrint {
         // paper. craft-print turns each sheet to its own orientation on Windows.
         !cfg!(target_os = "macos")
     }
+    fn makes_copies(&self) -> bool {
+        queue_makes_copies(cfg!(windows))
+    }
     fn has_setup(&self) -> bool {
         true
     }
@@ -45,6 +48,11 @@ impl PrintService for SystemPrint {
     fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
         self.papers.poll(printer, fresh, std::time::Instant::now(), |printer| installed_papers(&printer))
     }
+}
+
+/// Windows jobs embed every copy; CUPS queues make the copies.
+fn queue_makes_copies(windows: bool) -> bool {
+    !windows
 }
 
 /// A paper-size read that waits for the worker before it.
@@ -180,7 +188,8 @@ mod system {
             let sockets = local_sockets();
             // A local PPD describes a local queue. With a remote scheduler the job goes to that server's queue,
             // so its sizes come from the server.
-            if scheduler_is_local(named.as_deref(), &sockets, real_path) {
+            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+            if named_scheduler_is_local(named.as_deref(), port, |s| std::path::Path::new(s).exists(), &sockets, real_path) {
                 const PPD_CAP: u64 = 16 << 20;
                 let mut bytes = Vec::new();
                 let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
@@ -199,7 +208,6 @@ mod system {
                 return papers;
             }
             // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
-            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
             let server = ipp_server(named, |s| std::path::Path::new(s).exists(), real_path);
             let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
             use std::io::Write as _;
@@ -286,10 +294,19 @@ mod system {
         }
     }
     /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
-    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
+    /// `/etc/cups/client.conf`; `None` when none is named, where CUPS uses its domain socket when one exists and
+    /// `localhost` on `IPP_PORT` otherwise ([`named_scheduler_is_local`] resolves that case). macOS does not read `ServerName`
     /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
+    /// A server named without a port gets the one `IPP_PORT` sets, so `localhost` with `IPP_PORT=8631` is a second
+    /// scheduler rather than the local one.
     #[cfg(not(windows))]
     fn cups_server() -> Option<String> {
+        let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+        named_cups_server().map(|server| vectorcraft_ui_egui::print::server_with_ipp_port(&server, port))
+    }
+    /// The scheduler `cups_server` names, as written.
+    #[cfg(not(windows))]
+    fn named_cups_server() -> Option<String> {
         if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
             return Some(server.trim().to_string());
         }
@@ -304,8 +321,26 @@ mod system {
             client_conf_server_name(&text)
         })
     }
+    /// Whether the scheduler CUPS uses runs on this machine, given the server `cups_server` names, the `IPP_PORT`
+    /// port, whether a path exists, the local scheduler's domain `sockets` and a socket path's real path. With no
+    /// server named, CUPS uses its domain socket when one exists, which is local, and otherwise `localhost` on the
+    /// `IPP_PORT` port, which is local only on port 631.
+    #[cfg(not(windows))]
+    pub(super) fn named_scheduler_is_local(
+        named: Option<&str>,
+        port: Option<u16>,
+        exists: impl Fn(&str) -> bool,
+        sockets: &[String],
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        match named {
+            Some(server) => scheduler_is_local(Some(server), sockets, resolve),
+            None if CUPS_SOCKETS.iter().any(|s| exists(s)) => true,
+            None => scheduler_is_local(Some(&vectorcraft_ui_egui::print::server_with_ipp_port("localhost", port)), sockets, resolve),
+        }
+    }
     /// Whether a scheduler named by `cups_server` runs on this machine: none named, one of the local scheduler's domain
-    /// `sockets`, or `localhost`, `127.0.0.1` or `::1` with no port or port 631, each with an optional `/version=` suffix.
+    /// `sockets`, or `localhost`, `127.0.0.1` or `[::1]` with no port or port 631, each with an optional `/version=` suffix.
     /// A loopback name on another port, or another socket path, is a second scheduler, whose queues the local PPD folder
     /// does not describe. `resolve` gives a socket path's real path, so a link to one of `sockets` counts as that socket.
     #[cfg(not(windows))]
@@ -320,6 +355,10 @@ mod system {
             rest.split_once(']').map_or((rest, None), |(host, after)| (host, after.strip_prefix(':')))
         } else if server.matches(':').count() == 1 {
             server.split_once(':').map_or((server, None), |(host, port)| (host, Some(port)))
+        } else if let Some((host, port)) = server.rsplit_once(':').filter(|(_, port)| port.starts_with(|c: char| c.is_ascii_digit())) {
+            // CUPS (`cupsSetServer`) reads the digits after the last `:` of an unbracketed name as its port, so `::1` is
+            // host `:` on port 1.
+            (host, Some(port))
         } else {
             (server, None)
         };
@@ -391,12 +430,19 @@ mod system {
         }
         craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
     }
-    /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
-    /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
-    /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    /// The spooler's settings for `job`. Layout, marks and color management are already in the PDF. Preserve
+    /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
+    /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
     pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
-        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
+        craft::print::Job {
+            printer: job.printer.map(str::to_string),
+            copies: job.copies,
+            collate: job.collate,
+            title: job.title.into(),
+            options,
+            ..Default::default()
+        }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -428,20 +474,81 @@ mod system {
         #[cfg(target_os = "macos")]
         {
             let _ = printer;
-            Command::new("open")
-                .arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension")
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            let mut open = Command::new("open");
+            open.arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension");
+            start_first([open]).map(drop).map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            if Command::new("system-config-printer").spawn().is_ok() {
-                return Ok(());
-            }
-            let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
-            Command::new("xdg-open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+            start_first(setup_commands(printer)).map(drop).map_err(|e| e.to_string())
         }
+    }
+
+    /// The commands [`setup`] tries in order on Linux and the BSDs: the printer settings app, then the
+    /// CUPS web page for `printer` (or the printer list) in the browser.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(super) fn setup_commands(printer: Option<&str>) -> [Command; 2] {
+        let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
+        let mut open = Command::new("xdg-open");
+        open.arg(url);
+        [Command::new("system-config-printer"), open]
+    }
+
+    /// Starts the first of `commands` that starts, through [`crate::host_services::spawn_detached`], so
+    /// it is reaped when it ends. Returns the last error when none starts.
+    #[cfg(not(windows))]
+    pub(super) fn start_first(commands: impl IntoIterator<Item = Command>) -> std::io::Result<Option<crate::host_services::Reaper>> {
+        let mut last = std::io::Error::other("no command to start");
+        for mut c in commands {
+            match crate::host_services::spawn_detached(&mut c) {
+                Ok(reaper) => return Ok(reaper),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+/// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
+#[cfg(all(test, target_os = "linux"))]
+mod setup_tests {
+    use super::system::{setup_commands, start_first};
+    use std::process::Command;
+
+    #[test]
+    fn printer_setup_tries_the_settings_app_then_the_cups_page() {
+        let [app, page] = setup_commands(Some("Office Laser"));
+        assert_eq!(app.get_program(), "system-config-printer");
+        assert_eq!(app.get_args().count(), 0);
+        assert_eq!(page.get_program(), "xdg-open");
+        assert_eq!(page.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/Office Laser"]);
+        let [_, list] = setup_commands(None);
+        assert_eq!(list.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/"]);
+    }
+
+    #[test]
+    fn the_settings_fallback_is_reaped_once_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut fallback = Command::new("sh");
+        fallback.arg("-c").arg("echo $$ > \"$1\"; exit 3").arg("sh").arg(&pid_file);
+        let reaper = start_first([Command::new("vectorcraft-no-such-program"), fallback]).unwrap().expect("a reaper on Linux");
+        let status = reaper.join().unwrap().unwrap();
+        assert_eq!(status.code(), Some(3), "the fallback ran after the missing program");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "the process wrote its pid");
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').next().map(str::to_string)));
+        assert_ne!(state.as_deref(), Some("Z"), "process {pid} is still a zombie");
+    }
+
+    #[test]
+    fn with_no_command_starting_the_last_error_is_returned() {
+        // A missing program fails with NotFound; a directory fails with PermissionDenied.
+        let err = start_first([Command::new("vectorcraft-no-such-program"), Command::new("/")]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 
@@ -646,7 +753,21 @@ mod turn_tests {
 
 #[cfg(all(test, not(windows)))]
 mod client_conf_tests {
-    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, scheduler_is_local};
+    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+
+    #[test]
+    fn with_no_server_named_the_implicit_scheduler_decides_locality() {
+        let none = |_: &str| false;
+        let socket = |s: &str| s == "/run/cups/cups.sock";
+        let real = |_: &str| None;
+        let own = cupsd_listen_sockets("");
+        assert!(!named_scheduler_is_local(None, Some(8631), none, &own, real), "localhost:8631 is a second scheduler");
+        assert!(named_scheduler_is_local(None, Some(631), none, &own, real));
+        assert!(named_scheduler_is_local(None, None, none, &own, real));
+        assert!(named_scheduler_is_local(None, Some(8631), socket, &own, real), "CUPS's socket is the local scheduler");
+        assert!(!named_scheduler_is_local(Some("print.example.com"), None, socket, &own, real));
+        assert!(named_scheduler_is_local(Some("localhost:631"), Some(8631), none, &own, real));
+    }
 
     #[test]
     fn the_ipp_lookup_asks_a_socket_scheduler_only_when_it_is_cups_own() {
@@ -700,7 +821,6 @@ mod client_conf_tests {
             Some("LocalHost:631"),
             Some("localhost:631"),
             Some("127.0.0.1:631"),
-            Some("::1"),
             Some("[::1]:631"),
             Some("[::1]"),
             Some("localhost/version=1.1"),
@@ -714,6 +834,7 @@ mod client_conf_tests {
             "192.0.2.7",
             "[2001:db8::1]:631",
             "2001:db8::1",
+            "::1",
             "localhost.example.com",
             "print.example.com:631/version=1.1",
             "localhost:8631",
@@ -725,6 +846,23 @@ mod client_conf_tests {
         ] {
             assert!(!scheduler_is_local(Some(remote), &cupsd_listen_sockets(""), linked), "{remote}");
         }
+    }
+
+    #[test]
+    fn a_loopback_server_on_another_ipp_port_is_not_local() {
+        use vectorcraft_ui_egui::print::server_with_ipp_port;
+        let own = cupsd_listen_sockets("");
+        let real = |_: &str| None;
+        for named in ["localhost", "127.0.0.1", "[::1]", "localhost/version=1.1"] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port(named, Some(8631))), &own, real), "{named}");
+            assert!(scheduler_is_local(Some(&server_with_ipp_port(named, Some(631))), &own, real), "{named}");
+        }
+        // CUPS reads an unbracketed `::1` as host `:` on port 1, so it is not the local scheduler on any `IPP_PORT`.
+        for port in [None, Some(631), Some(8631)] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port("::1", port)), &own, real), "::1 with {port:?}");
+        }
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("localhost:631", Some(8631))), &own, real), "a port in the server name wins");
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("/run/cups/cups.sock", Some(8631))), &own, real));
     }
 
     #[test]
@@ -747,7 +885,92 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+    }
+
+    fn pdf_field<'a>(bytes: &'a mut [u8], open: &str, close: &str) -> &'a mut [u8] {
+        let mut matches = bytes.windows(open.len()).enumerate().filter_map(|(at, w)| (w == open.as_bytes()).then_some(at));
+        let start = matches.next().unwrap_or_else(|| panic!("missing PDF field {open}")) + open.len();
+        assert!(matches.next().is_none(), "duplicate PDF field {open}");
+        let len = bytes[start..]
+            .windows(close.len())
+            .position(|w| w == close.as_bytes())
+            .unwrap_or_else(|| panic!("missing closing delimiter for PDF field {open}"));
+        &mut bytes[start..start + len]
+    }
+
+    fn set_pdf_export_time(bytes: &mut [u8], second: u8) {
+        let mut info_date = *b"20000101000000Z";
+        info_date[13] = second;
+        let mut xmp_date = *b"2000-01-01T00:00:00+00:00";
+        xmp_date[18] = second;
+        let mut instance_id = *b"AAAAAAAAAAAAAAAAAAAAAA==";
+        instance_id[0] = second;
+        for (open, close, value) in [
+            ("/CreationDate(D:", ")", info_date.as_slice()),
+            ("/ModDate(D:", ")", info_date.as_slice()),
+            ("<xmp:CreateDate>", "</xmp:CreateDate>", xmp_date.as_slice()),
+            ("<xmp:ModifyDate>", "</xmp:ModifyDate>", xmp_date.as_slice()),
+            ("<xmpMM:InstanceID>", "</xmpMM:InstanceID>", instance_id.as_slice()),
+            ("<xmpMM:DocumentID>", "</xmpMM:DocumentID>", instance_id.as_slice()),
+            ("/ID[(", ")(", instance_id.as_slice()),
+        ] {
+            let field = pdf_field(bytes, open, close);
+            assert_eq!(field.len(), value.len(), "PDF field {open} must keep its byte length");
+            field.copy_from_slice(value);
+        }
+        // Default print output has no PDF/X MetadataDate or provenance history dates.
+        for absent in ["<xmp:MetadataDate>", "<stEvt:when>"] {
+            assert!(!bytes.windows(absent.len()).any(|w| w == absent.as_bytes()), "normalize the new PDF date field {absent}");
+        }
+        // krilla hashes the Info dates into the instance ID. With no author in this fixture,
+        // the document ID uses that hash too. Both appear in XMP and the trailer's /ID array.
+        let ids = pdf_field(bytes, "/ID[", "]");
+        let field = pdf_field(ids, ")(", ")");
+        assert_eq!(field.len(), instance_id.len(), "the trailer instance ID must keep its byte length");
+        field.copy_from_slice(&instance_id);
+    }
+
+    #[test]
+    fn system_copy_policy_preserves_the_requested_output() {
+        use vectorcraft_ui_egui::print::PrintService as _;
+        let mut session = vectorcraft_engine::Session::new();
+        session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        session.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+        assert_eq!(super::SystemPrint::default().makes_copies(), super::queue_makes_copies(cfg!(windows)));
+        for windows in [false, true] {
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows)});
+            let reply = session.execute("file.print", &params).unwrap();
+            let copies = if windows { 3 } else { 1 };
+            let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": copies}})).unwrap();
+            let pdf = |reply: &serde_json::Value| vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+            let mut actual = pdf(&reply);
+            let mut expected = pdf(&expected);
+            // Exercise different export times without relying on the clock or process environment.
+            set_pdf_export_time(&mut actual, b'0');
+            set_pdf_export_time(&mut expected, b'1');
+            assert_ne!(actual, expected, "the comparison must tolerate different creation dates");
+            set_pdf_export_time(&mut expected, b'0');
+            assert_eq!(actual, expected, "platform policy preserves all requested copies and their content");
+            let actual = vectorcraft_pdf::info(&actual, None).unwrap();
+            assert_eq!(actual.pages.len(), copies);
+            assert_eq!(reply["pages"], 3);
+            assert_eq!(reply.get("copies").is_none(), windows);
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows), "maxPages": 2});
+            let refused = session.execute("file.print", &params).unwrap();
+            assert_eq!(refused, serde_json::json!({"pages": 3, "format": "pdf"}));
+        }
+    }
+
+    #[test]
+    fn the_print_queue_makes_the_copies() {
+        for (collate, option) in [(true, "collate=true"), (false, "collate=false")] {
+            let sent = settings(&PrintJob { copies: 148, collate, ..job(None) });
+            assert_eq!((sent.copies, sent.collate), (148, collate));
+            let args = craft::print::lp_args(&sent);
+            assert!(args.windows(2).any(|w| w == ["-n", "148"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-o", option]), "{args:?}");
+        }
     }
 
     #[test]

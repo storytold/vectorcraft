@@ -2,8 +2,8 @@
 //! no transparency (no soft masks, blend modes, constant opacity or transparency groups): it is
 //! flattened with the chosen preset, and reads back looking like the canvas.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::{Rendered, Renderer};
 
 use super::*;
@@ -279,7 +279,7 @@ fn pdf_1_3_flattens_all_transparency_and_looks_the_same() {
     flat.page_isolate = true;
     let l = flat.default_layer().unwrap();
     let id = flat.alloc_id();
-    let rect = vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
+    let rect = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
     flat.insert(Some(l), 0, vectorcraft_doc::Node::path(id, rect, vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0)))
         .unwrap();

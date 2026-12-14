@@ -10,9 +10,9 @@ mod tests;
 
 use std::collections::VecDeque;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::super::super::edit::selected_roots_to_transform;
@@ -198,7 +198,7 @@ fn pack(boxes: &[Sizes], width: f64, height: f64) -> Vec<Option<(f64, f64, bool)
 
 /// A quarter turn clockwise on the page about `c`.
 fn quarter_turn(c: Point) -> Affine {
-    Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(90.0) * Affine::translate(-c.to_vec2())
+    Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(90.0) * Affine::translate(-c.to_vec2())
 }
 
 fn finite(r: &Rect) -> bool {

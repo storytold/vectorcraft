@@ -1,25 +1,32 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
+use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathData};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
 /// reshape the region, as they reshape what it paints, and so do the geometry effects of a path's
 /// fills and strokes: the region is then the union of the paths they give, as an export bakes them.
-/// `None` when there is nothing to clip by (the clipped art is then hidden).
+/// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
+/// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
-    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite))
+    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
 }
 
-/// [`clip_outline`] of a clipping path that a live geometry effect reshapes; `None` when nothing
-/// `clip` clips by has a geometry effect of its own or on a fill or stroke. A hidden member of a
-/// group or layer does not clip, so its effects are not counted.
+/// [`clip_outline`] of a clipping path that a live geometry effect reshapes, or that clips by its
+/// members' overlap ([`Node::clips_by_overlap`]), which needs booleans to measure; `None` when
+/// neither: nothing `clip` clips by has a geometry effect of its own or on a fill or stroke, and it
+/// does not clip by an overlap. A hidden member of a group or layer does not clip, so its effects
+/// are not counted.
 pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    clip_effects_applied(clip, true, || true).map(|m| m.clip_outline(Some(&outline_text), &unite))
+    let outline = |m: &Node| m.clip_outline(Some(&outline_text), &unite, &intersect);
+    match clip_effects_applied(clip, true, || true) {
+        Some(m) => Some(outline(&m)),
+        None => clip.clips_by_overlap().then(|| outline(clip)),
+    }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by
@@ -114,6 +121,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         // The path's transparency and raster effects stay on the group of its pieces.
         p.appearance.items.clear();
         p.kind = NodeKind::Group { children, clip: false };
+        p.set_clipping_path(n.is_clipping_path());
         return Some(p);
     }
     if !crate::has_geometry(&n.appearance.effects) {
@@ -121,19 +129,19 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     let cur = m.as_ref().unwrap_or(n);
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
-    // path), as an export evaluates them; otherwise they reshape its region, below.
+    // path), as an export evaluates them; otherwise they reshape its region, below. A group that
+    // clips by its members' overlap has its effects reshape that overlap, below, so copies an
+    // effect makes of its members are not intersected with each other.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && !cur.clips_by_overlap()
         && let Some(e) = crate::group::evaluate_container(None, cur)
     {
         return Some(e);
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
-        let clipping = match &cur.kind {
-            NodeKind::Path { clipping, .. } => *clipping,
-            NodeKind::Compound { children, .. } => children.iter().any(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })),
-            _ => false,
-        };
+        let clipping =
+            cur.is_clipping_path() || matches!(&cur.kind, NodeKind::Compound { children, .. } if children.iter().any(|c| c.is_clipping_path()));
         p.kind = Node::path(n.id, g, Appearance::default()).kind;
         if let NodeKind::Path { rule: r, clipping: c, .. } = &mut p.kind {
             (*r, *c) = (rule, clipping);
@@ -150,13 +158,14 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
             return Some(e);
         }
     }
-    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite)?;
+    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());
     if let NodeKind::Path { rule: r, .. } = &mut p.kind {
         *r = rule;
     }
     p.visible = n.visible;
+    p.set_clipping_path(n.is_clipping_path());
     Some(p)
 }
 
@@ -170,7 +179,7 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     let (bp, rule) = clip_outline(outline)?;
     let paint = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
     if n.clips() && n.extras().mask.is_none() {
-        let cover = Node::path(n.id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Shape::bounding_box(&bp).inflate(1.0, 1.0)), paint);
+        let cover = Node::path(n.id, craft_geom::shapes::rectangle(craft_geom::Shape::bounding_box(&bp).inflate(1.0, 1.0)), paint);
         let children = vec![outline.clone(), std::sync::Arc::new(cover)];
         return Some(Node::new(n.id, NodeKind::Group { children, clip: true }));
     }
@@ -181,6 +190,33 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     Some(p)
 }
 
+/// The alpha grid that pieces of a prepared mesh-warped image draw. The PDF writer uses the
+/// opacity mask as the alpha of a CMYK image when the mask is on the image's own pixel grid.
+/// The writer resamples the mask with the image.
+pub struct PieceAlpha<'a> {
+    /// The key of the image as it is shown ([`Document::shown_image`]).
+    pub key: &'a str,
+    /// The grid's width in pixels.
+    pub width: u32,
+    /// The grid's height in pixels.
+    pub height: u32,
+    /// The grid holds `width` × `height` samples, one byte per pixel in rows from the top.
+    /// Overlap checks treat missing samples as less than opaque.
+    pub alpha: &'a [u8],
+}
+
+impl PieceAlpha<'_> {
+    /// Whether it fills its pixel grid with opaque pixels only.
+    fn opaque(&self) -> bool {
+        self.alpha.len() as u64 == u64::from(self.width) * u64::from(self.height) && self.alpha.iter().all(|a| *a == 255)
+    }
+
+    /// Whether it lies over the pixels of `im`, the image of piece image node `image`.
+    fn over(&self, doc: &Document, image: &Node, im: &vectorcraft_doc::ImageObject) -> bool {
+        doc.shown_image(image, im).key == self.key
+    }
+}
+
 /// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
 /// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
 /// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
@@ -188,12 +224,22 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
 /// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
 /// and PDF writers draw them one over another without masks.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
+    warp_pieces_translucent_under(doc, pieces, None)
+}
+
+/// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
+/// an alpha with a less than opaque pixel makes them translucent.
+pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
+    let under = under.filter(|a| !a.opaque());
     let mut scanned: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
     for n in pieces {
         let Some(image) = n.warp_piece_image() else { continue };
         let NodeKind::Image(im) = &image.kind else { continue };
         let e = image.extras();
         if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+            return true;
+        }
+        if under.is_some_and(|a| a.over(doc, image, im)) {
             return true;
         }
         let Some(blob) = doc.image_blob(im) else { continue };
@@ -220,9 +266,9 @@ pub struct WarpSeams {
 /// A piece of a mesh-warped image whose pixels decide whether its overlaps show through.
 struct SeamPiece {
     /// The piece's triangle, in document space.
-    triangle: [vectorcraft_geom::Point; 3],
+    triangle: [craft_geom::Point; 3],
     /// Maps document space to the pixels of its image as decoded.
-    to_pixels: vectorcraft_geom::Affine,
+    to_pixels: craft_geom::Affine,
     /// The index of its image's alpha in [`WarpSeams::alphas`].
     alpha: usize,
 }
@@ -235,8 +281,17 @@ impl WarpSeams {
     /// The overlaps of `pieces` (pieces of a mesh-warped image, in paint order), with the pixels of
     /// their images looked up in `doc`. Each distinct image is decoded once.
     pub fn new(doc: &Document, pieces: &[&Node]) -> Self {
-        let mut images: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
+        Self::under(doc, pieces, None)
+    }
+
+    /// Checks overlaps as in [`Self::new`] and uses only the supplied alpha grid `under` for
+    /// pieces of image `under.key`. All matching pieces share one copy of the grid.
+    pub fn under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> Self {
+        // Each decoded image and the index of its alpha in `alphas`.
+        let mut images: Vec<(*const vectorcraft_doc::ImageBlob, usize)> = vec![];
         let mut alphas = vec![];
+        // The index of the supplied grid in `alphas`.
+        let mut combined = None;
         let pieces = pieces
             .iter()
             .map(|n| {
@@ -247,20 +302,28 @@ impl WarpSeams {
                     return None;
                 }
                 let triangle = triangle(n.knockout_outline()?)?;
-                let blob = doc.image_blob(im)?;
-                let alpha = match images.iter().position(|b| std::ptr::eq(*b, blob)) {
-                    Some(i) => i,
-                    None => {
-                        alphas.push(blob.alpha()?);
-                        images.push(std::ptr::from_ref(blob));
+                let alpha = match under.filter(|a| a.over(doc, image, im)) {
+                    Some(a) => *combined.get_or_insert_with(|| {
+                        alphas.push((a.width, a.height, a.alpha.to_vec()));
                         alphas.len() - 1
+                    }),
+                    None => {
+                        let blob = doc.image_blob(im)?;
+                        match images.iter().find(|(b, _)| std::ptr::eq(*b, blob)) {
+                            Some((_, i)) => *i,
+                            None => {
+                                alphas.push(blob.alpha()?);
+                                images.push((std::ptr::from_ref(blob), alphas.len() - 1));
+                                alphas.len() - 1
+                            }
+                        }
                     }
                 };
                 let (w, h, _) = &alphas[alpha];
                 if im.width == 0 || im.height == 0 || im.xf.determinant().abs() < 1e-12 {
                     return None;
                 }
-                let scale = vectorcraft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
+                let scale = craft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
                 Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha })
             })
             .collect();
@@ -280,9 +343,9 @@ impl WarpSeams {
 
     /// Whether a pixel of piece `p`'s image within [`SEAM_MARGIN`] of the convex polygon `overlap`
     /// (document space) is less than opaque.
-    fn translucent_near(&self, p: &SeamPiece, overlap: &[vectorcraft_geom::Point]) -> bool {
+    fn translucent_near(&self, p: &SeamPiece, overlap: &[craft_geom::Point]) -> bool {
         let Some((w, h, alpha)) = self.alphas.get(p.alpha) else { return true };
-        let poly: Vec<vectorcraft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
+        let poly: Vec<craft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for q in &poly {
             (x0, y0, x1, y1) = (x0.min(q.x), y0.min(q.y), x1.max(q.x), y1.max(q.y));
@@ -295,7 +358,7 @@ impl WarpSeams {
         let orientation = signed_area(&poly).signum();
         for y in span(y0, y1, *h) {
             for x in span(x0, x1, *w) {
-                let c = vectorcraft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let c = craft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
                 let near = poly.iter().zip(poly.iter().cycle().skip(1)).all(|(s, e)| {
                     let edge = *e - *s;
                     orientation * edge.cross(c - *s) >= -SEAM_MARGIN * edge.hypot()
@@ -311,15 +374,13 @@ impl WarpSeams {
 }
 
 /// The three corners of the straight-sided triangle `outline` draws, in document space.
-fn triangle(outline: &Node) -> Option<[vectorcraft_geom::Point; 3]> {
+fn triangle(outline: &Node) -> Option<[craft_geom::Point; 3]> {
     let (bp, _) = clip_outline(outline)?;
     let mut points = vec![];
     for el in bp.elements() {
         match el {
-            vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) if points.is_empty() || points.last() != Some(p) => {
-                points.push(*p)
-            }
-            vectorcraft_geom::PathEl::MoveTo(_) | vectorcraft_geom::PathEl::LineTo(_) | vectorcraft_geom::PathEl::ClosePath => {}
+            craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) if points.is_empty() || points.last() != Some(p) => points.push(*p),
+            craft_geom::PathEl::MoveTo(_) | craft_geom::PathEl::LineTo(_) | craft_geom::PathEl::ClosePath => {}
             _ => return None,
         }
     }
@@ -331,13 +392,13 @@ fn triangle(outline: &Node) -> Option<[vectorcraft_geom::Point; 3]> {
 }
 
 /// Twice the signed area of polygon `poly`.
-fn signed_area(poly: &[vectorcraft_geom::Point]) -> f64 {
+fn signed_area(poly: &[craft_geom::Point]) -> f64 {
     poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum()
 }
 
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they
 /// do not overlap).
-fn convex_intersection(subject: &[vectorcraft_geom::Point], clip: &[vectorcraft_geom::Point]) -> Vec<vectorcraft_geom::Point> {
+fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
     let orientation = signed_area(clip).signum();
     if orientation == 0.0 {
         return vec![];
@@ -345,7 +406,7 @@ fn convex_intersection(subject: &[vectorcraft_geom::Point], clip: &[vectorcraft_
     let mut out = subject.to_vec();
     for (s, e) in clip.iter().zip(clip.iter().cycle().skip(1)) {
         let edge = *e - *s;
-        let side = |p: vectorcraft_geom::Point| orientation * edge.cross(p - *s);
+        let side = |p: craft_geom::Point| orientation * edge.cross(p - *s);
         let input = std::mem::take(&mut out);
         for (p, q) in input.iter().zip(input.iter().cycle().skip(1)) {
             let (sp, sq) = (side(*p), side(*q));
@@ -374,5 +435,12 @@ fn outline_text(n: &Node) -> Option<Node> {
 fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     let paths: Vec<(PathData, FillRule)> = shapes.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-    vectorcraft_pathops::unite_all(&refs).to_bezpath()
+    craft_pathops::unite_all(&refs).to_bezpath()
+}
+
+/// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
+fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+    let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
 }

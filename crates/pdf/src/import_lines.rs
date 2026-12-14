@@ -12,10 +12,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::shapes;
 use kurbo::{Point, Rect, Shape};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, CharStyle, FileFont, FileFonts, Justify, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::shapes;
 
 use crate::import_text::{LineFacts, median};
 

@@ -192,6 +192,76 @@ fn export_asks_before_replacing_artboard_files_that_are_there() {
     assert_eq!(app.session.active().map(|d| d.uid), Some(uid));
 }
 
+/// In the document portal, which takes only the name its save panel answered, Export As with a
+/// file per artboard is refused before the replace question and before anything is written; the
+/// same export to one file writes the answered name.
+#[test]
+fn export_with_a_file_per_artboard_into_the_document_portal_is_refused() {
+    let portal = "/run/user/1000/doc/a1b2c3d4/art.png";
+    let (mut app, written) = app(portal);
+    host(&mut app);
+    three_boards(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| p == "/run/user/1000/doc/a1b2c3d4/art-B.png"));
+    let e = crate::io::export(&mut app, Some("png"), Some(portal.into()), &json!({"useArtboards": true})).unwrap_err();
+    assert!(e.contains("“art.png”") && e.contains("3 other files"), "{e}");
+    pass(&mut app);
+    assert_eq!(replace_files(&app), None, "no replace question for a refused export");
+    assert!(written.borrow().is_empty());
+    crate::io::export(&mut app, Some("png"), Some(portal.into()), &json!({})).unwrap();
+    assert_eq!(names(&written), [portal]);
+}
+
+/// The replace and confirm questions' fields in docs/control-protocol.md.
+const CONTROL_QUESTIONS: [&str; 2] = [
+    "opens a `replaceFiles` dialog (one field, `choice`: `proceed`, the default, or `cancel`;",
+    "opens a `confirm` dialog (one field, `choice`: `proceed`, the default, or `cancel`);",
+];
+
+/// The questions a save or export and a command ask, as docs/control-protocol.md lists them: the one field
+/// `choice`, which `ui.dialog.set` takes.
+#[test]
+fn the_documented_replace_and_confirm_questions_list_only_choice() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_QUESTIONS);
+    let (mut app, written) = app("/tmp/art.png");
+    host(&mut app);
+    let ctx = app.ui_ctx.clone().expect("an app with a window");
+    three_boards(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| p == "/tmp/art-B.png"));
+    let r = crate::io::export(&mut app, Some("png"), Some("/tmp/art.png".into()), &json!({"useArtboards": true})).unwrap();
+    assert_eq!(r["pending"], REPLACE_FILES, "{r}");
+    let nodes = app.session.active().unwrap().doc.layers[0].children().unwrap().len();
+    let rectangle = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    for key in [REPLACE_FILES, dialogs::confirm::KIND] {
+        if key == dialogs::confirm::KIND {
+            dialogs::confirm::ask(&mut app, "Draw the rectangle?", "", "shape.rectangle", rectangle.clone());
+        }
+        pass(&mut app);
+        let top = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+        assert_eq!((top["key"].clone(), top["fields"].clone()), (json!(key), json!({"choice": "proceed"})), "{key}: {top}");
+        for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "cancel"})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{key}: {method} {params} is refused: {r}");
+        }
+        assert!(open_dialogs(&app).is_empty(), "{key} closes");
+        assert!(written.borrow().is_empty(), "OK with choice cancel writes nothing for {key}");
+        assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), nodes, "OK with choice cancel draws nothing for {key}");
+    }
+    let r = crate::io::export(&mut app, Some("png"), Some("/tmp/art.png".into()), &json!({"useArtboards": true})).unwrap();
+    assert_eq!(r["pending"], REPLACE_FILES, "{r}");
+    pass(&mut app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "plain OK for the replace question is refused: {r}");
+    assert!(open_dialogs(&app).is_empty(), "plain OK closes the replace question");
+    let names: Vec<String> = written.borrow().iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(names, ["/tmp/art-Artboard-1.png", "/tmp/art-B.png", "/tmp/art-C.png"]);
+    dialogs::confirm::ask(&mut app, "Draw the rectangle?", "", "shape.rectangle", rectangle);
+    pass(&mut app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "plain OK for the confirm question is refused: {r}");
+    assert!(open_dialogs(&app).is_empty(), "plain OK closes the confirm question");
+    assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), nodes + 1, "plain OK draws the rectangle");
+}
+
 #[test]
 fn save_a_copy_and_save_dont_ask_and_options_reach_the_file() {
     let (mut app, written) = app("/tmp/plain.vectorcraft");

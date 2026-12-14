@@ -744,6 +744,23 @@ fn delete_removes_the_point() {
     assert!(app.run("ui.widthPointEdit", json!({"id": id, "index": 9})).is_err());
 }
 
+const CONTROL_DELETE: &str = r#"ui.dialog.set {field: "choice", value: "delete"}"#;
+
+/// The Delete requests docs/control-protocol.md gives for Width Point Edit, sent as an agent sends them, remove
+/// the point.
+#[test]
+fn the_documented_delete_removes_the_point() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &[CONTROL_DELETE]);
+    let (mut app, id) = app();
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
+    for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "delete"})), ("ui.dialog.confirm", json!({}))] {
+        let r = crate::testing::control_reply(&mut app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    }
+    assert_eq!(points(&app, id).len(), 2, "the documented Delete removes the width point");
+    assert!(!is_open(&app));
+}
+
 fn creation_app() -> (VectorcraftApp, u64) {
     let (mut app, id) = app();
     app.run("stroke.set", json!({"ids": [id], "profile": "uniform"})).unwrap();
@@ -1129,6 +1146,105 @@ fn a_compound_member_edits_both_halves_of_its_owners_point() {
     // The incoming change (Side 1 doubled) doubles the start's Side 1; the outgoing one (Side 2
     // halved) halves the end's Side 2.
     assert_eq!(points(&app, owner), vec![(0.0, 2.0, 1.0), (0.5, 1.6, 0.8), (0.5, 0.4, 0.6), (1.0, 1.0, 0.5)]);
+}
+
+/// A circle (center (200, 150), radius 100) with a 20 pt stroke.
+fn closed_app() -> (VectorcraftApp, u64) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("stroke.set", json!({"ids": [id], "weight": 20})).unwrap();
+    (app, id)
+}
+
+/// A width typed for several points, the seam among them as either or both of its points, sets
+/// the seam's width once, in one undo step.
+#[test]
+fn editing_the_seam_with_an_interior_point_assigns_the_seam_width_once() {
+    for indices in [vec![0, 1], vec![1, 2], vec![0, 1, 2]] {
+        let (mut app, id) = closed_app();
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 1, 1], [1, 1, 1]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        let history = creation_history(&app);
+        app.run("ui.widthPointEdit", json!({"id": id, "indices": indices})).unwrap();
+        set(&app, "side1", json!(20));
+        ok(&mut app).unwrap();
+        assert_eq!(points(&app, id), vec![(0.0, 2.0, 2.0), (0.5, 2.0, 2.0), (1.0, 2.0, 2.0)]);
+        assert_eq!(creation_history(&app).0, history.0 + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+}
+
+/// A selected seam adjusts the nearest unselected point on each side, including a shared neighbor.
+#[test]
+fn a_selected_seam_adjusts_each_adjoining_point_once() {
+    for (indices, shared) in [(vec![0, 2], false), (vec![2, 4], false), (vec![0, 2, 3], true)] {
+        let (mut app, id) = closed_app();
+        let profile = if shared {
+            json!([[0, 1, 1], [0.25, 1, 1], [0.5, 2, 2], [1, 1, 1]])
+        } else {
+            json!([[0, 1, 1], [0.25, 1, 1], [0.5, 2, 2], [0.75, 1, 1], [1, 1, 1]])
+        };
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+        app.run("ui.widthPointEdit", json!({"id": id, "indices": indices})).unwrap();
+        set(&app, "adjustAdjoining", json!(true));
+        set(&app, "side1", json!(20));
+        ok(&mut app).unwrap();
+        let expected: Vec<_> = [0.0, 0.25, 0.5].into_iter().chain((!shared).then_some(0.75)).chain([1.0]).map(|t| (t, 2.0, 2.0)).collect();
+        assert_eq!(points(&app, id), expected);
+    }
+}
+
+/// If another edit matches the seam while the dialog is open, OK refuses to edit either endpoint.
+#[test]
+fn matching_the_seam_while_the_dialog_is_open_refuses_the_edit() {
+    for several in [false, true] {
+        let (mut app, id) = closed_app();
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 1, 1], [1, 2, 2]]})).unwrap();
+        let target = if several { json!({"id": id, "indices": [0, 1]}) } else { json!({"id": id, "index": 0}) };
+        app.run("ui.widthPointEdit", target).unwrap();
+        set(&app, "side1", json!(30));
+        app.run("stroke.widthPoint.set", json!({"id": id, "index": 2, "t": 1.0, "left": 10, "right": 10})).unwrap();
+        let history = creation_history(&app);
+        assert_eq!(ok(&mut app).unwrap_err(), "no such width point");
+        assert!(is_open(&app));
+        assert_eq!(points(&app, id), vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+        assert_eq!(creation_history(&app), history);
+    }
+}
+
+/// Adjoining changes that would make the seam's width overflow are refused: the dialog stays
+/// open and the document is as it was.
+#[test]
+fn overflowing_combined_seam_adjustment_keeps_the_dialog_open() {
+    let (mut app, id) = closed_app();
+    let profile = json!([[0, 1e305, 1], [0.25, 1, 1], [0.5, 1, 1], [0.75, 1, 1], [1, 1e305, 1]]);
+    app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    let history = creation_history(&app);
+    app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 3]})).unwrap();
+    set(&app, "adjustAdjoining", json!(true));
+    set(&app, "side1", json!(1000));
+    assert_eq!(ok(&mut app).unwrap_err(), "invalid stroke widths");
+    assert!(is_open(&app));
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(creation_history(&app), history);
+}
+
+/// The endpoints of a matched seam take adjoining adjustments from both sides.
+#[test]
+fn adjoining_changes_reach_both_points_at_a_closed_paths_seam() {
+    let (mut app, id) = closed_app();
+    let profile = json!([[0, 1, 1], [0.25, 1, 1], [0.5, 1, 1], [0.75, 2, 2], [1, 1, 1]]);
+    app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+    app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 3]})).unwrap();
+    set(&app, "adjustAdjoining", json!(true));
+    // 20 pt a side: the point at a quarter doubles, and so do its neighbors at the start and the
+    // middle; the one at three quarters stays.
+    set(&app, "side1", json!(20));
+    ok(&mut app).unwrap();
+    assert_eq!(points(&app, id), vec![(0.0, 2.0, 2.0), (0.25, 2.0, 2.0), (0.5, 2.0, 2.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)]);
 }
 
 /// [`app`]'s line with width points at a quarter (4 + 2 pt), the middle (4 + 4 pt) and three

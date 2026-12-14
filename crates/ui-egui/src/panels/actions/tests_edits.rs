@@ -851,6 +851,53 @@ fn insert_menu_item_goes_after_the_given_step_or_at_the_end_runs_nothing_and_pla
     assert_eq!(x(&app), 2.0, "the move of 2 moved the group");
 }
 
+/// Both Collect for Export choices insert engine steps without collecting until playback;
+/// ordinary menu clicks still reveal the collected assets in Asset Export.
+#[test]
+fn collect_for_export_menu_items_insert_engine_steps() {
+    for multiple in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let items: Vec<_> = crate::menus::insertable_items(false, &crate::menus::Listed::of(&app))
+            .into_iter()
+            .filter(|item| item.path == ["Object", "Collect for Export"])
+            .collect();
+        assert_eq!(items.len(), 2, "both choices remain insertable");
+        let params = json!({"multiple": multiple});
+        let item = items.iter().find(|item| item.params == params).unwrap();
+        assert_eq!(item.command, "assets.add");
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("assets.add".to_string(), params.clone())]);
+        assert!(std::sync::Arc::ptr_eq(&before, &app.session.active().unwrap().doc), "insertion runs nothing");
+        assert_eq!(undo_steps(&app), undo);
+        for command in ["assets.add", "ui.collectForExport"] {
+            assert!(app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": command, "params": {"multiple": "yes"}})).is_err());
+        }
+        assert_eq!(steps(&app, 0, 0).len(), 1, "refused insertions leave the action unchanged");
+        app.run("select.none", json!({})).unwrap();
+        assert_names_step(&play(&mut app, 0, 0).unwrap_err(), 1, "assets.add");
+        assert!(app.session.active().unwrap().doc.assets.is_empty());
+        assert_eq!(undo_steps(&app), undo, "failed playback changes nothing");
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.assets.len(), if multiple { ids.len() } else { 1 });
+        assert_eq!(undo_steps(&app), undo + 1);
+
+        let click = crate::menus::menu_entries(&app)
+            .into_iter()
+            .find(|entry| entry.path == ["Object", "Collect for Export"] && entry.params == params)
+            .unwrap();
+        assert_eq!(click.command.as_deref(), Some("ui.collectForExport"));
+        crate::menus::invoke(&mut app, click.command.as_deref().unwrap(), click.params);
+        assert!(crate::panel_docking::visible(&app, crate::panels::asset_export::ID));
+        assert_eq!(crate::panels::asset_export::selected(&app).len(), if multiple { ids.len() } else { 1 });
+        assert_eq!(undo_steps(&app), undo + 1, "collecting the same art adds no undo step");
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]
@@ -1357,4 +1404,95 @@ fn reset_params_text_names_the_question_key_ui_inspect_lists() {
     let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
     assert_eq!(key, "actionsQuestion");
     assert!(doc.contains(&format!("dialog `{key}`")), "Reset Actions opens `{key}`, which the params text of {RESET} does not name");
+}
+
+/// The footer's Create New Action, and Begin Recording with no action selected, open New Action. Its Record starts a
+/// recording that the panel shows: Stop is enabled, Create New Action is not, and Stop ends it.
+#[test]
+fn create_new_action_opens_new_action_and_the_panel_can_stop_its_recording() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    panel.click("Begin recording");
+    assert!(is_open::<NewActionDialog>(&panel.app()), "Begin Recording with nothing selected opens New Action");
+    cancel_dialog::<NewActionDialog>(&mut panel.app());
+    panel.click("Create new action");
+    assert!(is_open::<NewActionDialog>(&panel.app()), "Create New Action opens New Action");
+    assert_eq!(recording_set(&panel.app()), None, "nothing records before Record");
+    confirm_dialog::<NewActionDialog>(&mut panel.app()).unwrap();
+    panel.frame();
+    assert!(panel.app().ui.recording.is_some(), "Record starts the recording");
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
+    assert!(!panel.enabled("Create new action"), "no second action starts while one records");
+    panel.click("Stop playing/recording");
+    assert!(panel.app().ui.recording.is_none(), "Stop ends the recording");
+    assert!(panel.enabled("Create new action"), "and a new action can start again");
+}
+
+/// `ui.action.record` with no action adds its action when it starts and records into it, so the panel shows the
+/// recording and can stop it, Stop keeps that one action, and the next recording starts.
+#[test]
+fn a_plain_recording_adds_its_action_at_once_and_the_panel_can_stop_it() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    let started = panel.app().run(START_RECORDING, json!({"set": 1})).unwrap();
+    assert_eq!(started, json!({"set": 1, "name": "Action 3"}));
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Nudge Again", "Action 3"], "the action is in its set while it records");
+    panel.frame();
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
+    assert!(!panel.enabled("Create new action"), "no second action starts while one records");
+    panel.click("Stop playing/recording");
+    assert!(panel.app().ui.recording.is_none(), "Stop ends the recording");
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Nudge Again", "Action 3"], "Stop adds no second action");
+    assert!(panel.app().run(START_RECORDING, json!({"set": 1})).is_ok(), "the next recording starts");
+}
+
+/// Action Options… in an action row's right-click menu opens Action Options for that action, and its OK applies the
+/// name and function key; Set Options… in a set row's menu opens Set Options for that set.
+#[test]
+fn the_row_menus_open_action_options_and_set_options_for_their_row() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    panel.secondary_click("Nudge Again");
+    panel.click_menu_item("Action Options…");
+    assert!(is_open::<SetOptionsDialog>(&panel.app()), "the action's menu opens Action Options");
+    let place = {
+        let app = panel.app();
+        (dialog_index::<SetOptionsDialog>(&app, "set"), dialog_index::<SetOptionsDialog>(&app, "action"))
+    };
+    assert_eq!(place, (Some(1), Some(1)), "for the action that was right-clicked");
+    set_dialog::<SetOptionsDialog>(&mut panel.app(), "name", json!("Push"));
+    set_dialog::<SetOptionsDialog>(&mut panel.app(), "key", json!(2));
+    confirm_dialog::<SetOptionsDialog>(&mut panel.app()).unwrap();
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Push"], "OK renames it");
+    assert_eq!(key_of(&panel.app(), 1, 1), Some((2, false, false)), "and gives it the function key");
+    panel.frame();
+    panel.secondary_click("Other");
+    panel.click_menu_item("Set Options…");
+    assert!(is_open::<SetOptionsDialog>(&panel.app()), "the set's menu opens Set Options");
+    assert_eq!(dialog_set::<SetOptionsDialog>(&panel.app()).as_deref(), Some("Other"), "for the set that was right-clicked");
+    assert_eq!(dialog_index::<SetOptionsDialog>(&panel.app(), "action"), None, "with no action");
+}
+
+/// Action Options… for an action the list no longer holds opens nothing and says so on the status line.
+#[test]
+fn action_options_for_a_missing_action_opens_nothing() {
+    let mut app = app_with_sets();
+    let missing = app.ui.actions.actions().len();
+    apply(&mut app, ActionsEvent::ActionOptions(missing));
+    assert!(!is_open::<SetOptionsDialog>(&app), "no dialog opens");
+    assert_eq!(app.ui.status, "no such action", "the refusal shows on the status line");
+}
+
+/// With no sets, Create New Action records a new Action 1 in a new Set 1, and the panel can stop it.
+#[test]
+fn create_new_action_with_no_sets_records_into_a_new_set() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = new_app();
+    app.ui.actions = ActionList::new();
+    let mut panel = Panel::new(app, super::show);
+    panel.click("Create new action");
+    assert_eq!(set_names(&panel.app()), ["Set 1"]);
+    assert_eq!(action_names(&panel.app(), 0), ["Action 1"]);
+    panel.frame();
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
 }

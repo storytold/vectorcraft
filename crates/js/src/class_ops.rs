@@ -428,7 +428,7 @@ impl Interp {
                     return Err(self.type_error(&format!("the constructor {name} did not give an object")));
                 }
                 if let Value::Object(o) = &v
-                    && matches!(self.object(*o)?.class, Class::Ordinary)
+                    && matches!(self.object(*o)?.class, Class::Ordinary | Class::FsEntry(..))
                     && let Some(Prop::Data { value: Value::Object(proto), .. }) = self.find_property(callee, &key("prototype"))?
                 {
                     self.object_mut(*o)?.proto = Some(proto);

@@ -533,7 +533,7 @@ fn the_view_is_folded_and_drawn_again_only_when_something_changes() {
 #[test]
 fn a_print_of_another_blank_or_setting_is_not_drawn_while_the_new_one_renders() {
     let key = PrintKey { uid: 1, revision: 5, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
     let print = vectorcraft_three_d::fold::raster::Print::new(region, 1, 1, vec![255; 4]).expect("a print");
     let view = View { print: Some((key, Arc::new(print))), ..Default::default() };
     assert!(view.print_for(&PrintKey { revision: 6, ..key }).is_some(), "a newer revision of the same blank keeps the last print");

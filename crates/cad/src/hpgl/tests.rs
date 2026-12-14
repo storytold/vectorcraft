@@ -2,12 +2,12 @@
 //! line types, scaling, rotation, encoded polylines, escapes around the instructions, what is
 //! skipped with a warning, which files are taken to be HP-GL, and hostile files.
 
+use craft_geom::FillRule;
 use kurbo::{BezPath, PathEl, Point, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::FillRule;
 
-use super::plot::{FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TOO_MANY_POINTS, WINDOW};
+use super::plot::{CANVAS, FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TICKS, TOO_MANY_POINTS, WINDOW};
 use super::*;
 
 /// Points per millimeter.
@@ -370,6 +370,53 @@ fn printer_escapes_and_job_lines_are_skipped() {
 }
 
 #[test]
+fn explicit_plot_size_is_reported_when_the_import_leaves_it_out() {
+    let source = "IN;PS;PS20320,10160;SC0,100,0,100;SP1;PA0,0;PD100,100;PU;PG;PS10160,5080;PD20,20;";
+    let imported = plot(source);
+    assert_eq!(leaves(&imported.document).len(), 2, "the lines after PS still import");
+    assert_eq!(imported.warnings, ["the declared plot size (PS) was ignored; drawing scale may differ"]);
+    let paths = |doc: &Document| leaves(doc).iter().map(bez).collect::<Vec<_>>();
+    let without_sizes = plot("IN;SC0,100,0,100;SP1;PA0,0;PD100,100;PU;PG;PD20,20;");
+    assert_eq!(paths(&imported.document), paths(&without_sizes.document), "declared sizes leave imported geometry unchanged");
+    let reset_only = plot("IN;SP1;PS;PS\"PD9999,9999\";PD100,0;");
+    assert!(reset_only.warnings.is_empty(), "PS without dimensions uses the default plot size");
+    let plain = plot("IN;SP1;PD100,0;");
+    assert_eq!(paths(&reset_only.document), paths(&plain.document), "quoted junk does not become drawing instructions");
+}
+
+#[test]
+fn plot_size_parameters_preserve_the_following_instruction_boundary() {
+    let plain = plot("IN;PD1,1;PD2,0;");
+    let expected: Vec<_> = leaves(&plain.document).iter().map(bez).collect();
+    for (params, warns) in [
+        ("1;2\"", true),
+        (";2\"", false),
+        ("1,2", true),
+        ("1\"PD9,9;\";", true),
+        ("\"PD9,9;\";", false),
+        (";", false),
+        ("\"PD9,9;\"1;", true),
+        (" +-. \t;2\"", false),
+    ] {
+        let source = format!("IN;IN;IN;IN;IN;IN;IN;PS{params}PD1,1;PD2,0;");
+        let imported = plot(&source);
+        let paths: Vec<_> = leaves(&imported.document).iter().map(bez).collect();
+        assert_eq!(paths, expected, "PS{params} must preserve the following drawing instructions");
+        assert_eq!(imported.warnings.is_empty(), !warns, "PS{params}");
+    }
+    // An unterminated quote inside PS still consumes its text instead of drawing it.
+    let malformed = plot("IN;IN;IN;IN;IN;IN;IN;PS1\"PD9,9;PD2,0;");
+    assert!(leaves(&malformed.document).is_empty());
+    assert_eq!(malformed.warnings, ["the declared plot size (PS) was ignored; drawing scale may differ"]);
+    let reset_at_end = plot("IN;PD1,1;PD2,0;PS");
+    assert_eq!(leaves(&reset_at_end.document).iter().map(bez).collect::<Vec<_>>(), expected);
+    assert!(reset_at_end.warnings.is_empty());
+    let quoted_only = plot("IN;IN;IN;IN;IN;IN;IN;PS\"PD9,9;");
+    assert!(leaves(&quoted_only.document).is_empty());
+    assert!(quoted_only.warnings.is_empty());
+}
+
+#[test]
 fn labels_comments_and_unknown_instructions_are_skipped() {
     // A label's text, up to its terminator (ETX, or the one DT sets), isn't read as instructions.
     let i = plot("IN;SP1;LBPD9999,9999\x03DT*,1;LBPU0,0;PD5000,5000*CO\"PD8000,8000\";PD1016,0;PU;ZZ1,2;QQ;");
@@ -379,19 +426,110 @@ fn labels_comments_and_unknown_instructions_are_skipped() {
     // Symbol mode's symbols aren't drawn, with a warning; its lines are.
     let i = plot("IN;SP1;SM*;PD100,0;SM;");
     assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![SYMBOLS.to_string()], 1));
-    // Later pages and the input window are warned about.
+    // Tick marks aren't drawn, with one warning however many there are; the lines are drawn.
+    let i = plot("IN;SP1;PD100,0;XT;YT;PU;XT;");
+    assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![TICKS.to_string()], 1));
+    // The input window is warned about; later pages aren't.
     let i = plot("IN;IW0,0,10,10;SP1;PD100,0;PU;PG;PD0,100;PG;");
-    assert_eq!(i.warnings, [WINDOW, PAGES]);
+    assert_eq!(i.warnings, [WINDOW]);
     // A page advance raises the pen at the origin: nothing joins the pages.
     let i = plot("IN;SP1;PD100,0;PG;PA200,0;PD300,0;");
     let shapes = leaves(&i.document);
     assert_eq!(shapes.len(), 2);
     assert_eq!(ends(&bez(&shapes[1])).len(), 2, "the second page's line starts at (200, 0)");
     // A page advance at the end changes nothing.
-    assert!(plot("IN;SP1;PD100,0;PG;").warnings.is_empty());
+    let i = plot("IN;SP1;PD100,0;PG;");
+    assert!(i.warnings.is_empty() && i.document.artboards.len() == 1);
     // A file that draws nothing opens as a letter-size page.
     let i = plot("IN;SP1;PU100,100;");
     assert!(leaves(&i.document).is_empty() && i.document.artboards[0].rect.size() == kurbo::Size::new(612.0, 792.0));
+}
+
+/// Is `inner` inside `outer` (to a thousandth of a point)?
+fn inside(inner: kurbo::Rect, outer: kurbo::Rect) -> bool {
+    inner.x0 >= outer.x0 - 1e-3 && inner.y0 >= outer.y0 - 1e-3 && inner.x1 <= outer.x1 + 1e-3 && inner.y1 <= outer.y1 + 1e-3
+}
+
+#[test]
+fn each_page_has_its_own_artboard() {
+    // Three pages: an inch across, two inches up, and (after FR and a PG with nothing between
+    // them, which starts no page) a diagonal in pen 2.
+    let i = plot("IN;SP1;PD1016,0;PU;PG;PA0,0;PD0,2032;PU;FR;PG;SP2;PA0,0;PD508,508;PU;PG;");
+    assert!(i.warnings.is_empty(), "{:?}", i.warnings);
+    let doc = &i.document;
+    let boards: Vec<kurbo::Rect> = doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 3, "{boards:?}");
+    let names: Vec<&str> = doc.artboards.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Artboard 1", "Artboard 2", "Artboard 3"]);
+    // A row from left to right, the gap apart, their tops aligned.
+    for w in boards.windows(2) {
+        assert!((w[1].x0 - w[0].x1 - vectorcraft_doc::ARTBOARD_GAP).abs() < 1e-9, "{boards:?}");
+        assert_eq!(w[1].y0, w[0].y0, "{boards:?}");
+    }
+    // Each page's art lies on its own artboard, at its size.
+    let shapes = leaves(doc);
+    assert_eq!(shapes.len(), 3);
+    for (n, (shape, board)) in shapes.iter().zip(&boards).enumerate() {
+        let b = shape.visual_bounds().expect("bounds");
+        assert!(inside(b, *board), "page {n}: {b:?} on {board:?}");
+        assert!(boards.iter().enumerate().all(|(k, o)| k == n || !o.overlaps(b)), "page {n}'s art reaches another artboard");
+    }
+    let length = |n: &Node| bez(n).perimeter(1e-9);
+    assert!((length(&shapes[0]) - 72.0).abs() < 1e-6 && (length(&shapes[1]) - 144.0).abs() < 1e-6);
+    assert!(boards[1].height() > boards[0].height() && boards[1].width() < boards[0].width());
+    assert_eq!(stroke(&shapes[2]).paint, rgb(255, 0, 0));
+
+    // Pages past the 1,000th go on the last artboard, with a warning.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD100,0;PU;PG;".repeat(1002)));
+    assert_eq!(i.document.artboards.len(), 1000);
+    assert_eq!(i.warnings, [PAGES]);
+    let last = i.document.artboards[999].rect;
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 1002);
+    assert!(shapes[999..].iter().all(|s| inside(s.visual_bounds().expect("bounds"), last)));
+}
+
+#[test]
+fn page_artboards_stay_on_the_canvas() {
+    let on_canvas = |r: kurbo::Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
+    // 1,000 pages about 4,252 pt wide fill more than one row: the rest start new rows below.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD60000,0;PU;PG;".repeat(1000)));
+    assert!(i.warnings.is_empty(), "{:?}", i.warnings);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 1000);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    assert!(boards.iter().any(|b| b.y0 > boards[0].y1), "no second row");
+    assert!(leaves(&i.document).iter().all(|s| on_canvas(s.visual_bounds().expect("bounds"))));
+
+    // Pages about 708,661 pt square: five rows of five fit, and the other two are left out.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27)));
+    assert_eq!(i.warnings, [CANVAS]);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 25);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 25);
+    assert!(shapes.iter().all(|s| on_canvas(s.visual_bounds().expect("bounds"))));
+
+    // More than 1,000 pages that also fill the canvas: only the canvas warning, as no page's art
+    // goes on the last artboard.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(1001)));
+    assert_eq!(i.warnings, [CANVAS]);
+    assert_eq!(i.document.artboards.len(), 25);
+    assert_eq!(leaves(&i.document).len(), 25);
+
+    // The 1,000th page fits on the canvas, but not with the art of the page after it: the last
+    // artboard holds the 1,000th page alone, and the page after it is left out.
+    let tall = "PA0,-16000000;PD0,16000000;PU;PG;";
+    let wide = "PA0,0;PD25000,0;PU;PG;".repeat(998);
+    let i = plot(&format!("IN;SP1;{tall}{wide}PA0,0;PD100,0;PU;PG;PA-16000000,-16000000;PD16000000,16000000;PU;"));
+    assert_eq!(i.warnings, [CANVAS]);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 1000);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 1000);
+    assert!(inside(shapes[999].visual_bounds().expect("bounds"), boards[999]));
 }
 
 #[test]

@@ -12,10 +12,11 @@ use craft::ui::canvas::canvas_space;
 use craft::ui::canvas_controls::path_runs;
 use craft::ui::contract::{Access, Bind, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _};
 use craft::ui::primitives::{DataWidth, PaintShape, StrokeColor, StrokeWidth};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, OrientedBox};
-use vectorcraft_geom::shapes::CornerKind as DocCornerKind;
 use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
@@ -43,7 +44,7 @@ fn data_color(rgb: [u8; 3]) -> DataColor {
 }
 
 /// A document point in the framework's geometry.
-fn doc_point(p: vectorcraft_geom::Point) -> Point {
+fn doc_point(p: craft_geom::Point) -> Point {
     Point::new(p.x, p.y)
 }
 
@@ -172,9 +173,9 @@ pub(super) fn corner_hover(
     app: &VectorcraftApp,
     tool: &str,
     zoom: f64,
-    at: Option<vectorcraft_geom::Point>,
+    at: Option<craft_geom::Point>,
     button_down: bool,
-) -> Option<(DataColor, vectorcraft_geom::BezPath)> {
+) -> Option<(DataColor, craft_geom::BezPath)> {
     if button_down || app.session.tool_busy() {
         return None;
     }
@@ -299,11 +300,11 @@ struct Mark {
 }
 
 impl Mark {
-    fn new(form: Form, filling: Filling, at: vectorcraft_geom::Point, radius: f32, color: DataColor) -> Self {
+    fn new(form: Form, filling: Filling, at: craft_geom::Point, radius: f32, color: DataColor) -> Self {
         Mark { form, filling, at: doc_point(at), join: None, color, radius }
     }
 
-    fn joined(mut self, to: vectorcraft_geom::Point) -> Self {
+    fn joined(mut self, to: craft_geom::Point) -> Self {
         self.join = Some(doc_point(to));
         self
     }
@@ -357,7 +358,7 @@ impl ShapeWidgets {
         }
         if matches!(tool, "selection" | "blend") {
             // The screen's up in the document, with the view turned by `rotation`.
-            let up = vectorcraft_geom::Vec2::new(-rotation.sin(), -rotation.cos());
+            let up = craft_geom::Vec2::new(-rotation.sin(), -rotation.cos());
             for w in blendwidget::BlendWidget::of(&st.doc, &st.selection, zoom, up) {
                 let filling = if w.control == blendwidget::BlendControl::Easing { Filling::Layer } else { Filling::Hollow };
                 marks.push(Mark::new(Form::Disc, filling, w.at, blendwidget::RADIUS_PX, layer(w.id)).joined(w.on));
@@ -458,12 +459,12 @@ impl Component for ShapeWidgets {
 pub struct CornerHover {
     #[common]
     common: Common,
-    cut: vectorcraft_geom::BezPath,
+    cut: craft_geom::BezPath,
     color: DataColor,
 }
 
 impl CornerHover {
-    fn new(cut: vectorcraft_geom::BezPath, color: DataColor) -> Self {
+    fn new(cut: craft_geom::BezPath, color: DataColor) -> Self {
         CornerHover { common: Common::new(), cut, color }.label("Corner highlight")
     }
 }
@@ -535,7 +536,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &craft::u
             CornerWidgets::new("Live Corners", Bind::given(targets)).id_salt(at).reach(TransformReach::Shown).color(color).show_at(ui, rect);
         }
         if let Some(b) = &shown {
-            show_box(ui, rect, b);
+            let side = super::selection::box_handle_side(&app.session.prefs, Env::of(ui).tokens.tokens().size.handle.md);
+            show_box(ui, rect, b, side);
         }
     }
     let widgets = ShapeWidgets::of(app, tool, edges, shown.as_ref(), space.view.zoom, space.view.rotation);
@@ -557,14 +559,16 @@ pub(super) fn show_hollow_corners(app: &VectorcraftApp, ui: &mut egui::Ui, space
     }
 }
 
-/// The box and its eight handles, drawn in the layer colour and answering nothing.
-fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox) {
+/// The box and its eight handles, drawn in the layer colour and answering nothing. The handles are `handle_side`
+/// points square ([`super::selection::box_handle_side`]).
+fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox, handle_side: f32) {
     let state = BoxState::new(b.obox.corners().map(doc_point), doc_point(b.obox.center()));
     let r = b.obox.rect;
     TransformBox::new("Bounding box", Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
         .reach(TransformReach::Shown)
         .reference_point(false)
         .color(b.color)
+        .handle_side(handle_side)
         .show_at(ui, rect);
 }
 

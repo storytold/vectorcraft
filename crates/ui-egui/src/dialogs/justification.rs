@@ -24,6 +24,7 @@ use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{JustificationOptions, SingleWordJustify};
 
+use super::host::{PreviewsOn as _, preview_canvas};
 use super::preview::LivePreview;
 use super::warichu::set_shared;
 use crate::VectorcraftApp;
@@ -92,8 +93,8 @@ fn problem(fields: &DialogFields) -> Option<&'static str> {
 }
 
 /// The dialog over its values: three titled groups of Minimum, Desired and Maximum, Auto Leading and
-/// Single Word Justification. Preview starts off ([`HostedParamDialog::preview_off`]).
-fn form(fields: &mut DialogFields) -> ParamDialog<'_> {
+/// Single Word Justification. Preview starts off ([`HostedParamDialog::preview_off`]) and shows on `canvas`.
+fn form(fields: &mut DialogFields, canvas: Option<egui::Id>) -> ParamDialog<'_> {
     let titles = [tl!("Word Spacing"), tl!("Letter Spacing"), tl!("Glyph Scaling")];
     let columns = [tl!("Minimum"), tl!("Desired"), tl!("Maximum")];
     let mut rows = Vec::new();
@@ -108,7 +109,7 @@ fn form(fields: &mut DialogFields) -> ParamDialog<'_> {
     let options = single_word_choices().into_iter().map(|(id, label)| (id.to_owned(), label.into())).collect();
     rows.push(Param::new("singleWord", tl!("Single Word Justification:"), ParamKind::choice(options, Some("fullJustify".to_owned()))));
     let reason = problem(fields);
-    let dialog = ParamDialog::new(KIND, tl!("Justification"), rows).previews(true).values(Bind::bound(fields));
+    let dialog = ParamDialog::new(KIND, tl!("Justification"), rows).previews_on(true, canvas).values(Bind::bound(fields));
     match reason {
         Some(why) => dialog.ok_enabled(false).ok_reason(why.into()),
         None => dialog,
@@ -145,7 +146,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     set_shared(&mut fields, "autoLeading", crate::panels::paragraph::shared_justification_f64(app, |j| j.auto_leading));
     set_shared(&mut fields, "singleWord", crate::panels::paragraph::shared_single_word_justify(app).map(single_word_name));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields.clone(), form).preview_off();
+    let canvas = preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields.clone(), move |fields| form(fields, canvas)).preview_off();
     let id = super::host::open_held(app, dialog, |app, result| {
         let Some(open) = app.justification.take() else { return Ok(()) };
         if !open.in_opening_document(app) {

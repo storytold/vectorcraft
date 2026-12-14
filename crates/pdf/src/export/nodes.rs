@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vectorcraft_geom::Vec2;
+use craft_geom::Vec2;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
@@ -130,7 +130,8 @@ impl Exporter<'_> {
             if isolated {
                 s.push_isolated();
             }
-            if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
+            let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
+            if vectorcraft_effects::warp_pieces_translucent_under(self.doc, &pieces, under.as_ref()) {
                 self.warp_pieces(s, &elements, page);
             } else {
                 for (c, m) in &elements {
@@ -225,7 +226,8 @@ impl Exporter<'_> {
     }
 
     /// The pieces of a partly transparent mesh-warped image (`elements`, each with its box) as the
-    /// elements of a knockout group ([`vectorcraft_effects::warp_pieces_translucent`]). Each piece
+    /// elements of a knockout group ([`vectorcraft_effects::warp_pieces_translucent`]), the alpha
+    /// of an opacity mask written into their image ([`Self::piece_image`]) included. Each piece
     /// is drawn through one soft mask of where the pieces above it that reach its box don't cover
     /// ([`vectorcraft_effects::knockout_silhouette`]): only neighbors overlap, so each mask holds a
     /// few triangles and no mask nests in another. A piece above that overlaps it only over opaque
@@ -238,7 +240,8 @@ impl Exporter<'_> {
         };
         let silhouettes: Vec<Option<(Node, Rect)>> = elements.iter().map(|(c, _)| silhouette(c)).collect();
         let pieces: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
-        let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces);
+        let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
+        let seams = vectorcraft_effects::WarpSeams::under(self.doc, &pieces, under.as_ref());
         for (i, (c, measured)) in elements.iter().enumerate() {
             let Some((_, reach)) = &silhouettes[i] else { continue };
             let reach = reach.inflate(1.0, 1.0);
@@ -408,10 +411,10 @@ impl Exporter<'_> {
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
         // A distorted image's art, when its masked image needs the size its pieces share.
         let mut expanded = None;
-        let alpha = match (&n.kind, mask) {
+        let (alpha, written) = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, &mut expanded),
-            _ => None,
+            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, &mut expanded).unzip(),
+            _ => (None, None),
         };
         if let Some(m) = mask
             && alpha.is_none()
@@ -475,7 +478,7 @@ impl Exporter<'_> {
                 }
                 (_, im) => {
                     // A piece of a distorted image draws the image its mask was written into.
-                    let alpha = alpha.or_else(|| self.piece_image.as_ref().filter(|(key, _)| *key == im.key).map(|(_, i)| i.clone()));
+                    let alpha = alpha.or_else(|| self.piece_image.as_ref().filter(|p| p.key == im.key).map(|p| p.image.clone()));
                     self.image(s, &im, alpha, n.extras().pixelated)
                 }
             },
@@ -532,10 +535,15 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+                let g = expanded.unwrap_or_else(|| {
+                    vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n))
+                });
                 // The pieces draw the image as it is shown, under its color mask's key.
-                let piece = match (&n.kind, &alpha) {
-                    (NodeKind::Image(im), Some(img)) => Some((self.doc.shown_image(n, im).key.clone(), img.clone())),
+                // The mask's alpha makes the pieces translucent where it is less than opaque.
+                let piece = match (&n.kind, &alpha, written) {
+                    (NodeKind::Image(im), Some(img), Some(written)) => {
+                        Some(super::images::PieceImage { key: self.doc.shown_image(n, im).key.clone(), image: img.clone(), alpha: written })
+                    }
                     _ => None,
                 };
                 let outer = piece.map(|p| self.piece_image.replace(p));
@@ -556,14 +564,15 @@ impl Exporter<'_> {
     }
 
     /// Draw image `im` of node `n` colorized with `p` ([`Self::colorized_image`]), overprinting
-    /// when its color does ([`Node::colorize_overprints`]). A paper white color ([`Self::paper_white`])
+    /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
+    /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing.
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
         let overprint = n.colorize_overprints() && self.overprint;
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint) {
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
@@ -579,26 +588,31 @@ impl Exporter<'_> {
     /// 8.7.4.5.7): each patch blends its corner colours bilinearly, as the canvas draws it, and
     /// the viewer or RIP does so smoothly at its own resolution. Cutting the mesh into flat quads
     /// instead banded, left seams between them, and made files with many meshes very large.
-    /// Corner colours are written as [`Self::page_color`] writes any colour; RGB among other
+    /// Corner colours linked to spot swatches are written in their inks ([`Self::mesh_spots`]).
+    /// Others are written as [`Self::page_color`] writes any colour; RGB among other
     /// models goes through RGB, as the writer needs one colour space a shading (ink-based ones:
     /// CMYK and grey, merge). `false` when it isn't written so: the caller draws it expanded.
     /// That is a mesh with see-through points (their opacities would be a soft mask of another
     /// patch shading, which a common viewer, Poppler, draws with gaps and too opaque; the quads
     /// carry their own opacity), an invalid mesh, or one beyond the coordinates a file holds.
     fn mesh(&mut self, s: &mut Surface, m: &vectorcraft_doc::live::GradientMesh) -> bool {
-        if !m.is_valid() || !m.points.iter().all(|p| p.opacity >= 1.0) {
+        if !m.is_valid() {
+            return false;
+        }
+        if !m.points.iter().all(|p| p.opacity >= 1.0) {
             return false;
         }
         let Some(bounds) = m.bounds() else { return false };
         if !writable(s, Affine::IDENTITY, bounds) {
             return false;
         }
-        let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
-        let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
-        let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-        let colors: Vec<krilla::color::Color> =
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect();
-        let pt = |p: vectorcraft_geom::Point| (p.x as f32, p.y as f32);
+        let colors: Vec<krilla::color::Color> = self.mesh_spots(m).unwrap_or_else(|| {
+            let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
+            let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
+            let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
+            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+        });
+        let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
             for c in 0..m.cols as usize {
@@ -632,6 +646,17 @@ impl Exporter<'_> {
         true
     }
 
+    /// Report an expanded mesh's lost ink only when its piece is written.
+    fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
+            sources.iter().any(|(_, name)| {
+                name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            })
+        }) {
+            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+        }
+    }
+
     fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
         let bounds = bp.bounding_box();
@@ -644,6 +669,7 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
                         if ex.area(s, &path, rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                            ex.warn_mesh_ink_loss(n);
                             return;
                         }
                         let Some(paint) = ex.paint(s, &fl.paint, bounds) else { return };
@@ -654,6 +680,7 @@ impl Exporter<'_> {
                         s.set_stroke(None);
                         s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: rule(r) }));
                         s.draw_path(&path);
+                        ex.warn_mesh_ink_loss(n);
                         if bl {
                             s.pop();
                         }
@@ -820,7 +847,7 @@ impl Exporter<'_> {
             // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
             // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
             // gradient along or across the stroke is written as slices below).
-            let region = stroke::outline_region(&vectorcraft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
+            let region = stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
             if let Some(clip) = to_path(s, &region) {
                 let area = region.bounding_box();
                 self.area(s, &clip, krilla::paint::FillRule::NonZero, &st.paint, (st.opacity, st.blend), st.paint_bounds(bounds), area, false);
@@ -1250,8 +1277,8 @@ fn paints_opaque(n: &Node) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
-    use vectorcraft_geom::shapes;
 
     use super::*;
 

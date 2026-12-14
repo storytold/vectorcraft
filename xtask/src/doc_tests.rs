@@ -73,21 +73,35 @@ const LEVELS: [(&str, Level); 5] =
 
 /// The `unsafe_code` level that the `#![doc(test(attr(...)))]` attributes leave in force, read in
 /// order. A later `allow`, `warn` or `expect` lowers an earlier `deny`, and nothing lowers a
-/// `forbid`. The check does not evaluate `cfg_attr` conditions: a `deny` or `forbid` inside
-/// `cfg_attr(...)` does not count, and an `allow`, `warn` or `expect` inside one lowers the level.
+/// `forbid`. The check does not evaluate `cfg_attr` conditions. A `doc(...)` inside
+/// `cfg_attr(...)` at any depth can only lower the level: `allow`, `warn` and `expect` of
+/// `unsafe_code`, directly or inside a nested `cfg_attr(...)`, set it to `Allow`, and `deny`
+/// and `forbid` do not count. The same rule applies to lint attributes inside `cfg_attr(...)`
+/// within an unconditional `doc(...)`.
 fn doc_test_level(attrs: &[String]) -> Option<Level> {
-    let mut level = None;
-    for doc in attrs.iter().filter_map(|a| args(a, "doc")) {
-        for test in items(doc).into_iter().filter_map(|i| args(i, "test")) {
-            for attr in items(test).into_iter().filter_map(|i| args(i, "attr")) {
-                for lint in items(attr) {
-                    let direct = LEVELS.into_iter().find_map(|(name, l)| args(lint, name).is_some_and(names_unsafe_code).then_some(l));
-                    let next = direct.or_else(|| sets_level(lint, &["allow", "warn", "expect"]).then_some(Level::Allow));
-                    if let Some(next) = next
-                        && level != Some(Level::Forbid)
-                    {
-                        level = Some(next);
-                    }
+    attrs.iter().fold(None, |level, a| after_doc_attr(a, level, false))
+}
+
+/// The level in force after `attr`, given the `level` before it: `attr` is a `doc(...)`, or a
+/// `cfg_attr(...)` that may hold some. When `conditional` is true, only lint attributes that
+/// lower the level count. Nothing lowers `forbid`.
+fn after_doc_attr(attr: &str, level: Option<Level>, conditional: bool) -> Option<Level> {
+    if let Some(inner) = args(attr, "cfg_attr") {
+        return items(inner).into_iter().skip(1).fold(level, |l, a| after_doc_attr(a, l, true));
+    }
+    let mut level = level;
+    for test in args(attr, "doc").into_iter().flat_map(items).filter_map(|i| args(i, "test")) {
+        for attr in items(test).into_iter().filter_map(|i| args(i, "attr")) {
+            for lint in items(attr) {
+                let direct = LEVELS
+                    .into_iter()
+                    .filter(|(_, l)| !conditional || *l == Level::Allow)
+                    .find_map(|(name, l)| args(lint, name).is_some_and(names_unsafe_code).then_some(l));
+                let next = direct.or_else(|| sets_level(lint, &["allow", "warn", "expect"]).then_some(Level::Allow));
+                if let Some(next) = next
+                    && level != Some(Level::Forbid)
+                {
+                    level = Some(next);
                 }
             }
         }
@@ -355,6 +369,35 @@ mod tests {
         assert_eq!(problem("#![cfg_attr(all(), forbid(unsafe_code))]\n#![doc(test(attr(deny(unsafe_code))))]\n"), NEEDS_FORBID);
         assert_eq!(problem("#![cfg_attr(all(), forbid(unsafe_code))]\n#![doc(test(attr(forbid(unsafe_code))))]\n"), None);
         assert_eq!(problem("#![cfg_attr(forbid, deny(unsafe_code))]\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
+    }
+
+    #[test]
+    fn a_doc_attribute_inside_cfg_attr_can_only_lower_the_doc_tests() {
+        let deny = "#![doc(test(attr(deny(unsafe_code))))]\n";
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(allow(unsafe_code)))))]\n")), NEEDS_DENY);
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(test, cfg_attr(all(), doc(test(attr(warn(unsafe_code))))))]\n")), NEEDS_DENY);
+        assert_eq!(problem("#![cfg_attr(all(), doc(test(attr(deny(unsafe_code)))))]\n"), NEEDS_DENY);
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(deny(unsafe_code)))))]\n")), None);
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(allow(unsafe_code), deny(unsafe_code)))))]\n")), NEEDS_DENY);
+        assert_eq!(
+            problem(&format!(
+                "{deny}#![cfg_attr(all(), doc(test(attr(allow(unsafe_code)))))]\n#![cfg_attr(all(), doc(test(attr(deny(unsafe_code)))))]\n"
+            )),
+            NEEDS_DENY
+        );
+        assert_eq!(
+            problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(cfg_attr(test, expect(unsafe_code)), deny(unsafe_code)))))]\n")),
+            NEEDS_DENY
+        );
+        let both = "doc(test(attr(allow(unsafe_code)))), doc(test(attr(deny(unsafe_code))))";
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), {both})]\n")), NEEDS_DENY);
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(deny(unsafe_code)))), cfg_attr(test, {both}))]\n")), NEEDS_DENY);
+        let allow = "doc(test(attr(allow(unsafe_code))))";
+        assert_eq!(problem(&format!("{deny}#![cfg_attr(all(), doc(test(attr(deny(unsafe_code)))), cfg_attr(test, {allow}))]\n")), NEEDS_DENY);
+        let forbid = "#![forbid(unsafe_code)]\n#![doc(test(attr(deny(unsafe_code))))]\n";
+        assert_eq!(problem(&format!("{forbid}#![cfg_attr(all(), doc(test(attr(forbid(unsafe_code)))))]\n")), NEEDS_FORBID);
+        assert_eq!(problem("#![forbid(unsafe_code)]\n#![cfg_attr(all(), doc(test(attr(forbid(unsafe_code)))))]\n"), NEEDS_FORBID);
+        assert_eq!(problem(&format!("#![doc(test(attr(forbid(unsafe_code))))]\n#![cfg_attr(all(), {both})]\n")), None);
     }
 
     #[test]

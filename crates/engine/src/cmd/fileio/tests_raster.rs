@@ -191,9 +191,8 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
     assert_eq!(centre(&mut s), rich, "a rich black shows the same either way");
 }
 
-/// Output All Blacks as Rich Black reaches a CMYK document composed from ink planes (one with a
-/// blending mode) as it does one drawn directly, and leaves CMYK-model exports alone: only RGB
-/// output changes.
+/// Output All Blacks as Rich Black reaches a CMYK document, which is composed from ink planes (here
+/// with a blending mode), and leaves CMYK-model exports alone: only RGB output changes.
 #[test]
 fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() {
     let mut s = Session::new();
@@ -227,6 +226,31 @@ fn png_says_it_is_srgb_unless_embed_icc_is_false() {
     let r = s.execute("document.formats", &json!({})).unwrap();
     let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert!(f["options"].get("embedIcc").is_some(), "png lists embedIcc");
+}
+
+/// WebP, lossless or lossy, holds the sRGB profile in an `ICCP` chunk unless `embedIcc` is false,
+/// in Export As and in Export for Screens' `settings.webp`, without a note on an unused option.
+#[test]
+fn webp_embeds_the_srgb_profile_unless_embed_icc_is_false() {
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    let has_iccp = |file: &[u8]| file.windows(4).any(|w| w == b"ICCP");
+    for lossless in [true, false] {
+        let on = s.execute("document.export", &json!({"format": "webp", "lossless": lossless})).unwrap();
+        assert!(has_iccp(&b64(&on)), "lossless {lossless}");
+        let off = s.execute("document.export", &json!({"format": "webp", "lossless": lossless, "embedIcc": false})).unwrap();
+        assert!(!has_iccp(&b64(&off)), "lossless {lossless}");
+        assert_eq!(off["warnings"], json!([]), "lossless {lossless}: embedIcc is a WebP option");
+    }
+    let screens = |s: &mut Session, settings: Value| {
+        let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "webp"}], "settings": settings})).unwrap();
+        b64(&r["files"][0])
+    };
+    assert!(has_iccp(&screens(&mut s, json!({}))));
+    assert!(!has_iccp(&screens(&mut s, json!({"webp": {"embedIcc": false}}))));
+    let r = s.execute("document.formats", &json!({})).unwrap();
+    let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "webp").unwrap();
+    assert!(f["options"].get("embedIcc").is_some(), "webp lists embedIcc");
 }
 
 #[test]
@@ -300,7 +324,7 @@ fn a_raster_export_says_nothing_of_images_another_thread_could_not_decode() {
         key: "broken".into(),
         width: 2,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(20.0),
+        xf: craft_geom::Affine::scale(20.0),
         link: None,
         placement: Default::default(),
         pixels: None,

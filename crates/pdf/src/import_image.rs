@@ -7,14 +7,23 @@
 //! ([`jpeg_with_icc`]), or, when its segments can't hold it, is stored as a CMYK TIFF carrying it.
 //! In a file with a PDF/X output intent of CMYK, a DeviceCMYK image keeps that intent's profile
 //! the same way ([`output_intent_cmyk`]), since the intent describes DeviceCMYK there.
-//! A mask (`/SMask`, `/Mask`) doesn't change that: the importer
+//! An ordinary mask (`/SMask`, `/Mask`) doesn't change that: the importer
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. Every other image is read as RGB by the interpreter.
+//! ([`tint_gray`]) that the ink colorizes. An Indexed image whose base is one of these spaces
+//! keeps its inks the same way, each pixel taking its palette entry ([`indexed_cmyk`],
+//! [`tint_gray`]). Images with Matte soft masks use decoded colors and alpha instead
+//! ([`has_matte`]). Named palettes are resolved in resource scope; Indexed draws with transfer
+//! functions, nested interpretations or conflicting scopes use the interpreter instead. A gray or
+//! RGB JPEG is kept as it is ([`plain_jpeg`]), an ICC-based one carrying its color space's profile,
+//! and its mask, if any, becomes its opacity mask. A decoded
+//! DeviceGray image ([`device_gray`]) is read by the interpreter and kept as a grayscale image
+//! while its levels stay neutral ([`neutral_levels`]). Every other image is read as RGB by the
+//! interpreter.
 
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
-use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
+use craft::pdf::syntax::object::{Array, Dict, Name, Object, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc};
@@ -25,8 +34,18 @@ use crate::import_color::ink_names;
 /// A CMYK image read as RGB: why.
 pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in CMYK were imported in RGB";
 
+/// An incomplete Indexed color space may be discarded before the image callback is reached.
+pub(crate) const INCOMPLETE_INDEXED: &str = "an Indexed image has an incomplete color space";
+
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
+
+/// Do the decoded samples of an image of `n` pixels, `components` a pixel at `bpc` bits, fit in
+/// [`vectorcraft_doc::MAX_RASTER_ALLOC`]? Checked before the samples are decoded.
+fn samples_fit(n: u64, components: usize, bpc: u8) -> bool {
+    let per_pixel = components as u64 * u64::from(bpc).div_ceil(8);
+    n.checked_mul(per_pixel).is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+}
 
 /// `key`, or its inline-image abbreviation `short` when `d` doesn't have it.
 fn key<'k>(d: &Dict<'_>, key: &'k [u8], short: &'k [u8]) -> &'k [u8] {
@@ -35,17 +54,175 @@ fn key<'k>(d: &Dict<'_>, key: &'k [u8], short: &'k [u8]) -> &'k [u8] {
 
 /// Are the image's colours CMYK (DeviceCMYK, CalCMYK, or ICC-based with four components)?
 fn cmyk_space(d: &Dict<'_>) -> bool {
-    let cs = key(d, b"ColorSpace", b"CS");
-    if let Some(n) = d.get::<Name<'_>>(cs) {
-        return matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK");
+    d.get::<Object<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|cs| cmyk_base(&cs).is_some())
+}
+
+/// A CMYK color space `cs` (DeviceCMYK, CalCMYK, or ICC-based with four components): whether it is
+/// DeviceCMYK (or its inline abbreviation), and the profile stream of an ICC-based one. `None` for
+/// any other space.
+fn cmyk_base<'a>(cs: &Object<'a>) -> Option<(bool, Option<Stream<'a>>)> {
+    match cs {
+        Object::Name(n) => matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK").then_some((true, None)),
+        Object::Array(a) => {
+            let mut it = a.flex_iter();
+            match it.next::<Name<'_>>()?.as_ref() {
+                b"CalCMYK" => Some((false, None)),
+                b"ICCBased" => it.next::<Stream<'a>>().filter(|s| s.dict().get::<u8>(b"N") == Some(4)).map(|s| (false, Some(s))),
+                _ => None,
+            }
+        }
+        _ => None,
     }
-    let Some(a) = d.get::<Array<'_>>(cs) else { return false };
+}
+
+/// The parts of an image's `[/Indexed base hival lookup]` color space (`/I` inline), its lookup
+/// table not yet read (ISO 32000-1 §8.6.6.3).
+struct IndexedSpace<'a> {
+    /// The base color space.
+    base: Object<'a>,
+    /// The highest index, as written; `None` when it is missing or not a number.
+    hival: Option<f64>,
+    /// The lookup table, a string or a stream; `None` when `hival` is.
+    lookup: Option<Object<'a>>,
+}
+
+/// An image's resource color-space name, excluding built-in spaces as the interpreter does.
+pub(crate) fn resource_name<'a>(st: &Stream<'a>) -> Option<Name<'a>> {
+    st.dict()
+        .get::<Name<'a>>(key(st.dict(), b"ColorSpace", b"CS"))
+        .filter(|n| !matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK" | b"DeviceRGB" | b"RGB" | b"DeviceGray" | b"G" | b"Pattern" | b"CalCMYK"))
+}
+
+/// Whether the resolved color space is Indexed, including its inline abbreviation.
+pub(crate) fn is_indexed(cs: Option<&Object<'_>>) -> bool {
+    matches!(cs, Some(Object::Array(a)) if a.flex_iter().next::<Name<'_>>().is_some_and(|n| matches!(n.as_ref(), b"Indexed" | b"I")))
+}
+
+/// The image's color space when it is Indexed. `None` for any other space, for an Indexed space
+/// without a base or with numeric `hival` and no lookup table, and for an Indexed image that an
+/// image codec decodes (JPEG, JPEG 2000, JBIG2, CCITT): the interpreter reads it.
+fn indexed_space<'a>(st: &Stream<'_>, cs: Option<&Object<'a>>) -> Option<IndexedSpace<'a>> {
+    let Object::Array(a) = cs? else { return None };
     let mut it = a.flex_iter();
-    match it.next::<Name<'_>>() {
-        Some(n) if n.as_ref() == b"CalCMYK" => true,
-        Some(n) if n.as_ref() == b"ICCBased" => it.next::<Stream<'_>>().and_then(|s| s.dict().get::<u8>(b"N")) == Some(4),
-        _ => false,
+    if !matches!(it.next::<Name<'_>>()?.as_ref(), b"Indexed" | b"I") {
+        return None;
     }
+    let codec = st.filters().iter().any(|f| matches!(f, Filter::DctDecode | Filter::JpxDecode | Filter::Jbig2Decode | Filter::CcittFaxDecode));
+    if codec {
+        return None;
+    }
+    let base = it.next::<Object<'a>>()?;
+    let hival = it.next::<f64>();
+    let lookup = match hival {
+        Some(_) => Some(it.next::<Object<'a>>()?),
+        None => None,
+    };
+    Some(IndexedSpace { base, hival, lookup })
+}
+
+/// The most bytes a lookup table stream is decoded to. The largest palette is 256 entries of 32
+/// colorants (8 KiB); the rest leaves room for what a filter chain or a predictor adds on the way.
+const MAX_LOOKUP: usize = 1 << 20;
+
+impl IndexedSpace<'_> {
+    /// The highest index and the palette, `comps` bytes for each of its `hival` + 1 entries (the
+    /// first entries of a longer lookup table, as the interpreter reads it). `None` when `hival`
+    /// isn't a number or isn't an integer from 0 to 255, or the lookup table can't be read or is
+    /// shorter than that: the caller then leaves the image to the interpreter.
+    fn palette(&self, comps: usize) -> Option<(u8, Vec<u8>)> {
+        let written = self.hival?;
+        let hival = u8::try_from(written as i64).ok().filter(|h| f64::from(*h) == written)?;
+        let len = (usize::from(hival) + 1).checked_mul(comps)?;
+        let table = match self.lookup.as_ref()? {
+            Object::String(s) => s.as_bytes().get(..len)?.to_vec(),
+            Object::Stream(s) => s.decoded_within(MAX_LOOKUP).ok()?.get(..len)?.to_vec(),
+            _ => return None,
+        };
+        Some((hival, table))
+    }
+}
+
+/// The palette index of each pixel of the Indexed image `st` (`width` × `height` pixels of 1, 2, 4
+/// or 8 bits), row by row: its Decode array applied (`[0 2^bpc - 1]` by default), then clamped to
+/// `hival` and rounded, as the interpreter draws it. `None` when its samples can't be read, or its
+/// BitsPerComponent is present but not 1, 2, 4 or 8.
+fn palette_indices(st: &Stream<'_>, width: u32, height: u32, hival: u8) -> Option<Vec<u8>> {
+    let d = st.dict();
+    let bpc_key = key(d, b"BitsPerComponent", b"BPC");
+    let bpc = if d.contains_key(bpc_key) { d.get::<u8>(bpc_key)? } else { 8 };
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let n = u64::from(width) * u64::from(height);
+    if n == 0 || n > MAX_CMYK_PIXELS {
+        return None;
+    }
+    let bits = usize::from(bpc);
+    // In f64, so that the span of two finite f32 endpoints stays finite.
+    let max = f64::from((1u32 << bits) - 1);
+    let (lo, hi) = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().map(f64::from).collect::<Vec<_>>()).as_deref() {
+        Some(&[lo, hi]) if lo.is_finite() && hi.is_finite() => (lo, hi),
+        _ => (0.0, max),
+    };
+    let params = ImageDecodeParams { is_indexed: true, bpc: Some(bpc), num_components: Some(1), target_dimension: None, width, height };
+    let decoded = st.decoded_image(&params).ok()?;
+    if decoded.image_data.is_some() {
+        return None;
+    }
+    let row = (width as usize * bits).div_ceil(8);
+    let data = decoded.data.get(..row * height as usize)?;
+    let mut out = Vec::with_capacity(n as usize);
+    for line in data.chunks_exact(row) {
+        for x in 0..width as usize {
+            let v = lo + f64::from(sample(line, x, bits)) / max * (hi - lo);
+            out.push((v.clamp(0.0, f64::from(hival)) + 0.5) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Sample `x` of a row of samples of `bits` bits (1, 2, 4, 8 or 16), packed from the high bits of
+/// each byte; 0 past the row's end.
+fn sample(line: &[u8], x: usize, bits: usize) -> u32 {
+    match bits {
+        16 => line.get(x * 2..x * 2 + 2).map_or(0, |s| s.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))),
+        8 => line.get(x).map_or(0, |b| u32::from(*b)),
+        _ => line.get(x * bits / 8).map_or(0, |b| (u32::from(*b) >> (8 - bits - (x * bits) % 8)) & ((1 << bits) - 1)),
+    }
+}
+
+/// An Indexed image whose base is CMYK ([`cmyk_base`]) or a DeviceN of process plates only
+/// ([`process_plates`]), in CMYK: each pixel its palette entry's inks, as a CMYK TIFF. A CMYK base
+/// keeps its profile, as a CMYK image does (a DeviceCMYK one takes `intent`). `Ok(None)` for any
+/// other image, an image codec's included ([`indexed_space`]); `Err` (a warning) when its palette
+/// or samples can't be read. Either way the interpreter then reads the image.
+fn indexed_cmyk(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
+    let Some(space) = indexed_space(st, cs) else { return Ok(None) };
+    let cmyk = cmyk_base(&space.base);
+    let plates = match (&cmyk, &space.base) {
+        (None, Object::Array(a)) => match process_plates(a) {
+            Some(p) => Some(p),
+            None => return Ok(None),
+        },
+        (None, _) => return Ok(None),
+        (Some(_), _) => None,
+    };
+    let comps = plates.as_ref().map_or(4, Vec::len);
+    let (hival, palette) = space.palette(comps).ok_or(UNREAD)?;
+    let indices = palette_indices(st, width, height, hival).ok_or(UNREAD)?;
+    let mut inks = Vec::with_capacity(indices.len() * 4);
+    for i in indices {
+        let entry = palette.get(usize::from(i) * comps..(usize::from(i) + 1) * comps).ok_or(UNREAD)?;
+        match &plates {
+            Some(plates) => inks.extend(plate_inks(entry.iter().map(|v| f32::from(*v) / 255.0), plates)),
+            None => inks.extend_from_slice(entry),
+        }
+    }
+    let icc = match cmyk {
+        Some((device, profile)) => profile.as_ref().and_then(cmyk_profile).or_else(|| intent.filter(|_| device).map(<[u8]>::to_vec)),
+        None => None,
+    };
+    Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
 }
 
 /// The profile of the image's four-component `ICCBased` color space, when it is a CMYK profile an
@@ -62,12 +239,84 @@ fn icc_profile(d: &Dict<'_>) -> Option<Vec<u8>> {
 
 /// The four-component CMYK profile stream `s` holds, when an image can be tagged with it.
 fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
-    if s.dict().get::<u8>(b"N") != Some(4) {
+    profile_of(s, 4, *b"CMYK")
+}
+
+/// The profile of `n` components and color space `space` that stream `s` holds, when an image
+/// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
+fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
+    if s.dict().get::<u8>(b"N") != Some(n) {
         return None;
     }
     // One byte over the limit, so a longer profile reads as too long rather than cut short.
     let icc = s.decoded_within(MAX_ICC + 1).ok()?;
-    valid_icc(&icc, *b"CMYK").then(|| icc.into_owned())
+    valid_icc(&icc, space).then(|| icc.into_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_JPEG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The JPEG image `st` holds, kept as it is, when its samples are the gray or RGB colors it
+/// paints: one `DCTDecode` filter, no Decode array, no `ColorTransform` decode parameter, no soft
+/// mask with `Matte`, and a color space of DeviceGray, DeviceRGB, or `ICCBased` with one or three
+/// components and a gray or RGB profile an image can be tagged with, whose component count the
+/// JPEG's frame has. An ICC-based image's JPEG carries the space's profile in place of its own.
+/// DeviceGray and DeviceRGB images retain their embedded JPEG profile, with or without a mask.
+/// Export applies `SourceProfiles` to both: Keep retains supported, valid profiles, Remove strips profile
+/// segments, and Untag omits the profile from the PDF color space while preserving JPEG segments.
+/// `None` for any other image, CalGray and CalRGB ones included, which the interpreter decodes
+/// with their calibration. The caller adds its mask, if any ([`has_mask`]).
+pub(crate) fn plain_jpeg(st: &Stream<'_>) -> Option<ImageBlob> {
+    #[cfg(test)]
+    TEST_JPEG_READS.update(|n| n + 1);
+    let d = st.dict();
+    if !matches!(st.filters().as_slice(), [Filter::DctDecode]) || d.contains_key(key(d, b"Decode", b"D")) {
+        return None;
+    }
+    // A soft mask with Matte holds colors premultiplied by its matte color, which only the
+    // decoded image undoes.
+    if has_matte(st) {
+        return None;
+    }
+    // A ColorTransform parameter says how the samples are coded, which a JPEG file on its own
+    // doesn't say the same way, so only the decoder applies it.
+    let parms = key(d, b"DecodeParms", b"DP");
+    if d.get::<Array<'_>>(parms).is_some() || d.get::<Dict<'_>>(parms).is_some_and(|p| p.contains_key(b"ColorTransform")) {
+        return None;
+    }
+    let cs = key(d, b"ColorSpace", b"CS");
+    let (n, icc) = if let Some(name) = d.get::<Name<'_>>(cs) {
+        match name.as_ref() {
+            b"DeviceGray" | b"G" => (1, None),
+            b"DeviceRGB" | b"RGB" => (3, None),
+            _ => return None,
+        }
+    } else {
+        let a = d.get::<Array<'_>>(cs)?;
+        let mut it = a.flex_iter();
+        match it.next::<Name<'_>>()?.as_ref() {
+            b"ICCBased" => {
+                let s = it.next::<Stream<'_>>()?;
+                match s.dict().get::<u8>(b"N")? {
+                    1 => (1, Some(profile_of(&s, 1, *b"GRAY")?)),
+                    3 => (3, Some(profile_of(&s, 3, *b"RGB ")?)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let raw = st.raw_data();
+    if jpeg_components(&raw) != Some(n) {
+        return None;
+    }
+    let bytes = match icc {
+        Some(icc) => jpeg_with_icc(&raw, &icc)?,
+        None => raw.into_owned(),
+    };
+    Some(ImageBlob::new("image/jpeg", bytes))
 }
 
 /// The CMYK profile of the catalog's PDF/X output intent (`/S /GTS_PDFX` with a four-component
@@ -87,6 +336,22 @@ fn device_cmyk(d: &Dict<'_>) -> bool {
     d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK"))
 }
 
+/// Is the image's color space DeviceGray (or its inline abbreviation)?
+pub(crate) fn device_gray(st: &Stream<'_>) -> bool {
+    let d = st.dict();
+    d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceGray" | b"G"))
+}
+
+/// The gray levels of RGB samples `rgb` when every pixel is a neutral gray (red, green and blue
+/// equal); `None` at the first pixel that is not, and when `rgb` ends with an incomplete pixel.
+pub(crate) fn neutral_levels(rgb: &[u8]) -> Option<Vec<u8>> {
+    let (px, rest) = rgb.as_chunks::<3>();
+    if !rest.is_empty() {
+        return None;
+    }
+    px.iter().map(|&[r, g, b]| (r == g && g == b).then_some(r)).collect()
+}
+
 /// Each component's Decode range (`[0 1]` each when the array is missing or malformed).
 fn decode_ranges(d: &Dict<'_>) -> [(f32, f32); 4] {
     let mut out = [(0.0, 1.0); 4];
@@ -102,10 +367,20 @@ fn decode_ranges(d: &Dict<'_>) -> [(f32, f32); 4] {
 
 /// The image `st` (`width` × `height` pixels) in CMYK: `Ok(None)` when it isn't a CMYK image,
 /// `Err` (a warning) when it is one that is read as RGB. `intent` is the file's PDF/X output intent
-/// profile of CMYK ([`output_intent_cmyk`]), which a DeviceCMYK image is tagged with.
-pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
+/// profile of CMYK ([`output_intent_cmyk`]), which a DeviceCMYK image is tagged with. `cs` is
+/// the resource-resolved color space used for Indexed palettes.
+pub(crate) fn cmyk(
+    st: &Stream<'_>,
+    cs: Option<&Object<'_>>,
+    width: u32,
+    height: u32,
+    intent: Option<&[u8]>,
+) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
     if !cmyk_space(d) {
+        if let Some(blob) = indexed_cmyk(st, cs, width, height, intent)? {
+            return Ok(Some(blob));
+        }
         return process_devicen(st, width, height);
     }
     let ranges = decode_ranges(d);
@@ -135,7 +410,7 @@ pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8
         return Err(UNREAD);
     }
     let n = width as u64 * height as u64;
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, 4, bpc) {
         return Err(UNREAD);
     }
     let size = usize::from(bpc / 8);
@@ -158,20 +433,24 @@ pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8
 pub(crate) const UNREAD_TINTS: &str = "images in a spot ink whose samples couldn't be read were imported in RGB";
 
 /// The image's colour space when it lays one ink: a Separation (`[/Separation name alt tint]`), or
-/// a DeviceN of one colorant (`[/DeviceN [name] alt tint …]`). `None` for the ink `None`, which
-/// paints nothing (ISO 32000-1 §8.6.6.4): the interpreter draws it.
-pub(crate) fn one_ink_space<'a>(st: &Stream<'a>) -> Option<Array<'a>> {
+/// a DeviceN of one colorant (`[/DeviceN [name] alt tint …]`), or the base of an Indexed space
+/// that is one of these ([`indexed_space`]). `None` for the ink `None`, which paints nothing
+/// (ISO 32000-1 §8.6.6.4): the interpreter draws it.
+pub(crate) fn one_ink_space<'a>(st: &Stream<'a>, cs: Option<&Object<'a>>) -> Option<Array<'a>> {
     let d = st.dict();
-    let a = d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?;
+    let a = match indexed_space(st, cs) {
+        Some(IndexedSpace { base: Object::Array(base), .. }) => base,
+        Some(_) => return None,
+        None => d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?,
+    };
     let one_ink = matches!(ink_names(&mut a.flex_iter()).as_ref().map(|(_, names)| names.as_slice()), Some([name]) if name != "None");
     one_ink.then_some(a)
 }
 
-/// The CMYK channel of each colorant of the image's DeviceN space (`None` for the ink `None`) when
-/// it has two or more colorants and all are process plates, or `None`. One colorant is an image of
-/// one ink ([`one_ink_space`]).
-fn process_plates(d: &Dict<'_>) -> Option<Vec<Option<usize>>> {
-    let a = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS"))?;
+/// The CMYK channel of each colorant of DeviceN space `a` (`None` for the ink `None`) when it has
+/// two or more colorants and all are process plates, or `None`. One colorant is an image of one
+/// ink ([`one_ink_space`]).
+fn process_plates(a: &Array<'_>) -> Option<Vec<Option<usize>>> {
     let (device_n, names) = ink_names(&mut a.flex_iter())?;
     // PDF's own limit is 32 colorants.
     if !device_n || names.len() < 2 || names.len() > 32 {
@@ -192,16 +471,16 @@ fn process_plates(d: &Dict<'_>) -> Option<Vec<Option<usize>>> {
 /// warning) when its samples can't be read.
 fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
-    let Some(plates) = process_plates(d) else { return Ok(None) };
+    let Some(plates) = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS")).and_then(|a| process_plates(&a)) else { return Ok(None) };
     let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
     if !matches!(bpc, 8 | 16) {
         return Err(UNREAD);
     }
     let n = u64::from(width) * u64::from(height);
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    let comps = plates.len();
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
         return Err(UNREAD);
     }
-    let comps = plates.len();
     let ranges: Vec<(f32, f32)> = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()) {
         Some(v) if v.len() == 2 * comps && v.iter().all(|x| x.is_finite()) => v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
         _ => vec![(0.0, 1.0); comps],
@@ -225,21 +504,34 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
     };
     let mut inks = Vec::with_capacity(n as usize * 4);
     for px in raw.chunks_exact(size * comps) {
-        let mut cmyk = [0.0f32; 4];
-        for ((s, plate), (lo, hi)) in px.chunks_exact(size).zip(&plates).zip(&ranges) {
-            if let Some(c) = plate.and_then(|p| cmyk.get_mut(p)) {
-                *c = c.max((lo + value(s) * (hi - lo)).clamp(0.0, 1.0));
-            }
-        }
-        inks.extend(cmyk.map(|v| (v * 255.0).round() as u8));
+        let tints = px.chunks_exact(size).zip(&ranges).map(|(s, (lo, hi))| lo + value(s) * (hi - lo));
+        inks.extend(plate_inks(tints, &plates));
     }
     Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff(&i)).map(Some).ok_or(UNREAD)
 }
 
+/// One pixel of a DeviceN space of process plates ([`process_plates`]) in CMYK: each colorant's
+/// tint (clamped to 0 to 1) in its plate, the largest where two colorants name the same plate.
+fn plate_inks(tints: impl Iterator<Item = f32>, plates: &[Option<usize>]) -> [u8; 4] {
+    let mut cmyk = [0.0f32; 4];
+    for (tint, plate) in tints.zip(plates) {
+        if let Some(c) = plate.and_then(|p| cmyk.get_mut(p)) {
+            *c = c.max(tint.clamp(0.0, 1.0));
+        }
+    }
+    cmyk.map(|v| (v * 255.0).round() as u8)
+}
+
 /// The tints of the one-component image `st` (`width` × `height` pixels, an image of one ink)
 /// as a grayscale image: white where it lays no ink, black at 100 %, its Decode array applied.
-/// `Err` (a warning) when its samples can't be read.
-pub(crate) fn tint_gray(st: &Stream<'_>, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+/// An Indexed image's pixels take their palette entry's tint ([`palette_indices`]). `Err` (a
+/// warning) when its palette or samples can't be read.
+pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+    if let Some(space) = indexed_space(st, cs) {
+        let (hival, palette) = space.palette(1).ok_or(UNREAD_TINTS)?;
+        let indices = palette_indices(st, width, height, hival).ok_or(UNREAD_TINTS)?;
+        return indices.iter().map(|i| palette.get(usize::from(*i)).map(|tint| 255 - tint)).collect::<Option<_>>().ok_or(UNREAD_TINTS);
+    }
     let d = st.dict();
     let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
@@ -277,21 +569,46 @@ pub(crate) fn tint_gray(st: &Stream<'_>, width: u32, height: u32) -> Result<Vec<
     let mut out = Vec::with_capacity(n as usize);
     for line in data.chunks_exact(row) {
         for x in 0..width as usize {
-            let v = match bits {
-                16 => line.get(x * 2..x * 2 + 2).map_or(0, |s| s.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))),
-                8 => line.get(x).map_or(0, |b| u32::from(*b)),
-                // 1, 2 or 4 bits a sample, packed from the high bits of each byte.
-                _ => line.get(x * bits / 8).map_or(0, |b| (u32::from(*b) >> (8 - bits - (x * bits) % 8)) & ((1 << bits) - 1)),
-            };
-            let tint = (lo + v as f32 / max * (hi - lo)).clamp(0.0, 1.0);
+            let tint = (lo + sample(line, x, bits) as f32 / max * (hi - lo)).clamp(0.0, 1.0);
             out.push(((1.0 - tint) * 255.0).round() as u8);
         }
     }
     Ok(out)
 }
 
+/// Does the image's soft mask declare colors preblended against a matte color?
+pub(crate) fn has_matte(st: &Stream<'_>) -> bool {
+    st.dict().get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte"))
+}
+
 /// Does the image carry its own transparency (a soft mask, a stencil mask or a colour key)?
 pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
     d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{neutral_levels, samples_fit};
+    use vectorcraft_doc::MAX_RASTER_ALLOC;
+    use vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+
+    /// Every 8-bit CMYK image within the CMYK pixel limit is decoded; 16-bit samples and DeviceN
+    /// colorants past the allocation allowance are not.
+    #[test]
+    fn samples_past_the_allocation_allowance_are_not_decoded() {
+        assert!(samples_fit(MAX_CMYK_PIXELS, 4, 8));
+        assert!(!samples_fit(MAX_CMYK_PIXELS, 4, 16), "16-bit samples take twice as much");
+        assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16), "32 colorants of 2 bytes");
+        assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16));
+        assert!(!samples_fit(u64::MAX, 4, 8), "an overflowing size");
+    }
+
+    #[test]
+    fn neutral_levels_take_gray_pixels_only() {
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 128, 128]), Some(vec![0, 128]));
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 127, 128]), None, "a tinted pixel");
+        assert_eq!(neutral_levels(&[42, 42, 42, 255]), None, "an incomplete pixel");
+        assert_eq!(neutral_levels(&[]), Some(vec![]));
+    }
 }

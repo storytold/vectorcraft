@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, FillRule, Rect, Shape};
 
 use super::{Writer, Xy, blend_code, compound_path, hide};
 use crate::ai_ops;
@@ -142,7 +142,7 @@ fn brushed(n: &Node) -> bool {
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
-fn has_points(path: &vectorcraft_geom::PathData) -> bool {
+fn has_points(path: &craft_geom::PathData) -> bool {
     path.subpaths.iter().any(|sp| !sp.anchors.is_empty())
 }
 
@@ -404,7 +404,7 @@ impl Writer<'_> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
         let ops = self.color_ops(&st.paint, true);
@@ -917,7 +917,7 @@ impl Writer<'_> {
             // The reader checks the object only when it is an image, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image(&self.doc.shown_image(orig, im), xy) {
+                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
                 self.styled_copy = was;
@@ -942,7 +942,7 @@ impl Writer<'_> {
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
     /// (which its style's gradient fill is), placed on `fit` (the outline's bounds when `None`).
-    fn styled_outline(&mut self, orig: &Node, path: &vectorcraft_geom::PathData, rule: vectorcraft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
+    fn styled_outline(&mut self, orig: &Node, path: &craft_geom::PathData, rule: craft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
         let bounds = fit.unwrap_or_else(|| path.to_bezpath().bounding_box());
         let gradient = orig.appearance.items.iter().find_map(|i| match i {
             AppearanceItem::Fill(f) if matches!(f.paint, Paint::Gradient(_)) => Some(f),
@@ -1077,6 +1077,16 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         let below = ap.items.iter().take(ci).filter(|i| !i.paint().is_none()).count();
         ap.items.retain(|i| !i.paint().is_none());
         ap.contents_index = (below > 0).then_some(below);
+        // The writer shortens repeated dash lists without changing their painted period.
+        // Compare those representations equally so a linked style can stay live.
+        for i in &mut ap.items {
+            if let AppearanceItem::Stroke(st) = i
+                && let Some(d) = st.dash.as_mut().filter(|d| d.is_dashed())
+                && let Some(pattern) = ai_ops::dash_pattern(&d.pattern)
+            {
+                d.pattern = pattern.to_vec();
+            }
+        }
         for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
             e.params = normalized_params(e);
         }

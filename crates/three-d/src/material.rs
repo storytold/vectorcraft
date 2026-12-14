@@ -190,7 +190,7 @@ pub(crate) fn lit(o: &Revolve, n: V3, v: V3, legacy: V3) -> Lit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::{Rect, Shape};
+    use craft_geom::{Rect, Shape};
 
     /// One white light of intensity 1 from `l`, no softness and no ambient (so no environment), in
     /// `material`.
@@ -322,8 +322,8 @@ mod tests {
         assert!(lit.paint.iter().all(|c| *c > 0.0 && c.is_finite()), "{lit:?}");
     }
 
-    fn square() -> vectorcraft_geom::PathData {
-        vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 80.0).to_path(0.1))
+    fn square() -> craft_geom::PathData {
+        craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 80.0).to_path(0.1))
     }
 
     /// Revolve's faces with the default material are those of the shading without materials: no

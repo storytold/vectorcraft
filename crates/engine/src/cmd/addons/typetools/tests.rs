@@ -227,10 +227,10 @@ fn it_needs_a_selection() {
 /// open, curved and flipped paths, transformed and grouped type, multi-style and unicode text,
 /// undo and redo, the preview a dialog shows, and bad params.
 mod release {
+    use craft_geom::{PathData, Point};
     use serde_json::{Value, json};
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Document, Justify, NodeId, NodeKind, TextKind, TextObject};
-    use vectorcraft_geom::{PathData, Point};
 
     use crate::Session;
 
@@ -341,7 +341,7 @@ mod release {
         assert!(now.iter().all(|(_, a)| *a == 0.0), "a straight baseline");
         // On one line through the first pen, along the object's own x axis.
         let [a, b, ..] = after.xf.as_coeffs();
-        let axis = vectorcraft_geom::Vec2::new(a, b);
+        let axis = craft_geom::Vec2::new(a, b);
         for (p, _) in &now {
             let off = *p - now[0].0;
             assert!(off.cross(axis).abs() < 1e-4 * axis.hypot().max(1.0) * off.hypot().max(1.0), "{p:?} is on the line");

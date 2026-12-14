@@ -1,10 +1,10 @@
 //! Pathfinder on clip groups (#8093): a clip group's members take part only where its clipping
 //! path shows them, so Divide and the other operations leave out the hidden art.
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::*;
 
@@ -73,7 +73,7 @@ fn pieces(s: &mut Session, op: &str) -> Vec<(Paint, PathData, FillRule)> {
 }
 
 fn area(p: &(Paint, PathData, FillRule)) -> f64 {
-    vectorcraft_pathops::area(&p.1, p.2)
+    craft_pathops::area(&p.1, p.2)
 }
 
 fn bounds(ps: &[(Paint, PathData, FillRule)]) -> Rect {

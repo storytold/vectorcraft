@@ -264,11 +264,11 @@ mod tests {
                 }
                 assert_eq!(paras(&app, id), original, "{lang}: only the draft changes while open");
                 if answer == "ui.dialog.confirm" {
-                    let (request, _) = ControlRequest::new(answer, json!({}));
-                    match crate::control::handle(&mut app, &ctx, &request) {
-                        Reply::Done(reply) => assert_eq!(reply["ok"], true, "{reply}"),
-                        _ => panic!("confirmation should reply immediately"),
-                    }
+                    let (request, sent) = ControlRequest::new(answer, json!({}));
+                    let reply = crate::control::handle(&mut app, &ctx, &request);
+                    assert!(matches!(reply, Reply::AfterHeldOk { .. }), "the confirm waits for the app's answer to the held OK");
+                    let reply = crate::testing::settled_reply(&mut app, &ctx, request, &sent, reply);
+                    assert_eq!(reply["ok"], true, "{reply}");
                 } else {
                     click(&mut app, &mut frame, footer.center());
                 }

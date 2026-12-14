@@ -392,9 +392,9 @@ fn svgz_opens_and_pastes_like_svg() {
 
 #[test]
 fn svg_darkness_preserves_source_model_and_gradient_appearance() {
+    use craft_geom::Rect;
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{ColorMode, Effect};
-    use vectorcraft_geom::Rect;
     for kind in ["rgb", "cmykSource", "gradient", "cmykDocument"] {
         let mut s = session(1);
         s.edit("paint source", |d, _| {
@@ -433,7 +433,9 @@ fn svg_darkness_preserves_source_model_and_gradient_appearance() {
         let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
         for x in 80..115 {
             let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{kind} at {x}: {a:?} vs {b:?}");
+            let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+            assert_eq!(diffs.len(), 4, "{kind} at {x}: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d <= 8), "{kind} at {x}: {a:?} vs {b:?}");
         }
     }
 }
@@ -462,7 +464,7 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
         Ok(())
     })
     .unwrap();
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
     let expected = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true);
     let text = svg(&mut s, json!({}));
     assert!(text.contains("<image"), "a non-sRGB source must preserve its adjusted rendered colors");
@@ -471,7 +473,9 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
     let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
     for x in 80..115 {
         let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "at {x}: {a:?} vs {b:?}");
+        let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 4, "at {x}: {a:?} vs {b:?}");
+        assert!(diffs.iter().all(|&d| d <= 8), "at {x}: {a:?} vs {b:?}");
     }
 }
 
@@ -518,4 +522,82 @@ fn svg_round_trip_preserves_document_units() {
     let b64 = vectorcraft_format::base64_encode(svg_text.as_bytes());
     s.execute("document.open", &json!({"name": "test.svg", "dataBase64": b64})).unwrap();
     assert_eq!(s.doc().unwrap().doc.units, vectorcraft_doc::Unit::Pixels);
+}
+
+/// #11605: an SVG opened with its size in points serializes and saves in points without `units`.
+#[test]
+fn a_point_sized_svg_saves_in_points_again() {
+    let src =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="172.8pt" viewBox="0 0 216 172.8"><rect width="10" height="10"/></svg>"#;
+    let mut s = Session::new();
+    let b64 = vectorcraft_format::base64_encode(src.as_bytes());
+    s.execute("document.open", &json!({"name": "figure.svg", "dataBase64": b64})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.units, vectorcraft_doc::Unit::Points);
+    let sized = r#"width="216pt" height="172.8pt""#;
+    assert!(svg(&mut s, json!({})).contains(sized), "{}", svg(&mut s, json!({})));
+    let dir = tmp_dir("pt-root");
+    let path = dir.join("figure.svg").to_string_lossy().to_string();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(sized), "{saved}");
+    // The document it carries keeps it: Preserve Editing without a root size, and a native save.
+    s.execute("document.save", &json!({"path": path, "svg": {"preserveEditing": true, "responsive": true}})).unwrap();
+    let mut t = Session::new();
+    let r = t.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(r["restored"], json!(true), "{r}");
+    assert!(svg(&mut t, json!({})).contains(sized), "{}", svg(&mut t, json!({})));
+    let native = dir.join("figure.vectorcraft").to_string_lossy().to_string();
+    s.execute("document.save", &json!({"path": native})).unwrap();
+    let mut n = Session::new();
+    n.execute("document.open", &json!({"path": native})).unwrap();
+    assert!(svg(&mut n, json!({})).contains(sized), "{}", svg(&mut n, json!({})));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Embedded documents from before point provenance was stored still keep a point-sized root.
+#[test]
+fn editing_svg_point_roots_keep_size_on_reopen() {
+    for stored in [false, true] {
+        let mut doc = vectorcraft_doc::Document::new(216.0, 144.0);
+        doc.units = vectorcraft_doc::Unit::Points;
+        doc.svg_size_in_points = stored;
+        let native = vectorcraft_format::save(&doc, false);
+        if !stored {
+            assert!(!String::from_utf8_lossy(&native).contains("svg_size_in_points"), "legacy document has no provenance field");
+        }
+        for (units, responsive, expected) in
+            [(Some(vectorcraft_svg::SizeUnit::Pt), false, true), (Some(vectorcraft_svg::SizeUnit::Px), false, stored), (None, true, stored)]
+        {
+            let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, units, responsive, ..Default::default() };
+            let text = vectorcraft_svg::export_full(&doc, &opts, Some(&native)).svg;
+            let mut s = Session::new();
+            let r = s
+                .execute("document.open", &json!({"name": "editing.svg", "dataBase64": vectorcraft_format::base64_encode(text.as_bytes())}))
+                .unwrap();
+            assert_eq!(r["restored"], true, "{r}");
+            let out = svg(&mut s, json!({}));
+            let size = if expected { r#"width="216pt" height="144pt""# } else { r#"width="216" height="144""# };
+            assert!(out.contains(size), "stored={stored}, responsive={responsive}, units={units:?}: {out}");
+        }
+    }
+}
+
+/// Unreadable or changed editing data falls back to the current root's units.
+#[test]
+fn editing_svg_point_roots_fall_back_to_artwork() {
+    let doc = vectorcraft_doc::Document::new(216.0, 144.0);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, units: Some(vectorcraft_svg::SizeUnit::Pt), ..Default::default() };
+    let native = vectorcraft_format::save(&doc, false);
+    let intact = vectorcraft_svg::export_full(&doc, &opts, Some(&native)).svg;
+    let damaged = vectorcraft_svg::export_full(&doc, &opts, Some(b"unreadable document")).svg;
+    let stale = intact.replace(r#"width="216pt""#, r#"width="108pt""#);
+    for (text, expected, warning) in [(damaged, "216pt", load::EDITING_DAMAGED), (stale, "108pt", load::EDITING_STALE)] {
+        let mut s = Session::new();
+        let r =
+            s.execute("document.open", &json!({"name": "fallback.svg", "dataBase64": vectorcraft_format::base64_encode(text.as_bytes())})).unwrap();
+        assert_eq!(r["restored"], false, "{r}");
+        assert!(r["warnings"].as_array().unwrap().contains(&json!(warning)), "{r}");
+        let out = svg(&mut s, json!({}));
+        assert!(out.contains(&format!(r#"width="{expected}""#)), "{out}");
+    }
 }

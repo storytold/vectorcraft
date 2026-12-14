@@ -82,6 +82,18 @@ fn a_failed_step_is_put_back_and_the_steps_before_it_stay() {
 }
 
 #[test]
+fn a_save_step_that_writes_no_file_fails() {
+    let mut s = doc();
+    for (id, reason) in [("document.save", "the document has no file of its own to save to"), ("file.saveCopy", "no file to save to was given")] {
+        let before = objects(&s);
+        let actions = set(&[("Save", vec![rect(0), json!({"command": id, "params": {}}), rect(50)])]);
+        let m = caught(&mut s, "app.doScript('Save', 'Set')", &actions);
+        assert_eq!(m, format!("Error: action step 2 of “Save” (`{id}`) failed: {reason}"));
+        assert_eq!(objects(&s), before + 1, "the third step does not run");
+    }
+}
+
+#[test]
 fn names_are_matched_exactly_and_must_be_one_action() {
     let mut s = doc();
     let actions = json!([
@@ -338,6 +350,45 @@ fn steps_discard_the_chosen_artboard_after_revert() {
     assert_ne!(now[2], was[2], "playback uses the run's original index after revert");
 }
 
+/// An artboard the script removes or inserts moves the active artboard's index; its played steps act
+/// on the active artboard at the index `getActiveArtboardIndex()` gives, as the run's report does,
+/// also after an undo puts the artboards back. The artboard that was active stays active, also when
+/// none was chosen before the run.
+#[test]
+fn steps_follow_the_active_artboard_after_the_script_removes_or_inserts_one_before_it() {
+    let setup = |active: Option<usize>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        if let Some(i) = active {
+            make_active(&mut s, i);
+        }
+        (s, id)
+    };
+    let actions = set(&[("Align", vec![json!({"command": "object.align", "params": {"horizontal": "left", "to": "artboard"}})])]);
+    let cases = [
+        (Some(1), "A.remove(0);"),
+        (Some(1), "A[0].remove();"),
+        (Some(1), "A.insert([2000, 500, 2100, 400], 0);"),
+        (Some(1), "A.insert([2000, 500, 2100, 400], 2);"),
+        (Some(1), "A.remove(0); app.undo();"),
+        (None, "A.insert([2000, 500, 2100, 400], 0);"),
+    ];
+    for (active, edit) in cases {
+        let (mut s, id) = setup(active);
+        let was = s.active().unwrap().doc.artboards[active.unwrap_or(0)].rect;
+        let source = format!("var A = app.activeDocument.artboards; {edit} vc.log(A.getActiveArtboardIndex()); app.doScript('Align', 'Set');");
+        let out = log_with(&mut s, &source, &actions);
+        let index = out[0].as_u64().unwrap() as usize;
+        let board = s.active().unwrap().doc.artboards[index].rect;
+        let left = s.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap().x0;
+        assert_eq!(left, board.x0, "{active:?} {edit}");
+        assert_eq!(board, was, "the artboard active before the edit stays active: {active:?} {edit}");
+    }
+}
+
 /// A recorded `command.batch` step that names its `artboard` gives it to its steps that name none,
 /// past the last artboard the last one, as `command.batch` does; a step that names its own keeps it.
 #[test]
@@ -481,4 +532,33 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     assert_eq!(add(&s, "artboard.fitToSelection"), json!({"index": 1}));
     s.execute("artboard.delete", &json!({"index": 2})).unwrap();
     assert_eq!(add(&s, "artboard.fitToArt"), json!({"index": 1}));
+}
+
+#[test]
+fn review_script_batch_restrictions_validate_before_playback() {
+    for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        for outer in [false, true] {
+            for value in [json!(false), json!(true), json!(null), json!("invalid")] {
+                let mut batch = json!({"command": "command.batch", "params": {"commands": [rect(0)]}});
+                if outer {
+                    batch["params"][key] = value.clone();
+                } else {
+                    batch["params"]["commands"][0][key] = value.clone();
+                }
+                let actions = set(&[("Restricted", vec![batch])]);
+                let invalid = value.is_string() || (value.is_null() && key != "fileAccess");
+                assert_eq!(crate::script::actions::parse(Some(&actions)).is_err(), invalid, "{actions}");
+                let mut s = doc();
+                let before = objects(&s);
+                let result = run_with(&mut s, "app.doScript('Restricted', 'Set');", &actions);
+                if invalid {
+                    assert!(result.is_err());
+                    assert_eq!(objects(&s), before, "invalid restrictions run no drawing step");
+                } else {
+                    result.unwrap();
+                    assert!(objects(&s) > before, "file restrictions still allow drawing");
+                }
+            }
+        }
+    }
 }

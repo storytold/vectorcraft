@@ -22,6 +22,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::{TypeRole, rgba_color};
+use craft_geom::{Affine, Rect as DRect};
 use egui::load::SizedTexture;
 use egui::{Ui, vec2};
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,6 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
-use vectorcraft_geom::{Affine, Rect as DRect};
 use vectorcraft_render::RenderOptions;
 
 use crate::VectorcraftApp;
@@ -364,14 +364,15 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    let mut img = r.render(&shot.doc, w, hh, view, &opts);
+    let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
     if h != Highlight::None {
         let mask = shot
             .report
             .highlight_art(&shot.doc, h)
             .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
         let red = [color.r(), color.g(), color.b()].map(f32::from);
-        for (i, p) in img.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // A light grey of the art, so the highlight stands out.
             let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
             let grey = 96.0 + luma * 0.62;
@@ -381,7 +382,7 @@ fn render(
             }
         }
     }
-    crate::canvas::color_image(&img)
+    crate::canvas::color_image_owned(img)
 }
 
 const REFRESH: &str = "ui.flattenerPreview.refresh";
@@ -433,8 +434,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use vectorcraft_engine::Session;
-    use vectorcraft_geom::Point;
 
     /// A half-transparent blue rectangle over type, and a green square apart.
     fn app() -> VectorcraftApp {

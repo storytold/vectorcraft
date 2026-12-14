@@ -161,6 +161,46 @@ fn control_saves_leave_out_the_documents_file_outside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
+/// request sent by its file name only, as a reply sent at once does.
+#[test]
+fn a_held_confirm_hides_the_paths_outside_the_read_root() {
+    let (mut app, _tx, base) = confined("held-confirm");
+    let outside = s(base.join("outside/b.svg"));
+    let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
+    let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
+    let target = (egui::Id::unique("held-confirm"), 1);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, target, None, crate::control::Hiding::default()));
+    // The control channel answers the held confirm with the app's refusal.
+    req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
+    app.poll_held();
+    let r = reply.try_recv().expect("the reply is sent once the answer has come");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(!r.to_string().contains(&s(base.join("outside"))), "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("b.svg")), "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `ui.dialog.set` with an `action` on Preferences replies with the dialog's fields as `ui.inspect`
+/// shows them: a folder preference outside the read root is left out.
+#[test]
+fn a_preferences_set_with_an_action_hides_the_folders_outside_the_read_root() {
+    let (mut app, tx, base) = confined("prefs-set-action");
+    let (inside, outside) = (s(base.join("in")), s(base.join("outside")));
+    crate::prefs_dialog::open(&mut app, None);
+    // The person types the folder: their request is not confined.
+    let (fill, _) = ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": "templatesFolder", "value": outside}]}));
+    let Reply::Done(filled) = crate::control::handle(&mut app, &crate::testing::ui_context(), &fill) else { panic!("deferred") };
+    assert_eq!(filled["ok"], true, "{filled}");
+    let params = json!({"dialog": "preferences", "fields": [{"field": "fontsFolder", "value": inside}], "action": "cancel"});
+    let r = request(&mut app, &tx, "ui.dialog.set", params);
+    let fields = r["result"]["dialog"]["fields"].as_object().unwrap_or_else(|| panic!("no fields: {r}"));
+    assert_eq!((fields["fontsFolder"].as_str(), fields.get("templatesFolder")), (Some(inside.as_str()), None), "{r}");
+    assert!(!r.to_string().contains(&outside), "no path outside the root: {r}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
@@ -569,6 +609,35 @@ fn control_render_draws_the_trace_view_with_trace_views() {
 /// file the person drops outside them is refused in it, and opened in the passes after.
 #[test]
 fn a_pass_with_injected_input_runs_inside_the_roots() {
+    // A key is injected as a press and, in the next pass, its release.
+    drop_in_an_injected_pass_is_confined("ui.key", json!({"key": "Escape"}));
+}
+
+/// Text is injected in one pass: the drag session delivers a drop of files made in that pass in the
+/// next one, which carries no injected input, and the drop is still refused.
+#[test]
+fn a_drop_in_a_pass_with_one_step_of_injected_input_is_confined_when_delivered() {
+    drop_in_an_injected_pass_is_confined("ui.text", json!({"text": "a"}));
+}
+
+/// The OS held the file under the pointer and drops it in a pass with no pointer position: the drag
+/// session holds the drop until a later pass resolves its target, and the drop is still refused when
+/// it is delivered there.
+#[test]
+fn a_drop_that_waits_for_its_target_is_confined_when_delivered() {
+    drop_is_confined("ui.text", json!({"text": "a"}), true);
+}
+
+/// Injects `method` with `params`, has the person drop a file outside the automation roots in the
+/// same pass, and checks that the drop opens nothing, then that a later drop of the person's opens
+/// the file.
+fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
+    drop_is_confined(method, params, false);
+}
+
+/// [`drop_in_an_injected_pass_is_confined`]; `pointer`: the pass that hovers the file carries a
+/// pointer position and the drop's pass none, so the drag session delivers the drop a pass later.
+fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     #[derive(Debug)]
     struct Dropped(PathBuf);
     impl egui::DroppedFile for Dropped {
@@ -579,7 +648,8 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
     }
-    let (mut app, tx, base) = confined("synthetic");
+    // Each scenario has its own directory, so tests running in parallel do not remove each other's files.
+    let (mut app, tx, base) = confined(&format!("synthetic-{method}-{}", if pointer { "pointer" } else { "nopointer" }));
     let ctx = crate::testing::ui_context();
     let outside = base.join("outside/b.svg");
     // The OS holds the file over the window in the pass before it drops it (`hovered`), as a desktop drag does.
@@ -587,6 +657,12 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         let mut raw = egui::RawInput::default();
         if hovered {
             raw.hovered_files.push(egui::HoveredFile { path: Some(outside.clone()), mime: String::new() });
+            if pointer {
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+            }
+        }
+        if dropped && pointer {
+            raw.events.push(egui::Event::PointerGone);
         }
         if dropped {
             raw.dropped_files.push(std::sync::Arc::new(Dropped(outside.clone())));
@@ -595,15 +671,18 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         app.session.documents().len()
     };
     pass(&mut app, true, false);
-    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "Escape"}));
+    let (req, _reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&ctx);
-    assert_eq!(pass(&mut app, false, true), 0, "the pass carrying the key is confined");
-    for _ in 0..4 {
-        pass(&mut app, false, false);
+    pass(&mut app, false, true);
+    // The drag session delivers a drop of files in a pass after the one the OS dropped them in.
+    for _ in 0..5 {
+        assert_eq!(pass(&mut app, false, false), 0, "{method}: the drop of the pass carrying the input is confined");
     }
     pass(&mut app, true, false);
-    assert_eq!(pass(&mut app, false, true), 1, "the person's pass is not");
+    pass(&mut app, false, true);
+    pass(&mut app, false, false);
+    assert_eq!(pass(&mut app, false, false), 1, "{method}: the person's pass is not");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1750,6 +1829,39 @@ fn dialog_set_cannot_redirect_plugin_command() {
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// The refusal docs/control-protocol.md and docs/mcp.md (`answer_dialog`) give for a field a dialog does not list.
+const CONTROL_UNKNOWN_FIELD: &str = "\"unknown field `<field>`\"";
+
+/// The `__command` and `__params` of a question and of the parameter dialog, sent as docs/control-protocol.md and
+/// docs/mcp.md's `answer_dialog` describe, are refused as fields the dialog does not list, alone and with
+/// `action: "confirm"`, and OK does not run.
+#[test]
+fn the_documented_refusal_of_a_command_field_is_unknown_field() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_UNKNOWN_FIELD]);
+    crate::testing::assert_documented("docs/mcp.md", include_str!("../../../../docs/mcp.md"), &[CONTROL_UNKNOWN_FIELD]);
+    let (mut app, tx) = controlled();
+    let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    crate::dialogs::confirm::ask(&mut app, "Add a rectangle?", "", "shape.rectangle", rect);
+    for field in ["__command", "__params"] {
+        for set in [json!({"field": field, "value": "file.close"}), json!({"fields": [{"field": field, "value": "file.close"}], "action": "confirm"})]
+        {
+            let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "confirm: {set}: {r}");
+        }
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
+    let r = request(&mut app, &tx, "ui.dialog.cancel", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let fixed = json!({"__params": {"x": 10, "y": 10}, "width": 20, "height": 20}).as_object().cloned().unwrap();
+    crate::dialogs::command::open(&mut app, "shape.rectangle", "Rectangle", fixed).unwrap();
+    for field in ["__command", "__params"] {
+        let set = json!({"fields": [{"field": "width", "value": 30}, {"field": field, "value": "file.close"}], "action": "confirm"});
+        let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "parameter dialog: {set}: {r}");
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
+}
+
 /// The `__` fields Transform Each keeps for itself are not controls: `ui.dialog.set` refuses them as
 /// it refuses a field the dialog does not hold, and sets nothing.
 #[test]
@@ -1782,6 +1894,13 @@ fn dialog_set_allows_hidden_controls() {
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "grid"}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(crate::prefs_dialog::fields(&app).unwrap()["__search"], "grid");
+    // With an `action`, Preferences replies `{dialog, result}` as the hosted dialogs do.
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "rulers", "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["kind"], "preferences", "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["__search"], "rulers", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert!(!crate::prefs_dialog::is_open(&app), "canceled in the same request");
 }
 
 /// Save PDF's and Print's OK export and print: `ui.dialog.set` can't add a preset name to turn OK
@@ -1931,6 +2050,94 @@ fn a_file_picked_in_a_dialog_automation_opened_stays_automations() {
         assert_eq!(install_origin(&app), Some(origin), "{id}");
     }
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Files picked together in the File › Open dialog automation opened stay automation's while they
+/// wait their turn: the second plug-in, opened after the first one's question is answered, asks a
+/// question that can't be approved either. An unconsumed cancellation and a later read error hold
+/// the remaining files until they are settled (#11373).
+#[test]
+fn files_picked_together_in_a_dialog_automation_opened_stay_automations() {
+    use super::plugins::waiting;
+    let base = std::env::temp_dir().join(format!("vc-ui-approval-picked-many-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (first, second) = ("test.ui.approval.many.first", "test.ui.approval.many.second");
+    let (one, two) = (base.join("first.wasm"), base.join("second.wasm"));
+    std::fs::write(&one, approval_module(first).0).unwrap();
+    std::fs::write(&two, approval_module(second).0).unwrap();
+    let services = Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let picker = super::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().expect("the picker's window");
+    let r = request(&mut app, &tx, "ui.menu.invoke", json!({"command": "file.open", "params": {}}));
+    assert!(app.file_dialog_open(), "{r}");
+    picker.answer(&[&s(one.clone()), &s(base.join("missing.wasm")), &s(two.clone())]);
+    super::picks::poll(&mut app, &ctx);
+    // The approval asks about the first file; the later files are still queued.
+    assert!(waiting(&app, first));
+    assert_eq!(app.opening.queued.len(), 2, "later files wait for the first one's question");
+    let question = app.pending_plugin_install.as_ref().unwrap().question.unwrap();
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, question)));
+    crate::opening::poll(&mut app);
+    assert_eq!(app.opening.queued.len(), 2, "the closed approval still waits for its answer to be consumed");
+    assert_eq!(app.pending_plugin_install.as_ref().unwrap().question, Some(question));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert!(app.pending_plugin_install.is_none(), "the canceled request is retired");
+    assert_eq!(app.opening.queued.len(), 1, "the failed file's message holds the second plug-in");
+    assert!(crate::dialogs::confirm::open_message(&app).is_some_and(|(title, _)| title.contains("missing.wasm")));
+    assert_eq!(request(&mut app, &tx, "ui.dialog.cancel", json!({}))["ok"], true);
+    crate::opening::poll(&mut app);
+    assert!(app.opening.queued.is_empty(), "the remaining file starts after the approval and error are settled");
+    assert!(waiting(&app, second), "{:?}", app.ui.status);
+    assert_eq!(install_origin(&app), Some(InstallOrigin::Automation), "the file that waited is still automation's");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Losing the graphics context cancels its install question, including an answer the old host
+/// has not delivered. Both completed reads and queued files can then open without installing it.
+#[test]
+fn replaced_graphics_context_retires_plugin_approvals_and_releases_files() {
+    for closed in [false, true] {
+        for pump_first in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            let ctx = app.ui_ctx.clone().unwrap();
+            app.adopt_context(&ctx);
+            let id = format!("test.ui.approval.context.{closed}.{pump_first}");
+            let (module, _) = approval_module(&id);
+            crate::io::open_bytes(&mut app, "approval.wasm", &module, None).unwrap();
+            let question = app.pending_plugin_install.as_ref().unwrap().question.unwrap();
+            let old_host = app.dialogs().unwrap();
+            if closed {
+                assert!(old_host.with(|host| host.cancel_by_id(&ctx, question)));
+            }
+            let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+            let before = app.session.documents().len();
+            crate::opening::queue(&mut app, [("queued.vectorcraft".into(), Some(bytes.clone()))]);
+            crate::opening::start(&mut app, "ready.vectorcraft", bytes);
+            crate::opening::tests::open_ready(&mut app);
+            app.adopt_context(&ctx);
+            if !closed {
+                crate::dialogs::host::pump(&mut app, &ctx);
+            }
+            crate::opening::poll(&mut app);
+            assert_eq!(app.session.documents().len(), before, "the same context keeps the question or its unconsumed answer");
+            assert_eq!(app.pending_plugin_install.as_ref().and_then(|pending| pending.question), Some(question));
+            let fresh = crate::testing::ui_context();
+            app.adopt_context(&fresh);
+            if pump_first {
+                crate::dialogs::host::pump(&mut app, &fresh);
+                assert!(app.pending_plugin_install.is_none(), "the pump retires the lost question");
+            }
+            crate::opening::tests::open_ready(&mut app);
+            crate::opening::open_queued(&mut app);
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!(app.session.documents().len(), before + 2, "context replacement releases completed reads and queued files");
+            assert!(app.pending_plugin_install.is_none());
+            assert!(vectorcraft_plugins::registry::get(&id).is_none(), "losing the approval never installs the plug-in");
+        }
+    }
 }
 
 /// A `.wasm` that a control request opens by path (`app.open`) asks a question that can't be

@@ -21,9 +21,10 @@ use objc2_core_text::CTFontManagerCopyAvailableFontURLs;
 /// The most fonts read from the list (a system has a few thousand faces).
 const MAX_FONTS: usize = 1 << 16;
 
-/// Have the font scans read the font files CoreText lists.
+/// Have the font scans read the font files CoreText lists, in place of asking the font service for
+/// CoreText's fonts a second time.
 pub fn install() {
-    vectorcraft_text::set_platform_font_files(font_files);
+    vectorcraft_text::set_platform_font_files_complete(font_files);
 }
 
 /// The files of the fonts available to the app as CoreText lists them now (fonts registered since

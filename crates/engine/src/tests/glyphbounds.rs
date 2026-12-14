@@ -1,9 +1,9 @@
 //! Align panel menu › Align to Glyph Bounds (#4231): with Point Text or Area Text on, Align and
 //! Distribute measure that kind of type by the ink of its glyphs instead of its em box or frame.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 

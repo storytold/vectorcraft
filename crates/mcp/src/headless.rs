@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
-use vectorcraft_geom::Point;
 use vectorcraft_render::Renderer;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
@@ -163,13 +163,11 @@ impl Headless {
             }
             None if KEYBOARD_ONLY.contains(&id) => {
                 return Err(format!(
-                    "`{id}` opens another app: only the person at the keyboard can run it in the desktop app; control and MCP requests are refused, `--connect` included"
+                    "`{id}` opens another app: only the person at the keyboard can run it in the desktop app; control and MCP requests are refused, in the open window too"
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
-                return Err(format!(
-                    "`{id}` is a desktop UI command (`ui: true`); start `vectorcraft --control 7979` and use `vectorcraft-cli mcp --connect`"
-                ));
+                return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
             None => self.session.check_params(id, params).map_err(|e| e.to_string())?,
         }
@@ -301,6 +299,20 @@ impl Headless {
         let key = s(p, "key").ok_or("missing `key`")?;
         let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
         let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
+        // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
+        // or punctuation key produces a different character when shifted and stays out.
+        let text = if mods.shift { key.to_ascii_uppercase() } else { key.to_string() };
+        if key.chars().count() == 1
+            && !(mods.cmd || mods.ctrl || mods.alt)
+            && (!mods.shift || key.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            && self.session.tool_value_box_takes(&text)
+        {
+            let mut out = vec![];
+            let reqs = self.session.tool_typed_text(&text, self.view).map_err(|e| e.to_string())?;
+            self.apply_ui_requests(reqs, &mut out)?;
+            return Ok(json!({"handledBy": "tool", "requests": out}));
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
         let mut tk = tool_key(key);
@@ -309,10 +321,12 @@ impl Headless {
         {
             tk = None;
         }
-        // A busy tool (pen path in progress, shape being dragged) gets its keys first, as do keys
-        // the tool claims (the Gradient tool's selected stop takes Delete and the arrows).
+        // An active text edit keeps Backspace and Delete after the pointer has been released.
+        // A busy tool and a tool that claims a specific key also take it before commands.
         if let Some(k) = tk
-            && (self.session.tool_busy() || self.session.tool_claims_key(k, self.view))
+            && (self.session.tool_busy()
+                || self.session.tool_claims_key(k, self.view)
+                || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
@@ -451,9 +465,8 @@ impl Headless {
             "app.save" => self.save(p),
             "app.export" => self.export(p),
             "app.quit" => Ok(Value::Null),
-            m if m.starts_with("ui.") => {
-                Err(format!("`{m}` needs the desktop app (start `vectorcraft --control 7979` and use `vectorcraft-cli mcp --connect`)"))
-            }
+            crate::agents::FOLDERS_METHOD => Ok(crate::agents::headless_folders(self.roots.as_deref())),
+            m if m.starts_with("ui.") => Err(format!("`{m}` {}", crate::agents::NEEDS_WINDOW)),
             other => Err(format!("unknown method `{other}`")),
         }
     }

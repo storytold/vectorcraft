@@ -24,6 +24,10 @@ macro_rules! tl {
 }
 
 pub mod addons;
+/// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
+/// the ArtCraft Launcher's switch (desktop).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod background;
 mod brand;
 pub mod canvas;
@@ -44,6 +48,7 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
+mod font_studio;
 mod frame_rate;
 mod free_transform;
 pub mod graphics;
@@ -53,6 +58,7 @@ pub mod icon_data;
 pub mod icons;
 pub mod io;
 pub mod keymap;
+pub mod language_packs;
 pub mod layout_migration;
 pub mod menus;
 pub mod opening;
@@ -107,7 +113,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -131,7 +137,7 @@ pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, Pri
 #[cfg(test)]
 pub(crate) use services::browsable_url;
 pub use services::{DownloadFn, ExistsFn, Inbox, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn};
-pub use ui_fonts::ui_fonts;
+pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
 pub struct VectorcraftApp {
     pub session: Session,
@@ -181,6 +187,14 @@ pub struct VectorcraftApp {
     pub(crate) channel: Option<ControlChannel>,
     /// A `ui.pointer` or `ui.tool.select` held until the synthetic input sent before it reached the tool.
     deferred_control: Option<ControlRequest>,
+    /// The dialog that the request [`control::handle`] answered last set with `action: "confirm"`, when that confirm
+    /// filed the dialog's held OK: its reply shows it as `dialog` ([`control::HeldConfirm`]).
+    pub(crate) held_set: Option<serde_json::Value>,
+    /// The libraries hidden before the request [`control::handle`] answered last ran, when its confirm filed a
+    /// dialog's held OK: its reply hides them as well as those hidden when it is sent ([`control::HeldConfirm`]).
+    pub(crate) held_before: control::Hiding,
+    /// The confirms whose replies wait for the app's answer to a dialog's held OK.
+    pub(crate) held_confirms: Vec<control::HeldConfirm>,
     /// Where a control-channel Rotate View drag began, kept between its requests.
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
@@ -196,7 +210,7 @@ pub struct VectorcraftApp {
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
-    pub hover_doc: Option<vectorcraft_geom::Point>,
+    pub hover_doc: Option<craft_geom::Point>,
     /// Text to copy to the system clipboard next (`flush_clipboard_out`) and what came with a
     /// paste (a Paste event's text, a picture or file the host read: [`Self::paste_from_host`]).
     clipboard_out: Option<String>,
@@ -255,8 +269,13 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
+    pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) language_packs: language_packs::Runtime,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
@@ -272,6 +291,8 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
+    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
     /// The Type tool's pending edit, kept even when the dialog closes without a prompt answer.
@@ -283,6 +304,10 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// The engine interaction each preview gesture in progress opened with its first preview.
+    pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
+    pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
@@ -293,6 +318,8 @@ pub struct VectorcraftApp {
     pub(crate) three_d: panels::three_d::Model,
     /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
+    /// The open Cut dialog's last preview, while the dialog is open.
+    pub(crate) cut_dialog: Option<dialogs::cut::Open>,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
@@ -343,6 +370,14 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
+    /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
+    /// ([`Self::ui`]).
+    confined_drop: Option<Arc<craft::ui::runtime::drag::OsFiles>>,
+    /// The agents link while “Let AI agents use this window” or, with the `AI-MCP` flag, the
+    /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<Box<agents::Agents>>,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
@@ -380,18 +415,38 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal)
+        self.dialog_open(OpenFilter::Modal, true)
     }
 
-    /// Whether a question or popup is open. Applying a job's result can close its progress window.
+    /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
+    /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
+    /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks)
+        self.dialog_open(OpenFilter::Asks, false)
     }
 
-    /// Whether a layer matching the filter, a popup or a pending app modal is open.
-    fn dialog_open(&self, filter: OpenFilter) -> bool {
+    /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
+    /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
+    /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
+    /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
+    /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
+    /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
+    /// it is true.
+    pub(crate) fn dialog_has_keys(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false)
+    }
+
+    /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
+    /// panel body shows in (an icon column's flyout) is left out.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-        let popup = |ctx: &egui::Context| overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup);
+        let popup = |ctx: &egui::Context| {
+            overlay::top(ctx)
+                .and_then(|id| overlay::entry(ctx, id))
+                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
+        };
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }

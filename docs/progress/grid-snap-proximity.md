@@ -1,0 +1,1 @@
+Smart Guides preferences now offer Force Snap to Grid. Turning it off lets artwork move freely inside cells and snap when it approaches a grid line. The two-pixel reach stays the same at every zoom. [Grid alignment behavior](https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/align-graphic-objects-with-grids.html)

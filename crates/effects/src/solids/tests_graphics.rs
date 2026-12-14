@@ -1,7 +1,7 @@
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{StrokeLayer, Symbol};
-use vectorcraft_geom::shapes;
 
 use super::super::{EXTRUDE, INFLATE, ROTATE, graphic_frame, solid_art_in, three_d_params_as, validate_three_d_in, validate_three_d_params};
 use super::*;
@@ -352,7 +352,7 @@ fn a_curve_in_front_of_the_eye_maps_though_its_control_points_do_not() {
     };
     let (b1, b2) = (edge(40.0), edge(60.0));
     let u = (b2 - b1).normalize();
-    let mut n = vectorcraft_geom::Vec2::new(-u.y, u.x);
+    let mut n = craft_geom::Vec2::new(-u.y, u.x);
     if map.to_page(b1 + n * 10.0).is_none() {
         n = -n;
     }
@@ -951,7 +951,7 @@ fn curves_are_cut_one_at_a_time_and_the_work_stops_at_the_limit() {
     for scale in [1.0, 100.0, 10_000.0] {
         let placed = Affine::scale(scale) * ellipse.clone();
         let mut whole = vec![];
-        vectorcraft_geom::kurbo::flatten(placed.iter(), SURFACE_TOLERANCE, |el| {
+        craft_geom::kurbo::flatten(placed.iter(), SURFACE_TOLERANCE, |el| {
             if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
                 whole.push(p);
             }

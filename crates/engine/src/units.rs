@@ -5,12 +5,70 @@
 //! Preferences ▸ Units ▸ General changes them too and is also the units new documents start in (and
 //! the unit shown while no document is open). Stroke (weights, dashes), Type (sizes, leading,
 //! baseline shift) and East Asian Type (the only
-//! preference that offers Q and Ha, and no field reads it yet) are application preferences. Typed values with a unit
-//! ("5 mm", "12 pt", "13 Q") work in any unit.
+//! preference that offers Q and Ha, and no field reads it yet) are application preferences. The
+//! current workspace may set its own Stroke and Type units ([`UnitOverrides`]), which are used in
+//! place of those preferences while it is current. Typed values with a unit ("5 mm", "12 pt",
+//! "13 Q") work in any unit.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use vectorcraft_doc::Unit;
 
 use crate::{Result, Session};
+
+/// The units a workspace uses in place of Preferences ▸ Units ▸ Stroke and Type (Window ▸
+/// Workspace ▸ Workspace Options…). Each is `None` to follow its preference. Saved as the
+/// preference keys (`millimeters`); a value that names none of [`Unit::ALL`] reads as `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnitOverrides {
+    /// Units ▸ Stroke.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "write_unit", deserialize_with = "read_unit")]
+    pub stroke: Option<Unit>,
+    /// Units ▸ Type.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none", serialize_with = "write_unit", deserialize_with = "read_unit")]
+    pub type_size: Option<Unit>,
+}
+
+impl UnitOverrides {
+    /// Whether every unit follows its preference.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The unit set for `m`; `None` when it follows the preference, and always for General and
+    /// East Asian Type.
+    pub fn get(&self, m: Measure) -> Option<Unit> {
+        match m {
+            Measure::Stroke => self.stroke,
+            Measure::Type => self.type_size,
+            Measure::General | Measure::AsianType => None,
+        }
+    }
+
+    /// Set the unit `name` names for `m` (`None` follows the preference). An error, and nothing
+    /// changes, for General or East Asian Type, or for a name that is none of [`Unit::ALL`].
+    pub fn set(&mut self, m: Measure, name: Option<&str>) -> std::result::Result<(), String> {
+        let slot = match m {
+            Measure::Stroke => &mut self.stroke,
+            Measure::Type => &mut self.type_size,
+            Measure::General | Measure::AsianType => return Err(format!("a workspace does not set the {} unit", m.name())),
+        };
+        *slot = match name {
+            None => None,
+            Some(n) => Some(Unit::named(n).ok_or_else(|| format!("unknown unit `{n}`"))?),
+        };
+        Ok(())
+    }
+}
+
+fn write_unit<S: Serializer>(unit: &Option<Unit>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    unit.map(Unit::key).serialize(s)
+}
+
+fn read_unit<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Unit>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().and_then(Unit::named))
+}
 
 /// Which Units preference a length follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +107,12 @@ pub(crate) fn pref_unit(value: &str) -> Unit {
 }
 
 impl Session {
-    /// The unit lengths of kind `m` show in and bare numbers typed for them are read in.
+    /// The unit lengths of kind `m` show in and bare numbers typed for them are read in: the
+    /// current workspace's ([`Session::unit_overrides`]) when it sets one, else the preference's.
     pub fn unit(&self, m: Measure) -> Unit {
+        if let Some(u) = self.unit_overrides.get(m) {
+            return u;
+        }
         match m {
             Measure::General => self.active().map_or_else(|| self.default_units(), |d| d.doc.units),
             Measure::Stroke => pref_unit(&self.prefs.units_stroke),

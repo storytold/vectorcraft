@@ -44,6 +44,34 @@ fn info(file: &str) -> Value {
     serde_json::from_str(&ok(&["info", file])).unwrap()
 }
 
+#[test]
+fn convert_compresses_native_files_on_request() {
+    let svg = tmp("compress.svg");
+    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#).unwrap();
+    let plain = tmp("compress-plain.vectorcraft");
+    ok(&["convert", &svg, &plain]);
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert!(!plain_bytes.starts_with(b"\x1f\x8b"));
+
+    let expected = info(&plain);
+    for (extension, name) in [("vectorcraft", "compress"), ("drawcraft", "compress-legacy")] {
+        let output = tmp(&format!("{name}.{extension}"));
+        ok(&["convert", &svg, &output, "--compress"]);
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"\x1f\x8b"));
+        assert!(bytes.len() < plain_bytes.len());
+        let reopened = info(&output);
+        assert_eq!(reopened["artboards"], expected["artboards"]);
+        assert_eq!(reopened["kinds"], expected["kinds"]);
+    }
+
+    let pdf = tmp("compress-invalid.pdf");
+    let rejected = Command::new(crate::bin()).args(["convert", &svg, &pdf, "--compress"]).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--compress requires native VectorCraft output"));
+    assert!(!std::path::Path::new(&pdf).exists());
+}
+
 /// #3627: `convert` to PDF omits the embedded native document unless asked.
 #[test]
 fn convert_pdf_omits_editing_data_unless_preserve_editing() {
@@ -377,4 +405,71 @@ fn convert_and_run_write_ait_templates() {
     let one = Command::new(crate::bin()).args(["convert", &pdf, &tmp("one.ait"), "--artboard", "0"]).output().unwrap();
     assert!(!one.status.success());
     assert!(String::from_utf8_lossy(&one.stderr).contains("every artboard"), "{}", String::from_utf8_lossy(&one.stderr));
+}
+
+/// A DWG drawing opens through a worker copy of the program, so a damaged one ends in an error from
+/// `info`, never in a crash. craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on
+/// aarch64.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn info_reads_a_dwg_and_a_damaged_one_is_an_error_not_a_crash() {
+    let dxf = tmp("plan.dxf");
+    make(&dxf, 120, 80);
+    craft_dwg::allow_in_process();
+    let dwg = craft_dwg::dxf_to_dwg_as(&std::fs::read(&dxf).unwrap(), "AC1018").unwrap();
+    let good = tmp("plan.dwg");
+    std::fs::write(&good, &dwg).unwrap();
+    // The DWG comes in as the DXF it was written from.
+    let (v, from) = (info(&good), info(&dxf));
+    assert!(v["kinds"]["Path"].as_u64().is_some_and(|n| n > 0), "{v}");
+    assert_eq!((&v["kinds"], &v["artboards"][0]["rect"]), (&from["kinds"], &from["artboards"][0]["rect"]), "{v}\n{from}");
+
+    let n = dwg.len();
+    let mut damaged = vec![dwg[..n / 3].to_vec(), dwg[..2 * n / 3].to_vec(), dwg[..16].to_vec()];
+    let mut overwritten = dwg.clone();
+    overwritten[n / 2..(n / 2 + 64).min(n)].fill(0xFF);
+    damaged.push(overwritten);
+    let mut flipped = dwg.clone();
+    flipped.iter_mut().skip(32).step_by(97).for_each(|b| *b ^= 0xA5);
+    damaged.push(flipped);
+    for (i, bytes) in damaged.iter().enumerate() {
+        let path = tmp(&format!("damaged-{i}.dwg"));
+        std::fs::write(&path, bytes).unwrap();
+        let out = Command::new(crate::bin()).args(["info", &path]).output().unwrap();
+        // A process ended by a signal has no exit code.
+        assert!(out.status.code().is_some(), "damaged file {i}: {:?}", out.status);
+        // The file cut to a third and the one cut to its header can't be read; the reader may
+        // recover the others.
+        if i == 0 || i == 2 {
+            assert!(!out.status.success(), "damaged file {i} is refused: {}", String::from_utf8_lossy(&out.stdout));
+        }
+        if !out.status.success() {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("DWG"), "damaged file {i}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+/// A DWG worker started with a deadline (as `thumbnail` starts one) exits with code 1 once the
+/// deadline passes, even while it still waits for its drawing, and at once when it has already
+/// passed, so `thumbnail`'s exit leaves no conversion running.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
+    let now = std::time::SystemTime::now();
+    for until in [now + std::time::Duration::from_secs(1), now - std::time::Duration::from_secs(1)] {
+        let millis = until.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        let mut worker = Command::new(crate::bin())
+            .args(["--dwg-worker", "--dwg-worker-until", &millis])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its input stays open, so the worker never gets the whole request.
+        let input = worker.stdin.take();
+        let out = worker.wait_with_output().unwrap();
+        drop(input);
+        assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+        // It stops without answering, so no partial drawing reaches the caller.
+        assert!(out.stdout.is_empty(), "{} bytes written", out.stdout.len());
+    }
 }

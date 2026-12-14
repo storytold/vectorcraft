@@ -37,15 +37,15 @@ const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
-/// The Classic tool icons the app's set does not hold, for `register_app_icons`.
-pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.6), CLASSIC);
+/// The Classic tool icons the app's set does not hold, for `register_app_icons`, with Lucide's own stroke width.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2.0), CLASSIC);
 
 /// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
-    /// The tool icons of version 0.24.
+    /// The tool icons of version 0.24 where available, with the shared Spiral icon.
     #[default]
     Classic,
 }
@@ -67,13 +67,12 @@ impl ToolIcons {
 
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
 /// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
-/// since 0.24 and the 3D Box tool, which had no icon of its own then.
+/// since 0.24 and the 3D Box tool, which had no icon of its own then. Spiral uses the shared icon.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "tool-magic-wand" => "wand-sparkles",
         "tool-lasso" | "tool-lasso-enclosing" => "classic-lasso",
         "tool-curvature" => "classic-spline",
-        "tool-spiral" => "tornado",
         "tool-rect" => "classic-square",
         "tool-star" => "classic-star",
         "tool-blob-brush" => "classic-brush",
@@ -121,6 +120,7 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
         "tool-selection" => "dc-selection",
+        "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
         "tool-magic-wand" => "wand_sparkles",
@@ -256,14 +256,15 @@ mod tests {
     }
 
     // Regression test: the tool rail's icons drew uneven outlines. The app set declared a 1.6-unit stroke while its own icons drew 1.5 and
-    // its Lucide copies drew 2, so the framework drew them 6% thinner and 25% heavier than the catalog's icons.
+    // its Lucide copies drew 2, so the framework drew them 6% thinner and 25% heavier than the catalog's icons. The
+    // Classic set (the default tool icons) declared 1.6 over documents that draw 2, so its tools drew 25% heavier.
     /// The framework scales every stroke in a set by the drawn width over the set's declared width, so an icon's
     /// outline matches the catalog's only when its root stroke width equals its set's declared width. Details with
     /// a width of their own keep their ratio to the outline.
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
@@ -294,6 +295,37 @@ mod tests {
         after.trim_start().strip_prefix("&str")?.split_once("= \"")?.1.split('"').next()
     }
 
+    /// Source before the test module, with either checkout line ending.
+    fn before_test_module(text: &str) -> &str {
+        let mut lines = text.split_inclusive('\n').peekable();
+        let mut offset = 0;
+        while let Some(line) = lines.next() {
+            if line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|next| next.trim_start().starts_with("mod ")) {
+                return &text[..offset];
+            }
+            offset += line.len();
+        }
+        text
+    }
+
+    #[test]
+    fn icon_source_scan_excludes_test_modules_with_either_line_ending() {
+        for newline in ["\n", "\r\n"] {
+            let production = format!("const ICON: &str = \"missing-production-icon\";{newline}");
+            let text = format!("{production}#[cfg(test)]{newline}mod tests {{{newline}    let silicon = \"installer.dmg\";{newline}}}");
+            let code = before_test_module(&text);
+            assert_eq!(code, production, "test fixtures must not be scanned");
+            assert_eq!(const_icon(code.trim(), code), Some("missing-production-icon"), "unknown production icons must still be checked");
+            assert_eq!(before_test_module(&production), production, "source without a test module is kept");
+            let other_cfg = text.replace("#[cfg(test)]", "#[cfg(unix)]");
+            assert_eq!(before_test_module(&other_cfg), other_cfg, "non-test modules are kept");
+            for tail in ["#[cfg(test)]", "#[cfg(test)]\nfn helper() {}"] {
+                let source = format!("{production}{tail}");
+                assert_eq!(before_test_module(&source), source, "an attribute without a module is kept");
+            }
+        }
+    }
+
     /// An id that no set has draws nothing and raises no error at build time. Every icon id this crate's code
     /// writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
     /// app's set. Other ids built in match arms and tuple tables are not scanned.
@@ -319,7 +351,7 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 // Code up to the test module: a test harness's `icon("..")` names a panel, not an icon.
-                let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |at| &text[..at]);
+                let code = before_test_module(&text);
                 for (number, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                     let literal = |form: &&str| {
                         line.match_indices(*form).filter_map(|(at, form)| line[at + form.len()..].split('"').next()).collect::<Vec<_>>()
@@ -492,7 +524,7 @@ mod tests {
 
     /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
     /// name, and the tools that shared an icon then share it again. Classic is the default; Current keeps this
-    /// version's icons; the tools added since 0.24 show the same icon in both sets.
+    /// version's icons; Spiral and the tools added since 0.24 show the same icon in both sets.
     #[test]
     fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
         assert_eq!(ToolIcons::default(), ToolIcons::Classic);
@@ -501,7 +533,6 @@ mod tests {
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         let then = [
-            ("spiral", "tornado"),
             ("rectangle", "classic-square"),
             ("zoom", "zoom-in"),
             ("eyedropper", "pipette"),
@@ -516,7 +547,7 @@ mod tests {
             assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
             assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
         }
-        for id in ["selection", "pen", "circle", "fillArea", "box3d"] {
+        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d"] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.

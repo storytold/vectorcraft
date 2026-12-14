@@ -25,10 +25,10 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_render::effects::{MeshGraphics, SolidMesh};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
@@ -596,7 +596,7 @@ fn picture(
     let reach = 2.0 / scale;
     let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
     let fill = Paint::solid(Color::rgb(color[0], color[1], color[2]));
-    let mut ground = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
+    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     ground.opacity = if object > 0.0 { unit(color[3] / object) } else { 0.0 };

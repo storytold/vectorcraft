@@ -17,6 +17,9 @@ pub(super) const BRIEF: &str = "Leave out each command's params description and 
 pub(super) const MAX_SIDE_WINDOW: &str =
     "Window capture only: longest side of the returned image in pixels; a larger capture is scaled down to it (default: the full capture)";
 
+/// The `viewport` argument of the window captures.
+pub(super) const VIEWPORT_WINDOW: &str = "Window capture only: the window to capture: \"main\" (default), \"preferences\" for the Preferences window, or the id of a panel in a floating window (\"swatches\"); a window that is not open is an error";
+
 /// The `traceViews` argument of the artboard renders.
 pub(super) const TRACE_VIEWS: &str = "Draw Image Trace objects in the view set with imageTrace.setView (outlines, the source image…), as the app's window does; by default they draw their tracing result, as exports do";
 
@@ -219,6 +222,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("ui.set", json!({"panel": req_str(a, "panel")?}))?)
         }
         "screenshot" => screenshot(b, a),
+        craft::control::agents::FOLDERS_TOOL => j(b.call(crate::agents::FOLDERS_METHOD, json!({}))?),
         "open_file" => {
             let path = absolute_path(b, req_str(a, "path")?)?;
             let mut p = json!({"path": path});
