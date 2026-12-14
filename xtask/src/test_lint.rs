@@ -108,12 +108,14 @@
 //!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
 //!   own and sets no file time (`set_modified`, `set_times`) on that file. It follows ordered
 //!   renames, excluding setters on the old destination and handles opened on that old file.
-//!   The rule tracks the source when execution can skip every rename that moves the file.
-//!   A complete `if`/`else` or a `match` with a wildcard arm can establish that the file moved.
+//!   The rule tracks both locations when a rename can be skipped or its error ignored.
+//!   Checked renames in every branch of a complete `if`/`else` or a `match` with a wildcard arm
+//!   can establish that the file moved. Rewrites in match arms count without braces.
 //!   Empty or access-time-only `FileTimes` values and setters on builders do not count. It compares path arguments
 //!   without a leading `&` and without trailing
 //!   calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple
-//!   local path aliases using the bindings in scope at each use. Reassigned paths have unknown
+//!   local path aliases using the bindings in scope at each use. An unresolved closure parameter
+//!   has a separate identity for each tracked invocation. Reassigned paths have unknown
 //!   identities after the assignment's right-hand side finishes. Timestamp arguments also retain
 //!   their previous values during right-hand side evaluation. The save starts the
 //!   comparison only when the file's stamp changed, and Windows can give a file rewritten soon
@@ -121,15 +123,16 @@
 //!   The rule counts writes, time setters and helper calls in closures the function calls itself
 //!   or passes to a recognized standard thread function, scoped spawn, direct iterator consumer
 //!   or `None`/`Err` constructor fallback. The rule excludes unknown receivers, statically disabled
-//!   sites and skipped short-circuit operands. It evaluates `cfg(test)` as true and leaves feature
-//!   and platform predicates unknown. A worker rewrite needs a checked join that must run or a
-//!   scope return before a parent setter can cover it.
+//!   sites and skipped short-circuit operands. It evaluates `cfg(test)` as true, respects known
+//!   relationships between target predicates, and varies features independently. A worker rewrite
+//!   needs a checked join that runs whenever its worker can run, or a scope return, before a parent
+//!   setter can cover it.
 //!   Invocation expansion is bounded and reports incomplete analysis when exhausted.
 //!   An immediate or bound async closure call counts when its future is awaited directly or
 //!   passed to `block_on`, including through simple local future bindings and aliases.
 //!   The same polling rules apply to async blocks. Synchronous callback runners do not poll async closures.
 //!   Changed-lines mode checks every line of the assignment
-//!   through its terminating `;` and the calls that lead to the rewrite.
+//!   through its terminating `;` and the calls and controlling operands that lead to the rewrite.
 //!   It also checks closure execution sites, including async polling sites and the closures
 //!   around them. It checks imports that resolve thread runners, the conditional attributes that
 //!   cover those imports and every line of the function that rewrites the file.
@@ -2630,8 +2633,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(sleep_hits(&file));
     hits.extend(wall_clock_hits(&file));
     hits.extend(reads_source_hits(&file));
-    hits.extend(stamp_race_hits(&file));
-    hits.extend(os_paths::hits(&file, ctx.module_cfgs.get(path).map_or(&[], Vec::as_slice)));
+    let inherited_cfgs = ctx.module_cfgs.get(path).map(Vec::as_slice).unwrap_or_default();
+    hits.extend(stamp_race_hits(&file, inherited_cfgs));
+    hits.extend(os_paths::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -7987,33 +7991,280 @@ struct Imports {
 /// `set_times`) on that file. A rename follows the source file to its destination. A setter on
 /// the old destination does not cover the replacement, including through a handle opened before
 /// the rename. The rule compares arguments as [`resolved_path`].
-/// A time setter whose file the rule cannot name covers every rewrite in its function.
+/// A time setter whose file the rule cannot name covers every rewrite in its function
+/// on build paths that include the setter.
 /// The comparison requires a changed stamp. On Windows a file rewritten shortly after it was
 /// saved can keep the same times and length, which prevents the comparison from starting.
 /// Writes, time setters and helper calls count in closures the function runs. Immediate or bound
 /// async closure calls count when the future is awaited directly or passed directly to `block_on`.
 /// Each hit includes changed-line gates for the assignment through its terminating `;`, the
-/// intervening calls and closure execution sites. These sites include async polls and the closures
+/// intervening calls, selected helpers' conditional attributes, and closure execution sites.
+/// These sites include async polls and the closures
 /// around them. The gates cover every line of the rewriting function, including a deleted setter.
-fn stamp_race_hits(file: &File) -> Vec<Hit> {
-    let mut active = file.m.clone();
-    let cfg_spans = cfg_spans_of(&file.m, file.src, true);
-    for cfg in &cfg_spans {
+fn stamp_race_hits(file: &File, inherited_cfgs: &[String]) -> Vec<Hit> {
+    if inherited_cfgs.iter().any(|pred| cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)) == Some(false))
+        || !compare_thread_claims(&file.m, 0, file.m.len()).any(|(at, _)| in_regions(&file.regions, at))
+    {
+        return vec![];
+    }
+    let cfgs = cfg_spans_of(&file.m, file.src, true);
+    let text = std::str::from_utf8(file.src).map_or_else(|_| file.m.clone(), |src| mask_parts(src, true, false));
+    let mut setter_gates = BTreeMap::new();
+    if cfgs.is_empty() && inherited_cfgs.is_empty() {
+        return stamp_race_build_hits(file, &file.m, &text, &cfgs, None, &mut setter_gates).into_iter().map(|(_, hit)| hit).collect();
+    }
+
+    let mut possible = file.m.clone();
+    for cfg in &cfgs {
         if cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) == Some(false) {
-            blank(&mut active, cfg.span.0, (cfg.span.1 + 1).min(file.m.len()));
+            stamp_disable_cfg(&file.m, &mut possible, cfg.span);
         }
     }
-    let m = &active;
-    // The source with comments blanked and literals kept, to compare the paths that calls name.
-    let text = std::str::from_utf8(file.src).map_or_else(|_| m.clone(), |src| mask_parts(src, true, false));
-    let fns: Vec<(&[u8], usize, usize, usize)> = words(m, b"fn", 0, m.len())
+    let fns = stamp_functions(file, &possible);
+    let mut hits = BTreeMap::<_, Hit>::new();
+    for (root, &(_, open, close, signature)) in fns.iter().enumerate() {
+        let Some((claim, claim_end)) = compare_thread_claims(&possible, open, close).next() else { continue };
+        let (relevant, rewriters) = stamp_cfg_dependencies(&possible, &fns, root);
+        if relevant.is_empty() {
+            continue;
+        }
+        let mut bindings = BTreeSet::new();
+        for &(_, open, close, _) in &relevant {
+            for word in [b"scope".as_slice(), b"spawn"] {
+                for at in words(&possible, word, open, close) {
+                    if possible.get(skip_ws(&possible, at + word.len())) == Some(&b'(') {
+                        let (standard, candidates) = stamp_thread_imports(&possible, at, true);
+                        if standard {
+                            bindings.extend(candidates);
+                        }
+                    }
+                }
+            }
+        }
+        let cfgs_for_root: Vec<_> = cfgs
+            .iter()
+            .filter(|cfg| {
+                possible.get(cfg.at).is_some_and(|&c| c != b' ')
+                    && (bindings.range(cfg.span.0..=cfg.span.1).next().is_some()
+                        || relevant.iter().any(|&(_, _, close, signature)| cfg.span.0 <= close && signature <= cfg.span.1))
+            })
+            .collect();
+        let Some(configurations) = stamp_cfg_configurations(&cfgs_for_root, inherited_cfgs) else {
+            let note = "stamp-race analysis is incomplete: configuration limit reached".to_owned();
+            let mut hit = file.hit(claim, Rule::StampRace, file.test_at(claim), note);
+            hit.gates.extend(file.lines.of(claim)..=file.lines.of(claim_end));
+            hit.gates.extend(rewriters.iter().flat_map(|&(_, _, close, signature)| file.lines.of(signature)..=file.lines.of(close)));
+            for &(_, open, close, _) in &relevant {
+                let closures = closure_bodies(&possible, open, close);
+                for &(name, ..) in &relevant {
+                    for at in local_fn_calls(&possible, name, open, close).filter(|&at| stamp_operand_runs(&possible, open, at, false)) {
+                        let sites = run_sites(&closures, at).unwrap_or_default();
+                        hit.gates.extend(
+                            sites
+                                .into_iter()
+                                .chain([at])
+                                .flat_map(|site| enclosing_guard_gates(&possible, open, site).into_iter().chain([site]).map(|at| file.lines.of(at))),
+                        );
+                    }
+                }
+            }
+            hit.gates.extend(cfgs_for_root.iter().flat_map(|cfg| stamp_cfg_attribute(&file.m, cfg)).map(|at| file.lines.of(at)));
+            hit.gates.extend(bindings.into_iter().map(|at| file.lines.of(at)));
+            hits.insert((claim, hit.note.clone()), hit);
+            continue;
+        };
+        for disabled in configurations {
+            let mut active = possible.clone();
+            for span in disabled {
+                stamp_disable_cfg(&file.m, &mut active, span);
+            }
+            for (at, mut hit) in stamp_race_build_hits(file, &active, &text, &cfgs, Some(signature), &mut setter_gates) {
+                let key = (at, hit.note.clone());
+                hits.entry(key).and_modify(|prior| prior.gates.append(&mut hit.gates)).or_insert(hit);
+            }
+        }
+    }
+    hits.into_iter()
+        .map(|((at, _), mut hit)| {
+            if let Some(gates) = setter_gates.get(&at) {
+                hit.gates.extend(gates);
+            }
+            hit.gates.sort_unstable();
+            hit.gates.dedup();
+            hit
+        })
+        .collect()
+}
+
+fn stamp_disable_cfg(source: &[u8], active: &mut [u8], (start, end): (usize, usize)) {
+    let comma = skip_ws(source, end + 1);
+    // An omitted match arm takes its separator with it.
+    let end =
+        if source.get(comma) == Some(&b',') && cfg_match_arm_end(source, stamp_after_attrs(source, start, comma)) == Some(end) { comma } else { end };
+    blank(active, start, (end + 1).min(source.len()));
+}
+
+type StampFunction<'a> = (&'a [u8], usize, usize, usize);
+
+fn stamp_functions<'a>(file: &File, m: &'a [u8]) -> Vec<StampFunction<'a>> {
+    words(m, b"fn", 0, m.len())
         .into_iter()
         .filter(|&at| in_regions(&file.regions, at))
         .filter_map(|at| item_at(m, at).filter(|&(_, is_macro, ..)| !is_macro).map(|(name, _, open, close)| (name, open, close, at)))
-        .collect();
+        .collect()
+}
+
+/// The claim's potential call paths to a rewrite, before choosing cfg values.
+/// A disabled import or closure invocation can hide a call in the unconfigured
+/// text, so this pass follows possible calls and leaves execution to each build.
+fn stamp_cfg_dependencies<'a>(m: &[u8], fns: &[StampFunction<'a>], root: usize) -> (Vec<StampFunction<'a>>, Vec<StampFunction<'a>>) {
+    let mut callers = vec![BTreeSet::new(); fns.len()];
+    let mut seen = BTreeSet::from([root]);
+    let mut pending = vec![root];
+    let mut rewrites = Vec::new();
+    while let Some(i) = pending.pop() {
+        let (_, open, close, _) = fns[i];
+        let closures = closure_bodies(m, open, close);
+        if stamp_file_rewrite_sites(m, open, close, &closures).next().is_some() {
+            rewrites.push(i);
+        }
+        for (j, &(name, ..)) in fns.iter().enumerate() {
+            if local_fn_calls(m, name, open, close).any(|at| stamp_operand_runs(m, open, at, false)) {
+                callers[j].insert(i);
+                if seen.insert(j) {
+                    pending.push(j);
+                }
+            }
+        }
+    }
+    seen.clear();
+    let mut pending = rewrites.clone();
+    while let Some(i) = pending.pop() {
+        if seen.insert(i) {
+            pending.extend(callers[i].iter().copied());
+        }
+    }
+    (seen.into_iter().map(|i| fns[i]).collect(), rewrites.into_iter().map(|i| fns[i]).collect())
+}
+
+type StampCfgMask = Vec<(usize, usize)>;
+type StampCfgAtom<'a> = (&'a str, Option<String>);
+
+/// Enumerate distinct sets of disabled spans so imports, renames, joins, and setters
+/// are analyzed together on the same build. Built-in target predicates constrain
+/// the assignments while features and custom cfgs can vary independently.
+fn stamp_cfg_configurations(cfgs: &[&CfgSpan], inherited_cfgs: &[String]) -> Option<BTreeSet<StampCfgMask>> {
+    let atoms = RefCell::new(BTreeSet::new());
+    for pred in cfgs.iter().map(|cfg| &cfg.pred).chain(inherited_cfgs) {
+        if cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)).is_none() {
+            let _ = cfg_expr_value(pred, &|atom| {
+                // cfg_expr_value evaluates every arm, even if another arm decides the result.
+                if atom != "test" {
+                    atoms.borrow_mut().insert(stamp_cfg_atom(atom));
+                }
+                (atom == "test").then_some(true)
+            });
+        }
+    }
+    let atoms = atoms.into_inner();
+    if atoms.len() > 8 {
+        return None;
+    }
+    let atoms: Vec<_> = atoms.into_iter().collect();
+    Some(
+        (0..1 << atoms.len())
+            .filter(|&bits| stamp_target_cfg_possible(&atoms, bits))
+            .filter_map(|bits| {
+                let disabled = |pred: &str| {
+                    cfg_expr_value(pred, &|atom| {
+                        if atom == "test" {
+                            return Some(true);
+                        }
+                        atoms.binary_search(&stamp_cfg_atom(atom)).ok().map(|index| bits & (1 << index) != 0)
+                    }) == Some(false)
+                };
+                if inherited_cfgs.iter().any(|pred| disabled(pred)) {
+                    return None;
+                }
+                Some(cfgs.iter().filter(|cfg| disabled(&cfg.pred)).map(|cfg| cfg.span).collect::<BTreeSet<_>>().into_iter().collect())
+            })
+            .collect(),
+    )
+}
+
+fn stamp_cfg_atom(atom: &str) -> StampCfgAtom<'_> {
+    match atom {
+        "unix" | "windows" => ("target_family", Some(atom.to_owned())),
+        _ if atom.contains('=') => {
+            let (key, value) = cfg_key_value(atom);
+            (key, Some(value))
+        }
+        _ => (atom, None),
+    }
+}
+
+fn stamp_target_cfg_possible(atoms: &[StampCfgAtom<'_>], bits: usize) -> bool {
+    let enabled =
+        |key, value| atoms.binary_search_by(|(k, v)| (*k, v.as_deref()).cmp(&(key, Some(value)))).ok().map(|index| bits & (1 << index) != 0);
+    let mut single_values = BTreeMap::new();
+    for (index, (key, value)) in atoms.iter().enumerate() {
+        if bits & (1 << index) != 0
+            && matches!(*key, "target_os" | "target_arch" | "target_vendor" | "target_env" | "target_abi" | "target_pointer_width" | "target_endian")
+            && let Some(value) = value.as_deref()
+            && single_values.insert(*key, value).is_some()
+        {
+            return false;
+        }
+    }
+    let os = single_values.get("target_os").copied();
+    let unix = enabled("target_family", "unix");
+    let windows = enabled("target_family", "windows");
+    if windows == Some(true) && (unix == Some(true) || os.is_some_and(|os| os != "windows") || enabled("target_os", "windows") == Some(false)) {
+        return false;
+    }
+    // Check OS relationships shared by the built-in targets. Keep unfamiliar
+    // targets open, including additional families such as wasm on Linux.
+    match os {
+        Some("windows") => windows != Some(false) && unix != Some(true),
+        Some(
+            "aix" | "android" | "cygwin" | "dragonfly" | "emscripten" | "espidf" | "freebsd" | "fuchsia" | "haiku" | "hurd" | "illumos" | "ios"
+            | "l4re" | "linux" | "lynxos178" | "macos" | "managarm" | "netbsd" | "nto" | "nuttx" | "openbsd" | "qnx" | "qurt" | "redox" | "rtems"
+            | "solaris" | "tvos" | "visionos" | "vita" | "vxworks" | "watchos",
+        ) => unix != Some(false),
+        Some("none" | "uefi" | "wasi") => unix != Some(true),
+        _ => true,
+    }
+}
+
+fn stamp_cfg_attribute(m: &[u8], cfg: &CfgSpan) -> std::ops::RangeInclusive<usize> {
+    m[..cfg.at].iter().rposition(|&c| c == b'#').unwrap_or(cfg.at)..=cfg.end
+}
+
+fn stamp_race_build_hits(
+    file: &File,
+    m: &[u8],
+    text: &[u8],
+    cfg_spans: &[CfgSpan],
+    root: Option<usize>,
+    setter_gates: &mut BTreeMap<usize, BTreeSet<usize>>,
+) -> Vec<(usize, Hit)> {
+    let fns = stamp_functions(file, m);
     let mut gates: Vec<BTreeSet<usize>> = fns
         .iter()
-        .map(|&(_, open, close, _)| compare_thread_claims(m, open, close).flat_map(|(at, end)| file.lines.of(at)..=file.lines.of(end)).collect())
+        .map(|&(_, open, close, signature)| {
+            if root.is_some_and(|root| root != signature) {
+                return BTreeSet::new();
+            }
+            compare_thread_claims(m, open, close)
+                .flat_map(|(at, end)| {
+                    cfg_spans
+                        .iter()
+                        .filter(move |cfg| cfg.span.0 <= at && at <= cfg.span.1)
+                        .flat_map(|cfg| stamp_cfg_attribute(m, cfg).map(|at| file.lines.of(at)))
+                        .chain(file.lines.of(at)..=file.lines.of(end))
+                })
+                .collect()
+        })
         .collect();
     let mut pending: BTreeSet<usize> = (0..fns.len()).filter(|&i| !gates[i].is_empty()).collect();
     let mut calls = vec![None; fns.len()];
@@ -8024,22 +8275,23 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
             let closures = closure_bodies(m, open, close);
             fns.iter()
                 .enumerate()
-                .filter_map(|(j, &(name, ..))| {
-                    let lines: BTreeSet<_> = local_fn_calls(m, name, open, close)
+                .filter_map(|(j, &(name, _, _, signature))| {
+                    let mut lines: BTreeSet<_> = local_fn_calls(m, name, open, close)
+                        .filter(|&at| stamp_operand_runs(m, open, at, false))
                         .filter_map(|at| {
                             run_sites(&closures, at).map(|sites| {
                                 sites
                                     .into_iter()
                                     .chain([at])
                                     .flat_map(|site| {
-                                        callback_import_gates(m, &cfg_spans, site)
+                                        callback_import_gates(m, cfg_spans, site, false)
                                             .into_iter()
                                             .chain(enclosing_guard_gates(m, open, site))
                                             .chain(
                                                 cfg_spans
                                                     .iter()
                                                     .filter(move |cfg| cfg.span.0 <= site && site <= cfg.span.1)
-                                                    .flat_map(|cfg| cfg.span.0..=cfg.end),
+                                                    .flat_map(|cfg| stamp_cfg_attribute(m, cfg)),
                                             )
                                             .chain([site])
                                     })
@@ -8049,7 +8301,16 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
                         .flatten()
                         .map(|at| file.lines.of(at))
                         .collect();
-                    (!lines.is_empty()).then_some((j, lines))
+                    if lines.is_empty() {
+                        return None;
+                    }
+                    lines.extend(
+                        cfg_spans
+                            .iter()
+                            .filter(|cfg| cfg.span.0 <= signature && signature <= cfg.span.1)
+                            .flat_map(|cfg| stamp_cfg_attribute(&file.m, cfg).map(|at| file.lines.of(at))),
+                    );
+                    Some((j, lines))
                 })
                 .collect::<Vec<_>>()
         });
@@ -8069,13 +8330,13 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         if gates.is_empty() {
             continue;
         }
-        let setters = time_setters(m, &text, open, close);
-        let found = file_rewrites(m, &text, open, close);
+        let setters = time_setters(m, text, open, close);
+        let found = file_rewrites(m, text, open, close);
         let closures = closure_bodies(m, open, close);
         let mut gates = gates;
         for rewrite in &found {
             for site in run_sites(&closures, rewrite.at).unwrap_or_default() {
-                gates.extend(callback_import_gates(m, &cfg_spans, site).into_iter().map(|at| file.lines.of(at)));
+                gates.extend(callback_import_gates(m, cfg_spans, site, false).into_iter().map(|at| file.lines.of(at)));
             }
         }
         let incomplete =
@@ -8086,15 +8347,26 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
                 file.hit(signature, Rule::StampRace, file.test_at(signature), "stamp-race analysis is incomplete: analysis limit reached".to_owned());
             hit.gates.extend(gates.iter().copied());
             hit.gates.extend(file.lines.of(signature)..=file.lines.of(close));
-            incomplete_hits.push(hit);
-            continue;
-        }
-        if setters.iter().any(|s| s.path.is_none()) {
+            incomplete_hits.push((signature, hit));
             continue;
         }
         let body = file.lines.of(signature)..=file.lines.of(close);
         for rewrite in &found {
-            let timed = rewrite_is_timed(m, open, close, rewrite, &found, &setters, &closures);
+            let mut timed = false;
+            for setter in &setters {
+                if rewrite_is_timed(m, (open, close), rewrite, &found, setter, &closures) {
+                    timed = true;
+                    if cfg_spans.is_empty() {
+                        break;
+                    }
+                    if let Some((_, sites)) = setter.earliest_order.split_last() {
+                        setter_gates
+                            .entry(rewrite.at)
+                            .or_default()
+                            .extend(sites.iter().flat_map(|&site| callback_import_gates(&file.m, cfg_spans, site, true)).map(|at| file.lines.of(at)));
+                    }
+                }
+            }
             if !timed {
                 rewrites.entry(rewrite.at).or_default().extend(gates.iter().copied().chain(body.clone()));
             }
@@ -8106,7 +8378,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
             let note = "rewrites a file whose change a comparison thread is expected to see, without setting its time".to_owned();
             let mut hit = file.hit(at, Rule::StampRace, file.test_at(at), note);
             hit.gates.extend(gates);
-            hit
+            (at, hit)
         }))
         .collect()
 }
@@ -8115,74 +8387,74 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
 /// opened, even after a rename replaces that path with a different file.
 fn rewrite_is_timed(
     m: &[u8],
-    open: usize,
-    close: usize,
+    (open, close): (usize, usize),
     rewrite: &Rewrite,
     found: &[Rewrite],
-    setters: &[TimeSetter],
+    setter: &TimeSetter,
     closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
 ) -> bool {
-    setters.iter().any(|setter| {
-        if exclusive_execution(m, open, &rewrite.raw_order, &setter.earliest_order, true) {
-            return false;
-        }
-        let compatible: Vec<_> = found
-            .iter()
-            .filter(|r| {
-                !exclusive_execution(m, open, &rewrite.raw_order, &r.raw_order, true)
-                    && !exclusive_execution(m, open, &setter.earliest_order, &r.raw_order, true)
-            })
-            .cloned()
-            .collect();
-        let found = compatible.as_slice();
-        let site_reaches = |order: &[usize], at: usize, target: &[usize], allow_repeated_arms: bool| {
-            let shared = order.iter().zip(target).take_while(|(a, b)| a == b).count();
-            order.iter().enumerate().skip(shared).all(|(index, &site)| {
-                if index == shared
-                    && allow_repeated_arms
-                    && exclusive_execution(m, open, order, target, false)
-                    && !exclusive_execution(m, open, order, target, true)
-                {
-                    return true;
-                }
-                let body = closures.iter().filter(|(body, _)| body.contains(&site)).min_by_key(|(body, _)| body.end() - body.start());
-                let from = body.map_or(open, |(body, _)| *body.start());
-                let to = body.map_or(close, |(body, _)| *body.end());
-                let site = if index + 1 == order.len() {
-                    at
-                } else if m.get(site) == Some(&b')') {
-                    enclosing_open(m, site).unwrap_or(site)
-                } else {
-                    site
-                };
-                let target = target.get(index).copied().filter(|_| index == shared).unwrap_or(to);
-                let from = (from..site)
-                    .rev()
-                    .find(|&block| m[block] == b'{' && block < target && matching(m, block).is_some_and(|end| site < end && target <= end))
-                    .unwrap_or(from);
-                runs_with_assertion(m, from, target.max(site), site)
-            })
-        };
-        // Compare in the innermost shared worker. Its completion against its own
-        // parent says nothing about the order of operations inside that worker.
-        let common = rewrite.raw_order.iter().zip(&setter.earliest_order).take_while(|(a, b)| a == b).count();
-        let within = rewrite.raw_order[..common]
-            .iter()
-            .rposition(|&at| m.get(at..at + 5) == Some(b"spawn") && runs_callback_api(m, open, at))
-            .map_or(&[][..], |index| &rewrite.raw_order[..=index]);
-        if within.is_empty() {
-            return rewrite_is_timed_by(m, open, rewrite, found, setter, &site_reaches);
-        }
-        let relative = |r: &Rewrite| {
-            let (order, workers, unjoined) = worker_order_within(m, open, close, &r.raw_order, within);
-            Rewrite { order, workers, unjoined, ..r.clone() }
-        };
-        let found: Vec<_> = found.iter().map(relative).collect();
-        let (order, workers, unjoined) = worker_order_within(m, open, close, &setter.earliest_order, within);
-        let (opened_order, _, _) = worker_order_within(m, open, close, &setter.earliest_opened_order, within);
-        let setter = TimeSetter { order, workers, unjoined, opened_order, ..setter.clone() };
-        rewrite_is_timed_by(m, open, &relative(rewrite), &found, &setter, &site_reaches)
-    })
+    if setter.path.is_none() {
+        return true;
+    }
+    if exclusive_execution(m, open, &rewrite.raw_order, &setter.earliest_order, true) {
+        return false;
+    }
+    let compatible: Vec<_> = found
+        .iter()
+        .filter(|r| {
+            !exclusive_execution(m, open, &rewrite.raw_order, &r.raw_order, true)
+                && !exclusive_execution(m, open, &setter.earliest_order, &r.raw_order, true)
+        })
+        .cloned()
+        .collect();
+    let found = compatible.as_slice();
+    let site_reaches = |order: &[usize], at: usize, target: &[usize], allow_repeated_arms: bool| {
+        let shared = order.iter().zip(target).take_while(|(a, b)| a == b).count();
+        order.iter().enumerate().skip(shared).all(|(index, &site)| {
+            if index == shared
+                && allow_repeated_arms
+                && exclusive_execution(m, open, order, target, false)
+                && !exclusive_execution(m, open, order, target, true)
+            {
+                return true;
+            }
+            let body = closures.iter().filter(|(body, _)| body.contains(&site)).min_by_key(|(body, _)| body.end() - body.start());
+            let from = body.map_or(open, |(body, _)| *body.start());
+            let to = body.map_or(close, |(body, _)| *body.end());
+            let site = if index + 1 == order.len() {
+                at
+            } else if m.get(site) == Some(&b')') {
+                enclosing_open(m, site).unwrap_or(site)
+            } else {
+                site
+            };
+            let target_site = target.get(index).copied().filter(|_| index == shared).unwrap_or(to);
+            let from = (from..site)
+                .rev()
+                .find(|&block| m[block] == b'{' && block < target_site && matching(m, block).is_some_and(|end| site < end && target_site <= end))
+                .unwrap_or(from);
+            runs_with_assertion(m, from, target_site.max(site), site)
+        })
+    };
+    // Compare in the innermost shared worker. Its completion against its own
+    // parent says nothing about the order of operations inside that worker.
+    let common = rewrite.raw_order.iter().zip(&setter.earliest_order).take_while(|(a, b)| a == b).count();
+    let within = rewrite.raw_order[..common]
+        .iter()
+        .rposition(|&at| m.get(at..at + 5) == Some(b"spawn") && runs_callback_api(m, open, at))
+        .map_or(&[][..], |index| &rewrite.raw_order[..=index]);
+    if within.is_empty() {
+        return rewrite_is_timed_by(m, open, rewrite, found, setter, &site_reaches);
+    }
+    let relative = |r: &Rewrite| {
+        let (order, workers, unjoined) = worker_order_within(m, open, close, &r.raw_order, within);
+        Rewrite { order, workers, unjoined, ..r.clone() }
+    };
+    let found: Vec<_> = found.iter().map(relative).collect();
+    let (order, workers, unjoined) = worker_order_within(m, open, close, &setter.earliest_order, within);
+    let (opened_order, _, _) = worker_order_within(m, open, close, &setter.earliest_opened_order, within);
+    let setter = TimeSetter { order, workers, unjoined, opened_order, ..setter.clone() };
+    rewrite_is_timed_by(m, open, &relative(rewrite), &found, &setter, &site_reaches)
 }
 
 /// Compare the first different sites in one invocation, not declaration positions
@@ -8206,8 +8478,18 @@ fn rewrite_is_timed_by(
     setter: &TimeSetter,
     site_reaches: &StampSiteReaches<'_>,
 ) -> bool {
-    let rename_reaches =
-        |rename: &Rewrite, target: &[usize], allow_repeated_arms| site_reaches(&rename.raw_order, rename.at, target, allow_repeated_arms);
+    let rename_reaches = |rename: &Rewrite, target: &[usize], allow_repeated_arms| {
+        rename.rename_checks.iter().any(|(check, order)| {
+            let repeated = *check == rename.at
+                && allow_repeated_arms
+                && exclusive_execution(m, open, order, target, false)
+                && !exclusive_execution(m, open, order, target, true);
+            // The write can precede a checked move in the same guarded body. Its
+            // branch proves the check runs, but the check must still precede the setter.
+            let follows_write = allow_repeated_arms && order < &setter.earliest_order;
+            (order.as_slice() < target || follows_write || repeated) && site_reaches(order, *check, target, repeated)
+        })
+    };
     let Some(first) = rewrite.paths.first() else { return true };
     let (mut path, mut after) = (first.as_str(), rewrite.order.clone());
     if rewrite.rename {
@@ -8270,9 +8552,12 @@ fn rewrite_is_timed_by(
             if covers(path, since) && setter.opened_order < rename.order {
                 continue;
             }
-            let reaches_target =
-                |order: &[usize], at| site_reaches(order, at, &rewrite.raw_order, false) || site_reaches(order, at, &setter.earliest_order, false);
-            let must_run = rename_reaches(rename, &rewrite.raw_order, true)
+            let reaches_target = |order: &[usize], at| {
+                (order < rewrite.raw_order.as_slice() && site_reaches(order, at, &rewrite.raw_order, false))
+                    || (order < setter.earliest_order.as_slice() && site_reaches(order, at, &setter.earliest_order, false))
+            };
+            let must_run = rename.raw_order == rewrite.raw_order
+                || rename_reaches(rename, &rewrite.raw_order, true)
                 || rename_reaches(rename, &setter.earliest_order, false)
                 || (moves && stamp_branches_move_file(m, open, &renames[..=index], path, since, reaches_target));
             if !must_run {
@@ -8303,7 +8588,9 @@ fn stamp_branches_move_file(
         .iter()
         .filter(|r| r.order.as_slice() > since && r.paths[0] == path)
         .filter(|r| r.raw_order.split_last().is_some_and(|(_, prefix)| prefix == invocation))
-        .map(|r| r.at)
+        .flat_map(|r| &r.rename_checks)
+        .filter(|(_, order)| order.split_last().is_some_and(|(_, prefix)| prefix == invocation))
+        .map(|(at, _)| *at)
         .collect();
     if sites.is_empty() {
         return false;
@@ -8322,7 +8609,7 @@ fn stamp_branches_move_file(
             && branches.iter().all(|&(start, end)| sites.range(start..end).any(|&site| runs_with_assertion(m, start, end, site)))
         {
             let mut order = invocation.to_vec();
-            order.push(guard);
+            order.push(branches.last().map_or(guard, |&(_, end)| end));
             if reaches(&order, guard) {
                 return true;
             }
@@ -8374,7 +8661,7 @@ fn stamp_branch_bodies(m: &[u8], guard: usize) -> Option<Vec<(usize, usize)>> {
 fn compare_thread_claims(m: &[u8], open: usize, close: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
     words(m, b"held_from_thread", open, close).into_iter().filter_map(move |at| {
         let eq = skip_ws(m, at + "held_from_thread".len());
-        if !is_assignment(m, eq) {
+        if !is_assignment(m, eq) || !stamp_operand_runs(m, open, at, false) {
             return None;
         }
         let bound = block_close(m, at).min(close);
@@ -8410,6 +8697,8 @@ struct Rewrite {
     unjoined: Vec<usize>,
     order: Vec<usize>,
     rename: bool,
+    /// The start and execution order of checks for this invocation's rename result.
+    rename_checks: Vec<(usize, Vec<usize>)>,
     paths: Vec<String>,
 }
 
@@ -8419,34 +8708,9 @@ struct Rewrite {
 /// ([`closure_bodies`]); in a closure the function runs, a call at the start of the closure's body
 /// counts. [`call_paths`] resolves the paths from `text`, which keeps literals.
 fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrite> {
-    let closures = reachable_closures(m, open, close, true);
-    let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
-    calls
-        .into_iter()
-        .flat_map(|(word, path)| words(m, word, open, close).into_iter().map(move |at| (at, word, path)))
-        .filter(|&(at, word, path)| {
-            if m.get(skip_ws(m, at + word.len())) != Some(&b'(') || run_sites(&closures, at).is_none() {
-                return false;
-            }
-            // An expression body without braces starts its own statement.
-            let start =
-                closures.iter().filter(|(body, _)| body.contains(&at)).map(|(body, _)| *body.start()).fold(statement_start(m, open, at), usize::max);
-            let lead = norm(&m[start..at]);
-            let lead = match lead.strip_prefix("let") {
-                Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
-                None => lead.as_str(),
-            };
-            let lead = if word == b"rename"
-                && let Some((_, body)) = lead.rsplit_once("=>")
-                && enclosing_open(m, at).is_some_and(|owner| is_match_body(m, owner))
-            {
-                body
-            } else {
-                lead
-            };
-            let lead = lead.strip_prefix("std::").unwrap_or(lead);
-            lead == path || (path == "File::" && lead == "fs::File::")
-        })
+    let closures = &reachable_closures(m, open, close, true);
+    stamp_file_rewrite_sites(m, open, close, closures)
+        .filter(|&(at, _, _)| run_sites(closures, at).is_some())
         .flat_map(|(at, word, _)| {
             let args = call_paths(m, text, open, at + word.len());
             let paths: Vec<String> = match word {
@@ -8455,13 +8719,191 @@ fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrit
                 _ => args.into_iter().take(1).collect(),
             };
             let effect = matching(m, skip_ws(m, at + word.len())).unwrap_or(at);
-            operation_orders(&closures, effect).into_iter().map(move |order| {
+            let rename = word == b"rename";
+            let local_checks = if rename { stamp_result_checks(m, open, close, at, effect, closures) } else { vec![] };
+            let returns_rename = rename && stamp_returns_rename(m, open, at, effect, closures);
+            operation_orders(closures, effect).into_iter().map(move |order| {
                 let raw_order = order;
-                let (order, workers, unjoined) = worker_order(m, open, close, &raw_order);
-                Rewrite { at, raw_order, order, workers, unjoined, rename: word == b"rename", paths: paths.clone() }
+                let (order, workers, unjoined) = worker_order_within(m, open, close, &raw_order, &[]);
+                let paths = paths.iter().map(|path| stamp_invocation_path(m, close, closures, path, &raw_order)).collect();
+                let mut rename_checks: Vec<_> = local_checks
+                    .iter()
+                    .map(|&(check, end)| (check, raw_order[..raw_order.len() - 1].iter().copied().chain([end]).collect()))
+                    .collect();
+                if returns_rename
+                    && let [prefix @ .., call_end, _] = raw_order.as_slice()
+                    && let Some(call) = stamp_closure_call_start(m, *call_end)
+                {
+                    rename_checks.extend(
+                        stamp_result_checks(m, open, close, call, *call_end, closures)
+                            .into_iter()
+                            .map(|(check, end)| (check, prefix.iter().copied().chain([end]).collect())),
+                    );
+                }
+                Rewrite { at, raw_order, order, workers, unjoined, rename, rename_checks, paths }
             })
         })
         .collect()
+}
+
+fn stamp_file_rewrite_sites<'a>(
+    m: &'a [u8],
+    open: usize,
+    close: usize,
+    closures: &'a [StampClosure],
+) -> impl Iterator<Item = (usize, &'static [u8], &'static str)> + 'a {
+    let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
+    calls.into_iter().flat_map(move |(word, path)| words(m, word, open, close).into_iter().map(move |at| (at, word, path))).filter(
+        move |&(at, word, path)| {
+            if m.get(skip_ws(m, at + word.len())) != Some(&b'(') || !stamp_operand_runs(m, open, at, false) {
+                return false;
+            }
+            // An expression body without braces starts its own statement.
+            let start =
+                closures.iter().filter(|(body, _)| body.contains(&at)).map(|(body, _)| *body.start()).fold(statement_start(m, open, at), usize::max);
+            let lead = stamp_call_lead(m, start, at);
+            let lead = match lead.strip_prefix("let") {
+                Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
+                None => lead.as_str(),
+            };
+            let lead = lead.strip_prefix("std::").unwrap_or(lead);
+            lead == path || (path == "File::" && lead == "fs::File::")
+        },
+    )
+}
+
+/// A closure's direct tail rename returns its result to the caller unchanged.
+fn stamp_returns_rename(m: &[u8], open: usize, at: usize, effect: usize, closures: &[StampClosure]) -> bool {
+    let Some((_, (body, _))) = stamp_enclosing_closure(closures, at) else { return false };
+    let (start, end) = (*body.start(), *body.end());
+    let braced = m[start] == b'{';
+    let lead = stamp_call_lead(m, if braced { statement_start(m, open, at).max(start + 1) } else { start }, at);
+    matches!(lead.as_str(), "fs::" | "std::fs::")
+        && if braced { skip_ws(m, effect + 1) == end && !exits_before(m, start, at, false, false) } else { effect == end }
+}
+
+/// Synchronous direct closure calls use their closing parenthesis as the invocation site.
+fn stamp_closure_call_start(m: &[u8], end: usize) -> Option<usize> {
+    if m.get(end) != Some(&b')') {
+        return None;
+    }
+    let args = enclosing_open(m, end).filter(|&at| m[at] == b'(')?;
+    let before = m[..args].trim_ascii_end();
+    if before.ends_with(b")") {
+        return enclosing_open(m, before.len() - 1);
+    }
+    let name = before.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+    (name > 0).then_some(before.len() - name)
+}
+
+/// A rename result is checked inline or through its original local binding. A deferred
+/// check is usable only when its own execution reaches the operation that relies on it.
+fn stamp_result_checks(m: &[u8], open: usize, close: usize, at: usize, effect: usize, closures: &[StampClosure]) -> Vec<(usize, usize)> {
+    if let Some(checked) = stamp_checked_result(m, effect + 1) {
+        return vec![(at, checked)];
+    }
+    let bound = stamp_after_attrs(m, statement_start(m, open, at), at);
+    if m.get(bound..bound + 3) != Some(b"let") {
+        return vec![];
+    }
+    let mut pat = skip_ws(m, bound + 3);
+    if m[pat..].starts_with(b"mut") && m.get(pat + 3).is_some_and(u8::is_ascii_whitespace) {
+        pat = skip_ws(m, pat + 3);
+    }
+    let eq = let_pattern_end(m, bound + 3);
+    if !is_assignment(m, eq) || m.get(skip_ws(m, effect + 1)) != Some(&b';') {
+        return vec![];
+    }
+    let end = annotation_start(m, pat, eq);
+    let name = m[pat..end].trim_ascii();
+    if name.is_empty() || name == b"_" || !name.iter().all(|&c| is_ident(c) || c >= 0x80) {
+        return vec![];
+    }
+    let Ok(name) = std::str::from_utf8(name) else { return vec![] };
+    stamp_bound_rename_checks(m, open, close, at, bound, name, closures)
+}
+
+fn stamp_bound_rename_checks(
+    m: &[u8],
+    open: usize,
+    close: usize,
+    rename: usize,
+    bound: usize,
+    name: &str,
+    closures: &[StampClosure],
+) -> Vec<(usize, usize)> {
+    let invocation = stamp_enclosing_closure(closures, rename).map(|(index, _)| index);
+    let local = |at| shadow_binding(&m[open..], name, at - open).is_some_and(|binding| binding + open == bound);
+    let end = statement_end(m, bound);
+    let mut checks = Vec::new();
+    let assertions = macro_calls(m, end + 1, close);
+    for at in words(m, name.as_bytes(), end + 1, block_close(m, bound).min(close)).into_iter().filter(|&at| local(at)) {
+        let after = skip_ws(m, at + name.len());
+        let before = m[..at].trim_ascii_end();
+        let borrowed = before.strip_suffix(b"mut").is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b"&"));
+        let assigned = !field_or_path(before) && callback_assignment(m, after, close).is_some_and(|(target, _, _)| target == at);
+        // A replacement may have supplied a different result even when it is conditional.
+        if (borrowed || assigned) && stamp_operand_runs(m, open, at, false) && run_sites(closures, at).is_some() {
+            break;
+        }
+        if field_or_path(before) || stamp_enclosing_closure(closures, at).map(|(index, _)| index) != invocation {
+            continue;
+        }
+        if at_statement_start(m, at)
+            && stamp_operand_runs(m, open, at, true)
+            && let Some(effect) = stamp_checked_result(m, after)
+        {
+            checks.push((at, effect));
+        }
+        for assertion in &assertions {
+            if stamp_asserts_success(m, assertion, at + name.len(), "")
+                && stamp_enclosing_closure(closures, assertion.at).map(|(index, _)| index) == invocation
+                && stamp_operand_runs(m, open, assertion.at, true)
+                && let Some(effect) = matching(m, skip_ws(m, assertion.at + assertion.name.len() + 1))
+            {
+                checks.push((assertion.at, effect));
+            }
+        }
+    }
+    checks
+}
+
+/// Where a result has been checked successfully, including evaluation of any message.
+fn stamp_checked_result(m: &[u8], after: usize) -> Option<usize> {
+    let next = skip_ws(m, after);
+    if m.get(next) == Some(&b'?') {
+        return Some(next);
+    }
+    if m.get(next) != Some(&b'.') {
+        return None;
+    }
+    let method = skip_ws(m, next + 1);
+    [b"unwrap".as_slice(), b"expect"].into_iter().find_map(|name| {
+        let paren = skip_ws(m, method + name.len());
+        (m[method..].starts_with(name) && m.get(paren) == Some(&b'(')).then(|| matching(m, paren)).flatten()
+    })
+}
+
+/// The receiver or path before a call, excluding a leading attribute or match pattern.
+fn stamp_call_lead(m: &[u8], start: usize, at: usize) -> String {
+    let start = stamp_after_attrs(m, start, at);
+    let lead = norm(&m[start..at]);
+    if let Some((_, body)) = lead.rsplit_once("=>")
+        && enclosing_open(m, at).is_some_and(|owner| is_match_body(m, owner))
+    {
+        return body.to_owned();
+    }
+    lead
+}
+
+fn stamp_after_attrs(m: &[u8], from: usize, to: usize) -> usize {
+    let mut at = skip_ws(m, from);
+    while at < to && m[at] == b'#' {
+        let bracket = skip_ws(m, at + 1);
+        let Some(end) = matching(m, bracket).filter(|_| m.get(bracket) == Some(&b'[')) else { break };
+        at = skip_ws(m, end + 1);
+    }
+    at.min(to)
 }
 
 /// Where the statement holding `at` starts in `m[open..]`: after the last `;`, `{` or `}` before it.
@@ -8521,7 +8963,7 @@ fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usiz
                 return false;
             }
             let absolute = open + write;
-            if run_sites(&closures, absolute).is_none() {
+            if !stamp_operand_runs(m, open, absolute, false) || run_sites(&closures, absolute).is_none() {
                 return false;
             }
             let (_, effect) = stamp_assignment_effect(m, &closures, absolute);
@@ -8538,7 +8980,7 @@ fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usiz
         let identity = format!("@binding:{}:{path}", open + binding);
         evaluation = identity.clone();
         if !body[binding..].starts_with(b"let") {
-            path = identity;
+            path = if body[binding] == b'|' { format!("@parameter:{}:{path}", open + binding) } else { identity };
             break;
         }
         let name = skip_ws(body, binding + 3);
@@ -8570,6 +9012,29 @@ fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usiz
     (path, unchanged)
 }
 
+/// An unresolved closure parameter names a value only within its own invocation.
+fn stamp_invocation_path(
+    m: &[u8],
+    close: usize,
+    closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
+    path: &str,
+    order: &[usize],
+) -> String {
+    let Some(pipe) = path.strip_prefix("@parameter:").and_then(|rest| rest.split_once(':')).and_then(|(pipe, _)| pipe.parse::<usize>().ok()) else {
+        return path.to_owned();
+    };
+    let Some(params) = closure_params_end(m, pipe, close) else { return format!("{path}:{order:?}") };
+    let body = closure_body_start(m, params, close);
+    // Each pair is the call site followed by the site it enters. Walk the actual
+    // execution chain backwards, since a caller need not enclose the declaration.
+    for (index, sites) in order.windows(2).enumerate().rev() {
+        if stamp_enclosing_closure(closures, sites[1]).is_some_and(|(_, (range, _))| *range.start() == body) {
+            return format!("{path}:{:?}", &order[..=index]);
+        }
+    }
+    format!("{path}:{order:?}")
+}
+
 /// The text of a path argument without grouping parentheses, leading `&`, whitespace outside string literals, or
 /// trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`.
 fn path_text(arg: &[u8]) -> String {
@@ -8597,30 +9062,10 @@ fn runs_callback_api(m: &[u8], open: usize, at: usize) -> bool {
     let before = m[..at].trim_ascii_end();
     if matches!(callee, b"spawn" | b"scope") {
         if before.ends_with(b"::") {
-            let path_end = before.len() - 2;
-            let mut path_start = path_end;
-            let mut segment_end = path_end;
-            loop {
-                segment_end = m[..segment_end].trim_ascii_end().len();
-                let start = segment_end - m[..segment_end].iter().rev().take_while(|&&c| is_ident(c)).count();
-                // Whitespace separates tokens; only `::` connects path segments. These
-                // expression keywords can also precede an absolute path (`return ::std`).
-                if start == segment_end || NOT_PATH.contains(&&m[start..segment_end]) && !m[..start].ends_with(b"#") {
-                    break;
-                }
-                path_start = start;
-                let head = m[..start].trim_ascii_end();
-                if !head.ends_with(b"::") {
-                    break;
-                }
-                path_start = head.len() - 2;
-                segment_end = path_start;
-            }
-            let prefix = norm(&m[path_start..path_end]);
-            return matches!(prefix.as_str(), "std::thread" | "::std::thread") || (prefix == "thread" && std_thread_import(m));
+            return matches!(stamp_path_prefix(m, at).as_str(), "std::thread" | "::std::thread") || stamp_thread_imports(m, at, false).0;
         }
         if !before.ends_with(b".") {
-            return thread_import(m, std::str::from_utf8(callee).unwrap_or(""));
+            return stamp_thread_imports(m, at, false).0;
         }
         if callee != b"spawn" {
             return false;
@@ -8728,34 +9173,151 @@ fn scoped_spawn_owner(m: &[u8], open: usize, at: usize, sites: Option<&[usize]>)
     })
 }
 
-/// Imports that resolve an execution API contribute evidence without becoming invocations.
-fn callback_import_gates(m: &[u8], cfgs: &[CfgSpan], at: usize) -> Vec<usize> {
+fn stamp_path_prefix(m: &[u8], at: usize) -> String {
     let before = m[..at].trim_ascii_end();
-    let prefix = norm(before);
-    let name_end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
-    let name = std::str::from_utf8(&m[at..name_end]).unwrap_or("");
-    if !matches!(name, "scope" | "spawn") {
-        return vec![];
+    let path_end = before.len() - 2;
+    let mut path_start = path_end;
+    let mut segment_end = path_end;
+    loop {
+        segment_end = m[..segment_end].trim_ascii_end().len();
+        let start = segment_end - m[..segment_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+        // Whitespace separates tokens; only `::` connects path segments. These
+        // expression keywords can also precede an absolute path (`return ::std`).
+        if start == segment_end || NOT_PATH.contains(&&m[start..segment_end]) && !m[..start].ends_with(b"#") {
+            break;
+        }
+        path_start = start;
+        let head = m[..start].trim_ascii_end();
+        if !head.ends_with(b"::") {
+            break;
+        }
+        path_start = head.len() - 2;
+        segment_end = path_start;
     }
-    words(m, b"use", 0, m.len())
-        .into_iter()
-        .filter(|&u| {
-            let item = &m[u..statement_end(m, u)];
-            if prefix.ends_with("thread::") && !prefix.ends_with("std::thread::") {
-                std_thread_import(item)
-            } else if !before.ends_with(b"::") && !before.ends_with(b".") {
-                thread_import(item, name)
-            } else {
-                false
+    norm(&m[path_start..path_end])
+}
+
+/// Resolve a thread execution call and retain the bindings it depends on. Before
+/// applying cfgs, collect every candidate so alternate bindings can share evidence.
+fn stamp_thread_imports(m: &[u8], at: usize, possible: bool) -> (bool, BTreeSet<usize>) {
+    let before = m[..at].trim_ascii_end();
+    let callee = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
+    let mut bindings = BTreeSet::new();
+    if !matches!(callee, b"scope" | b"spawn") || before.ends_with(b".") {
+        return (false, bindings);
+    }
+    let path = if before.ends_with(b"::") { stamp_path_prefix(m, at) } else { String::new() };
+    let module_qualified = path.contains("::") || matches!(path.as_str(), "self" | "super");
+    let path = path.strip_prefix("self::").unwrap_or(&path);
+    if path.starts_with("::") || matches!(path, "std::thread" | "std") {
+        return (false, bindings);
+    }
+    let mut module_path = if path == "self" { "" } else { path };
+    let mut scope = enclosing_block(m, at).map(|(open, _)| open);
+    if module_qualified {
+        let modules = inline_module_blocks(m, at);
+        let mut depth = modules.len();
+        while module_path == "super" || module_path.starts_with("super::") {
+            let Some(parent) = depth.checked_sub(1) else { return (false, bindings) };
+            depth = parent;
+            module_path = module_path.strip_prefix("super::").unwrap_or("");
+        }
+        scope = depth.checked_sub(1).map(|index| modules[index].0);
+    }
+    if module_path.contains("::") {
+        return (false, bindings);
+    }
+    let callee = std::str::from_utf8(callee).unwrap_or("");
+    let (name, expected) = if module_path.is_empty() {
+        if path.is_empty() && !possible && bound_at(m, callee.as_bytes(), at) {
+            return (false, bindings);
+        }
+        (callee, format!("std::thread::{callee}"))
+    } else {
+        (module_path, "std::thread".to_owned())
+    };
+    let resolves = stamp_thread_binding(m, scope, name, &expected, possible, &mut bindings).unwrap_or(false);
+    (resolves, bindings)
+}
+
+/// A local declaration or explicit import takes precedence over a parent glob.
+fn stamp_thread_binding(m: &[u8], scope: Option<usize>, name: &str, expected: &str, possible: bool, bindings: &mut BTreeSet<usize>) -> Option<bool> {
+    let (from, to) = scope.map_or((0, m.len()), |open| (open + 1, matching(m, open).unwrap_or(m.len())));
+    let in_scope = |at| enclosing_block(m, at).map(|(open, _)| open) == scope;
+    let keyword = if expected == "std::thread" { b"mod".as_slice() } else { b"fn" };
+    let mut explicit = None;
+    for at in words(m, keyword, from, to).into_iter().filter(|&at| in_scope(at)) {
+        let (start, end) = name_at(m, at + keyword.len());
+        if &m[start..end] == name.as_bytes() {
+            bindings.insert(at);
+            explicit = Some(false);
+        }
+    }
+    let mut glob = None;
+    let parent_module = |levels| {
+        let modules = inline_module_blocks(m, from);
+        modules.len().checked_sub(levels).map(|index| index.checked_sub(1).map(|index| modules[index].0))
+    };
+    for import in words(m, b"use", from, to).into_iter().filter(|&at| in_scope(at)) {
+        let tree = norm_words(&m[import + 3..statement_end(m, import)]);
+        for leaf in use_leaves(&tree) {
+            let (source, alias) = leaf.split_once(" as ").unwrap_or((&leaf, ""));
+            let source = norm(source.as_bytes());
+            let source = source.trim_start_matches("::").trim_end_matches("::self");
+            let leaf_name = source.rsplit("::").next().unwrap_or(source);
+            let parent_glob = leaf_name == "*" && source.starts_with("super::");
+            if !parent_glob && (if alias.is_empty() { leaf_name } else { alias }) != name {
+                continue;
             }
+            let mut source_name = source;
+            let mut levels = 0;
+            while let Some(rest) = source_name.strip_prefix("super::") {
+                levels += 1;
+                source_name = rest;
+            }
+            let resolves = if levels == 0 {
+                Some(source == expected)
+            } else if let Some(parent) = parent_module(levels) {
+                if let Some((module, member)) = source_name.split_once("::") {
+                    (expected.strip_prefix("std::thread::") == Some(member))
+                        .then(|| stamp_thread_binding(m, parent, module, "std::thread", possible, bindings))
+                        .flatten()
+                } else {
+                    stamp_thread_binding(m, parent, if parent_glob { name } else { source_name }, expected, possible, bindings)
+                }
+            } else {
+                None
+            };
+            if !parent_glob || resolves.is_some() {
+                bindings.insert(import);
+            }
+            if parent_glob {
+                glob = if possible && resolves == Some(true) { resolves } else { glob.or(resolves) };
+            } else {
+                let resolves = resolves.unwrap_or(false);
+                explicit = Some(explicit.map_or(resolves, |prior| if possible { prior || resolves } else { prior && resolves }));
+            }
+        }
+    }
+    let resolved = if possible && glob == Some(true) { glob } else { explicit.or(glob) };
+    let Some(open) = scope else { return resolved };
+    if inline_module_name(&m[..open]).is_some() || (!possible && resolved.is_some()) {
+        return resolved;
+    }
+    let outer = stamp_thread_binding(m, enclosing_block(m, open).map(|(parent, _)| parent), name, expected, possible, bindings);
+    if possible && outer == Some(true) { outer } else { resolved.or(outer) }
+}
+
+/// Imports that resolve an execution API contribute evidence without becoming invocations.
+fn callback_import_gates(m: &[u8], cfgs: &[CfgSpan], at: usize, possible: bool) -> Vec<usize> {
+    stamp_thread_imports(m, at, possible)
+        .1
+        .into_iter()
+        .flat_map(|binding| {
+            let end = if m[binding..].starts_with(b"use") { statement_end(m, binding) } else { name_at(m, binding + 3).1 };
+            (binding..=end)
+                .chain(cfgs.iter().filter(move |cfg| cfg.span.0 <= binding && binding <= cfg.span.1).flat_map(|cfg| stamp_cfg_attribute(m, cfg)))
         })
-        .flat_map(|u| {
-            std::iter::once((u, statement_end(m, u))).chain(cfgs.iter().filter(move |cfg| cfg.span.0 <= u && u <= cfg.span.1).map(move |cfg| {
-                let start = m[..cfg.at].iter().rposition(|&c| c == b'#').unwrap_or(cfg.at);
-                (start, cfg.end)
-            }))
-        })
-        .flat_map(|(from, to)| from..=to)
         .collect()
 }
 
@@ -8763,11 +9325,10 @@ fn callback_import_gates(m: &[u8], cfgs: &[CfgSpan], at: usize) -> Vec<usize> {
 fn enclosing_guard_gates(m: &[u8], open: usize, at: usize) -> Vec<usize> {
     (open..at)
         .filter(|&body| m[body] == b'{' && matching(m, body).is_some_and(|end| at < end))
-        .flat_map(|body| {
-            let start = statement_start(m, open, body);
-            let guard = words(m, b"if", start, body).into_iter().chain(words(m, b"while", start, body)).min();
-            guard.map_or_else(Vec::new, |start| (start..body).collect())
-        })
+        .filter_map(|body| stamp_control_head(m, open, body).map(|head| head..body))
+        .flatten()
+        .chain(stamp_operands(m, open, at).into_iter().flat_map(|(start, op, _, _)| start..op + 2))
+        .chain(stamp_match_guards(m, open, at).into_iter().flatten())
         .collect()
 }
 
@@ -8790,6 +9351,12 @@ fn run_sites(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
     Some(sites.into_iter().collect())
 }
 
+type StampClosure = (std::ops::RangeInclusive<usize>, Option<Vec<usize>>);
+
+fn stamp_enclosing_closure(closures: &[StampClosure], at: usize) -> Option<(usize, &StampClosure)> {
+    closures.iter().enumerate().filter(|(_, (body, _))| body.contains(&at)).min_by_key(|(_, (body, _))| body.end() - body.start())
+}
+
 /// Instantiate an operation at every reachable invocation chain, from the outermost call.
 /// Each nested call keeps its position within its caller, regardless of declaration order.
 /// `[usize::MAX]` marks incomplete expansion; callers must report it before considering coverage.
@@ -8804,9 +9371,7 @@ fn operation_orders(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usi
         if at == usize::MAX || active.len() >= 64 {
             return None;
         }
-        let enclosing =
-            closures.iter().enumerate().filter(|(_, (body, _))| body.contains(&at)).min_by_key(|(_, (body, _))| body.end() - body.start());
-        let Some((index, (_, sites))) = enclosing else { return Some(vec![vec![at]]) };
+        let Some((index, (_, sites))) = stamp_enclosing_closure(closures, at) else { return Some(vec![vec![at]]) };
         let Some(sites) = sites else { return Some(vec![]) };
         if active.contains(&index) {
             return None;
@@ -8873,9 +9438,8 @@ fn worker_join_reaches(m: &[u8], open: usize, at: usize, to: usize) -> bool {
     })
 }
 
-/// Whether the boolean expression requires the join at `at` to succeed. Only required
-/// conjunctions and explicit boolean comparisons propagate success to a join predicate.
-fn join_success_condition(expr: &str, at: usize, value: bool, depth: usize) -> bool {
+/// Whether the boolean expression requires the result at `at` to succeed.
+fn stamp_success_condition(expr: &str, at: usize, suffix: &str, value: bool, depth: usize) -> bool {
     if depth > 64 {
         return false;
     }
@@ -8890,7 +9454,7 @@ fn join_success_condition(expr: &str, at: usize, value: bool, depth: usize) -> b
             }
             let from = splits.iter().rev().find(|&&pos| pos < at).map_or(0, |pos| pos + 2);
             let to = splits.iter().find(|&&pos| at < pos).copied().unwrap_or(inner.len());
-            return join_success_condition(&inner[from..to], at - from, value, depth + 1);
+            return stamp_success_condition(&inner[from..to], at - from, suffix, value, depth + 1);
         }
     }
     for (op, equal) in [("==", true), ("!=", false)] {
@@ -8898,14 +9462,14 @@ fn join_success_condition(expr: &str, at: usize, value: bool, depth: usize) -> b
             let (operand, offset, expected) =
                 if at < pos { (&inner[..pos], 0, &inner[pos + 2..]) } else { (&inner[pos + 2..], pos + 2, &inner[..pos]) };
             return matches!(expected, "true" | "false")
-                && join_success_condition(operand, at - offset, (expected == "true") == (value == equal), depth + 1);
+                && stamp_success_condition(operand, at - offset, suffix, (expected == "true") == (value == equal), depth + 1);
         }
     }
     if let Some(rest) = inner.strip_prefix('!') {
-        return at.checked_sub(1).is_some_and(|at| join_success_condition(rest, at, !value, depth + 1));
+        return at.checked_sub(1).is_some_and(|at| stamp_success_condition(rest, at, suffix, !value, depth + 1));
     }
     ["|", "&", "^", "+", "-", "!", "=", "<", ">"].iter().all(|op| top_level_at(&inner[..at], op).is_empty())
-        && matches!((&inner[at..], value), (".join().is_ok()", true) | (".join().is_err()", false))
+        && matches!((inner[at..].strip_prefix(suffix), value), (Some(".is_ok()"), true) | (Some(".is_err()"), false))
 }
 
 /// Checked result consumption or an assertion that requires successful completion.
@@ -8933,37 +9497,37 @@ fn checked_worker_join(m: &[u8], open: usize, close: usize, from: usize) -> Opti
     }
     macro_calls(m, open, close)
         .iter()
-        .any(|assertion| {
-            let expected = match assertion.name.as_str() {
-                "assert" => true,
-                "assert_eq" | "assert_ne" => {
-                    let Some(&(start, end)) = assertion.args.iter().take(2).find(|&&(start, end)| !(start <= from && from < end)) else {
-                        return false;
-                    };
-                    let other = norm(&m[start..end]);
-                    if !matches!(other.as_str(), "true" | "false") {
-                        return false;
-                    }
-                    (other == "true") == (assertion.name == "assert_eq")
-                }
-                _ => return false,
-            };
-            assertion.args.iter().take(guard_arg_count(&assertion.name)).any(|&(start, end)| {
-                start <= from
-                    && from < end
-                    && join_success_condition(&norm(&m[start..end]), norm(&m[start..from]).len(), expected, 0)
-                    && worker_join_reaches(m, open, from, block_close(m, from))
-            })
-        })
+        .any(|assertion| stamp_asserts_success(m, assertion, from, ".join()") && worker_join_reaches(m, open, from, block_close(m, from)))
         .then_some(completed)
+}
+
+/// A standard assertion that requires the result predicate in one of its checked operands.
+fn stamp_asserts_success(m: &[u8], assertion: &MacroCall, at: usize, suffix: &str) -> bool {
+    let before = m[..assertion.at].trim_ascii_end();
+    if before.ends_with(b"::") && !matches!(stamp_path_prefix(m, assertion.at).as_str(), "std" | "::std" | "core" | "::core") {
+        return false;
+    }
+    let expected = match assertion.name.as_str() {
+        "assert" => true,
+        "assert_eq" | "assert_ne" => {
+            let Some(&(start, end)) = assertion.args.iter().take(2).find(|&&(start, end)| !(start <= at && at < end)) else {
+                return false;
+            };
+            let other = norm(&m[start..end]);
+            if !matches!(other.as_str(), "true" | "false") {
+                return false;
+            }
+            (other == "true") == (assertion.name == "assert_eq")
+        }
+        _ => return false,
+    };
+    assertion.args.iter().take(guard_arg_count(&assertion.name)).any(|&(start, end)| {
+        start <= at && at < end && stamp_success_condition(&norm(&m[start..end]), norm(&m[start..at]).len(), suffix, expected, 0)
+    })
 }
 
 /// A worker becomes ordered against its parent only after a checked join or scope return.
 /// Unjoined workers retain their identity so their own later setters still cover writes.
-fn worker_order(m: &[u8], open: usize, close: usize, raw: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    worker_order_within(m, open, close, raw, &[])
-}
-
 /// Keep common worker ancestors in local execution order instead of projecting them
 /// onto completion. Descendant workers still require their own checked completion.
 fn worker_order_within(m: &[u8], open: usize, close: usize, raw: &[usize], within: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
@@ -8982,6 +9546,7 @@ fn worker_order_within(m: &[u8], open: usize, close: usize, raw: &[usize], withi
         let Some(end) = matching(m, paren) else { continue };
         let mut completed = checked_worker_join(m, open, close, end + 1);
         let start = statement_start(m, open, at);
+        let start = stamp_after_attrs(m, start, at);
         let lead = norm_words(&m[start..at]);
         if let Some(binding) = lead.strip_prefix("let ").and_then(|lead| lead.split_once('=').map(|(name, _)| name.trim())) {
             let name = binding.strip_prefix("mut ").unwrap_or(binding).split(':').next().unwrap_or("").trim();
@@ -9053,7 +9618,7 @@ fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> V
     for body in (open..close).filter(|&at| m[at] == b'{') {
         let Some((kw, _)) = async_block_keyword(m, open, body) else { continue };
         let Some(end) = matching(m, body) else { continue };
-        let polls = stamp_future_polls(m, open, close, kw, end + 1, 0);
+        let polls = stamp_future_polls(m, open, close, kw, end + 1);
         let sites: Vec<_> = polls.into_iter().flat_map(|poll| if execution { vec![poll.at.max(end + 1)] } else { poll.gates }).collect();
         closures.push((body..=end, (!sites.is_empty()).then_some(sites)));
     }
@@ -9102,19 +9667,99 @@ fn stamp_literal_operand(m: &[u8], start: usize, mut op: usize, literal: &[u8]) 
     }
 }
 
-/// Check the short-circuit operands enclosing an invocation or poll.
-fn stamp_operand_runs(m: &[u8], from: usize, mut at: usize, required: bool) -> bool {
+/// Check short-circuit operands and the guards of enclosing match arm bodies.
+fn stamp_operand_runs(m: &[u8], from: usize, at: usize, required: bool) -> bool {
+    stamp_operands(m, from, at)
+        .into_iter()
+        .all(|(start, op, force, skip)| !stamp_literal_operand(m, start, op, skip) && (!required || stamp_literal_operand(m, start, op, force)))
+        && stamp_match_guards(m, from, at).into_iter().all(|guard| stamp_guard_value(&m[guard], 0) != Some(false))
+}
+
+/// Find guards for arm expressions containing the operation. The guard itself can
+/// run even when its result is false.
+fn stamp_match_guards(m: &[u8], from: usize, mut at: usize) -> Vec<std::ops::Range<usize>> {
+    let mut guards = Vec::new();
+    if !m.get(from..at).is_some_and(|prefix| contains(prefix, b"=>")) {
+        return guards;
+    }
+    while let Some(owner) = enclosing_open(m, at).filter(|&owner| owner >= from) {
+        if m[owner] == b'{'
+            && contains(&m[owner + 1..at], b"=>")
+            && is_match_body(m, owner)
+            && let Some(close) = matching(m, owner)
+        {
+            let mut start = skip_ws(m, owner + 1);
+            while start < at {
+                let Some(arrow) = match_arm_arrow(m, start, close) else { break };
+                let body = skip_ws(m, arrow + 2);
+                if at < body {
+                    break;
+                }
+                let end = block_arm_end(m, body).unwrap_or_else(|| arm_end(m, body).min(close));
+                if at < end {
+                    if let Some(guard) = words(m, b"if", start, arrow)
+                        .into_iter()
+                        .find(|&guard| !m[..guard].ends_with(b"r#") && enclosing_open(m, guard) == Some(owner))
+                    {
+                        guards.push(guard + 2..arrow);
+                    }
+                    break;
+                }
+                start = skip_ws(m, end);
+                if m.get(start) == Some(&b',') {
+                    start = skip_ws(m, start + 1);
+                }
+            }
+        }
+        at = owner;
+    }
+    guards
+}
+
+fn stamp_guard_value(guard: &[u8], depth: usize) -> Option<bool> {
+    if depth == 64 {
+        return None;
+    }
+    let guard = std::str::from_utf8(ungrouped(guard)).ok()?;
+    match guard {
+        "true" => return Some(true),
+        "false" => return Some(false),
+        _ => {}
+    }
+    for (operator, decisive) in [("||", true), ("&&", false)] {
+        if let Some(&split) = top_level_at(guard, operator).first() {
+            let left = stamp_guard_value(&guard.as_bytes()[..split], depth + 1);
+            let right = stamp_guard_value(&guard.as_bytes()[split + 2..], depth + 1);
+            return if left == Some(decisive) || right == Some(decisive) { Some(decisive) } else { left.zip(right).map(|_| !decisive) };
+        }
+    }
+    None
+}
+
+type StampOperand = (usize, usize, &'static [u8], &'static [u8]);
+
+fn stamp_operands(m: &[u8], from: usize, mut at: usize) -> Vec<StampOperand> {
+    let mut operands = Vec::new();
     while at > from {
         let open = enclosing_open(m, at).filter(|&open| open >= from);
         let start = open.map_or(from, |open| open + 1);
         let mut depth = 0;
         let mut alternative = false;
+        let mut head = start;
+        let first = operands.len();
         for i in (start..at).rev() {
+            // The operators in a match guard do not govern the arm expression.
+            if depth == 0 && (matches!(m[i], b';' | b',') || m[i] == b'>' && i > start && m[i - 1] == b'=') {
+                head = i + 1;
+                break;
+            }
             match m[i] {
-                b'}' if depth == 0 && !matches!(m.get(skip_ws(m, i + 1)), Some(b'.' | b'?' | b'&' | b'|')) => break,
+                b'}' if depth == 0 && !matches!(m.get(skip_ws(m, i + 1)), Some(b'.' | b'?' | b'&' | b'|')) => {
+                    head = i + 1;
+                    break;
+                }
                 b')' | b']' | b'}' => depth += 1,
                 b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
-                b';' | b',' if depth == 0 => break,
                 _ => {}
             }
             if depth != 0 || i == start || !matches!(m[i], b'&' | b'|') || m[i - 1] != m[i] {
@@ -9134,28 +9779,107 @@ fn stamp_operand_runs(m: &[u8], from: usize, mut at: usize, required: bool) -> b
                 }
                 _ => continue,
             };
-            if stamp_literal_operand(m, start, op, skip) || required && !stamp_literal_operand(m, start, op, force) {
-                return false;
-            }
+            operands.push((start, op, force, skip));
+        }
+        for operand in &mut operands[first..] {
+            operand.0 = head;
         }
         let Some(open) = open else { break };
-        at = open;
+        at = stamp_control_head(m, from, open).unwrap_or(open);
     }
-    true
+    operands
 }
 
-/// Follow directly polled futures and simple local transfers without treating an unknown
-/// consumer as a poll. Each transfer retains its binding and use as changed-line evidence.
-/// A poll at `usize::MAX` marks a remaining transfer with a visible use beyond the search limit.
-fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: usize, depth: usize) -> Vec<CallbackUse> {
-    if !stamp_operand_runs(m, open, start, false) {
-        return vec![];
+/// A control body runs after evaluating its condition or scrutinee. An operand
+/// block inside that expression, on the other hand, inherits its short circuit.
+fn stamp_control_head(m: &[u8], from: usize, open: usize) -> Option<usize> {
+    if m[open] != b'{' {
+        return None;
     }
-    let mut direct = polled_expression(m, open, start, end);
-    direct.retain(|poll| stamp_operand_runs(m, open, poll.at, false));
-    if !direct.is_empty() {
-        return direct;
+    let parent = enclosing_open(m, open);
+    let from = parent.map_or(from, |parent| from.max(parent + 1));
+    [b"if".as_slice(), b"while", b"match", b"for"]
+        .into_iter()
+        .filter_map(|word| {
+            words(m, word, from, open).into_iter().rev().find(|&at| {
+                if m[..at].ends_with(b"r#") || enclosing_open(m, at) != parent {
+                    return false;
+                }
+                match word {
+                    b"if" => stamp_if_owns_body(m, at, open),
+                    b"while" => clock_conditional_body(m, at, word.len()).is_some_and(|(body, _)| body == open),
+                    b"for" => words(m, b"in", at + word.len(), open)
+                        .first()
+                        .and_then(|inside| loop_body(m, inside + 2))
+                        .is_some_and(|(body, _)| body == open),
+                    _ => loop_body(m, at + word.len()).is_some_and(|(body, _)| body == open),
+                }
+            })
+        })
+        .max()
+}
+
+fn stamp_if_owns_body(m: &[u8], mut head: usize, open: usize) -> bool {
+    // Start at the first if so an else-if or else also inherits any operand
+    // enclosing the conditional as a whole.
+    let before = m[..head].trim_ascii_end();
+    if before.strip_suffix(b"else").is_some_and(|prefix| !prefix.last().is_some_and(|&c| is_ident(c))) {
+        return false;
     }
+    while let Some((body, close)) = clock_conditional_body(m, head, 2) {
+        if body == open {
+            return true;
+        }
+        let next = skip_ws(m, close + 1);
+        if next >= open || !m[next..].strip_prefix(b"else").is_some_and(|tail| !tail.first().is_some_and(|&c| is_ident(c))) {
+            break;
+        }
+        head = skip_ws(m, next + 4);
+        if !m[head..].strip_prefix(b"if").is_some_and(|tail| !tail.first().is_some_and(|&c| is_ident(c))) {
+            return head == open;
+        }
+    }
+    false
+}
+
+/// Follow simple future transfers in source order. Every edge advances to a later use,
+/// so converging branches can share one search while retaining evidence from both arms.
+fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: usize) -> Vec<CallbackUse> {
+    const TRANSFER_BUDGET: usize = 1024;
+    let mut pending = BTreeMap::from([((start, end, open), (0, BTreeSet::new()))]);
+    let mut polls = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let mut budget = TRANSFER_BUDGET;
+    while let Some(((start, end, open), (depth, gates))) = pending.pop_first() {
+        if !stamp_operand_runs(m, open, start, false) {
+            continue;
+        }
+        let mut direct = polled_expression(m, open, start, end);
+        direct.retain(|poll| stamp_operand_runs(m, open, poll.at, false));
+        if !direct.is_empty() {
+            for poll in direct {
+                polls.entry(poll.at).or_default().extend(gates.iter().copied().chain(poll.gates));
+            }
+            continue;
+        }
+        let Some((bound, until, name)) = stamp_future_binding(m, open, close, start, end) else { continue };
+        for at in closure_mentions(m, &name, bound, until + 1, close) {
+            if !stamp_operand_runs(m, open, at, false) {
+                continue;
+            }
+            if budget == 0 || depth >= 32 {
+                polls.entry(usize::MAX).or_default().extend(gates.iter().copied().chain([bound, start, at]));
+                break;
+            }
+            budget -= 1;
+            let (next_depth, next_gates) = pending.entry((at, at + name.len(), bound)).or_default();
+            *next_depth = (*next_depth).max(depth + 1);
+            next_gates.extend(gates.iter().copied().chain([bound, start, at]));
+        }
+    }
+    polls.into_iter().map(|(at, gates)| CallbackUse { at, gates: gates.into_iter().collect() }).collect()
+}
+
+fn stamp_future_binding(m: &[u8], open: usize, close: usize, start: usize, end: usize) -> Option<(usize, usize, String)> {
     let initializer = words(m, b"let", open, start).into_iter().rev().find_map(|bound| {
         let eq = let_pattern_end(m, bound + 3);
         let until = statement_end(m, bound).min(close);
@@ -9170,28 +9894,10 @@ fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: us
             return None;
         }
         let bound = shadow_binding(&m[open..], &name, at - open)? + open;
-        assignment_reaches(m, at, start, &[]).then_some((bound, until, name))
+        (stamp_operand_runs(m, open, at, false) && assignment_reaches(m, at, start, &[])).then_some((bound, until, name))
     });
-    let Some((bound, until, name)) = initializer.or(assignment) else { return vec![] };
-    let name = name.as_str();
-    if name.is_empty() || !name.bytes().all(is_ident) {
-        return vec![];
-    }
-    closure_mentions(m, name, bound, until + 1, close)
-        .into_iter()
-        .filter(|&at| stamp_operand_runs(m, open, at, false))
-        .flat_map(|at| {
-            let mut polls = if depth >= 32 {
-                vec![CallbackUse { at: usize::MAX, gates: vec![start] }]
-            } else {
-                stamp_future_polls(m, bound, close, at, at + name.len(), depth + 1)
-            };
-            for poll in &mut polls {
-                poll.gates.extend([bound, start, at]);
-            }
-            polls
-        })
-        .collect()
+    let (bound, until, name) = initializer.or(assignment)?;
+    (!name.is_empty() && name.bytes().all(is_ident)).then_some((bound, until, name))
 }
 
 /// The bodies of written closures and the candidate execution sites from [`runs_closure`].
@@ -9294,7 +10000,7 @@ fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end:
         return None;
     }
     if asynchronous {
-        let polls = stamp_future_polls(m, from, block_close(m, start), start, end, 0);
+        let polls = stamp_future_polls(m, from, block_close(m, start), start, end);
         let sites: Vec<_> = polls
             .into_iter()
             .flat_map(|poll| {
@@ -9369,10 +10075,12 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
     [b"set_modified".as_slice(), b"set_times".as_slice()]
         .into_iter()
         .flat_map(|w| words(m, w, open, close).into_iter().map(move |at| (at, w.len())))
-        .filter(|&(at, len)| m.get(skip_ws(m, at + len)) == Some(&b'(') && run_sites(&closures, at).is_some())
+        .filter(|&(at, len)| {
+            m.get(skip_ws(m, at + len)) == Some(&b'(') && stamp_operand_runs(m, open, at, false) && run_sites(&closures, at).is_some()
+        })
         .filter_map(|(at, len)| {
             let start = statement_start(m, open, at);
-            let lead = norm(&m[start..at]).replace('?', "");
+            let lead = stamp_call_lead(m, start, at).replace('?', "");
             let args = call_paths(m, text, open, at + len);
             if args.iter().any(|arg| arg == INCOMPLETE_PATH) {
                 return Some((Some(INCOMPLETE_PATH.to_owned()), at, at));
@@ -9439,7 +10147,7 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
                     operation_orders(&closures, opened_at).into_iter().filter(|opening| opening <= &order).max().unwrap_or_else(|| vec![opened_at]);
                 if path.is_none() {
                     let start = statement_start(m, open, at);
-                    let lead = norm(&m[start..at]).replace('?', "");
+                    let lead = stamp_call_lead(m, start, at).replace('?', "");
                     let receiver = lead.strip_suffix('.').unwrap_or("");
                     let receiver = &receiver[receiver_start(receiver.as_bytes(), receiver.len())..];
                     if !receiver.is_empty()
@@ -9456,7 +10164,8 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
                         }
                         let mut reaching = Vec::new();
                         for write in words(m, receiver.as_bytes(), statement_end(m, bound) + 1, close) {
-                            if !is_assignment(m, skip_ws(m, write + receiver.len()))
+                            if !stamp_operand_runs(m, open, write, false)
+                                || !is_assignment(m, skip_ws(m, write + receiver.len()))
                                 || matches!(norm_words(&m[statement_start(m, open, write)..write]).as_str(), "let" | "let mut")
                                 || m[..write].trim_ascii_end().ends_with(b".")
                                 || shadow_binding(&m[open..], receiver, write - open) != Some(bound - open)
@@ -9513,10 +10222,11 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
                 if let Some(last) = order.last_mut().filter(|last| **last != usize::MAX) {
                     *last = effect;
                 }
+                let path = path.map(|path| stamp_invocation_path(m, close, &closures, &path, &opened_order));
                 let earliest_order = order.clone();
                 let earliest_opened_order = opened_order.clone();
-                let (order, workers, unjoined) = worker_order(m, open, close, &order);
-                let (opened_order, _, _) = worker_order(m, open, close, &opened_order);
+                let (order, workers, unjoined) = worker_order_within(m, open, close, &order, &[]);
+                let (opened_order, _, _) = worker_order_within(m, open, close, &opened_order, &[]);
                 setters.push(TimeSetter { path, order, opened_order, workers, unjoined, earliest_order, earliest_opened_order });
             }
             setters
@@ -12880,7 +13590,7 @@ fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
 }
 
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
-fn cfg_expr_value(p: &str, atom: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+fn cfg_expr_value<'a>(p: &'a str, atom: &dyn Fn(&'a str) -> Option<bool>) -> Option<bool> {
     for (head, all) in [("all(", true), ("any(", false)] {
         if let Some(args) = p.strip_prefix(head).and_then(|a| a.strip_suffix(')')) {
             let mut parts = vec![];
@@ -12908,14 +13618,18 @@ fn cfg_expr_value(p: &str, atom: &dyn Fn(&str) -> Option<bool>) -> Option<bool> 
     atom(p)
 }
 
-fn target_cfg_value(p: &str, t: &Target) -> Option<bool> {
+fn cfg_key_value(p: &str) -> (&str, String) {
     // An ordinary or raw string value: `"linux"`, `r"linux"`, `r#"linux"#`.
     // An ordinary string is compared by its decoded value (`"\x6cinux"` is `linux`); a raw string's
     // contents are kept as written.
-    let (key, value) = p.split_once('=').map_or((p, String::new()), |(k, v)| match v.strip_prefix('r') {
+    p.split_once('=').map_or((p, String::new()), |(k, v)| match v.strip_prefix('r') {
         Some(raw) => (k, raw_literal_body(raw).unwrap_or(raw).to_owned()),
         None => (k, unescape(v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v))),
-    });
+    })
+}
+
+fn target_cfg_value(p: &str, t: &Target) -> Option<bool> {
+    let (key, value) = cfg_key_value(p);
     let value = value.as_str();
     match key {
         "test" => Some(true),
@@ -19894,6 +20608,532 @@ mod tests {
     }
 
     #[test]
+    fn stamp_race_inherits_cfg_from_external_modules() {
+        let path = "crates/x/src/tests.rs";
+        let source = "#[test] fn t() {
+fs::write(p, b);
+#[cfg(unix)]
+set_modified(p, later);
+app.saves.held_from_thread = true;
+}";
+        for (parent, expected) in
+            [("#[cfg(unix)] mod tests;", vec![]), ("#[cfg(any(unix, windows))] mod tests;", vec![2]), ("#[cfg(any())] mod tests;", vec![])]
+        {
+            let read = |file: &str| match file {
+                "crates/x/src/lib.rs" => Some(parent.to_owned()),
+                file if file == path => Some(source.to_owned()),
+                _ => None,
+            };
+            let ctx = Ctx { module_cfgs: module_cfgs(&[path.to_owned()], &read, &Overrides::new()), ..ctx() };
+            let lines: Vec<_> = lint_file(path, source, &ctx).into_iter().filter(|hit| hit.rule == Rule::StampRace).map(|hit| hit.line).collect();
+            assert_eq!(lines, expected, "{parent}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_counts_cfg_on_selected_helpers() {
+        let source = |unstamped, stamped| {
+            format!(
+                "#[cfg({unstamped})]\nfn put() {{ fs::write(p, b); }}\n#[cfg({stamped})]\nfn put() {{ fs::write(p, b); set_modified(p, later); }}\n#[test] fn t() {{ put(); app.saves.held_from_thread = true; }}"
+            )
+        };
+        assert!(only("stamp-race", &source("any()", "all()")).is_empty());
+        let activated = source("all()", "any()");
+        let hit = lint_file("crates/x/src/tests.rs", &activated, &ctx()).into_iter().find(|hit| hit.rule == Rule::StampRace).unwrap();
+        assert!(touches(&hit, Some(&BTreeSet::from([1]))));
+        assert!(!touches(&hit, Some(&BTreeSet::from([3]))));
+
+        let wrapper = "#[cfg(all())]
+fn wrapper() { put(); }
+fn put() { fs::write(p, b); }
+#[test] fn t() { wrapper(); app.saves.held_from_thread = true; }";
+        let hit = lint_file("crates/x/src/tests.rs", wrapper, &ctx()).into_iter().find(|hit| hit.rule == Rule::StampRace).unwrap();
+        assert!(touches(&hit, Some(&BTreeSet::from([1]))));
+    }
+
+    #[test]
+    fn stamp_race_checks_rename_returned_by_closure() {
+        for closure in ["|| fs::rename(p, q)", "|| { prep(); fs::rename(p, q) }"] {
+            for check in
+                ["move_file().unwrap();", "move_file().expect(message());", "move_file()?;", "let result = move_file(); assert!(result.is_ok());"]
+            {
+                let body = format!("fs::write(p, b);\nlet move_file = {closure};\n{check}\nset_modified(q, later);");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+        for check in ["let _ = move_file();", "if ready { move_file().unwrap(); }", "move_file().expect({ set_modified(q, later); message });"] {
+            let tail = if check.starts_with("move_file().expect") { "" } else { "set_modified(q, later);" };
+            let body = format!("fs::write(p, b);\nlet move_file = || fs::rename(p, q);\n{check}\n{tail}");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+        }
+        let discarded = "fs::write(p, b); let move_file = || { let _ = fs::rename(p, q); Ok(()) }; move_file().unwrap(); set_modified(q, later);";
+        assert_eq!(stamp_review(discarded), [(3, "stamp-race")]);
+        let early =
+            "fs::write(p, b); let move_file = || { if ready { return Ok(()); } fs::rename(p, q) }; move_file().unwrap(); set_modified(q, later);";
+        assert_eq!(stamp_review(early), [(3, "stamp-race")]);
+        let immediate = "fs::write(p, b); (|| fs::rename(p, q))().unwrap(); set_modified(q, later);";
+        assert!(stamp_review(immediate).is_empty());
+        let nested =
+            "fs::write(p, b); let move_file = || fs::rename(p, q); let wrapper = || move_file().unwrap(); wrapper(); set_modified(q, later);";
+        assert!(stamp_review(nested).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_skips_statically_disabled_match_arms() {
+        for guard in ["false", "((false))", "false && probe()"] {
+            for arm in ["fs::write(p, b).unwrap()", "{ fs::write(p, b); }", "{ if ready { fs::write(p, b); } }"] {
+                assert!(stamp_review(&format!("match flag {{ _ if {guard} => {arm}, _ => {{}} }}")).is_empty(), "{guard} => {arm}");
+            }
+        }
+        let setter = "fs::write(p, b); match flag { _ if false => set_modified(p, later), _ => () }";
+        assert_eq!(stamp_review(setter), [(3, "stamp-race")]);
+        let helper = "fn put() { fs::write(p, b); } #[test] fn t() {
+match flag { _ if false => put(), _ => () }
+app.saves.held_from_thread = true;
+}";
+        assert!(only("stamp-race", helper).is_empty());
+        let sibling = "match flag { _ if false => {}, _ => fs::write(p, b).unwrap() }";
+        assert_eq!(stamp_review(sibling), [(3, "stamp-race")]);
+        let effectful_guard = "match flag { _ if { fs::write(p, b); false } => (), _ => () }";
+        assert_eq!(stamp_review(effectful_guard), [(3, "stamp-race")]);
+        let poll = "let future = async { fs::write(p, b); }; match flag { _ if false => block_on(future), _ => () }";
+        assert!(stamp_review(poll).is_empty());
+        let possible = helper.replace("_ if false", "_ if false || ready");
+        let hit = lint_file("crates/x/src/tests.rs", &possible, &ctx()).into_iter().find(|hit| hit.rule == Rule::StampRace).unwrap();
+        assert!(touches(&hit, Some(&BTreeSet::from([2]))));
+        let disabled_claim = "fs::write(p, b); match flag { _ if false => app.saves.held_from_thread = true, _ => () }";
+        assert!(only("stamp-race", &format!("#[test] fn t() {{ {disabled_claim} }}")).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_review_short_circuit_stops_at_control_bodies() {
+        for head in ["if true || probe()", "while true || probe()", "match true || probe()"] {
+            let body = if head.starts_with("match") {
+                format!("{head} {{ _ => {{ fs::write(p, b); }} }}")
+            } else {
+                format!("{head} {{ fs::write(p, b); }}")
+            };
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+        }
+        let setter = "fs::write(p, b); if true || probe() { set_modified(p, later); }";
+        assert!(stamp_review(setter).is_empty());
+        let operand = "if true || { fs::write(p, b); false } {}";
+        assert!(stamp_review(operand).is_empty());
+        let nested = "let _ = false && { if true || probe() { fs::write(p, b); } true };";
+        assert!(stamp_review(nested).is_empty());
+        let alternative = "let _ = true || if ready { false } else { fs::write(p, b); true };";
+        assert!(stamp_review(alternative).is_empty());
+        let helper = "fn put() { fs::write(p, b); } #[test] fn t() { if true || probe() { put(); } app.saves.held_from_thread = true; }";
+        assert_eq!(only("stamp-race", helper), [(1, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_review_short_circuit_stops_at_match_arm_arrows() {
+        for arm in ["{ fs::write(p, b); }", "fs::write(p, b).unwrap()"] {
+            let body = format!("match flag {{ true if true || probe() => {arm}, _ => {{}} }}");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+        }
+
+        let setter = "fs::write(p, b); match flag { _ if true || probe() => { set_modified(p, later); }, _ => {} }";
+        assert!(stamp_review(setter).is_empty());
+
+        let helper = "fn put() { fs::write(p, b); } #[test] fn t() {
+            match flag { true if true || probe() => put(), _ => {} }
+            app.saves.held_from_thread = true;
+        }";
+        assert_eq!(only("stamp-race", helper), [(1, "stamp-race")]);
+
+        let poll = "let future = async { fs::write(p, b); };
+            match flag { true if true || probe() => { future.await; }, _ => {} }";
+        assert_eq!(stamp_review(poll), [(3, "stamp-race")]);
+
+        let skipped = "match flag { _ if true || { fs::write(p, b); false } => (), _ => () }";
+        assert!(stamp_review(skipped).is_empty());
+        let skipped = "match flag { _ if true || probe() => { let _ = false && { fs::write(p, b); true }; }, _ => {} }";
+        assert!(stamp_review(skipped).is_empty());
+        let skipped = "let _ = true || match flag { _ if true || probe() => { fs::write(p, b); true }, _ => false };";
+        assert!(stamp_review(skipped).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_review_parameter_identity_through_wrapper() {
+        let body = "let run = |p, write| { if write { fs::write(p, b); } else { set_modified(p, later); } };\nlet wrapper = || { run(a, true); run(b, false); }; wrapper();";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        let source = "fn t() { let run = |p: &str| { fs::write(p, b); }; let wrapper = || { run(a); run(b); }; wrapper(); }";
+        let m = mask_parts(source, true, true);
+        let open = source.find('{').unwrap();
+        let close = source.len() - 1;
+        let closures = reachable_closures(&m, open, close, true);
+        let orders = operation_orders(&closures, source.find("fs::write").unwrap());
+        assert_eq!(orders.len(), 2);
+        let path = format!("@parameter:{}:p", source.find("|p").unwrap());
+        assert_ne!(stamp_invocation_path(&m, close, &closures, &path, &orders[0]), stamp_invocation_path(&m, close, &closures, &path, &orders[1]),);
+        let same = "let run = |p| { let put = || fs::write(p, b); put(); set_modified(p, later); }; let wrapper = || { run(a); run(b); }; wrapper();";
+        assert!(stamp_review(same).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_review_thread_binding_cfg() {
+        for (standard, custom, callee) in
+            [("std::thread", "crate::custom as thread", "thread::spawn"), ("std::thread::spawn", "crate::custom::spawn", "spawn")]
+        {
+            let imports = format!("#[cfg(windows)] use {standard};\n#[cfg(not(windows))] use {custom};");
+            let call = format!("{callee}(|| {{ fs::write(p, b); }});");
+            assert_eq!(stamp_review(&format!("{imports}\n{call}")), [(5, "stamp-race")]);
+            assert!(stamp_review(&format!("{imports}\n#[cfg(not(windows))] {call}")).is_empty());
+            let nested = format!("use {standard};\n{{ #[cfg(not(windows))] use {custom};\n{call} }}");
+            assert_eq!(stamp_review(&nested), [(5, "stamp-race")]);
+            let joined = format!(
+                "{imports}\nlet worker = {callee}(|| {{ fs::write(p, b); }});\n#[cfg(windows)] worker.join().unwrap();\nset_modified(p, later);"
+            );
+            assert!(stamp_review(&joined).is_empty());
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_combines_setter_cfg() {
+        let body = "fs::write(p, b);\n#[cfg(unix)] set_modified(p, later);\n#[cfg(not(unix))] set_modified(p, later);";
+        assert!(stamp_review(body).is_empty());
+        assert_eq!(stamp_review(&body.replace("not(unix)", "windows")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("not(unix))] set_modified(p", "not(unix))] set_modified(q")), [(3, "stamp-race")]);
+        let features = "fs::write(p, b); #[cfg(all(unix, feature = \"a\"))] set_modified(p, later); #[cfg(any(not(unix), not(feature = \"a\")))] set_modified(p, later);";
+        assert!(stamp_review(features).is_empty());
+        let mut limit = String::from("fs::write(p, b);\n");
+        for index in 0..9 {
+            limit.push_str(&format!("#[cfg(feature = \"feature-{index}\")] set_modified(p, later);\n"));
+        }
+        limit.push_str("app.saves.held_from_thread = true;");
+        let source = format!("#[test] fn t() {{ {limit} }}");
+        let hits = lint_file("crates/x/src/tests.rs", &source, &ctx());
+        assert!(hits.iter().any(|hit| hit.rule == Rule::StampRace && hit.note.contains("configuration limit")));
+        let production = format!("fn run() {{ {limit} }} #[test] fn t() {{ assert!(ready()); }}");
+        assert!(lint_file("crates/x/src/lib.rs", &production, &ctx()).iter().all(|hit| hit.rule != Rule::StampRace));
+        let disabled = format!("#[cfg(not(test))] #[test] fn t() {{ {limit} }}");
+        assert!(only("stamp-race", &disabled).is_empty());
+        let two_writes = "#[cfg(unix)] fs::write(p, b); #[cfg(not(unix))] fs::write(q, b);";
+        assert_eq!(stamp_review(two_writes), [(3, "stamp-race"), (3, "stamp-race")]);
+        let rename = "fs::write(p, b);\n#[cfg(unix)] fs::rename(p, q).unwrap();\n#[cfg(unix)] set_modified(q, later);\n#[cfg(not(unix))] set_modified(p, later);";
+        assert!(stamp_review(rename).is_empty());
+        let arms = "fs::write(p, b);
+            match flag {
+                #[cfg(unix)] true => fs::rename(p, q).unwrap(),
+                #[cfg_attr(unix, cfg(any()))] true => fs::rename(p, q).unwrap(),
+                _ => fs::rename(p, q).unwrap(),
+            }
+            set_modified(q, later);";
+        assert!(stamp_review(arms).is_empty());
+        let worker = "let worker = std::thread::spawn(|| { fs::write(p, b); });\n#[cfg(unix)] worker.join().unwrap();\n#[cfg(not(unix))] worker.join().unwrap();\nset_modified(p, later);";
+        assert!(stamp_review(worker).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_review_checks_bound_rename_result() {
+        let body = "fs::write(p, b);\nlet moved = fs::rename(p, q);\nmoved.unwrap();\nset_modified(q, later);";
+        assert!(stamp_review(body).is_empty());
+        assert!(stamp_review(&body.replace("moved.unwrap()", "moved.expect(\"rename\")")).is_empty());
+        assert!(stamp_review(&body.replace("moved.unwrap()", "moved?")).is_empty());
+        for check in [
+            "if flag { moved.unwrap(); }",
+            "let moved = Ok(()); moved.unwrap()",
+            "let _ = true || { moved.unwrap(); false; }",
+            "#[cfg(unix)] moved.unwrap()",
+        ] {
+            assert_eq!(stamp_review(&body.replace("moved.unwrap()", check)), [(3, "stamp-race")], "{check}");
+        }
+        assert_eq!(
+            stamp_review(&body.replace("moved.unwrap();\nset_modified(q, later);", "set_modified(q, later);\nmoved.unwrap();")),
+            [(3, "stamp-race")]
+        );
+        let borrowed = body.replace("let moved =", "let mut moved =").replace("moved.unwrap();", "reset(&mut moved); moved.unwrap();");
+        assert_eq!(stamp_review(&borrowed), [(3, "stamp-race")]);
+        let message = body.replace("moved.unwrap();\nset_modified(q, later);", "moved.expect({ set_modified(q, later); \"rename\" });");
+        assert_eq!(stamp_review(&message), [(3, "stamp-race")]);
+        let inline = message.replace("let moved = fs::rename(p, q);\nmoved.expect", "fs::rename(p, q).expect");
+        assert_eq!(stamp_review(&inline), [(3, "stamp-race")]);
+        let branches = "fs::write(p, b);
+            if flag { let moved = fs::rename(p, q); moved.unwrap(); }
+            else { let moved = fs::rename(p, q); moved.unwrap(); }
+            set_modified(q, later);";
+        assert!(stamp_review(branches).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_review_super_thread_imports() {
+        for (parent, child, call) in [
+            ("std::thread", "super::*", "thread::scope"),
+            ("std::thread", "super::thread", "thread::spawn"),
+            ("std::thread", "super::thread::scope", "scope"),
+            ("std::thread::{self as workers}", "super::{workers as thread}", "thread::scope"),
+            ("std::thread::scope", "super::scope", "scope"),
+            ("std::thread::spawn", "super::*", "spawn"),
+        ] {
+            let params = if call.ends_with("scope") { "|_|" } else { "||" };
+            let src = format!(
+                "use {parent};\nmod tests {{\nuse {child};\n#[test] fn t() {{\n{call}({params} {{ fs::write(p, b); }});\napp.saves.held_from_thread = true;\n}}\n}}"
+            );
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+            assert_eq!(hits.len(), 1, "{src}");
+            for line in [1, 3] {
+                assert!(touches(&hits[0], Some(&BTreeSet::from([line]))), "{src}");
+            }
+            assert!(only("stamp-race", &src.replace(parent, "crate::custom::{thread, scope, spawn}")).is_empty());
+        }
+        let src = "use std::thread; mod outer { use super::thread; mod tests { #[test] fn t() {
+            super::thread::scope(|_| { fs::write(p, b); }); app.saves.held_from_thread = true;
+        } } }";
+        assert_eq!(only("stamp-race", src).len(), 1);
+    }
+
+    #[test]
+    fn stamp_race_review_setter_import_evidence() {
+        for (standard, custom, child, callback) in [
+            ("std::thread::scope", "crate::custom::scope", "super::scope", "scope(|_| { set_modified(p, later); });"),
+            ("std::thread::spawn", "crate::custom::spawn", "super::spawn", "spawn(|| { set_modified(p, later); }).join().unwrap();"),
+            ("std::thread", "crate::custom as thread", "super::*", "thread::scope(|_| { set_modified(p, later); });"),
+        ] {
+            let src = format!(
+                "#[cfg(unix)]\nuse {standard};\n#[cfg(not(unix))]\nuse {custom};\nuse elsewhere::unrelated;\nmod tests {{\nuse {child};\n#[test]\nfn t() {{\n    app.saves.held_from_thread = true;\n    fs::write(p, b);\n    {callback}\n}}\n}}"
+            );
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+            assert_eq!(hits.len(), 1, "{src}");
+            for line in [1, 2, 3, 4, 7] {
+                assert!(touches(&hits[0], Some(&BTreeSet::from([line]))), "line {line}: {src}");
+            }
+            assert!(!touches(&hits[0], Some(&BTreeSet::from([5]))));
+            assert!(only("stamp-race", &src.replace(custom, standard)).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_equivalent_platform_cfg() {
+        for (flag, family) in [("unix", r#""unix""#), ("windows", r##"r#"windows"#"##)] {
+            let body =
+                format!("fs::write(p, b);\n#[cfg({flag})]\nset_modified(p, later);\n#[cfg(not(target_family = {family}))]\nset_modified(p, later);");
+            assert!(stamp_review(&body).is_empty(), "{body}");
+            assert_eq!(stamp_review(&body.replace("not(target_family", "all(target_family")), [(3, "stamp-race")]);
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_feasible_platform_cfg() {
+        let source = |rewrite, setter| {
+            format!(
+                "#[cfg({rewrite})]\n#[test]\nfn t() {{\nfs::write(p, b);\n#[cfg({setter})]\nset_modified(p, later);\napp.saves.held_from_thread = true;\n}}"
+            )
+        };
+        for (rewrite, setter) in [
+            (r#"target_os = "linux""#, "unix"),
+            (r#"target_os = "macos""#, r#"target_family = "unix""#),
+            (r#"target_os = "windows""#, "windows"),
+            (r#"target_os = "windows""#, "not(unix)"),
+            ("windows", r#"target_os = "windows""#),
+            (r#"target_os = "linux""#, r#"not(target_os = "windows")"#),
+            ("unix", "not(windows)"),
+            (r#"target_os = "wasi""#, "not(unix)"),
+            (r#"target_arch = "x86_64""#, r#"not(target_arch = "aarch64")"#),
+            (r##"target_os = r#"linux"#"##, r#"target_os = "\x6cinux""#),
+        ] {
+            let src = source(rewrite, setter);
+            assert!(only("stamp-race", &src).is_empty(), "{src}");
+        }
+
+        for (rewrite, setter) in [
+            ("unix", r#"target_os = "linux""#),
+            (r#"target_os = "linux""#, r#"all(unix, feature = "stamp")"#),
+            (r#"all(target_os = "linux", target_family = "wasm")"#, "windows"),
+            ("not(unix)", "windows"),
+            (r#"all(unix, feature = "a", feature = "b")"#, "windows"),
+            ("custom", r#"custom = """#),
+            (r#"target_os = "horizon""#, "unix"),
+        ] {
+            let src = source(rewrite, setter);
+            assert_eq!(only("stamp-race", &src), [(4, "stamp-race")], "{src}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_relevant_configuration_budget() {
+        let unrelated = (0..9).map(|i| format!("#[cfg(feature = \"other{i}\")]\n#[test] fn other{i}() {{ unrelated(); }}\n")).collect::<String>();
+        let body = "#[test]\nfn t() {\n    app.saves.held_from_thread = true;\n    helper();\n}\nfn helper() { fs::write(p, b); }\n";
+        let src = format!("{body}{unrelated}");
+        assert_eq!(only("stamp-race", &src), [(6, "stamp-race")]);
+        assert!(only("stamp-race", &src.replace(" fs::write(p, b);", "")).is_empty());
+        assert!(only("stamp-race", &src.replace("fs::write(p, b);", "fs::write(p, b); set_modified(p, later);")).is_empty());
+        let two_claims = format!("{body}{}", body.replace("fn t()", "fn other()").replace("helper", "other_helper").replace("p, b", "q, b"));
+        let split = two_claims
+            .replace("fs::write(p, b);", "#[cfg(all(a, b, c, d))] fs::write(p, b); #[cfg(all(a,b,c,d))] set_modified(p, later);")
+            .replace("fs::write(q, b);", "#[cfg(all(e, f, g, h, i))] fs::write(q, b); #[cfg(all(e,f,g,h,i))] set_modified(q, later);");
+        assert!(only("stamp-race", &split).is_empty());
+
+        let relevant = (0..9).map(|i| format!("#[cfg(feature = \"stamp{i}\")]\nset_modified(p, later);\n")).collect::<String>();
+        let src = src.replace("fs::write(p, b);", &format!("fs::write(p, b);\n{relevant}"));
+        let hit = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().find(|hit| hit.rule == Rule::StampRace).unwrap();
+        assert!(hit.note.contains("configuration limit"));
+        assert!(touches(&hit, Some(&BTreeSet::from([7]))));
+        assert!(!touches(&hit, Some(&BTreeSet::from([src.lines().count()]))));
+    }
+
+    #[test]
+    fn stamp_race_review_asserted_rename_result() {
+        for check in
+            ["assert!(moved.is_ok());", "assert!(!moved.is_err() && flag);", "assert_eq!(true, moved.is_ok());", "assert_ne!(moved.is_err(), true);"]
+        {
+            let body = format!("fs::write(p, b);\nlet moved = fs::rename(p, q);\n{check}\nset_modified(q, later);");
+            assert!(stamp_review(&body).is_empty(), "{body}");
+        }
+        for check in [
+            "debug_assert!(moved.is_ok());",
+            "custom::assert!(moved.is_ok());",
+            "assert!(flag || moved.is_ok());",
+            "assert!(flag, \"{}\", moved.is_ok());",
+            "if flag { assert!(moved.is_ok()); }",
+        ] {
+            let body = format!("fs::write(p, b);\nlet moved = fs::rename(p, q);\n{check}\nset_modified(q, later);");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+        }
+        let late = "fs::write(p, b); let moved = fs::rename(p, q); set_modified(q, later); assert!(moved.is_ok());";
+        assert_eq!(stamp_review(late), [(3, "stamp-race")]);
+        let different = "fs::write(p, b); let mut moved = fs::rename(p, q); moved = Ok(()); assert!(moved.is_ok()); set_modified(q, later);";
+        assert_eq!(stamp_review(different), [(3, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_final_checks_rename_success() {
+        let body = "fs::write(p, b);\nlet _ = fs::rename(p, q);\nset_modified(q, later);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        for checked in [".unwrap()", ".expect(\"rename\")", "?"] {
+            assert!(stamp_review(&body.replace("rename(p, q)", &format!("rename(p, q){checked}"))).is_empty());
+        }
+        assert!(stamp_review(&body.replace("let _ = ", "").replace("fs::write(p, b);", "")).is_empty());
+        let branches = "fs::write(p, b);\nif flag { fs::rename(p, q).unwrap(); } else { let _ = fs::rename(p, q); }\nset_modified(q, later);";
+        assert_eq!(stamp_review(branches), [(3, "stamp-race")]);
+        let platform = body.replace("let _ = fs::rename(p, q);", "#[cfg(unix)]\nfs::rename(p, q).unwrap();");
+        assert_eq!(stamp_review(&platform), [(3, "stamp-race")]);
+        let repeated = "for i in 0..2 { if i == 0 { fs::write(p, b); } else { #[cfg(unix)] fs::rename(p, q).unwrap(); } set_modified(q, later); }";
+        assert_eq!(stamp_review(repeated), [(3, "stamp-race")]);
+        assert!(stamp_review(&format!("#[cfg(unix)] {repeated}")).is_empty());
+        assert!(stamp_review(&branches.replace("let _ = fs::rename(p, q);", "fs::rename(p, q).unwrap();")).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_final_keeps_parameter_identity_per_call() {
+        let body = r#"let run = |p: &str, write: bool| {
+    if write { fs::write(p, b); } else { set_modified(p, later); }
+};
+run("a", true); run("b", false);"#;
+        assert_eq!(stamp_review(body), [(4, "stamp-race")]);
+        let same = "let run = |p: &str| { let alias = p; fs::write(alias, b); set_modified(p, later); }; run(a); run(b);";
+        assert!(stamp_review(same).is_empty());
+        let capture = "let p = make_path(); let write = || { fs::write(p, b); }; let stamp = || { set_modified(p, later); }; write(); stamp();";
+        assert!(stamp_review(capture).is_empty());
+        let nested = "let run = |p| { let put = || { fs::write(p, b); }; put(); set_modified(p, later); }; run(a); run(b);";
+        assert!(stamp_review(nested).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_final_resolves_visible_thread_imports() {
+        for (binding, callee) in [("std::thread", "thread::scope"), ("std::thread::scope", "scope"), ("std::{thread::{scope}}", "scope")] {
+            let call = format!("{callee}(|_| {{ fs::write(p, b); }}); app.saves.held_from_thread = true;");
+            let body = format!(
+                "mod sibling {{ use {binding}; }}\nmod tests {{ mod thread {{ fn scope<T>(_: T) {{}} }} fn scope<T>(_: T) {{}} #[test] fn t() {{ {call} }} }}"
+            );
+            assert!(only("stamp-race", &body).is_empty(), "{body}");
+            assert_eq!(stamp_review(&format!("use {binding};\n{call}")), [(4, "stamp-race")]);
+            assert!(stamp_review(&format!("{{ use {binding}; }}\n{call}")).is_empty());
+        }
+        let body = "use std::thread; { use crate::custom as thread; thread::scope(|_| { fs::write(p, b); }); }";
+        assert!(stamp_review(body).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_final_counts_short_circuit_gate_edits() {
+        let src = "fn rewrite() { fs::write(p, b); }\nfn put() { rewrite(); }\n#[test]\nfn t() {\n    let _ = true &&\n        { put(); true };\n    unrelated();\n    app.saves.held_from_thread = true;\n}\n";
+        for src in [src.to_owned(), src.replace("true &&", "false ||")] {
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+            assert_eq!(hits.len(), 1);
+            assert!(touches(&hits[0], Some(&BTreeSet::from([5]))));
+            assert!(!touches(&hits[0], Some(&BTreeSet::from([7]))));
+        }
+        assert!(only("stamp-race", &src.replace("true &&", "false &&")).is_empty());
+        assert!(only("stamp-race", &src.replace("true &&", "true ||")).is_empty());
+
+        let block_condition = src.replace("true &&", "{\n        condition()\n    } &&");
+        let hits: Vec<_> =
+            lint_file("crates/x/src/tests.rs", &block_condition, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&BTreeSet::from([6]))));
+    }
+
+    #[test]
+    fn stamp_race_final_join_cfg_must_cover_worker() {
+        let body = "let worker = std::thread::spawn(|| { fs::write(p, b); });\n#[cfg(unix)]\nworker.join().unwrap();\nset_modified(p, later);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert!(stamp_review(&body.replace("#[cfg(unix)]", "")).is_empty());
+        assert!(stamp_review(&format!("#[cfg(unix)]\n{body}")).is_empty());
+        let closure =
+            body.replace("worker.join().unwrap();", "join();").replace("#[cfg(unix)]", "let join = || { worker.join().unwrap(); };\n#[cfg(unix)]");
+        assert_eq!(stamp_review(&closure), [(3, "stamp-race")]);
+
+        for setter in ["set_modified(p, later);", "f.set_modified(later);"] {
+            let body = format!("fs::write(p, b);\n#[cfg(unix)]\n{setter}");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")]);
+            assert!(stamp_review(&format!("#[cfg(unix)]\n{body}")).is_empty());
+        }
+    }
+
+    #[test]
+    fn stamp_race_final_skips_short_circuited_operations() {
+        for (op, runs) in [("false &&", false), ("true ||", false), ("true &&", true), ("false ||", true)] {
+            let setter = format!("fs::write(p, b);\nlet _ = {op} {{ File::open(p).unwrap().set_modified(later).unwrap(); true }};");
+            assert_eq!(stamp_review(&setter).is_empty(), runs, "{setter}");
+            let arm = format!("fs::write(p, b); match flag {{ _ => {op} {{ set_modified(p, later); true }} }};");
+            assert_eq!(stamp_review(&arm).is_empty(), runs, "{arm}");
+            let write = format!("let _ = {op} {{ fs::write(p, b); true }};");
+            assert_eq!(stamp_review(&write).is_empty(), !runs, "{write}");
+            let assignment = format!(
+                "let mut times = FileTimes::new(); fs::write(p, b); let _ = {op} {{ times = times.set_modified(later); true }}; f.set_times(times);"
+            );
+            assert_eq!(stamp_review(&assignment).is_empty(), runs, "{assignment}");
+            let claim = format!("#[test] fn t() {{ fs::write(p, b); let _ = {op} {{ app.saves.held_from_thread = true; true }}; }}");
+            assert_eq!(only("stamp-race", &claim).is_empty(), !runs, "{claim}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_final_merges_branching_future_transfers() {
+        let mut src = String::from("fn rewrite() { fs::write(p, b); }\n#[test]\nasync fn t() {\nlet f0 = async { rewrite(); };\n");
+        for n in 1..=11 {
+            src.push_str(&format!("let f{n}; if flag {{\nf{n} = f{};\n}} else {{\nf{n} = f{};\n}}\n", n - 1, n - 1));
+        }
+        src.push_str("f11.await;\napp.saves.held_from_thread = true;\n}\n");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 1);
+        for line in [6, 8, 56, 58] {
+            assert!(touches(&hits[0], Some(&BTreeSet::from([line]))), "transfer line {line}");
+        }
+        assert!(only("stamp-race", &src.replace("f11.await;", "drop(f11);")).is_empty());
+        let direct = src.replace("async { rewrite(); }", "async { fs::write(p, b); }");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &direct, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 4);
+        assert!(!hits[0].note.contains("incomplete"));
+    }
+
+    #[test]
+    fn stamp_race_final_counts_unbraced_match_arm_rewrites() {
+        for rewrite in ["fs::write(p, b).unwrap()", "fs::copy(q, p).unwrap()", "File::create(p).unwrap()"] {
+            let body = format!("match flag {{\ntrue => {rewrite},\nfalse => panic!(),\n}};");
+            assert_eq!(stamp_review(&body), [(4, "stamp-race")], "{body}");
+            assert!(stamp_review(&format!("{body}\nset_modified(p, later);")).is_empty());
+            assert!(stamp_review(&body.replace(rewrite, &format!("custom::{rewrite}"))).is_empty());
+        }
+        let setter = "fs::write(p, b); match flag { _ => fs::set_times(q, times).unwrap() };";
+        assert_eq!(stamp_review(setter), [(3, "stamp-race")]);
+        assert!(stamp_review(&setter.replace("set_times(q", "set_times(p")).is_empty());
+    }
+
+    #[test]
     fn stamp_race_round7_cfg_evidence() {
         let src = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nlet put = || rewrite();\n#[cfg(all())]\nput();\n#[cfg(all())]\nunrelated();\napp.saves.held_from_thread = true;\n}";
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
@@ -19943,7 +21183,7 @@ mod tests {
             assert!(stamp_review(&format!("{body} set_modified(p, later);")).is_empty(), "{body}");
         }
         assert!(stamp_review("if ready { fs::write(p, b); set_modified(p, later); }").is_empty());
-        assert!(!stamp_review("if ready { fs::write(p, b); } else { fs::rename(p, q); } set_modified(q, later);").is_empty());
+        assert!(!stamp_review("if ready { fs::write(p, b); } else { fs::rename(p, q).unwrap(); } set_modified(q, later);").is_empty());
         assert!(
             stamp_review("let run = || { if ready { fs::write(p, b); } else { set_modified(p, later); } }; run(); run(); set_modified(p, later);")
                 .is_empty()
@@ -19983,8 +21223,8 @@ mod tests {
             "match i { 0 => { fs::write(p, b); }, _ => { set_modified(p, later); } }",
             "let put = || { fs::write(p, b); }; if i == 0 { put(); } else { set_modified(p, later); }",
             "let stamp = || set_modified(p, later); if i == 0 { fs::write(p, b); } else { stamp(); }",
-            "if i == 0 { fs::write(p, b); } else { fs::rename(p, q); } set_modified(q, later);",
-            "match i { 0 => { fs::write(p, b); }, _ => { fs::rename(p, q); } } set_modified(q, later);",
+            "if i == 0 { fs::write(p, b); } else { fs::rename(p, q).unwrap(); } set_modified(q, later);",
+            "match i { 0 => { fs::write(p, b); }, _ => { fs::rename(p, q).unwrap(); } } set_modified(q, later);",
         ] {
             let body = format!("for i in 0..2 {{ {branch} }}");
             assert!(stamp_review(&body).is_empty(), "{body}");
@@ -20147,7 +21387,7 @@ mod tests {
             assert!(!stamp_review(&other).is_empty(), "{other}");
         }
         assert!(stamp_review("let p = (paths.next().unwrap()); let q = (&p); fs::write((&q), b); set_modified(p, later);").is_empty());
-        assert!(stamp_review("fs::write((&p), b); fs::rename((p), (&q)); set_modified(q, later);").is_empty());
+        assert!(stamp_review("fs::write((&p), b); fs::rename((p), (&q)).unwrap(); set_modified(q, later);").is_empty());
         assert!(!stamp_review("let mut p = original; fs::write((&p), b); p = other; set_modified((&p), later);").is_empty());
         assert!(!stamp_review("fs::write((paths.next().unwrap()), b); set_modified((paths.next().unwrap()), later);").is_empty());
         assert!(
@@ -20167,7 +21407,7 @@ mod tests {
             }
             let alias = format!("let alias = {path}; fs::write(alias, b); set_modified(p, later);");
             assert!(stamp_review(&alias).is_empty(), "{alias}");
-            let rename = format!("fs::write({path}, b); fs::rename({path}, {{ {{ q }} }}); set_modified(q, later);");
+            let rename = format!("fs::write({path}, b); fs::rename({path}, {{ {{ q }} }}).unwrap(); set_modified(q, later);");
             assert!(stamp_review(&rename).is_empty(), "{rename}");
         }
         assert!(stamp_review("let alias = { let p = other; { p } }; fs::write(alias, b); set_modified(other, later);").is_empty());
@@ -20244,7 +21484,7 @@ mod tests {
 
     #[test]
     fn stamp_race_uses_test_cfg_for_worker_joins() {
-        for (cfg, joined) in [("not(test)", false), ("test", true), ("feature = \"worker\"", true), ("unix", true)] {
+        for (cfg, joined) in [("not(test)", false), ("test", true), ("feature = \"worker\"", false), ("unix", false)] {
             let body = format!(
                 "let worker = std::thread::spawn(|| {{ fs::write(p, b); }});\n#[cfg({cfg})]\nworker.join().unwrap();\nset_modified(p, later);"
             );
@@ -20280,12 +21520,16 @@ mod tests {
     #[test]
     fn stamp_race_round6_handle_opening_effect() {
         assert!(
-            stamp_review("fs::write(q, b); let f = { fs::rename(q, p); File::options().write(true).open(p).unwrap() }; f.set_modified(later);")
-                .is_empty()
+            stamp_review(
+                "fs::write(q, b); let f = { fs::rename(q, p).unwrap(); File::options().write(true).open(p).unwrap() }; f.set_modified(later);"
+            )
+            .is_empty()
         );
         assert!(
-            stamp_review("let mut f = File::open(other); fs::write(q, b); f = { fs::rename(q, p); File::open(p).unwrap() }; f.set_modified(later);")
-                .is_empty()
+            stamp_review(
+                "let mut f = File::open(other); fs::write(q, b); f = { fs::rename(q, p).unwrap(); File::open(p).unwrap() }; f.set_modified(later);"
+            )
+            .is_empty()
         );
         assert!(!stamp_review("let f = File::open(p); fs::write(q, b); fs::rename(q, p); f.set_modified(later);").is_empty());
     }
@@ -20466,7 +21710,7 @@ mod tests {
         for (operations, covered) in [
             ("let inner = std::thread::spawn(|| { set_modified(p, later); }); fs::write(p, b); inner.join().unwrap();", false),
             ("let f = File::open(p).unwrap(); std::thread::spawn(|| { fs::rename(q, p); }).join().unwrap(); f.set_modified(later);", false),
-            ("std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); fs::rename(p, q); set_modified(q, later);", true),
+            ("std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); fs::rename(p, q).unwrap(); set_modified(q, later);", true),
             (
                 "std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); std::thread::spawn(|| { set_modified(p, later); }).join().unwrap();",
                 true,
