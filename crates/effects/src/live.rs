@@ -66,6 +66,11 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, |h| live::expanded_group_hooks(n, h))
 }
 
+/// Expand for placement, charging generated copies and image pieces before allocating them.
+pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
+    with_hooks(doc, |h| live::expanded_group_bounded(n, h, limit))
+}
+
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
 /// what the exporters write for live objects.
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {

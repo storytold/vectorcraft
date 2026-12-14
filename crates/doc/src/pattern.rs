@@ -479,7 +479,12 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
             point.set_paint(color);
         }
     }
-    if let Some(children) = node.children_mut() {
+    if let NodeKind::Repeat(spec) = &mut node.kind {
+        let len = spec.repeated().len();
+        for child in &mut spec.source[..len] {
+            color_repeat_copy(Arc::make_mut(child), color);
+        }
+    } else if let Some(children) = node.children_mut() {
         for child in children {
             color_repeat_copy(Arc::make_mut(child), color);
         }
@@ -566,7 +571,7 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
 // =====================================================================================
 
 /// The arrangement of a Repeat object.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum RepeatKind {
     /// Copies rotated around `center`; the source's centre is kept `radius` from it.
@@ -607,6 +612,57 @@ pub enum RepeatKind {
     /// Copies of the source shapes on a grid that fills the last source node, the boundary
     /// ([`crate::repeater`]). Box the options so they do not enlarge every document node.
     Repeater(Box<RepeaterGrid>),
+}
+
+/// The same fields read through the streaming tagged-map reader. This lets the backdrop
+/// sample enforce its pixel limit before an oversized sequence has been buffered.
+#[derive(Deserialize)]
+#[serde(remote = "RepeatKind", rename_all = "camelCase")]
+enum RepeatKindDef {
+    #[serde(rename_all = "camelCase")]
+    Radial {
+        instances: u32,
+        radius: f64,
+        center: Point,
+        #[serde(default)]
+        reverse_overlap: bool,
+        #[serde(default)]
+        start_angle: f64,
+        #[serde(default = "full_turn")]
+        end_angle: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Grid {
+        h_spacing: f64,
+        v_spacing: f64,
+        #[serde(default = "three")]
+        rows: u32,
+        #[serde(default = "three")]
+        cols: u32,
+        #[serde(default)]
+        grid_type: TileType,
+        #[serde(default)]
+        flip_rows: bool,
+        #[serde(default)]
+        flip_cols: bool,
+    },
+    Mirror {
+        angle: f64,
+        center: Point,
+    },
+    Repeater(Box<RepeaterGrid>),
+}
+
+impl crate::node::TaggedKind for RepeatKind {
+    fn read_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        RepeatKindDef::deserialize(d)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepeatKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::node::deserialize_tagged_kind(d)
+    }
 }
 
 impl RepeatKind {
@@ -680,16 +736,39 @@ struct NestedCount<'a> {
     geometry_counts: Option<Box<NestedCount<'a>>>,
     /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
     layouts: RefCell<HashMap<usize, Arc<RepeatLayout>>>,
+    /// Bounds of live art evaluated after moving it into a Warp's axes.
+    warp_bounds: RefCell<HashMap<WarpBoundsKey, Option<Rect>>>,
 }
+
+type WarpBoundsKey = (usize, [u64; 6]);
 
 impl<'a> NestedCount<'a> {
     fn new(doc: Option<&'a Document>) -> Self {
         let geometry_counts = doc.map(|_| Box::new(Self::new(None)));
-        Self { doc, symbols: RefCell::default(), repeat_costs: RefCell::default(), geometry_counts, layouts: RefCell::default() }
+        Self {
+            doc,
+            symbols: RefCell::default(),
+            repeat_costs: RefCell::default(),
+            geometry_counts,
+            layouts: RefCell::default(),
+            warp_bounds: RefCell::default(),
+        }
     }
 
     fn geometry(&self) -> &Self {
         self.geometry_counts.as_deref().unwrap_or(self)
+    }
+
+    fn warp_bounds(&self, n: &Node, to: Affine) -> Option<Rect> {
+        let key = (n as *const Node as usize, to.as_coeffs().map(f64::to_bits));
+        if let Some(bounds) = self.warp_bounds.borrow().get(&key).copied() {
+            return bounds;
+        }
+        let mut moved = n.clone();
+        moved.transform(to, true);
+        let bounds = moved.geometric_bounds();
+        self.warp_bounds.borrow_mut().insert(key, bounds);
+        bounds
     }
 
     /// Instances the Repeats in the art of symbol `name` make in all.
@@ -795,6 +874,66 @@ struct RepeatLayout {
     frame_to_doc: Affine,
 }
 
+/// Share nested layout measurements across source bounds and copy budgeting.
+fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>) -> Option<Rect> {
+    match &n.kind {
+        // The Warp measures moving art into its axes before evaluating live layouts. In
+        // particular a Grid Repeat still lays out along those axes after its source is rotated.
+        NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { .. }
+            if blank_type.is_some() && m != Affine::IDENTITY =>
+        {
+            count.warp_bounds(n, m)
+        }
+        NodeKind::Repeat(r) if m != Affine::IDENTITY && matches!(&r.kind, RepeatKind::Repeater(g) if g.clipped) => {
+            r.measured_layout(count).bounds?;
+            let (mut path, ..) = crate::blend::node_path(r.boundary()?)?;
+            path.transform(m);
+            path.bounds()
+        }
+        NodeKind::Repeat(r) => {
+            let layout = r.measured_layout(count);
+            if m == Affine::IDENTITY { layout.bounds } else { layout.frame_bounds.map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b)) }
+        }
+        NodeKind::Envelope { content, kind, frame, options, .. } => {
+            crate::live::envelope_bounds_with(content, kind, **frame, *options, m, |content, to| {
+                let pass = |blank| content.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, to, count, Some(blank))));
+                pass(false).or_else(|| pass(true))
+            })
+        }
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+        {
+            measured_node_bounds(children.first()?, m, count, blank_type)
+        }
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
+            .editing_children()
+            .iter()
+            .filter(|c| c.visible || !n.is_layer())
+            .fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type))),
+        NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, None))),
+        NodeKind::Blend { children, spec } => {
+            let children = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, None)));
+            let spine = spec.spine.as_ref().and_then(|s| {
+                let mut s = s.clone();
+                s.transform(m);
+                s.bounds()
+            });
+            craft_geom::union_opt(children, spine)
+        }
+        _ => {
+            if let Some(blank) = blank_type {
+                return crate::live::envelope_content_geometry(n, m, blank);
+            }
+            if m == Affine::IDENTITY {
+                return n.geometric_bounds();
+            }
+            let mut c = (**n).clone();
+            c.transform(m, false);
+            c.geometric_bounds()
+        }
+    }
+}
+
 impl RepeatSpec {
     /// The art each instance copies: the whole source, except a Repeater's boundary.
     pub fn repeated(&self) -> &[Arc<Node>] {
@@ -838,70 +977,12 @@ impl RepeatSpec {
         if m == Affine::IDENTITY {
             return bounds;
         }
-        fn measure(n: &Node, m: Affine, count: &NestedCount) -> Option<Rect> {
-            match &n.kind {
-                NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.clipped) => {
-                    let (path, rule, _) = crate::blend::node_path(r.boundary()?)?;
-                    let path = path.to_bezpath();
-                    if !crate::repeater::boundary_has_area(&path, rule) || r.in_all(count).instances == 0 {
-                        return None;
-                    }
-                    use craft_geom::kurbo::Shape;
-                    Some((m * path).bounding_box())
-                }
-                // Reuse the grid-frame box instead of restarting layout on a transformed clone.
-                NodeKind::Repeat(r) => {
-                    let layout = r.measured_layout(count);
-                    layout.frame_bounds.map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b))
-                }
-                NodeKind::Group { clip: false, .. }
-                | NodeKind::Layer { clip: false, .. }
-                | NodeKind::Compound { .. }
-                | NodeKind::Intertwine { .. } => n
-                    .editing_children()
-                    .iter()
-                    .filter(|c| c.visible || !n.is_layer())
-                    .fold(None, |acc, c| craft_geom::union_opt(acc, measure(c, m, count))),
-                NodeKind::Blend { children, spec } => {
-                    let children = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c, m, count)));
-                    let spine = spec.spine.as_ref().and_then(|s| {
-                        let mut s = s.clone();
-                        s.transform(m);
-                        s.bounds()
-                    });
-                    craft_geom::union_opt(children, spine)
-                }
-                _ => {
-                    let mut c = n.clone();
-                    c.transform(m, false);
-                    c.geometric_bounds()
-                }
-            }
-        }
-        self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n, m, count)))
+        self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, m, count, None)))
     }
     /// Source bounds for a budget walk. A nested Repeat contributes only when its cached
     /// layout actually places copies, including the limits of its own nested art.
     fn budget_source_bounds(&self, count: &NestedCount) -> Option<Rect> {
-        fn bounds(n: &Node, count: &NestedCount) -> Option<Rect> {
-            match &n.kind {
-                NodeKind::Repeat(r) => r.measured_layout(count).bounds,
-                NodeKind::Group { clip: false, .. }
-                | NodeKind::Layer { clip: false, .. }
-                | NodeKind::Compound { .. }
-                | NodeKind::Intertwine { .. } => n
-                    .editing_children()
-                    .iter()
-                    .filter(|c| c.visible || !n.is_layer())
-                    .fold(None, |acc, n| craft_geom::union_opt(acc, bounds(n, count))),
-                NodeKind::Blend { children, spec } => {
-                    let children = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, bounds(c, count)));
-                    craft_geom::union_opt(children, spec.spine.as_ref().and_then(|s| s.bounds()))
-                }
-                _ => n.geometric_bounds(),
-            }
-        }
-        self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, bounds(n, count)))
+        self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, Affine::IDENTITY, count, None)))
     }
     /// Whether the source, boundary, and options produce finite copy transforms within the work limit.
     pub fn repeater_fit_valid(&self) -> bool {
@@ -1009,6 +1090,8 @@ impl RepeatSpec {
     }
     /// One copy of the repeated art placed by `m` (ids 0).
     fn copy(&self, instance: RepeatInstance) -> Node {
+        #[cfg(test)]
+        tests::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let paint = instance.color.map(|rgb| {
             let rgb = rgb.map(|value| f32::from(value) / 255.0);
             let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
@@ -1033,8 +1116,31 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        let copies: Vec<Node> = self.instances_from(doc, self.source_bounds()).into_iter().map(|instance| self.copy(instance)).collect();
-        match (&self.kind, self.boundary()) {
+        self.expand_with(doc, |_| true).unwrap_or_default()
+    }
+
+    /// The same expansion, reserving the cost of its output before cloning any source art.
+    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_with(doc, |instances| {
+            if instances == 0 {
+                return true;
+            }
+            let per_copy = self.repeated().iter().fold(1usize, |count, node| count.saturating_add(node.count_with_masks()));
+            let clipping = match (&self.kind, self.boundary()) {
+                (RepeatKind::Repeater(g), Some(b)) if g.clipped => b.count_with_masks().saturating_add(1),
+                _ => 0,
+            };
+            reserve(instances.saturating_mul(per_copy).saturating_add(clipping))
+        })
+    }
+
+    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        let instances = self.instances_from(doc, self.source_bounds());
+        if !fits(instances.len()) {
+            return None;
+        }
+        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
+        Some(match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let mut clip = (**b).clone();
                 zero_ids(&mut clip);
@@ -1046,7 +1152,7 @@ impl RepeatSpec {
                 vec![Node::new(NodeId(0), NodeKind::Group { children, clip: true })]
             }
             _ => copies,
-        }
+        })
     }
     /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
     pub fn bounds(&self, doc: Option<&Document>) -> Option<Rect> {
@@ -1169,6 +1275,7 @@ mod tests {
     use craft_geom::shapes;
 
     thread_local! {
+        pub(super) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static SOURCE_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static BUDGET_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1179,6 +1286,223 @@ mod tests {
 
     fn close(a: Vec2, b: Vec2) -> bool {
         (a - b).hypot() < 1e-9
+    }
+
+    #[test]
+    fn review_color_leaves_nested_boundary_unchanged() {
+        let mut spec = repeater(false);
+        Arc::make_mut(&mut spec.source[0]).appearance = Appearance::default_art().into();
+        let before = spec.boundary().unwrap().clone();
+        let mut n = Node::new(NodeId(99), NodeKind::Repeat(spec.clone()));
+        let color = Paint::solid(crate::color::Color::rgb(1.0, 0.0, 0.0));
+        color_repeat_copy(&mut n, &color);
+        let NodeKind::Repeat(r) = &n.kind else { panic!("repeat") };
+        assert_eq!(r.boundary().unwrap(), &before);
+        assert_eq!(r.repeated()[0].appearance.fill_paint(), color);
+        spec = r.clone();
+        assert!(!spec.expand(None).is_empty());
+    }
+
+    #[test]
+    fn review_print_budget_refuses_repeat_before_copying() {
+        let mask = || Box::new(crate::node::OpacityMask::new((*sq(0.0, 0.0, 10.0)).clone(), true));
+        let mut spec = repeater(true);
+        Arc::make_mut(&mut spec.source[0]).extras_mut().mask = Some(mask());
+        let mut repeated = Node::new(NodeId(20), NodeKind::Repeat(spec));
+        repeated.extras_mut().mask = Some(mask());
+        let repeated = Arc::new(repeated);
+        let envelope = Node::new(
+            NodeId(21),
+            NodeKind::Envelope {
+                content: vec![Arc::clone(&repeated)],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        for live in [repeated.as_ref(), &envelope] {
+            let expected = crate::live::expanded_group_hooks(live, Default::default());
+            let need = expected.count_with_masks();
+            COPIES_MADE.with(|n| n.set(0));
+            assert!(crate::live::expanded_group_bounded(live, Default::default(), need - 1).is_none());
+            COPIES_MADE.with(|n| assert_eq!(n.get(), 0, "refusing a layout must precede copying"));
+
+            let (placed, used) = crate::live::expanded_group_bounded(live, Default::default(), need).unwrap();
+            assert_eq!(placed, expected);
+            assert_eq!(used, need);
+        }
+    }
+
+    #[test]
+    fn review_transformed_clipped_repeater_bounds_include_lone_anchors() {
+        let mut r = repeater(true);
+        let boundary = Arc::make_mut(r.source.last_mut().unwrap());
+        let NodeKind::Path { path, .. } = &mut boundary.kind else { panic!("boundary path") };
+        let anchor = Point::new(200.0, 200.0);
+        path.subpaths.push(craft_geom::SubPath::polyline(&[anchor], false));
+        let n = Arc::new(Node::new(NodeId(20), NodeKind::Repeat(r)));
+        let to = Affine::rotate(0.3);
+        let actual = measured_node_bounds(&n, to, &NestedCount::new(None), None).unwrap();
+        let point = to * anchor;
+        assert!(actual.x1 >= point.x && actual.y1 >= point.y, "{actual:?} excludes {point:?}");
+    }
+
+    #[test]
+    fn review_warp_wrappers_share_layout_measurements() {
+        let mut source = sq(0.0, 0.0, 10.0);
+        for depth in 1..=5 {
+            let r = RepeatSpec::repeater(vec![source], sq(0.0, 0.0, 20.0));
+            let inner = Arc::new(Node::new(NodeId(20), NodeKind::Repeat(r.clone())));
+            source = Arc::new(Node::new(
+                NodeId(21),
+                NodeKind::Envelope {
+                    content: vec![inner],
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.2, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![source.clone()], sq(0.0, 0.0, 50.0));
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert!(outer.bounds(None).is_some());
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth + 1, "one measurement per layout at depth {depth}"));
+        }
+    }
+
+    #[test]
+    fn review_rotated_warp_measures_grid_in_warp_axes() {
+        for angle in [0.0, std::f64::consts::FRAC_PI_2] {
+            let grid = RepeatSpec {
+                kind: RepeatKind::Grid {
+                    h_spacing: 3.0,
+                    v_spacing: 0.0,
+                    rows: 1,
+                    cols: 4,
+                    grid_type: TileType::Grid,
+                    flip_rows: false,
+                    flip_cols: false,
+                },
+                source: vec![sq(0.0, 0.0, 10.0)],
+            };
+            let content = vec![Arc::new(Node::new(NodeId(20), NodeKind::Repeat(grid)))];
+            let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let frame = Affine::rotate(angle);
+            let expected = crate::live::envelope_bounds(&content, &kind, frame, Default::default()).unwrap();
+            let warp = Arc::new(Node::new(
+                NodeId(21),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(kind),
+                    frame: Box::new(frame),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![warp], sq(0.0, 0.0, 50.0));
+            let actual = outer.source_bounds().unwrap();
+            assert!((actual.width() - expected.width()).abs() < 1e-9, "{angle}: {actual:?} vs {expected:?}");
+            assert!((actual.height() - expected.height()).abs() < 1e-9, "{angle}: {actual:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn review_warp_grid_bounds_use_the_straightened_frame() {
+        let grid = RepeatSpec {
+            kind: RepeatKind::Grid {
+                h_spacing: 9.0,
+                v_spacing: 0.0,
+                rows: 1,
+                cols: 4,
+                grid_type: TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![sq(0.0, 0.0, 10.0)],
+        };
+        let angle = 0.4;
+        let frame = Affine::rotate(angle) * Affine::scale_non_uniform(2.0, 0.75);
+        let to = Affine::rotate(-angle);
+        let mut warp = Node::new(
+            NodeId(21),
+            NodeKind::Envelope {
+                content: vec![Arc::new(Node::new(NodeId(20), NodeKind::Repeat(grid)))],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 1.0,
+                editing: false,
+            },
+        );
+        warp.transform(frame, false);
+        let mut transformed = warp.clone();
+        transformed.transform(to, false);
+        let NodeKind::Envelope { frame, .. } = &transformed.kind else { panic!("Warp") };
+        assert_eq!(**frame, Affine::IDENTITY);
+        let expected = transformed.geometric_bounds().unwrap();
+        let mut outer = RepeatSpec::repeater(vec![Arc::new(warp)], sq(0.0, 0.0, 100.0));
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("Repeater") };
+        grid.angle = angle.to_degrees();
+        let RepeatKind::Repeater(grid) = &outer.kind else { panic!("Repeater") };
+        let measured = outer.source_in_frame(grid, outer.source_bounds(), &NestedCount::new(None)).unwrap();
+        assert!((expected.width() - measured.width()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+        assert!((expected.height() - measured.height()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn review_warp_empty_and_invalid_measurements_remain_cached() {
+        for invalid in [false, true] {
+            let mut inner = repeater(false);
+            if invalid {
+                let RepeatKind::Repeater(g) = &mut inner.kind else { panic!("grid") };
+                g.extent_w = 0.0;
+            } else {
+                inner.source.remove(0);
+            }
+            let envelope = Arc::new(Node::new(
+                NodeId(30),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(Node::new(NodeId(31), NodeKind::Repeat(inner)))],
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.2, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![envelope], sq(0.0, 0.0, 50.0));
+            let count = NestedCount::new(None);
+            assert!(outer.measured_layout(&count).bounds.is_none());
+            let measured = SOURCE_LAYOUTS.with(|n| n.get());
+            assert!(outer.measured_layout(&count).bounds.is_none());
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), measured));
+        }
+    }
+
+    #[test]
+    fn review_rotated_warp_reuses_failed_layout_for_blank_type_pass() {
+        let mut inner = repeater(false);
+        let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("grid") };
+        grid.extent_w = 0.0;
+        let envelope = Arc::new(Node::new(
+            NodeId(30),
+            NodeKind::Envelope {
+                content: vec![Arc::new(Node::new(NodeId(31), NodeKind::Repeat(inner)))],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::rotate(0.5)),
+                options: Default::default(),
+                fidelity: 1.0,
+                editing: false,
+            },
+        ));
+        let outer = RepeatSpec::repeater(vec![envelope], sq(0.0, 0.0, 50.0));
+        SOURCE_LAYOUTS.with(|n| n.set(0));
+        assert!(outer.source_bounds().is_none());
+        SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), 1, "both type passes share the refused layout"));
     }
 
     #[test]

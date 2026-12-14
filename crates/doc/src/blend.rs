@@ -1545,6 +1545,20 @@ fn center_of(n: &Node) -> Point {
 }
 
 impl Lerp {
+    /// Objects a generated step carries from the nearer key, including descendant masks.
+    fn step_objects(&self, first: bool) -> usize {
+        let base = if first { &self.a } else { &self.b };
+        match &self.shape {
+            Shape::Group { children, .. } => children.iter().fold(1usize, |n, c| n.saturating_add(c.step_objects(first))),
+            Shape::Path { pair, members: Some((a, b)), .. } if pair.len() > 1 => {
+                let counts = if first { a } else { b };
+                1 + if compound_counts_fit(counts, pair.len()) { counts.len() } else { pair.len() }
+            }
+            Shape::Other => base.count_with_masks() - base.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()),
+            _ => 1,
+        }
+    }
+
     /// Prepare `a` → `b`; `starts` as in [`PathPair::new`].
     pub fn new(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>)) -> Self {
         let shape = match (&a.kind, &b.kind) {
@@ -1792,7 +1806,7 @@ fn reordered(subs: Vec<SubPath>, order: &[usize]) -> Vec<SubPath> {
 /// that the member holding the first subpath of `order` goes first when there is a start head
 /// and the one holding its last goes last when there is an end head.
 fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: Option<&[usize]>, heads: (bool, bool)) -> Node {
-    let counts: Vec<usize> = if counts.iter().sum::<usize>() == total && !counts.contains(&0) { counts.to_vec() } else { vec![1; total] };
+    let counts: Vec<usize> = if compound_counts_fit(counts, total) { counts.to_vec() } else { vec![1; total] };
     let mut subs = path.subpaths.into_iter();
     let mut members: Vec<Vec<SubPath>> = counts.iter().map(|&c| subs.by_ref().take(c).collect()).collect();
     if let Some(order) = order {
@@ -1835,6 +1849,10 @@ fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, orde
     }
     let children = members.into_iter().map(|own| Arc::new(Node::path(NodeId(0), PathData::new(own), Appearance::default()))).collect();
     Node::new(NodeId(0), NodeKind::Compound { children, rule })
+}
+
+fn compound_counts_fit(counts: &[usize], total: usize) -> bool {
+    counts.iter().sum::<usize>() == total && !counts.contains(&0)
 }
 
 /// Interpolate text `x` → `y` into `o` (a copy of the nearer): the transform by its parts, an
@@ -2884,9 +2902,19 @@ fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
+    blend_expand_with(keys, spec, None).unwrap_or_default()
+}
+
+/// Evaluate with an optional placement budget, charging each key and step before copying it.
+pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: Option<fn(usize) -> bool>) -> Option<Vec<Node>> {
+    if let Some(reserve) = reserve
+        && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(k.count_with_masks())))
+    {
+        return None;
+    }
     let k = keys.len();
     if k < 2 {
-        return keys.iter().map(|n| (**n).clone()).collect();
+        return Some(keys.iter().map(|n| (**n).clone()).collect());
     }
     let rail = Rail::new(keys, spec);
     let (counts, _) = StepCount::default().blend(keys, spec, rail.as_ref());
@@ -2899,13 +2927,24 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
         out.push(key);
         let Some(b) = keys.get(i + 1) else { break };
         let n = counts.get(i).copied().unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
         let lerp = Lerp::new(a, b, (spec.start(i), spec.start(i + 1)));
+        let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
             // Even position of the step, then where the easing puts its shape and its colours.
             let u = j as f64 / (n + 1) as f64;
             // Easing needs a spine: a blend made without one keeps its steps evenly spaced.
             let eased = rail.is_some() && spec.eases_along_spine();
             let (t, tc) = (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u));
+            if let Some((reserve, costs)) = step_costs
+                && !reserve(costs[usize::from(t < 0.5)])
+            {
+                return None;
+            }
+            #[cfg(test)]
+            EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
             let mut s = lerp.at_eased(t, tc);
             if let Some(r) = &rail {
                 r.place(&mut s, i, t);
@@ -2913,11 +2952,39 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
             out.push(s);
         }
     }
-    out
+    Some(out)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static EXPANDED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_blend_placement_refuses_before_generating_steps() {
+        let key = |x| {
+            let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
+            Arc::new(Node::group(NodeId(2), vec![Arc::new(art)]))
+        };
+        let blend = Node::new(
+            NodeId(3),
+            NodeKind::Blend {
+                children: vec![key(0.0), key(50.0)],
+                spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() }),
+            },
+        );
+        EXPANDED_STEPS.with(|steps| steps.set(0));
+        assert!(crate::live::expanded_group_bounded(&blend, Default::default(), 6).is_none());
+        EXPANDED_STEPS.with(|steps| assert_eq!(steps.get(), 0, "the remaining budget cannot fit even one step"));
+        let expected = crate::live::expanded_group(&blend, None);
+        let cost = expected.count_with_masks();
+        let (actual, used) = crate::live::expanded_group_bounded(&blend, Default::default(), cost).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(used, cost);
+    }
+
     #[test]
     fn blend_start_eligibility_keeps_indices_through_skipped_paths() {
         let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], false));

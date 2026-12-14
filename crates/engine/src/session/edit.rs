@@ -19,6 +19,20 @@ pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
 }
 
+/// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
+fn refresh_repeater_dependents(st: &mut crate::DocState, before: &Document) {
+    if !cmd::repeater::refresh_backdrops(before, Arc::make_mut(&mut st.doc)) {
+        return;
+    }
+    if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), before, Arc::make_mut(&mut st.doc)) {
+        st.inline_resolved = Some((st.doc.clone(), m));
+    }
+    cmd::textwrap::refresh(before, Arc::make_mut(&mut st.doc));
+    if !st.doc.text_threads.is_empty() {
+        cmd::threads::reflow(before, Arc::make_mut(&mut st.doc));
+    }
+}
+
 impl Session {
     /// Takes committed renames, including history inverses, as (document uid, old name, new name).
     /// Consumes the same record as [`Self::take_swatch_changes`]; keeps the newest 64 renames.
@@ -233,13 +247,7 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
-                    if cmd::repeater::refresh_backdrops(&before, Arc::make_mut(&mut st.doc)) {
-                        // Only a refreshed sample can change bounds after the earlier wrap pass.
-                        cmd::textwrap::refresh(&before, Arc::make_mut(&mut st.doc));
-                        if !st.doc.text_threads.is_empty() {
-                            cmd::threads::reflow(&before, Arc::make_mut(&mut st.doc));
-                        }
-                    }
+                    refresh_repeater_dependents(st, &before);
                     if let Err(e) = symbol_synced {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {

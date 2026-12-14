@@ -837,26 +837,11 @@ pub struct Samples {
     invert: bool,
 }
 
-pub struct RgbSamples {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<[u8; 3]>,
-}
-
 impl Samples {
     /// Pixels `px` (`w`×`h`, 4 bytes each) over `region` at `scale` px/pt; `None` when there are
     /// fewer bytes than that.
     pub fn new(px: Vec<u8>, (w, h): (usize, usize), region: Rect, scale: f64, mono: bool, invert: bool) -> Option<Self> {
         (px.len() >= w.checked_mul(h)?.checked_mul(4)?).then_some(Self { px, w, h, region, scale, mono, invert })
-    }
-
-    /// The sampled art composited over white, as sRGB pixels. CMYK samples have no RGB values.
-    pub fn into_rgb(self) -> Option<RgbSamples> {
-        self.mono.then(|| {
-            let (rgba, _) = self.px.as_chunks::<4>();
-            let pixels = rgba.iter().take(self.w * self.h).map(|&[r, g, b, _]| [r, g, b]).collect();
-            RgbSamples { width: self.w, height: self.h, pixels }
-        })
     }
 
     /// The index of the pixel at document point `p`, `None` outside the samples.

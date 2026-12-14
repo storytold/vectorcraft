@@ -13,7 +13,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 
-use super::edit::{selected_roots, selection_roots};
+use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
@@ -730,12 +730,12 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 }
 
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
-    let roots = selected_roots(s)?;
+    let shape_mode =
+        matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
+    let roots = if shape_mode { selected_roots_for_pathfinder(s)? } else { selected_roots(s)? };
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
-    let shape_mode =
-        matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
     // An operand its clipping masks hide altogether is an empty shape for the operations whose
     // result it changes (Intersect gives nothing, Minus Front loses its back object, Minus Back its
     // front one, Crop its cropping shape); the others leave it out, which gives the same art.
@@ -743,6 +743,18 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let label = pf_label(op);
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     let (ids, no_area) = s.edit(label, |d, sel| {
+        let compound = roots.last().and_then(|id| d.parent_of(*id)).and_then(|id| d.node(id));
+        let into_compound = shape_mode && compound.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
+        if shape_mode
+            && let Some(NodeKind::Compound { children, rule: FillRule::NonZero }) = compound.map(|n| &n.kind)
+        {
+            // Pathfinder normalizes winding for standalone shapes. The replacement could then
+            // change how an untouched contour contributes to this compound's NonZero fill.
+            let selected: BTreeSet<_> = roots.iter().copied().collect();
+            if children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
+                return Err(EngineError::Other(format!("{label}: select all paths in the compound boundary")));
+            }
+        }
         // Build the stack (back → front); names are separate from paint/style identity.
         let mut no_area = false;
         let mut styles: Vec<Style> = vec![];
@@ -880,7 +892,14 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let r =
                 results.into_iter().find(|r| !r.path.is_empty()).ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             let style = styles.get(r.key as usize).ok_or_else(|| EngineError::Other(format!("{label}: lost track of a shape's style")))?;
-            let mut n = shape_node_styled(d, r.path, style);
+            let mut n = if into_compound {
+                // A compound reads the path data of its direct members. Keep all result contours
+                // in one path there so the parent can use them, including as a Repeater boundary.
+                Node::path(d.alloc_id(), r.path, Appearance::default())
+            } else {
+                shape_node(d, r.path, None)
+            };
+            style.apply(&mut n);
             n.name = match op {
                 // A subtraction keeps its surviving source's identity, even when unnamed.
                 PathfinderOp::MinusFront => names.first().cloned().flatten(),

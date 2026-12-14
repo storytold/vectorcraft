@@ -57,6 +57,9 @@ use plates::Separator;
 /// Most pages of a job, copies and inks included.
 pub const MAX_PAGES: usize = 2000;
 
+const SEPARATION_PLACEMENT_WARNING: &str =
+    "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
+
 /// A print job: the settings plus what one run decides.
 #[derive(Clone, Debug, Default)]
 pub struct PrintOptions {
@@ -191,6 +194,11 @@ pub fn keep_layers(nodes: &mut Vec<Arc<Node>>, which: PrintLayers) {
 /// only the layers that print, overprints in composite output as [`PrintAdvanced::overprints`]
 /// says, and black art overprinting in separations with [`PrintOutput::overprint_black`].
 pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, Document> {
+    prepare_printed_document(doc, set).0
+}
+
+/// The printed document and whether a placement limit left separation art live.
+fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, bool) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
     let mut kept = doc.clone();
@@ -198,8 +206,8 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
-    separation_overprint_black(&mut d, set);
-    Cow::Owned(d)
+    let placement_limited = separation_overprint_black(&mut d, set);
+    (Cow::Owned(d), placement_limited)
 }
 
 /// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
@@ -216,13 +224,16 @@ pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Documen
 /// gradient whose every stop is (every point of a freeform one), the characters' too, overprints. Rich black, RGB and Lab black,
 /// tints below 99.5%, and colors linked to a spot swatch or to Registration keep
 /// knocking out ([`OverprintBlack::default`]). Art that overprints already keeps doing so. A
-/// symbol instance that repaints its art is judged by the paints it prints with
+/// generated Repeat copy or symbol instance that repaints its art is judged by the paints it prints with
 /// ([`place_repainted_instances`]).
-fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) {
-    if set.output.mode != OutputMode::Separations || !set.output.overprint_black {
-        return;
+fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
+    if set.output.mode != OutputMode::Separations {
+        return false;
     }
-    place_repainted_instances(doc);
+    let placement_limited = place_repainted_instances(doc, set.output.overprint_black);
+    if !set.output.overprint_black {
+        return placement_limited;
+    }
     let mut spots = doc.spot_names();
     spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
     let op = OverprintBlack::default();
@@ -230,26 +241,34 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) {
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
+    placement_limited
 }
 
 /// Replace each symbol instance in `doc`'s layers and patterns whose own fill or stroke changes
 /// ([`vectorcraft_doc::symbol_overrides::SymbolOverride`]) or fill stain repaint its symbol's art
-/// ([`repaints`]), or whose symbol's art holds such an instance at any depth, with that art as
+/// ([`repaints`]), or whose symbol's art holds such an instance or a sampled Repeater at any depth, with that art as
 /// the instance prints it ([`Placing::instance`]). Then the same is done inside the art of the
 /// symbols type shows as inline graphics ([`inline_symbols`]), which draw their symbol's art as it
 /// is; the other symbols' own art stays as it is, and so do hidden objects and template layers.
+/// Live arrangements that contain these objects are evaluated before their source art changes.
 /// Once the layers and patterns, with the art placed for symbols already, hold
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
-fn place_repainted_instances(doc: &mut Document) {
-    let holders = repainting_symbols(doc);
+/// Returns whether a limit prevented placement.
+fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool {
+    let holders = repainting_symbols(doc, overprint_black);
     let art = || doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
-    if holders.is_empty() && !art().any(|n| holds_repaint(n, &holders)) {
-        return;
+    if holders.is_empty() && !art().any(|n| holds_repaint(n, &holders, overprint_black)) {
+        return false;
     }
     let held = art().map(|n| n.count_with_masks() as u64).fold(0u64, u64::saturating_add);
-    let mut placing =
-        Placing { holders, heights: vectorcraft_doc::depth::DrawnHeights::of(doc), budget: vectorcraft_doc::MAX_SYMBOL_NODES.saturating_sub(held) };
+    let mut placing = Placing {
+        holders,
+        overprint_black,
+        heights: vectorcraft_doc::depth::DrawnHeights::of(doc),
+        budget: vectorcraft_doc::MAX_SYMBOL_NODES.saturating_sub(held),
+        limited: false,
+    };
     // The art placed for an instance holds the instances inside it: each pass places those, up
     // to the depth objects are drawn to.
     for _ in 0..=vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
@@ -284,9 +303,10 @@ fn place_repainted_instances(doc: &mut Document) {
             }
         }
         if !changed {
-            return;
+            break;
         }
     }
+    placing.limited
 }
 
 /// The names of the symbols that type in `doc` shows as inline graphics, in its layers, symbols
@@ -309,29 +329,53 @@ fn inline_symbols(doc: &Document) -> HashSet<String> {
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
 /// its fill's stain or a generated Repeater color?
-fn repaints(n: &Node) -> bool {
+fn repaints(n: &Node, overprint_black: bool) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
-            || vectorcraft_doc::symbol_overrides::stain(n).is_some()
-            || n.extras().repeater_color.is_some())
+        && (n.extras().repeater_color.is_some()
+            || (overprint_black
+                && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
+                    || vectorcraft_doc::symbol_overrides::stain(n).is_some())))
 }
 
-/// Does `n`'s subtree hold a repainting instance ([`repaints`]) or an instance of one of the
+fn colors_repeater_copies(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.backdrop.colorizer == vectorcraft_doc::repeater::BackdropMode::BackdropContent))
+}
+
+fn shown_for_placement(n: &Node, blend_step: bool) -> bool {
+    (n.visible || blend_step) && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+}
+
+/// Does `n`'s subtree hold a sampled Repeater, a repainting instance ([`repaints`]) or an instance of one of the
 /// symbols `holders`?
-fn holds_repaint(n: &Node, holders: &HashSet<String>) -> bool {
-    repaints(n)
-        || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol))
-        || n.children().is_some_and(|c| c.iter().any(|c| holds_repaint(c, holders)))
+fn holds_repaint(n: &Node, holders: &HashSet<String>, overprint_black: bool) -> bool {
+    holds_repaint_in(n, holders, overprint_black, false)
 }
 
-/// The names of the symbols whose art holds a repainting instance ([`repaints`]) at any depth,
+fn holds_repaint_in(n: &Node, holders: &HashSet<String>, overprint_black: bool, blend_step: bool) -> bool {
+    if !shown_for_placement(n, blend_step) {
+        return false;
+    }
+    colors_repeater_copies(n)
+        || repaints(n, overprint_black)
+        || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol))
+        || match &n.kind {
+            NodeKind::Repeat(r) => r.repeated().iter().any(|c| holds_repaint(c, holders, overprint_black)),
+            _ => {
+                // Generated Blend steps make their keys and interpolated group members visible.
+                let blend_step = matches!(n.kind, NodeKind::Blend { .. }) || (blend_step && matches!(n.kind, NodeKind::Group { .. }));
+                n.children().is_some_and(|c| c.iter().any(|c| holds_repaint_in(c, holders, overprint_black, blend_step)))
+            }
+        }
+}
+
+/// The names of the symbols whose art holds a sampled Repeater or repainting instance ([`repaints`]) at any depth,
 /// through the instances of other symbols too.
-fn repainting_symbols(doc: &Document) -> HashSet<String> {
+fn repainting_symbols(doc: &Document, overprint_black: bool) -> HashSet<String> {
     let mut out = HashSet::new();
     loop {
         let before = out.len();
         for s in &doc.symbols {
-            if !out.contains(&s.name) && holds_repaint(&s.art, &out) {
+            if !out.contains(&s.name) && holds_repaint(&s.art, &out, overprint_black) {
                 out.insert(s.name.clone());
             }
         }
@@ -343,20 +387,33 @@ fn repainting_symbols(doc: &Document) -> HashSet<String> {
 
 /// What [`place_repainted_instances`] places instances with.
 struct Placing {
-    /// The symbols whose art holds a repainting instance ([`repainting_symbols`]).
+    /// The symbols whose art needs generated copies or repainting instances ([`repainting_symbols`]).
     holders: HashSet<String>,
+    overprint_black: bool,
     heights: vectorcraft_doc::depth::DrawnHeights,
     /// The objects left to place.
     budget: u64,
+    /// Whether a limit left any required art live.
+    limited: bool,
 }
 
 impl Placing {
-    /// `n`'s subtree, `n` placed `level` deep, with its instances that [`Self::instance`] places
-    /// placed, copying only the nodes on the way to them; `None` when there is none. Hidden
-    /// objects and template layers do not print and are left as they are.
+    fn check_limit<T>(&mut self, result: Option<T>) -> Option<T> {
+        self.limited |= result.is_none();
+        result
+    }
+
+    /// Generate sampled Repeater copies and place repainting instances ([`Self::instance`]) in
+    /// `n`'s subtree, with `n` placed `level` deep. Copy only changed ancestors; return `None`
+    /// when nothing needs placement. Hidden objects and template layers stay as they are.
     fn subtree(&mut self, doc: &Document, n: &Arc<Node>, level: usize) -> Option<Arc<Node>> {
-        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        if !shown_for_placement(n, false) {
             return None;
+        }
+        if matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. })
+            && holds_repaint(n, &self.holders, self.overprint_black)
+        {
+            return self.arrangement(doc, n, level).map(Arc::new);
         }
         if let Some(g) = self.instance(doc, n, level) {
             return Some(Arc::new(g));
@@ -377,6 +434,21 @@ impl Placing {
         Some(copy)
     }
 
+    /// Place the original layout before replacing its members or testing generated paints.
+    fn arrangement(&mut self, doc: &Document, n: &Node, level: usize) -> Option<Node> {
+        self.check_limit((self.budget > 0 && level <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH).then_some(()))?;
+        let limit = usize::try_from(self.budget).unwrap_or(usize::MAX);
+        let (mut g, used) = self.check_limit(vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+            vectorcraft_effects::expanded_live_group_bounded(Some(doc), n, limit)
+        }))?;
+        let left = self.check_limit(self.budget.checked_sub(used as u64))?;
+        self.check_limit((self.heights.deepest(&g, level) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH).then_some(()))?;
+        g.appearance.effects = n.appearance.effects.clone();
+        g.extras_mut().attrs = n.extras().attrs.clone();
+        self.budget = left;
+        Some(g)
+    }
+
     /// Symbol instance `n`, placed `level` deep, when it repaints its art ([`repaints`]) or its
     /// symbol is one of [`Self::holders`], as a group of that art placed as the exporter places
     /// it, with the instance's id, name, visibility, transparency, opacity mask, effects and
@@ -385,15 +457,15 @@ impl Placing {
     /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
     fn instance(&mut self, doc: &Document, n: &Node, level: usize) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-        if !repaints(n) && !self.holders.contains(symbol) {
+        if !repaints(n, self.overprint_black) && !self.holders.contains(symbol) {
             return None;
         }
         let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
         let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
         // The most objects placing it can make, counted before it is placed.
         let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
-        let left = self.budget.checked_sub(most)?;
-        let placed = doc.place_symbol_art(symbol, &art, *xf)?;
+        let left = self.check_limit(self.budget.checked_sub(most))?;
+        let placed = self.check_limit(doc.place_symbol_art(symbol, &art, *xf))?;
         let mut g = Node::group(n.id, vec![Arc::new(placed)]);
         g.name = n.name.clone();
         g.visible = n.visible;
@@ -407,9 +479,7 @@ impl Placing {
         g.appearance.effects = n.appearance.effects.clone();
         g.extras_mut().mask = n.extras().mask.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
-        if self.heights.deepest(&g, level) > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
-            return None;
-        }
+        self.check_limit((self.heights.deepest(&g, level) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH).then_some(()))?;
         self.budget = left;
         Some(g)
     }
@@ -470,8 +540,11 @@ pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
-        let doc = printed_document(doc, set);
+        let (doc, placement_limited) = prepare_printed_document(doc, set);
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
+        if placement_limited {
+            warnings.push(SEPARATION_PLACEMENT_WARNING.into());
+        }
         let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
@@ -785,4 +858,174 @@ fn marks_art(doc: &Document, marks: &PrinterMarks, l: &Layout, ink: Option<&Prin
     }
     let boxes = PageBoxes::new(l.trim, l.bleed, marks);
     crate::marks::art(doc, marks, &boxes, l.bleed, &info)
+}
+
+#[cfg(test)]
+mod repeater_review_tests {
+    use super::*;
+    #[test]
+    fn review_print_repeater_placement_respects_visibility_depth_and_budget() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, NodeId, RepeatKind, RepeatSpec};
+        let doc = Document::new(100.0, 100.0);
+        let square = |id, size| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(1, 10.0)], square(2, 20.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        let mut n = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(spec)));
+        let mut placing = Placing {
+            holders: HashSet::new(),
+            overprint_black: true,
+            heights: vectorcraft_doc::depth::DrawnHeights::of(&doc),
+            budget: 0,
+            limited: false,
+        };
+        assert!(placing.subtree(&doc, &n, 1).is_none());
+        assert!(placing.limited, "a sampled Repeater left live must flag the placement limit");
+        placing.limited = false;
+        placing.budget = vectorcraft_doc::MAX_SYMBOL_NODES;
+        assert!(placing.subtree(&doc, &n, vectorcraft_doc::depth::MAX_DRAWN_DEPTH + 1).is_none());
+        assert!(placing.limited, "a depth refusal must flag the placement limit");
+        assert!(placing.subtree(&doc, &n, 1).is_some());
+        let outer = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::clone(&n)], 0.0, 0.0))));
+        placing.budget = 1;
+        assert!(placing.subtree(&doc, &outer, 1).is_none());
+        assert_eq!(placing.budget, 1, "refusing the enclosing layout spends no budget");
+        placing.budget = vectorcraft_doc::MAX_SYMBOL_NODES;
+        let placed = placing.subtree(&doc, &outer, 1).unwrap();
+        let first = &placed.children().unwrap()[0].children().unwrap()[0];
+        assert!(matches!(first.kind, NodeKind::Repeat(_)), "the enclosing Grid Repeat is evaluated first");
+        Arc::make_mut(&mut n).visible = false;
+        placing.limited = false;
+        assert!(placing.subtree(&doc, &n, 1).is_none());
+        assert!(!placing.limited, "hidden art needs no placement");
+    }
+
+    #[test]
+    fn review_print_hidden_repeat_source_does_not_spend_placement_budget() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, NodeId, RepeatKind, RepeatSpec};
+        let doc = Document::new(100.0, 100.0);
+        let square = |id, size| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(1, 10.0)], square(2, 20.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        let mut hidden = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        hidden.visible = false;
+        let hidden = Arc::new(hidden);
+        let outer = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::clone(&hidden), square(5, 20.0)], 0.0, 0.0))));
+        for budget in [0, vectorcraft_doc::MAX_SYMBOL_NODES] {
+            let mut placing = Placing {
+                holders: HashSet::new(),
+                overprint_black: true,
+                heights: vectorcraft_doc::depth::DrawnHeights::of(&doc),
+                budget,
+                limited: false,
+            };
+            assert!(placing.subtree(&doc, &outer, 1).is_none());
+            assert!(!placing.limited, "a hidden Repeat source cannot require placement");
+            assert_eq!(placing.budget, budget);
+        }
+        let blend = Node::new(
+            NodeId(6),
+            NodeKind::Blend {
+                children: vec![hidden, square(5, 20.0)],
+                spec: Box::new(vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(3), ..Default::default() }),
+            },
+        );
+        assert!(vectorcraft_doc::live::expand_live(&blend).iter().any(|n| n.visible && colors_repeater_copies(n)));
+        assert!(holds_repaint(&blend, &HashSet::new(), false), "a Blend step can make its hidden key visible");
+    }
+
+    #[test]
+    fn review_print_flags_symbol_refused_after_sampled_repeat() {
+        use craft_geom::shapes;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+        use vectorcraft_doc::{Appearance, NodeId, RepeatKind, RepeatSpec, Symbol};
+
+        let square = |id, size| {
+            Arc::new(Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(0.0, 0.0, size, size)),
+                Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+            ))
+        };
+        let mut spec = RepeatSpec::repeater(vec![square(1, 10.0)], square(2, 20.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+        let repeat = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(spec)));
+        let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::IDENTITY });
+        instance
+            .extras_mut()
+            .symbol_overrides
+            .push(SymbolOverride { fill: Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))), ..Default::default() });
+        let instance = Arc::new(instance);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { dynamic: true, name: "Ink".into(), art: square(5, 10.0) });
+        let repeat_cost = vectorcraft_effects::expanded_live_group_bounded(Some(&doc), &repeat, usize::MAX).unwrap().1 as u64;
+        assert!(repeat_cost > 1, "the Repeater generates copies");
+        let group = Arc::new(Node::group(NodeId(6), vec![repeat, instance]));
+        let mut placing = Placing {
+            holders: HashSet::new(),
+            overprint_black: true,
+            heights: vectorcraft_doc::depth::DrawnHeights::of(&doc),
+            budget: repeat_cost,
+            limited: false,
+        };
+        let placed = placing.subtree(&doc, &group, 1).unwrap();
+        let children = placed.children().unwrap();
+        assert!(matches!(children[0].kind, NodeKind::Group { .. }));
+        assert!(matches!(children[1].kind, NodeKind::SymbolInstance { .. }));
+        assert!(placing.limited, "the remaining black override may knock out the cyan plate");
+
+        placing.budget = repeat_cost + 1;
+        placing.limited = false;
+        let placed = placing.subtree(&doc, &group, 1).unwrap();
+        assert!(matches!(placed.children().unwrap()[1].kind, NodeKind::Group { .. }));
+        assert!(!placing.limited, "a budget that fits both placements needs no warning");
+    }
+
+    #[test]
+    fn review_print_previews_report_separation_placement_limits() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        // The live instance is three levels deep. Each definition fits the saved tree limit.
+        // Expanding the Repeater adds a group around the copy and exceeds the drawing limit.
+        let mut remaining = MAX_DRAWN_DEPTH - 3;
+        while remaining > 0 {
+            let depth = remaining.min(MAX_DEPTH);
+            remaining -= depth;
+            for _ in 1..depth {
+                art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            }
+            let name = format!("Ink depth {remaining}");
+            doc.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        let boundary = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.clipped = false;
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let layer = doc.default_layer().unwrap();
+        assert_eq!(DrawnHeights::of(&doc).deepest(&repeater, 2), MAX_DRAWN_DEPTH);
+        doc.insert(Some(layer), usize::MAX, repeater).unwrap();
+
+        let mut set = PrintSettings::default();
+        let warned = |set: &PrintSettings| preview(&doc, set).unwrap().warnings.iter().any(|w| w == SEPARATION_PLACEMENT_WARNING);
+        assert!(!warned(&set), "composite jobs do not place art for separations");
+        set.output.mode = OutputMode::Separations;
+        assert!(warned(&set), "separation preview warns when the arrangement cannot be placed");
+        let opts = PrintOptions { settings: set, ..Default::default() };
+        assert!(plan(&doc, &opts).unwrap().warnings.iter().any(|w| w == SEPARATION_PLACEMENT_WARNING));
+    }
 }

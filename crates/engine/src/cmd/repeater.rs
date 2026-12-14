@@ -106,12 +106,12 @@ fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
     layer.children_mut()?.push(Arc::new(boundary.clone()));
     sampled_doc.layers = vec![Arc::new(layer)];
     let sampled = vectorcraft_render::Renderer::new().render(&sampled_doc, u32::from(w), u32::from(h), view, &opts);
-    let pixels = sampled.pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
     BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
 }
 
 /// Whether the boundary may paint differently through a definition it references, even when the
-/// boundary node itself is unchanged. Compare shared art roots by identity.
+/// boundary node itself is unchanged. Compare shared art roots by identity and rendering metadata by value.
 fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
     old.color_mode != doc.color_mode
         || old.color_profiles != doc.color_profiles
@@ -129,6 +129,8 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
         || old.symbols.len() != doc.symbols.len()
         || old.symbols.iter().zip(&doc.symbols).any(|(a, b)| a.name != b.name || !Arc::ptr_eq(&a.art, &b.art))
         || old.images != doc.images
+        || old.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE) != doc.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE)
+        || old.unknown.get(vectorcraft_doc::SYMBOL_SIZES) != doc.unknown.get(vectorcraft_doc::SYMBOL_SIZES)
         || old.unknown.get(vectorcraft_brush::DOC_KEY) != doc.unknown.get(vectorcraft_brush::DOC_KEY)
 }
 
@@ -378,10 +380,11 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(old) = grid_of(s, *r) else { continue };
         let mut g = old.clone();
         apply(p, &mut g, C)?;
-        if let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) {
-            if g.backdrop.reads_art() && g.backdrop.sample.is_none() {
-                g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
-            }
+        if let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind)
+            && g.backdrop.reads_art()
+            && g.backdrop.sample.is_none()
+        {
+            g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
         }
         if g != old {
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
@@ -476,4 +479,22 @@ fn tool(s: &mut Session, _: &Value) -> Result<Value> {
     s.select_tool(vectorcraft_tools::repeater::ID, view)?;
     s.set_tool_option("prev", &json!(prev));
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn review_nine_slice_changes_invalidate_backdrops() {
+        let old = Document::new(100.0, 100.0);
+        let mut new = old.clone();
+        assert!(!backdrop_resources_changed(&old, &new));
+        new.unknown.insert("unrelated".into(), json!(1));
+        assert!(!backdrop_resources_changed(&old, &new));
+        new.unknown.insert(vectorcraft_doc::SYMBOL_NINE_SLICE.into(), json!({"S":[1,2,3,4]}));
+        assert!(backdrop_resources_changed(&old, &new));
+        new.unknown.remove(vectorcraft_doc::SYMBOL_NINE_SLICE);
+        new.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"S":[40,20]}));
+        assert!(backdrop_resources_changed(&old, &new));
+    }
 }

@@ -272,7 +272,7 @@ fn backdrop_covers_fractional_last_row() {
     let id = id_of(&s.execute("object.repeater.make", &json!({"ids":[source.0,boundary.0],"boundary":boundary.0,"extentW":100,"extentH":0.345,"spaceX":0,"spaceY":0,"fixedTileCount":true,"clipped":false,"colorizer":"backdropContent"})).unwrap());
     let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!() };
     let copies = spec.expand(Some(&s.doc().unwrap().doc));
-    assert!(copies.len() > 2);
+    assert_eq!(copies.len(), 30, "all fractional rows must exist");
     let fill = copies.last().unwrap().children().unwrap()[0].appearance.fill_paint();
     let vectorcraft_doc::color::Paint::Solid { color, .. } = fill else { panic!() };
     assert!(color.to_rgba8(1.0)[0] < 10, "last row must not read outside as white");
@@ -481,4 +481,170 @@ fn uncolored_repeat_expansion_keeps_symbol_links() {
     let mut linked = false;
     s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| linked |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
     assert!(linked, "copies without sampled colors stay linked symbols");
+}
+
+#[test]
+fn review_compound_boundary_keeps_its_last_member() {
+    let mut s = session();
+    let (a, b) = shapes(&mut s);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.doc().unwrap().selection.objects[0];
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"ids":[art.0, compound.0],"boundary":compound.0})).unwrap());
+    s.execute("edit.clear", &json!({"ids":[b.0],"keepEmpty":true})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    for keep in [true, false] {
+        assert!(s.execute("edit.clear", &json!({"ids":[a.0],"keepEmpty":keep})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    let mut moved = (*before).clone();
+    assert!(moved.remove(a).is_err());
+    assert!(moved.move_node(a, Some(moved.layers[0].id), 0).is_err());
+    assert_eq!(moved, *before);
+    moved.move_node(a, Some(compound), 0).unwrap();
+    let path = moved.node(a).unwrap().clone();
+    moved.insert_beside(vec![(a, vec![path])], true).unwrap();
+    assert_eq!(moved, *before);
+    s.execute("object.repeat.release", &json!({"ids":[repeater.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids":[a.0],"keepEmpty":true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(compound).unwrap().children().unwrap().is_empty());
+}
+
+#[test]
+fn review_pathfinder_refuses_partial_nonzero_boundary_edits() {
+    let mut s = session();
+    let outer = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let hole = rect(&mut s, 30.0, 30.0, 40.0, 40.0);
+    select(&mut s, &[outer, hole]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    s.edit("Set boundary winding", |doc, _| {
+        let node = doc.node_mut(boundary).unwrap();
+        let NodeKind::Compound { children, rule } = &mut node.kind else { panic!("compound boundary") };
+        *rule = craft_geom::FillRule::NonZero;
+        let outer = children[0].path_data().unwrap().subpaths[0].clone();
+        let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut children[1]).kind else { panic!("hole path") };
+        let contains = |hole: &craft_geom::SubPath, point| {
+            let ring = craft_geom::PathData::new(vec![outer.clone(), hole.clone()]);
+            craft_geom::hit::fill_contains(&ring.to_bezpath(), *rule, point)
+        };
+        let center = craft_geom::Point::new(50.0, 50.0);
+        if contains(&path.subpaths[0], center) {
+            path.subpaths[0].reverse();
+        }
+        assert!(!contains(&path.subpaths[0], center));
+        assert!(contains(&path.subpaths[0], craft_geom::Point::new(10.0, 10.0)));
+        Ok(())
+    })
+    .unwrap();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[art.0, boundary.0],"boundary":boundary.0})).unwrap();
+    select(&mut s, &[hole]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.pathfinder.unite", &json!({})).is_err(), "partial Pathfinder must preserve the hole");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn review_pathfinder_replaces_all_members_of_a_compound_boundary() {
+    for (x, y) in [(0.0, 0.0), (125.0, 25.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let b = rect(&mut s, x, y, 10.0, 10.0);
+        select(&mut s, &[a, b]);
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let compound = s.doc().unwrap().selection.objects[0];
+        let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+        s.execute("object.repeater.make", &json!({"ids":[art.0, compound.0],"boundary":compound.0})).unwrap();
+
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        let before = doc.clone();
+        assert!(doc.wrap(&[a, b], |children| Node::group(NodeId(999), children)).is_err());
+        assert_eq!(doc, before);
+        assert!(doc.wrap(&[a, b, art], |_| before.node(a).unwrap().clone()).is_err());
+        assert_eq!(doc, before, "a path inserted into a different container cannot keep the boundary");
+
+        select(&mut s, &[a, b]);
+        s.execute("object.pathfinder.unite", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let members = doc.node(compound).unwrap().children().unwrap();
+        let [member] = members.as_slice() else { panic!("Unite must leave one member") };
+        let path = member.path_data().unwrap();
+        assert_eq!(path.bounds(), before.node(compound).unwrap().geometric_bounds());
+        if x > 100.0 {
+            assert_eq!(path.subpaths.len(), 2, "the replacement keeps both disjoint contours");
+        }
+    }
+}
+
+#[test]
+fn repeat_makers_wrap_explicit_or_multiple_repeater_targets() {
+    for command in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
+        let mut s = session();
+        shapes(&mut s);
+        let first = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute(command, &json!({})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+
+        let wrapped = id_of(&s.execute(command, &json!({"ids":[first.0]})).unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(first), Some(wrapped));
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        shapes(&mut s);
+        let second = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        select(&mut s, &[first, second]);
+        let wrapped = id_of(&s.execute(command, &json!({})).unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(first), Some(wrapped));
+        assert_eq!(s.doc().unwrap().doc.parent_of(second), Some(wrapped));
+    }
+}
+
+#[test]
+fn review_inline_bounds_follow_refreshed_backdrop() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    s.edit("Inline symbol", |d, _| {
+        let square = |id, r| Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let mut r =
+            RepeatSpec::repeater(vec![square(d.alloc_id(), Rect::new(0.0, 0.0, 10.0, 10.0))], square(d.alloc_id(), Rect::new(0.0, 0.0, 100.0, 20.0)));
+        let RepeatKind::Repeater(g) = &mut r.kind else { panic!("grid") };
+        g.clipped = false;
+        g.extent_w = 30.0;
+        g.extent_h = 20.0;
+        g.fixed_tile_count = true;
+        g.backdrop.scaling = BackdropMode::BackdropContent;
+        let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(r)));
+        d.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art });
+        Ok(())
+    })
+    .unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x":0,"y":30,"text":"one two three","size":12,"area":{"width":100,"height":60}})).unwrap());
+    s.execute("text.insertInline", &json!({"id":text.0,"at":0,"symbol":"Inline"})).unwrap();
+    let measure = |d: &vectorcraft_doc::Document| {
+        let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+        (t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds, t.cached_bounds)
+    };
+    let before = measure(&s.doc().unwrap().doc);
+    s.edit("Boundary color", |d, _| {
+        let NodeKind::Repeat(r) = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("repeat") };
+        Arc::make_mut(r.source.last_mut().unwrap()).appearance.set_fill(Paint::solid(Color::WHITE));
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let after = measure(d);
+    let mut resolved = (**d).clone();
+    resolved.resolve_inline_art();
+    assert_eq!(after.0, measure(&resolved).0);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+    let (layout, _) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(after.1, Some(layout.bounds));
 }

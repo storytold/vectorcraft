@@ -517,8 +517,17 @@ impl Document {
 
     /// The node at index path `path` (as [`Document::index_path`] gives it).
     pub fn node_at(&self, path: &[usize]) -> Option<&Node> {
+        self.node_arc_at(path).map(Arc::as_ref)
+    }
+
+    /// The node `id` as the document holds it. Pointer identity tracks copy-on-write edits.
+    pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
+        self.node_arc_at(&self.index_path(id)?)
+    }
+
+    fn node_arc_at(&self, path: &[usize]) -> Option<&Arc<Node>> {
         let (first, rest) = path.split_first()?;
-        let mut cur: &Node = self.layers.get(*first)?;
+        let mut cur = self.layers.get(*first)?;
         for &i in rest {
             cur = cur.children()?.get(i)?;
         }
@@ -625,15 +634,13 @@ impl Document {
     /// Remove a node and return it.
     pub fn remove(&mut self, id: NodeId) -> Result<Arc<Node>, DocError> {
         let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
-        self.remove_at(id, &path)
+        self.remove_at(id, &path, false)
     }
 
     /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
-    fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
+    fn remove_at(&mut self, id: NodeId, path: &[usize], keeps_compound_member: bool) -> Result<Arc<Node>, DocError> {
         let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
-        if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.node_at(up)
-            && r.boundary().is_some_and(|b| b.id == id)
-        {
+        if self.removes_repeater_boundary(up, &[(idx, 0)], |_| keeps_compound_member) {
             return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
         }
         let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
@@ -655,7 +662,8 @@ impl Document {
         if let Some(n) = self.node_at(&path) {
             self.check_ruler_guide_place(n, parent)?;
         }
-        let n = self.remove_at(id, &path)?;
+        let same_parent = parent.is_some() && parent == path.split_last().and_then(|(_, up)| self.node_at(up)).map(|n| n.id);
+        let n = self.remove_at(id, &path, same_parent)?;
         let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
             index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
         } else {
@@ -699,7 +707,7 @@ impl Document {
     /// each listed node where it is, until the nodes removed since it was built are half its
     /// entries; otherwise it is cleared.
     pub fn remove_many(&mut self, ids: &[NodeId]) -> Result<Vec<Arc<Node>>, DocError> {
-        let places = self.places(ids, true)?;
+        let places = self.places(ids, true, |_| false)?;
         // Each listed node's place in the cache's table, while the cache has it where it is.
         let gone = self.index.get().and_then(|cache| {
             let listed = places.iter().flat_map(|(up, kids)| kids.iter().map(move |&(i, k)| (up, i, k)));
@@ -733,15 +741,38 @@ impl Document {
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
-        let places = self.places(ids, true)?;
+        let places = self.places(ids, false, |_| false)?;
         let last = ids.len().checked_sub(1);
         let found = places.iter().find_map(|(up, kids)| kids.iter().find(|(_, k)| Some(*k) == last).map(|(i, _)| (up.clone(), *i)));
         let Some((up, i)) = found else { return Err(DocError::Invalid("nothing to wrap".into())) };
+        // The replacement can keep a compound boundary valid only in its destination.
+        if places.iter().any(|(parent, kids)| self.removes_repeater_boundary(parent, kids, |k| Some(k) == last)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
+        let needs_path = places.get(&up).is_some_and(|kids| self.removes_repeater_boundary(&up, kids, |_| false));
         // The parent and each node it is in move down by the listed nodes before them.
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
-        let node = make(self.take(places, ids.len())?);
+        let node = if needs_path {
+            // Build from the original nodes before mutating the tree so a refused replacement is atomic.
+            let mut inputs = vec![None; ids.len()];
+            for (parent, kids) in &places {
+                let children = self.node_at(parent).and_then(Node::children).ok_or(DocError::NoNode(ids[0]))?;
+                for &(i, k) in kids {
+                    inputs[k] = children.get(i).cloned();
+                }
+            }
+            let inputs = inputs.into_iter().collect::<Option<Vec<_>>>().ok_or(DocError::NoNode(ids[0]))?;
+            let node = make(inputs);
+            if node.path_data().is_none() {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
+            self.take(places, ids.len())?;
+            node
+        } else {
+            make(self.take(places, ids.len())?)
+        };
         let id = node.id;
         let children = self.children_at(&to).ok_or_else(|| DocError::Invalid("the container of the listed objects is gone".into()))?;
         let at = at.min(children.len());
@@ -756,7 +787,7 @@ impl Document {
     /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors, true)?;
+        let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             if !replace {
@@ -774,7 +805,7 @@ impl Document {
     /// a Repeater boundary is allowed: insertion below keeps that boundary last.
     pub fn insert_below(&mut self, items: Vec<(NodeId, Vec<Node>)>) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors, false)?;
+        let places = self.places(&anchors, false, |_| true)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
@@ -787,8 +818,9 @@ impl Document {
 
     /// Where each of `ids` is ([`Places`]). Fails with `NoNode` for an id that is not in the tree,
     /// is listed twice or lies inside another listed node. With `protect_boundary`, also
-    /// refuse anchors whose removal or replacement would change a Repeater boundary.
-    fn places(&self, ids: &[NodeId], protect_boundary: bool) -> Result<Places, DocError> {
+    /// refuse removing the boundary or its last path unless `keeps_compound_member` says the
+    /// operation retains or replaces a compound member there.
+    fn places(&self, ids: &[NodeId], protect_boundary: bool, keeps_compound_member: impl Fn(usize) -> bool) -> Result<Places, DocError> {
         let paths = self.index_paths(ids.iter().copied());
         let mut places = Places::new();
         for (k, id) in ids.iter().enumerate() {
@@ -815,15 +847,26 @@ impl Document {
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
         }
-        for id in ids {
-            if protect_boundary
-                && let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.parent_of(*id).and_then(|p| self.node(p))
-                && r.boundary().is_some_and(|b| b.id == *id)
-            {
-                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
-            }
+        if protect_boundary && places.iter().any(|(up, kids)| self.removes_repeater_boundary(up, kids, &keeps_compound_member)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
         }
         Ok(places)
+    }
+
+    /// Protect a boundary itself and the last usable member of a compound boundary.
+    fn removes_repeater_boundary(&self, up: &[usize], kids: &[(usize, usize)], keeps_compound_member: impl Fn(usize) -> bool) -> bool {
+        let Some(parent) = self.node_at(up) else { return false };
+        let removing = |i: &usize| kids.binary_search_by_key(i, |(j, _)| *j).is_ok();
+        if let NodeKind::Repeat(r) = &parent.kind {
+            return r.boundary().is_some() && removing(&r.source.len().saturating_sub(1));
+        }
+        let NodeKind::Compound { children, .. } = &parent.kind else { return false };
+        let boundary = up.split_last().is_some_and(
+            |(_, above)| matches!(self.node_at(above).map(|n| &n.kind), Some(NodeKind::Repeat(r)) if r.boundary().is_some_and(|b| b.id == parent.id)),
+        );
+        boundary
+            && !kids.iter().any(|&(_, k)| keeps_compound_member(k))
+            && !children.iter().enumerate().any(|(i, c)| c.path_data().is_some() && !removing(&i))
     }
 
     /// Take the nodes `places` lists out of their parents and return them in the order of the list,

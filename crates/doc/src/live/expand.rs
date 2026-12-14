@@ -3,7 +3,6 @@ use super::mesh::GradientMesh;
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
-    blend_expand,
 };
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
@@ -96,6 +95,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 }
 
 pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
+    if PlacementBudget::refused() {
+        return n.clone();
+    }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
     if w.options.distort_appearance
@@ -237,6 +239,7 @@ pub(crate) fn mesh_warp_image_with(
         e.embedded_profile = false;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
+        PlacementBudget::refuse();
         return g;
     }
     // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
@@ -460,11 +463,17 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     let _generating = Generating::enter();
     match &n.kind {
-        NodeKind::Blend { children, spec } => blend_expand(children, spec),
+        NodeKind::Blend { children, spec } => {
+            crate::blend::blend_expand_with(children, spec, PlacementBudget::active().then_some(PlacementBudget::reserve)).unwrap_or_default()
+        }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
+        NodeKind::Repeat(r) if PlacementBudget::active() => r.expand_bounded(hooks.symbols, PlacementBudget::reserve).unwrap_or_default(),
         NodeKind::Repeat(r) => r.expand(hooks.symbols),
         NodeKind::PlacedDocument(p) => p.art(n),
+        NodeKind::Intertwine { children } if PlacementBudget::active() => {
+            crate::intertwine::expand_bounded(children, PlacementBudget::reserve).unwrap_or_default()
+        }
         NodeKind::Intertwine { children } => crate::intertwine::expand(children),
         NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
         _ => vec![n.clone()],
@@ -476,14 +485,31 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
     expanded_group_hooks(n, outline.into())
 }
 
+/// Like [`expanded_group_hooks`], with a generation budget for placed copies and image warps.
+/// Return the group and its object count, or `None` if the budget is exceeded.
+pub fn expanded_group_bounded(n: &Node, hooks: Hooks, limit: usize) -> Option<(Node, usize)> {
+    let _budget = PlacementBudget::enter(limit);
+    let group = expanded_group_hooks(n, hooks);
+    if PlacementBudget::refused() {
+        return None;
+    }
+    let used = group.count_with_masks();
+    (used <= limit).then_some((group, used))
+}
+
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
+    let clipped = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped));
+    if PlacementBudget::active() {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+        // A clipped Repeater's expansion already includes the group that becomes its root.
+        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!clipped))) {
+            return Node::group(n.id, vec![]);
+        }
+    }
     let mut expanded = expand_live_hooks(n, hooks);
-    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
-        && expanded.len() == 1
-        && expanded[0].clips()
-    {
+    let mut g = if clipped && expanded.len() == 1 && expanded[0].clips() {
         let mut clip = expanded.remove(0);
         clip.id = n.id;
         clip
@@ -551,6 +577,47 @@ std::thread_local! {
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+std::thread_local! {
+    // None outside bounded placement, Err once a producer refuses its expansion.
+    static PLACEMENT_LEFT: std::cell::Cell<Option<Result<usize, ()>>> = const { std::cell::Cell::new(None) };
+}
+
+struct PlacementBudget(Option<Result<usize, ()>>);
+
+impl PlacementBudget {
+    fn enter(limit: usize) -> Self {
+        Self(PLACEMENT_LEFT.replace(Some(Ok(limit))))
+    }
+
+    fn active() -> bool {
+        PLACEMENT_LEFT.get().is_some()
+    }
+
+    fn refused() -> bool {
+        PLACEMENT_LEFT.get() == Some(Err(()))
+    }
+
+    fn refuse() {
+        if Self::active() {
+            PLACEMENT_LEFT.set(Some(Err(())));
+        }
+    }
+
+    fn reserve(count: usize) -> bool {
+        PLACEMENT_LEFT.get().is_none_or(|left| {
+            let left = left.and_then(|left| left.checked_sub(count).ok_or(()));
+            PLACEMENT_LEFT.set(Some(left));
+            left.is_ok()
+        })
+    }
+}
+
+impl Drop for PlacementBudget {
+    fn drop(&mut self) {
+        PLACEMENT_LEFT.set(self.0);
+    }
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
@@ -565,11 +632,18 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
+        if !PlacementBudget::reserve(n) {
+            return false;
+        }
         match GENERATED_LEFT.get() {
             None => true,
             Some(left) => {
                 GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                n <= left
+                if n > left {
+                    PlacementBudget::refuse();
+                    return false;
+                }
+                true
             }
         }
     }
@@ -622,4 +696,41 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
         });
     }
     o
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn review_warp_generation_refusal_aborts_bounded_placement() {
+        let image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "fixture".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let warp = Node::new(
+            NodeId(2),
+            NodeKind::Envelope {
+                content: vec![Arc::new(image)],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 0.0,
+                editing: false,
+            },
+        );
+        let (_, cost) = expanded_group_bounded(&warp, Hooks::default(), 1000).unwrap();
+        assert!(cost > 2, "the image produces mesh pieces");
+        let _generating = Generating::enter();
+        assert!(Generating::charge(MAX_GENERATED - mesh_warp_cost(4) + 1));
+        assert!(expanded_group_bounded(&warp, Hooks::default(), 1000).is_none(), "missing mesh pieces must refuse the arrangement");
+    }
 }
