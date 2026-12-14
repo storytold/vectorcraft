@@ -1294,6 +1294,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
                 json!({ "assets": ids })
             })
         }
+        // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
+        "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),
         "css.exportFile" => crate::panels::css_properties::export_file(app, p),
         // File → Print…: its dialog; with params, print (or save the job as a PDF) without it.
