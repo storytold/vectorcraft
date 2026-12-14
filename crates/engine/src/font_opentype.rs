@@ -1,7 +1,10 @@
 use crate::font_design::Letters;
 use std::collections::BTreeMap;
 use unicode_script::{Script as WritingSystem, UnicodeScript};
-use write_fonts::{FontBuilder, tables::name::Name};
+use write_fonts::{
+    FontBuilder,
+    tables::{glyf::SimpleGlyph, name::Name},
+};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -286,27 +289,27 @@ impl Features {
     }
 
     fn bearing_reference(&self, letters: &Letters, ch: char, masters: &BTreeMap<char, char>) -> Result<i16, String> {
-        let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
         if self.true_type_bearings == Some(false) {
+            let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
             return Ok(crate::font_formats::cubic_bounds(path)?.x_min);
         }
-        let outline = if let Some((heavy, _)) = masters.get(&ch).and_then(|master| letters.get(master)) {
-            crate::font_design::masters(path, heavy)?.0
-        } else {
-            crate::font_design::outline(path)?
-        };
-        Ok(outline.bbox.x_min)
+        Ok(Self::true_type_metric_outline(letters, ch, masters)?.bbox.x_min)
+    }
+
+    fn true_type_metric_outline(letters: &Letters, ch: char, masters: &BTreeMap<char, char>) -> Result<SimpleGlyph, String> {
+        let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
+        if let Some((heavy, _)) = masters.get(&ch).and_then(|master| letters.get(master)) {
+            return Ok(crate::font_design::masters(path, heavy)?.0);
+        }
+        crate::font_design::outline(path)
     }
 
     pub(crate) fn metric_contour_glyphs(&self, is_sample: bool) -> Result<std::collections::BTreeSet<char>, String> {
-        let mut preserved = std::collections::BTreeSet::new();
+        let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
         for (base, master) in self.metric_masters()? {
             if self.glyph_metrics.contains_key(&base) || (!is_sample && self.glyph_metrics.contains_key(&master)) {
                 preserved.extend([base, master]);
             }
-        }
-        if is_sample {
-            preserved.extend(self.glyph_metrics.keys().copied());
         }
         Ok(preserved)
     }
@@ -314,22 +317,38 @@ impl Features {
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
         self.validate_metrics(letters)?;
         self.apply_advances(letters);
+        if self.glyph_metrics.is_empty() {
+            return Ok(());
+        }
+        let masters = self.metric_masters()?;
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
+        let mut positioned = Vec::new();
         for &ch in &sampled {
             let Some(metric) = self.glyph_metrics.get(&ch) else { continue };
-            let bearing = self.default_bearing(letters, ch)?;
-            let offset = f64::from(metric.left_bearing) - f64::from(bearing);
-            letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0.apply_affine(craft_geom::Affine::translate((offset, 0.)));
+            let path = if self.true_type_bearings == Some(false) {
+                let (source, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
+                let bearing = crate::font_formats::cubic_bounds(source)?.x_min;
+                let offset = f64::from(metric.left_bearing) - f64::from(bearing);
+                craft_geom::Affine::translate((offset, 0.)) * source
+            } else {
+                let glyph = Self::true_type_metric_outline(letters, ch, &masters)?;
+                let offset = crate::font_design::bearing_translation(&glyph, metric.left_bearing);
+                let glyph = crate::font_design::translate_glyph(glyph, offset)?;
+                crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?
+            };
+            positioned.push((ch, path));
+        }
+        // Every placement measures the original paths, including any sampled master.
+        for (ch, path) in positioned {
+            letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0 = path;
         }
         // The bearing comparison needs compatible masters. Resolve their fills only after positioning them.
-        if !self.glyph_metrics.is_empty() {
-            for ch in self.metric_contour_glyphs(true)?.intersection(&sampled) {
-                let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
-                let outline = craft_geom::PathData::from_bezpath(path);
-                *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
-                    .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
-                    .to_bezpath();
-            }
+        for ch in self.metric_contour_glyphs(true)?.intersection(&sampled) {
+            let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
+            let outline = craft_geom::PathData::from_bezpath(path);
+            *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
+                .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
+                .to_bezpath();
         }
         Ok(())
     }

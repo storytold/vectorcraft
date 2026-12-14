@@ -498,6 +498,66 @@ fn collect_outlines(
 mod tests {
     use super::*;
 
+    fn metric_artboards(outlines: [(char, BezPath); 2]) -> crate::Result<Document> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (ch, outline)) in outlines.into_iter().enumerate() {
+            let x = index as f64 * 640.;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = ch.to_string();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let drawing = Affine::new([1., 0., 0., -1., x + 120., 800.]) * outline;
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&drawing), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.exportFont", error.to_string()))?;
+        }
+        Ok(doc)
+    }
+
+    #[test]
+    fn standalone_font_metrics_align_kerning_and_exported_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Q-100,200 0,0 Z M-60,0 L0,0 L0,400 L-60,400 Z")
+            .map_err(|error| bad(command, error.to_string()))?;
+        let doc = metric_artboards([('A', glyph), ('V', Rect::new(0., 0., 220., 400.).to_path(0.1))])?;
+        let settings = json!({"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let features: Features = serde_json::from_value(settings.clone()).map_err(|error| bad(command, error.to_string()))?;
+        let mut positioned = collect_outlines(&doc, "", 800, true, 40, Some("AV"), &features).map_err(|error| bad(command, error))?;
+        features.apply_kerning_metrics(&mut positioned, "AV").map_err(|error| bad(command, error))?;
+        let suggested_left = positioned[&'A'].0.bounding_box().x0;
+
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let response = session.execute(command, &json!({"format":"ttf","family":"Metrics","autoSpace":true,"margin":40,"features":settings}))?;
+        let bytes =
+            response["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing exported A."))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(id, &mut pen).ok_or_else(|| bad(command, "Missing exported outline."))?;
+        let bounds = pen.0.finish().and_then(|path| path.compute_tight_bounds()).ok_or_else(|| bad(command, "Missing exported ink."))?;
+        assert!((suggested_left - f64::from(bounds.left())).abs() < 0.1, "suggestions x={suggested_left}, export x={}", bounds.left());
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_measures_unmoved_weight_masters_at_the_coordinate_limit() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let outline = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 C-20,380 -20,20 0,0 Z").map_err(|error| bad(command, error.to_string()))?;
+        let doc = metric_artboards([('A', outline.clone()), ('B', outline)])?;
+        let features = json!({"weightMasters":"B=A","glyphMetrics":{
+            "A":{"advance":600,"leftBearing":-16000},"B":{"advance":600,"leftBearing":0}
+        }});
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Master Limits","autoSpace":true,"features":features}))?;
+        let result = session.execute(command, &json!({"sample":"AB","autoSpace":true,"features":features}))?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AB -")), "{result}");
+        Ok(())
+    }
+
     #[test]
     fn custom_metric_masters_keep_contours_for_suggestions_and_full_export() -> crate::Result<()> {
         use craft_geom::{Rect, shapes};
