@@ -243,6 +243,8 @@ pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
             Paint::Solid { color: lerp_color(x, y, t), swatch: Some(sa.clone()), tint: lerp_f32(*ta, *tb, t) }
         }
         (Paint::Solid { color: x, .. }, Paint::Solid { color: y, .. }) => Paint::solid(lerp_color(x, y, t)),
+        // Two keys with one gradient (a point key that took the other key's) keep it, swatch link included.
+        (Paint::Gradient(ga), Paint::Gradient(gb)) if ga == gb => a.clone(),
         (Paint::Gradient(ga), Paint::Gradient(gb)) => match lerp_gradient(ga, gb, t) {
             Some(g) => Paint::Gradient(Box::new(g)),
             None => (if t < 0.5 { a } else { b }).clone(),
@@ -1134,8 +1136,9 @@ pub struct PathPair {
 impl PathPair {
     /// `starts`: the anchor of each path its blend starts from (the Blend tool's clicks), counted
     /// through its subpaths in order. Subpaths with neither start, when closed, start where they
-    /// twist least. Between entirely open keys, a picked end sets its key's direction and the
-    /// other key matches it unless its end was picked too. Each turned key reverses as a whole.
+    /// twist least. A closed subpath paired with a point keeps its start and direction unless a
+    /// start is picked. Between entirely open keys, a picked end sets its key's direction and
+    /// the other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
         Self::with_open_turns(a, b, starts, open_key_turns(a, b, la, lb))
@@ -1159,6 +1162,7 @@ impl PathPair {
             // Classified before `grow`, whose splits of a zero-length segment can land a rounding
             // error away from the point.
             let points = (point_of(&sa), point_of(&sb));
+            let can_align = points.0.is_none() && points.1.is_none();
             let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
             let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
             let explicit = ka.is_some() || kb.is_some();
@@ -1188,7 +1192,7 @@ impl PathPair {
             // one first runs from its end nearer the closed one's start, so its direction does not
             // change the steps. A key that is a single point is not folded: it takes the other key's
             // segments below.
-            let folded = sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1 && points.0.is_none() && points.1.is_none();
+            let folded = can_align && sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1;
             if folded {
                 if !sa.closed {
                     if ka.is_none() {
@@ -1205,8 +1209,9 @@ impl PathPair {
                     ob.fold = Some(0.0);
                 }
             }
-            let closed = sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
-            if closed && !folded && (sa.area() * sb.area()) < 0.0 {
+            // A point supplies neither a winding nor a start for the other contour to match.
+            let align_closed = can_align && sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
+            if align_closed && !folded && (sa.area() * sb.area()) < 0.0 {
                 ob.reverse();
                 reverse_closed(&mut sb);
             }
@@ -1237,7 +1242,7 @@ impl PathPair {
                 }
                 (None, None) => {}
             }
-            if closed && !explicit {
+            if align_closed && !explicit {
                 let r = best_rotation(&sa, &sb);
                 if r != 0 && (ob.closed || ob.fold.is_some()) {
                     ob.rotate(arc_fraction(&sb, r));
@@ -1560,6 +1565,11 @@ fn is_point_key(n: &Node) -> bool {
     }
 }
 
+/// Whether a non-point key supplies the appearance stack for a point key via [`paint_like`].
+fn supplies_point_paint(shape: &Node) -> bool {
+    matches!(shape.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
 /// A conservative box for the reach of steps near single point keys ([`is_point_key`]).
 /// Groups pair child by child as in [`Lerp::new`] when their clip flags match and clipping groups
 /// have the same child count. Each child pair inherits the widest outset of the enclosing paired
@@ -1619,6 +1629,17 @@ fn paints(i: &AppearanceItem) -> bool {
         }
 }
 
+/// Pairs of `(shape slot, point item)` indexes for painted rows, matching fills and strokes in order.
+fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<Item = (usize, usize)> {
+    let painted_point_items = point.items.iter().enumerate().filter(|(_, item)| paints(item));
+    let mut fills = painted_point_items.clone().filter(|(_, item)| item.is_fill());
+    let mut strokes = painted_point_items.filter(|(_, item)| !item.is_fill());
+    shape.items.iter().enumerate().filter(|(_, item)| paints(item)).filter_map(move |(slot, item)| {
+        let (index, _) = if item.is_fill() { fills.next() } else { strokes.next() }?;
+        Some((slot, index))
+    })
+}
+
 /// The appearance of a key that is a single point (`point`) made to show what the other key
 /// (`shape`) shows: `point` takes `shape`'s fills and strokes, so a stroked shape blends to a point
 /// in stroked steps and none of them gains the point's fill. Where both keys paint fills (or
@@ -1627,11 +1648,8 @@ fn paints(i: &AppearanceItem) -> bool {
 /// interpolate.
 fn paint_like(point: &mut Appearance, shape: &Appearance) {
     let mut items = shape.items.clone();
-    for fill in [true, false] {
-        let own = point.items.iter().filter(|i| i.is_fill() == fill && paints(i));
-        for (slot, mine) in items.iter_mut().filter(|i| i.is_fill() == fill && paints(i)).zip(own) {
-            *slot = mine.clone();
-        }
+    for (slot, index) in point_paint_pairs(point, shape) {
+        items[slot] = point.items[index].clone();
     }
     point.items = items;
 }
@@ -1667,9 +1685,12 @@ impl Lerp {
             | (NodeKind::SymbolInstance { .. }, NodeKind::SymbolInstance { .. })
             | (NodeKind::Image(_), NodeKind::Image(_))
             | (NodeKind::PlacedDocument(_), NodeKind::PlacedDocument(_)) => Shape::Placed,
-            // A clicked start point asks for anchors to be paired; the path route does that.
+            // A clicked start point asks for anchors to be paired, and a point key blended to a key
+            // that is not one takes that key's paint; the path route does both.
             (NodeKind::Path { live: Some(la), .. }, NodeKind::Path { live: Some(lb), .. })
-                if let Some(parts) = live_rect_pair(la, lb).filter(|_| starts == (None, None)) =>
+                if starts == (None, None)
+                    && is_point_key(a) == is_point_key(b)
+                    && let Some(parts) = live_rect_pair(la, lb) =>
             {
                 Shape::LiveRect(Box::new(parts))
             }
@@ -2065,11 +2086,23 @@ fn paints_difference(pairs: &[(&Paint, &Paint)]) -> Option<f64> {
 
 /// Largest channel difference (0..1, see [`paint_difference`]) between the solid colors of two
 /// keys: their top fill and stroke, the runs of two text objects paired as [`lerp_text`] pairs
-/// them, and the members of two groups paired as [`Lerp::new`] pairs them. `None` when any of
-/// these holds a gradient or a pattern, whose steps Smooth Color counts by distance.
+/// them, and the members of two groups paired as [`Lerp::new`] pairs them. When a point is paired
+/// with a shape, compare the rows the point's own fills and strokes replace via [`paint_like`].
+/// `None` when any compared paint is a gradient or pattern, so Smooth Color counts steps by distance.
 fn color_distance(a: &Node, b: &Node) -> Option<f64> {
-    let mut d =
-        paints_difference(&[(&a.appearance.fill_paint(), &b.appearance.fill_paint()), (&a.appearance.stroke_paint(), &b.appearance.stroke_paint())])?;
+    let point_pair = match (is_point_key(a), is_point_key(b)) {
+        (true, false) if supplies_point_paint(b) => Some((a, b)),
+        (false, true) if supplies_point_paint(a) => Some((b, a)),
+        _ => None,
+    };
+    let mut d = if let Some((point, shape)) = point_pair {
+        let pairs: Vec<_> = point_paint_pairs(&point.appearance, &shape.appearance)
+            .map(|(slot, index)| (point.appearance.items[index].paint(), shape.appearance.items[slot].paint()))
+            .collect();
+        paints_difference(&pairs)?
+    } else {
+        paints_difference(&[(&a.appearance.fill_paint(), &b.appearance.fill_paint()), (&a.appearance.stroke_paint(), &b.appearance.stroke_paint())])?
+    };
     match (&a.kind, &b.kind) {
         (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
             for (x, y) in ca.iter().zip(cb) {
@@ -5325,6 +5358,135 @@ mod tests {
         // Clicks at two places draw more than one point: that key keeps its own paint.
         let step = Lerp::new(&square, &clicks(&[(200.0, 0.0), (220.0, 0.0)]), (None, None)).at(0.75);
         assert_eq!(step.appearance.fill_paint(), Paint::solid(Color::BLACK));
+    }
+
+    #[test]
+    fn smooth_color_counts_a_points_stroke_paired_with_a_lower_row() {
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 2.0);
+        square.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 2.0)));
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)),
+            Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 2.0),
+        );
+        for (a, b) in [(&square, &point), (&point, &square)] {
+            assert!(blend_step_count(a, b, BlendSpacing::SmoothColor, 0.0) > 1);
+        }
+    }
+
+    #[test]
+    fn a_point_key_keeps_an_inherited_gradient_swatch_link() {
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.swatch = Some("Shading".into());
+        let square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::Gradient(Box::new(gradient)), Paint::None, 0.0);
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)),
+            Appearance::basic(Paint::None, Paint::None, 0.0),
+        );
+        let step = Lerp::new(&square, &point, (None, None)).at(0.75);
+        let Paint::Gradient(g) = step.appearance.fill_paint() else { panic!("an inherited gradient fill") };
+        assert_eq!(g.swatch.as_deref(), Some("Shading"));
+    }
+
+    #[test]
+    fn a_closed_point_key_preserves_the_painted_keys_start_and_direction() {
+        // Against a point, summing the squared distances in this anchor order rounds higher
+        // than summing them from the second anchor.
+        let anchors = [Point::ZERO, Point::new(10.0, 0.0), Point::new(9.0, 10.0), Point::new(4.0, 7.0)];
+        let contour = SubPath::polyline(&anchors, true);
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.swatch = Some("Shading".into());
+        let mut appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 2.0);
+        appearance.stroke_mut().unwrap_or_else(|| panic!("a stroke")).gradient_mode = StrokeGradientMode::Along;
+        let painted = Node::path(NodeId(1), PathData::single(contour.clone()), appearance);
+        let p = Point::new(20.0, 0.0);
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[p; 4], true)), Appearance::default());
+
+        for (a, b, t) in [(&painted, &point, 0.25), (&point, &painted, 0.75)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let path = step.path_data().unwrap_or_else(|| panic!("a path step"));
+            let subpath = &path.subpaths[0];
+            assert_eq!(subpath.anchors[0].p, anchors[0].lerp(p, 0.25));
+            assert!(subpath.area() * contour.area() > 0.0, "the step keeps the painted key's direction");
+            let Paint::Gradient(g) = step.appearance.stroke_paint() else { panic!("a gradient stroke") };
+            assert_eq!(g.swatch.as_deref(), Some("Shading"));
+        }
+    }
+
+    #[test]
+    fn a_solid_blended_to_a_linked_gradient_of_its_color_drops_the_link() {
+        let solid = Paint::solid(Color::BLACK);
+        let Paint::Solid { color, swatch, tint } = &solid else { panic!("a solid paint") };
+        let mut gradient = GradientPaint::new(solid_gradient(*color, swatch.as_deref(), *tint, &Gradient::default()));
+        gradient.swatch = Some("Shading".into());
+        let gradient = Paint::Gradient(Box::new(gradient));
+        for (a, b) in [(&solid, &gradient), (&gradient, &solid)] {
+            let Paint::Gradient(g) = lerp_paint(a, b, 0.5) else { panic!("a gradient step") };
+            assert_eq!(g.swatch, None);
+        }
+    }
+
+    #[test]
+    fn smooth_color_skips_a_hidden_gradient_row_next_to_a_point() {
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut hidden = crate::appearance::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+        hidden.visible = false;
+        square.appearance.items.push(AppearanceItem::Fill(hidden));
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        for (a, b) in [(&square, &point), (&point, &square)] {
+            assert!(blend_step_count(a, b, BlendSpacing::SmoothColor, 0.0) > 1);
+        }
+    }
+
+    #[test]
+    fn smooth_color_skips_an_inherited_gradient_row_next_to_a_point() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let square = smooth_key((0.0, 0.0), (40.0, 40.0), gradient, Paint::solid(Color::BLACK), 2.0);
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::ZERO], false)),
+            Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 2.0),
+        );
+        for (a, b) in [(&square, &point), (&point, &square)] {
+            assert!(blend_step_count(a, b, BlendSpacing::SmoothColor, 0.0) > 1);
+        }
+    }
+
+    #[test]
+    fn smooth_color_uses_distance_when_both_keys_paint_the_same_gradient_stroke() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::BLACK), gradient.clone(), 2.0);
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::ZERO], false)),
+            Appearance::basic(Paint::solid(Color::rgb(0.01, 0.0, 0.0)), gradient, 2.0),
+        );
+        for (a, b) in [(&square, &point), (&point, &square)] {
+            assert_eq!(color_distance(a, b), None);
+        }
+    }
+
+    #[test]
+    fn a_zero_size_live_rectangle_blends_as_a_point_key() {
+        let mut rect = rounded(0.0, 40.0, 40.0, 0.0);
+        rect.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        let mut point = rounded(200.0, 0.0, 0.0, 0.0);
+        point.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+
+        for (a, b, t) in [(&rect, &point, 0.75), (&point, &rect, 0.25)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            assert!(matches!(step.kind, NodeKind::Path { live: None, .. }));
+            assert!(!step.appearance.has_drawn_fill());
+            assert!(step.appearance.has_drawn_stroke());
+        }
+        let other = rounded(300.0, 0.0, 0.0, 0.0);
+        let step = Lerp::new(&point, &other, (None, None)).at(0.5);
+        assert!(matches!(step.kind, NodeKind::Path { live: Some(_), .. }), "two point keys keep the live rectangle route");
     }
 
     #[test]
