@@ -4,16 +4,18 @@
 //!
 //! The settings are the `document.exportPdf` options, so agents fill the dialog through the
 //! host's JSON fields (`ui.dialog.set`). OK runs `document.exportPdf` through [`io::export_pdf`];
-//! the Summary is `document.pdfSettings`, and its Save Summary… writes it to a text file
-//! (`ui.pdfSummary.save`). Opened from Export As with Use Artboards off, the dialog has no Artboards
+//! the Summary is `document.pdfSettings`, whose export in memory runs as a background job (in line on
+//! the web) while the Summary says the document is being checked, and its Save Summary… writes it to a
+//! text file once that check ends (`ui.pdfSummary.save`). Opened from Export As with Use Artboards off, the dialog has no Artboards
 //! group, and OK writes one page of the visible art's bounds through [`io::export`]; opened from
 //! Export Selection, the page is the selection's crop.
 //!
 //! The same dialog edits a preset (from Edit → PDF Presets): a name and description instead of the
 //! preset and artboards, and OK saves the preset.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
 use craft::ui::patterns::form_dialogs::{
     HostedPdfExport, ParamResult, PdfArtboards, PdfExportAnswer, PdfExportMode, PdfExportWords, PdfPresetEvent, PresetDraft,
@@ -21,13 +23,15 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::PresetError;
 use craft::ui::runtime::env::{Label, UnitKind};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Unit;
+use vectorcraft_doc::cancel::{self, CancelToken};
+use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::fileio::{SaveMode, pdf};
+use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, default_preset_name};
 
 use super::host::{HeldOptions, open_held_with};
-use crate::{VectorcraftApp, io};
+use crate::{VectorcraftApp, file_asks, io};
 
 /// The `pending` reply of a save that waits for the Save PDF dialog.
 const PENDING: &str = "savePdf";
@@ -58,8 +62,14 @@ pub(crate) struct SavePdfOpen {
     pub(crate) job: Option<SavePdfJob>,
     /// The saved preset the editor edits (empty: a new one).
     editing: String,
-    /// The document check, with the key of everything it was computed from.
-    checked: Option<(egui::Id, Result<Vec<String>, String>)>,
+    /// The document check, with the key and file-access scope it was computed under.
+    checked: Option<(egui::Id, ScopeHandle, Result<Vec<String>, String>)>,
+    /// The document check still running on a worker.
+    checking: Option<Checking>,
+    /// The key and scope of a check that stopped before returning a result.
+    stopped: Option<(egui::Id, ScopeHandle)>,
+    /// A Save Summary… press waiting for the check of its settings and document.
+    save_summary_for: Option<PendingSummary>,
     shown_warnings: Vec<String>,
     /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
     flattener_preset: Option<String>,
@@ -208,7 +218,17 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
     // The flattener preset it opens with is the one a later choice is compared with, before any frame too.
     let flattener_preset = Some(dialog.settings().flattener_preset.clone());
     let id = dialogs.with(|host| host.open(dialog));
-    app.save_pdf = Some(SavePdfOpen { id, job, editing, checked: None, shown_warnings: Vec::new(), flattener_preset });
+    app.save_pdf = Some(SavePdfOpen {
+        id,
+        job,
+        editing,
+        checked: None,
+        checking: None,
+        stopped: None,
+        save_summary_for: None,
+        shown_warnings: Vec::new(),
+        flattener_preset,
+    });
     Ok(Value::Null)
 }
 
@@ -245,6 +265,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// What the dialog filed since the last frame.
 struct Filed {
     settings: Value,
+    fields: Value,
     events: Vec<PdfPresetEvent>,
     custom: bool,
     showing_summary: bool,
@@ -257,13 +278,18 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     let Some(dialogs) = app.dialogs() else { return false };
     let id = open.id;
     let filed = dialogs.with(|host| {
-        host.get_mut_by_id::<HostedPdfExport>(id).map(|d| Filed {
-            settings: Value::Object(settings_json(d.settings())),
-            events: d.take_preset_events(),
-            custom: d.take_custom_flattener(),
-            showing_summary: d.json_fields().as_ref().and_then(|f| f["section"].as_str()) == Some("summary"),
-            save_summary: d.take_save_summary().is_some(),
-            ok: d.take_ok(),
+        host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
+            let mut fields = d.json_fields().unwrap_or_default();
+            let section = fields.as_object_mut().and_then(|fields| fields.remove("section"));
+            Filed {
+                settings: Value::Object(settings_json(d.settings())),
+                fields,
+                events: d.take_preset_events(),
+                custom: d.take_custom_flattener(),
+                showing_summary: section.as_ref().and_then(Value::as_str) == Some("summary"),
+                save_summary: d.take_save_summary().is_some(),
+                ok: d.take_ok(),
+            }
         })
     });
     let Some(filed) = filed else {
@@ -289,29 +315,69 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     }
     follow_flattener_preset(open, &filed.settings);
     let source = check_source(app, open);
-    // Only Summary shows the document report, which generates a PDF in memory. Editing options
-    // uses the widget's own settings and range checks; Export reports its actual write result.
-    let warnings = if filed.save_summary || (filed.showing_summary && filed.ok.is_none()) {
+    // Only Summary shows the document report, which generates a PDF in memory on a worker. Editing
+    // options uses the widget's own settings and range checks; Export reports its actual write result.
+    let settings = with_custom(open, filed.settings);
+    let mut fields = filed.fields;
+    // The dialog's JSON leaves out the passwords and the job's Custom… flattener options.
+    for key in ["security", "flattener"] {
+        if let Some(value) = settings.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    if filed.ok.is_some() {
+        open.checking = None;
+        open.save_summary_for = None;
+    } else if filed.save_summary {
+        // The check and write may run on later frames, so keep the scope and origin of the press.
+        open.save_summary_for = Some(PendingSummary {
+            fields,
+            saved_presets: summary_presets(app),
+            document: app.session.active().map(|st| (st.uid, st.doc.clone())),
+            scope: ScopeHandle::capture(),
+            automated: app.automation_asked(),
+        });
+    } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, &fields)) {
+        open.save_summary_for = None;
+        let message = tl!("Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
+        app.status(message);
+        announce(ctx, message, Politeness::Polite);
+        ctx.request_repaint();
+    }
+    let scope = open.save_summary_for.as_ref().map_or_else(ScopeHandle::capture, |pending| pending.scope.clone());
+    let (warnings, done) = if open.save_summary_for.is_some() || (filed.showing_summary && filed.ok.is_none()) {
         match &source {
-            Ok(()) => {
-                let settings = with_custom(open, filed.settings);
-                worded(check(app, open, &settings))
-            }
-            Err(e) => worded(&Err(e.clone())),
+            Ok(()) => match check(app, open, &settings, &scope, false, filed.save_summary) {
+                Some(checked) => (worded(checked), Some(checked.map(|_| ()).map_err(str::to_owned))),
+                None => (worded(Ok(&[CHECKING.to_string()])), None),
+            },
+            Err(e) => (worded(Err(e)), Some(Err(e.clone()))),
         }
     } else {
-        Vec::new()
+        // A stale check is canceled even when the Summary is hidden.
+        if let Some(stale) = &open.checking
+            && (stale.key != summary_key(app, &settings) || !stale.scope.same_reads(&scope))
+        {
+            stale.cancel.cancel();
+        }
+        (Vec::new(), None)
     };
-    let words = filed.save_summary.then(|| app.host.words().set::<PdfExportWords>());
+    // A Save Summary… whose check has ended: a failed check refuses the write, as `ui.pdfSummary.save` does.
+    let finished = done.is_some() && source.is_ok();
+    let save_summary = done.and_then(|done| open.save_summary_for.take().map(|pending| (pending, done)));
+    let words = save_summary.is_some().then(|| app.host.words().set::<PdfExportWords>());
     let summary = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
         show_presets(app, open, d);
-        show_warnings(open, d, warnings, Some(ctx));
+        show_warnings(open, d, warnings, finished, Some(ctx));
         words.as_ref().map(|words| d.summary_text(words))
     });
-    if filed.save_summary {
+    if let Some((PendingSummary { scope, automated, .. }, done)) = save_summary {
         // The button is taken as a request; format its text with this frame's settings and warnings.
-        let saved = source.and_then(|()| write_summary(app, Some(id), None, &summary.ok_or(NOT_OPEN)?));
+        let saved = done.and_then(|()| {
+            let text = summary.ok_or(NOT_OPEN)?;
+            scope.run(|| file_asks::as_automated(app, automated, |app| write_summary(app, Some(id), None, &text)))
+        });
         if let Err(e) = saved
             && e != "cancelled"
         {
@@ -630,22 +696,153 @@ fn export_art(app: &mut VectorcraftApp, mut p: Value, selection: bool) -> Result
     io::export(app, Some("pdf"), path, &super::export_as::exported(selection, p))
 }
 
+/// What the Summary's warnings say while the document check runs.
+const CHECKING: &str = "Checking the document…";
+/// Why a document check gave no result.
+const CHECK_STOPPED: &str = "the document check stopped before it finished";
+
+/// The command whose check [`check`] runs, and whose name its errors carry.
+const SUMMARY_COMMAND: &str = "document.pdfSettings";
+
+/// A document check running on a worker for the fields, document and presets of `key`. Dropping it cancels
+/// the check, and its result is not read.
+struct Checking {
+    key: egui::Id,
+    scope: ScopeHandle,
+    result: mpsc::Receiver<Result<Vec<String>, String>>,
+    cancel: CancelToken,
+}
+
+/// A Save Summary… press waiting for the check of its settings and document.
+struct PendingSummary {
+    fields: Value,
+    saved_presets: String,
+    document: Option<(u64, Arc<Document>)>,
+    /// The file-access scope for a new check and the write.
+    scope: ScopeHandle,
+    /// Automation pressed the button ([`VectorcraftApp::automation_asked`]): the write runs as its.
+    automated: bool,
+}
+
+impl PendingSummary {
+    /// Whether the fields, presets and document content still match the press, allowing font relayout.
+    fn matches(&self, app: &VectorcraftApp, fields: &Value) -> bool {
+        self.fields == *fields
+            && self.saved_presets == summary_presets(app)
+            && match (&self.document, app.session.active()) {
+                (Some((uid, doc)), Some(st)) => *uid == st.uid && st.same_content(doc),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The document's warnings for `settings` (`document.pdfSettings` with an export in memory), kept
 /// until a field, the document, the saved PDF or flattener presets, the loaded color profiles or the
-/// available fonts change.
-fn check<'a>(app: &mut VectorcraftApp, open: &'a mut SavePdfOpen, settings: &Value) -> &'a Result<Vec<String>, String> {
+/// available fonts change, or the caller needs a scope with different read access. The export runs on a
+/// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
+/// and its result dropped. The frame waits for it to end before starting another; `wait` replaces it at once.
+fn check<'a>(
+    app: &VectorcraftApp,
+    open: &'a mut SavePdfOpen,
+    settings: &Value,
+    scope: &ScopeHandle,
+    wait: bool,
+    pressed: bool,
+) -> Option<Result<&'a [String], &'a str>> {
     let key = summary_key(app, settings);
-    if open.checked.as_ref().is_some_and(|(k, _)| *k != key) {
+    // After a worker stops, keep showing the error for this key and scope. Only a new press, the
+    // command, or a change of key or scope retries, so repeated failures cannot drive a repaint loop.
+    if !pressed && !wait && open.stopped.as_ref().is_some_and(|(k, s)| *k == key && s.same_reads(scope)) {
+        return Some(Err(CHECK_STOPPED));
+    }
+    open.stopped = None;
+    if open.checked.as_ref().is_some_and(|(k, s, _)| *k != key || !s.same_reads(scope)) {
         open.checked = None;
     }
-    &open
-        .checked
-        .get_or_insert_with(|| {
-            let warnings = summary_settings(app, settings)
-                .map(|v| v["warnings"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default());
-            (key, warnings)
-        })
-        .1
+    if open.checked.is_none() {
+        // A canceled check is stale even when the fields are back to its own: it may end without a result.
+        if let Some(stale) = open.checking.as_ref().filter(|c| c.key != key || !c.scope.same_reads(scope) || c.cancel.is_cancelled()) {
+            if !wait {
+                stale.cancel.cancel();
+                if matches!(stale.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    return None;
+                }
+            }
+            // Dropping it cancels the worker and drops its receiver.
+            open.checking = None;
+        }
+        if open.checking.is_none() {
+            match scope.clone().run(|| start_check(app, key, settings)) {
+                Ok(checking) => open.checking = Some(checking),
+                Err(e) => open.checked = Some((key, scope.clone(), Err(e))),
+            }
+        }
+        if let Some(c) = &open.checking {
+            let received = match (wait, c.result.try_recv()) {
+                (_, Ok(r)) => Ok(r),
+                (true, Err(mpsc::TryRecvError::Empty)) => c.result.recv(),
+                (false, Err(mpsc::TryRecvError::Empty)) => return None,
+                (_, Err(mpsc::TryRecvError::Disconnected)) => Err(mpsc::RecvError),
+            };
+            let (key, scope) = (c.key, c.scope.clone());
+            open.checking = None;
+            match received {
+                Ok(result) => open.checked = Some((key, scope, result)),
+                Err(_) => {
+                    open.stopped = Some((key, scope));
+                    return Some(Err(CHECK_STOPPED));
+                }
+            }
+        }
+    }
+    open.checked.as_ref().map(|(_, _, r)| r.as_ref().map(Vec::as_slice).map_err(String::as_str))
+}
+
+/// Start the check of the document for `settings`, the fields of `key`, on a worker. Validate the options
+/// and snapshot the document here. The worker checks for cancellation before encoding and reports errors
+/// found while writing the PDF, such as an artboard range outside the document.
+fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<Checking, String> {
+    let check = pdf::document_check(&app.session, SUMMARY_COMMAND, settings).map_err(|e| e.to_string())?;
+    let (tx, result) = mpsc::channel();
+    let stop = CancelToken::new();
+    let token = stop.clone();
+    let ctx = app.ui_ctx.clone();
+    // The automation roots in force here are in force there, as for a background export.
+    let scope = ScopeHandle::capture();
+    let worker_scope = scope.clone();
+    let job = move || {
+        let warnings = worker_scope
+            .run(|| {
+                vectorcraft_engine::guard::catch_panic(|| {
+                    cancel::scope(&token, None, || {
+                        cancel::check().map_err(|e| e.to_string())?;
+                        check.warnings().map_err(|e| e.to_string())
+                    })
+                })
+            })
+            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+        // The dialog may have closed, or its fields changed, and dropped the receiver; nothing waits then.
+        if tx.send(warnings).is_ok()
+            && let Some(ctx) = ctx
+        {
+            ctx.request_repaint();
+        }
+    };
+    app.jobs().spawn("pdf-summary", Box::new(job));
+    Ok(Checking { key, scope, result, cancel: stop })
+}
+
+/// The saved presets used by the Summary.
+fn summary_presets(app: &VectorcraftApp) -> String {
+    let prefs = &app.session.prefs;
+    serde_json::to_string(&(&prefs.pdf_presets, &prefs.flattener_presets)).unwrap_or_default()
 }
 
 /// The stamp of what [`check`] reads: the `settings`, the active document and its revision, the saved
@@ -654,18 +851,26 @@ fn check<'a>(app: &mut VectorcraftApp, open: &'a mut SavePdfOpen, settings: &Val
 /// and the available fonts (which decide what is embedded or outlined).
 fn summary_key(app: &VectorcraftApp, settings: &Value) -> egui::Id {
     let document = app.session.active().map(|s| (s.uid, s.revision));
-    let prefs = &app.session.prefs;
-    let presets = serde_json::to_string(&(&prefs.pdf_presets, &prefs.flattener_presets)).unwrap_or_default();
+    let presets = summary_presets(app);
     let shared = (vectorcraft_color::cms::profiles_generation(), vectorcraft_text::FontDb::global().generation());
     egui::Id::unique((settings.to_string(), document, presets, shared))
 }
 
-/// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
-fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, ctx: Option<&egui::Context>) {
+/// The pump runs after the dialog paints. Repaint when the next frame will show different warnings,
+/// and announce when the checking line appears or the `finished` check's warnings replace it.
+fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, finished: bool, ctx: Option<&egui::Context>) {
     if warnings != open.shown_warnings {
+        let checking = worded(Ok(&[CHECKING.to_string()]));
+        let announce_started = warnings == checking;
+        let announce_finished = finished && open.shown_warnings == checking;
         dialog.set_host_warnings(warnings.clone());
         open.shown_warnings = warnings;
         if let Some(ctx) = ctx {
+            if announce_started {
+                announce(ctx, tl!("Checking the document for the Summary."), Politeness::Polite);
+            } else if announce_finished {
+                announce(ctx, tl!("The document check finished. The Summary lists its warnings."), Politeness::Polite);
+            }
             ctx.request_repaint();
         }
     }
@@ -673,20 +878,12 @@ fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings:
 
 /// The host warnings of a document check: its warnings, or the error that refused it, in the
 /// interface language.
-fn worded(checked: &Result<Vec<String>, String>) -> Vec<String> {
+fn worded(checked: Result<&[String], &str>) -> Vec<String> {
     let lang = crate::i18n::current();
     match checked {
         Ok(warnings) => warnings.iter().map(|w| crate::i18n::message(lang, w)).collect(),
         Err(e) => vec![crate::i18n::message(lang, e)],
     }
-}
-
-/// `document.pdfSettings` for the dialog's `document.exportPdf` params `p`, with the document's
-/// warnings (an export in memory).
-fn summary_settings(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let mut q = p.clone();
-    q["includeDocument"] = json!(true);
-    app.session.execute("document.pdfSettings", &q).map_err(|e| e.to_string())
 }
 
 /// The UI command that writes the Summary to a text file.
@@ -699,11 +896,11 @@ pub(crate) fn summary_open(app: &VectorcraftApp) -> bool {
 
 /// `ui.pdfSummary.save {path}`: write the open Save PDF dialog's (or preset editor's) Summary as
 /// text to `path` (the web downloads it under the path's file name). The check of the document is
-/// the one the dialog shows, and a document that fails it refuses the write. The Summary uses the
-/// dialog's flattener preset and the saved presets as they are now, as the next frame would show
-/// them, even when they changed since the last frame. The dialog stays open
-/// and the document is not changed → `{path, bytes}`. A missing, empty or non-string `path` is an
-/// error that writes nothing.
+/// the one the dialog shows when it used the same read access as the command. The command waits for
+/// its check to finish and refuses the write if it fails. The Summary uses the dialog's flattener
+/// preset and the saved presets as they are now, as the next frame would show them, even when they
+/// changed since the last frame. The dialog stays open and the document is not changed → `{path, bytes}`.
+/// A missing, empty or non-string `path` is an error that writes nothing.
 pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let key = "path";
     let path = match p.get(key) {
@@ -720,7 +917,8 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
     write_summary(app, None, path, &text?)
 }
 
-/// The Summary text of the open dialog `open`, after the document check.
+/// The Summary text of the open dialog `open`, after the document check; the dialog shows the check's
+/// result, its error included.
 fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String, String> {
     check_source(app, open)?;
     let Some(dialogs) = app.dialogs() else { return Err(NOT_OPEN.into()) };
@@ -731,21 +929,20 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
     // A flattener preset chosen, or a saved preset changed, since the last frame counts as the dialog's pump would count it.
     follow_flattener_preset(open, &settings);
     let settings = with_custom(open, settings);
-    let checked = check(app, open, &settings);
-    if let Err(e) = checked {
-        return Err(e.clone());
-    }
+    app.session.poll_fonts();
+    let checked = check(app, open, &settings, &ScopeHandle::capture(), true, false).ok_or(CHECK_STOPPED)?;
     let warnings = worded(checked);
+    let checked = checked.map(|_| ()).map_err(str::to_owned);
     let words = app.host.words().set::<PdfExportWords>();
     dialogs
         .with(|host| {
             host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
                 show_presets(app, open, d);
-                show_warnings(open, d, warnings, app.ui_ctx.as_ref());
-                d.summary_text(&words)
+                show_warnings(open, d, warnings, true, app.ui_ctx.as_ref());
+                checked.map(|()| d.summary_text(&words))
             })
         })
-        .ok_or_else(not_open)
+        .ok_or_else(not_open)?
 }
 
 /// Write the Summary's `text` (UTF-8) to `path`, else to a picked `<document> PDF Summary.txt`

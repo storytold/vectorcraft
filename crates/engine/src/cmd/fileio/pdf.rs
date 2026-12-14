@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
@@ -769,20 +770,66 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let set = settings_with(Q, p, saved)?;
     super::encode::use_artboards(Q, p)?;
     let diff = changes(&set, &preset_settings(Q, p, saved)?);
-    let warnings = match s.active() {
-        Some(st) if bool_or(p, "includeDocument", false) => {
-            let q = expand_preset(s, Q, p)?;
-            let doc = st.doc.without_edit_modes();
-            let (_, notes) = match encode_art_page(Q, &doc, &q)? {
-                Some(encoded) => encoded,
-                None => encode(Q, &doc, &q)?,
-            };
-            note_texts(&notes)
-        }
-        _ => set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect(),
+    let warnings = if bool_or(p, "includeDocument", false) {
+        snapshot_document_check(s, Q, p)?.warnings()?
+    } else {
+        set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
     };
     let v = serde_json::to_value(&set).map_err(|e| EngineError::Other(e.to_string()))?;
     Ok(json!({ "settings": v, "presets": presets(s), "changed": diff, "warnings": warnings }))
+}
+
+/// The warnings of `document.pdfSettings {includeDocument: true}`, ready to compute away from the session: the
+/// active document's snapshot, the options with the saved presets written out and the color context in force.
+/// The PDF settings command and [`document_check`] both capture this snapshot.
+pub struct DocumentCheck {
+    cmd: &'static str,
+    /// The active document, if any.
+    doc: Option<Arc<Document>>,
+    /// The options as the encoders take them ([`expand_preset`]).
+    q: Value,
+    /// The settings whose warnings are used when there is no document.
+    set: PdfSettings,
+    /// The color context in force when the check was made; the encoders read it on the worker.
+    cms: Arc<cms::Cms>,
+}
+
+impl DocumentCheck {
+    /// The warnings of a PDF of the document written in memory in the captured color context (one page
+    /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
+    pub fn warnings(&self) -> Result<Vec<String>> {
+        cms::with_active(self.cms.clone(), || {
+            let Some(doc) = &self.doc else {
+                return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());
+            };
+            let doc = doc.without_edit_modes();
+            let (_, notes) = match encode_art_page(self.cmd, &doc, &self.q)? {
+                Some(encoded) => encoded,
+                None => encode(self.cmd, &doc, &self.q)?,
+            };
+            Ok(note_texts(&notes))
+        })
+    }
+}
+
+/// Validate `p` against the `document.pdfSettings` parameters before capturing the active document and
+/// color context. Direct callers such as the Save PDF dialog can run [`DocumentCheck::warnings`] on
+/// another thread. Errors from interpreting the PDF options use `cmd`.
+pub fn document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    super::super::params::check_params("document.pdfSettings", p)?;
+    snapshot_document_check(s, cmd, p)
+}
+
+/// Capture the document check after the caller applies its parameter policy. During replay, the
+/// dispatcher permits keys the current command no longer reads.
+fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
+    super::encode::use_artboards(cmd, p)?;
+    let (doc, q) = match s.active() {
+        Some(st) => (Some(st.doc.clone()), expand_preset(s, cmd, p)?.into_owned()),
+        None => (None, p.clone()),
+    };
+    Ok(DocumentCheck { cmd, doc, q, set, cms: cms::active() })
 }
 
 /// Is `key` a top-level PDF setting (a [`PdfSettings`] field as `document.exportPdf` names it)?

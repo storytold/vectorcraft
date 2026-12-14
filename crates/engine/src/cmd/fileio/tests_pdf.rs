@@ -537,6 +537,14 @@ fn pdf_settings_summarise_changes_and_warnings() {
 }
 
 #[test]
+fn document_check_refuses_unknown_pdf_options() {
+    let s = Session::new();
+    let params = json!({"compatiblity": "1.5"});
+    let error = pdf::document_check(&s, "document.pdfSettings", &params).err().expect("the misspelled option is refused");
+    assert!(error.to_string().contains("`compatiblity`"), "{error}");
+}
+
+#[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();
     let v = s.execute("document.formats", &json!({})).unwrap();

@@ -102,6 +102,41 @@ fn pump(app: &mut VectorcraftApp) {
     super::super::tests_export::frame(app);
 }
 
+/// Pump frames until the Summary's check ends, waiting for a replacement if a check was canceled.
+fn settle(app: &mut VectorcraftApp) {
+    pump(app);
+    while let Some(open) = app.save_pdf.as_mut() {
+        let Some(checking) = open.checking.take() else { break };
+        let result = checking.result.recv().expect("the worker returns a result");
+        if !checking.cancel.is_cancelled() {
+            open.checked = Some((checking.key, checking.scope.clone(), result));
+        }
+        pump(app);
+    }
+}
+
+/// Press Save Summary… and let the check it waits for end.
+fn press_save_summary(app: &mut VectorcraftApp) {
+    press(app, "Save Summary…");
+    settle(app);
+}
+
+/// The PDF pages `f` writes on this thread: the PDF writer reports page starts through a thread-local
+/// sink, which a worker's reports cannot reach.
+fn pages_on_this_thread(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp)) -> u32 {
+    use std::cell::Cell;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    let pages = Rc::new(Cell::new(0));
+    let seen = pages.clone();
+    let progress: ProgressSink = Rc::new(move |_, _, step| {
+        if step.starts_with("Writing page ") {
+            seen.set(seen.get() + 1);
+        }
+    });
+    scope(&CancelToken::new(), Some(progress), || f(app));
+    pages.get()
+}
+
 /// OK of the dialog `id`: a held OK is answered in the first frame and the dialog closes in the second.
 fn confirm_id(app: &mut VectorcraftApp, id: DialogId) {
     host(app, |h, c| h.confirm_by_id(c, id));
@@ -435,6 +470,9 @@ fn save_summary_writes_files_on_disk_within_the_automation_roots() {
 /// message closes. The web downloads the file under the suggested name.
 #[test]
 fn the_save_summary_button_writes_the_summary() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_save_summary_button_writes_the_summary") {
+        return;
+    }
     let (mut app, written) = app();
     let suggested: Rc<RefCell<Vec<String>>> = Rc::default();
     let s = suggested.clone();
@@ -448,7 +486,7 @@ fn the_save_summary_button_writes_the_summary() {
     set_field(&app, "thumbnails", json!(true));
     // The button is in the Summary section, which the user opens first.
     set_field(&app, "section", json!("summary"));
-    press(&mut app, "Save Summary…");
+    press_save_summary(&mut app);
     let title = app.session.active().unwrap().title();
     let stem = std::path::Path::new(&title).file_stem().unwrap().to_string_lossy().into_owned();
     let name = format!("{stem} PDF Summary.txt");
@@ -463,14 +501,14 @@ fn the_save_summary_button_writes_the_summary() {
     // Canceled: nothing written, no status, the dialog stays.
     save_panel(&mut app, |_| None);
     app.ui.status.clear();
-    press(&mut app, "Save Summary…");
+    press_save_summary(&mut app);
     assert_eq!(written.borrow().len(), 1, "a canceled panel writes nothing");
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     assert!(is_open(&app));
     // A failed write: a message over the dialog.
     save_panel(&mut app, |pick| Some(format!("/tmp/{}", pick.file_name.as_deref().unwrap_or_default())));
     app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("disk full".into())));
-    press(&mut app, "Save Summary…");
+    press_save_summary(&mut app);
     let open = open_dialogs(&app);
     assert_eq!(open.len(), 2, "{open:?}");
     assert!(open[0].1 == PDF_KEY && open[1].1 != PDF_KEY, "the message is above Save PDF: {open:?}");
@@ -483,7 +521,7 @@ fn the_save_summary_button_writes_the_summary() {
         dl.borrow_mut().push((n.to_string(), b.to_vec()));
         Ok(())
     }));
-    press(&mut app, "Save Summary…");
+    press_save_summary(&mut app);
     let d = downloads.borrow();
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].0, name);
@@ -737,6 +775,601 @@ fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
     }
 
     assert_eq!(edit_page_counts, [[0; 3]; 2], "same, changed, and repeated DPI should not encode on the UI thread, with or without an image");
+}
+
+/// A host that keeps each job until the test runs it.
+#[derive(Default)]
+struct HeldJobs(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+impl HeldJobs {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// Run the jobs held so far, oldest first.
+    fn run_all(&self) {
+        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+        for job in jobs {
+            job();
+        }
+    }
+
+    /// Drop the jobs held so far without running them, as a worker that dies before it answers.
+    fn drop_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+/// Opening Summary checks the document on a worker: the frame that opens it writes no PDF page on the UI
+/// thread and lists the check as running. A check started for fields changed since is canceled, the check of
+/// the fields now set starts only once it has ended, and the Summary shows that check. Save Summary… pressed
+/// while a check runs writes the file when it ends, with its warnings; it writes nothing when the fields
+/// change first or when the check gives no result.
+#[test]
+fn opening_summary_does_not_encode_pdf_pages_on_the_ui_thread() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::opening_summary_does_not_encode_pdf_pages_on_the_ui_thread") {
+        return;
+    }
+    let (mut app, written) = app();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |pick| Some(format!("/tmp/{}", pick.file_name.as_deref().unwrap_or_default())));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+
+    set_field(&app, "section", json!("summary"));
+    assert_eq!(pages_on_this_thread(&mut app, pump), 0, "opening Summary writes no page on the UI thread");
+    let text = summary(&app);
+    assert!(text.contains(CHECKING) && !text.contains("1200"), "the check runs: {text}");
+    assert_eq!(jobs.count(), 1, "one check started");
+
+    // Fields changed while the check runs: that check is canceled, and the one of the new fields waits for it to end.
+    set_field(&app, "section", json!("advanced"));
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+    set_field(&app, "section", json!("summary"));
+    assert_eq!(pages_on_this_thread(&mut app, pump), 0);
+    assert_eq!(jobs.count(), 1, "no second check starts while the first runs");
+    assert!(summary(&app).contains(CHECKING));
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1, "the check of the new fields starts once the first has ended");
+    jobs.run_all();
+    pump(&mut app);
+    let text = summary(&app);
+    assert!(text.contains("600") && !text.contains("1200") && !text.contains(CHECKING), "the check of the fields now set: {text}");
+
+    // Save Summary… while a check runs, then a field changes: the request is dropped with that check.
+    set_field(&app, "thumbnails", json!(true));
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+    set_field(&app, "thumbnails", json!(false));
+    for _ in 0..2 {
+        pump(&mut app);
+        jobs.run_all();
+    }
+    pump(&mut app);
+    assert!(!summary(&app).contains(CHECKING));
+    assert!(written.borrow().is_empty(), "a Summary pressed for other fields is not written");
+
+    // A check that gives no result refuses the write and says why.
+    set_field(&app, "thumbnails", json!(true));
+    app.ui.status.clear();
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+    jobs.drop_all();
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "nothing is written without a check");
+    assert!(app.ui.status.contains(CHECK_STOPPED), "{}", app.ui.status);
+
+    // Save Summary… while a check runs: nothing is written until it ends.
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(500));
+    assert_eq!(pages_on_this_thread(&mut app, |app| press(app, "Save Summary…")), 0, "Save Summary… writes no page on the UI thread");
+    assert!(written.borrow().is_empty(), "the Summary waits for the check");
+    assert_eq!(jobs.count(), 1);
+    jobs.run_all();
+    pump(&mut app);
+    let w = written.borrow();
+    assert_eq!(w.len(), 1, "written once the check ends");
+    let saved = String::from_utf8(w[0].1.clone()).unwrap();
+    assert!(saved.contains("500") && !saved.contains(CHECKING), "{saved}");
+}
+
+/// Gives `app` a host whose jobs wait until the test runs them. Each frame installs the app's own host in the
+/// window, so the held jobs go on that host.
+fn holding_jobs(app: &mut VectorcraftApp) -> std::sync::Arc<HeldJobs> {
+    let jobs = std::sync::Arc::new(HeldJobs::default());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    jobs
+}
+
+/// A dropped check refuses the pending save. Another press with the same fields checks again.
+#[test]
+fn save_summary_retries_a_dropped_check() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_retries_a_dropped_check") {
+        return;
+    }
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    let path = "/tmp/retried-summary.txt";
+    save_panel(&mut app, move |_| Some(path.into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+    jobs.drop_all();
+    pump(&mut app);
+    assert!(app.ui.status.contains(CHECK_STOPPED), "{}", app.ui.status);
+    pump(&mut app);
+    assert_eq!(jobs.count(), 0, "showing the error does not start another check");
+    assert!(summary(&app).contains(CHECK_STOPPED));
+    assert!(written.borrow().is_empty());
+
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1, "pressing again retries the same fields");
+    assert!(written.borrow().is_empty());
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(*written.borrow(), [(path.to_string(), summary(&app).into_bytes())]);
+}
+
+/// OK cancels the held Summary check before the PDF is written.
+#[test]
+fn confirming_save_pdf_cancels_the_summary_check_before_writing() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::confirming_save_pdf_cancels_the_summary_check_before_writing") {
+        return;
+    }
+    let (mut app, _) = app();
+    let jobs = holding_jobs(&mut app);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1);
+    let token = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().cancel.clone();
+    let canceled_at_write = Rc::new(std::cell::Cell::new(None));
+    let observed = canceled_at_write.clone();
+    app.services.write = Some(Box::new(move |_: &str, _: &[u8]| {
+        observed.set(Some(token.is_cancelled()));
+        Ok(())
+    }));
+
+    confirm(&mut app);
+
+    assert_eq!(canceled_at_write.get(), Some(true));
+}
+
+/// The command replaces a stale check even when its job is still held: it does not wait for that job, which
+/// never runs until the test runs it, and the stale result that comes later leaves the replacement in place.
+#[test]
+fn save_summary_replaces_a_held_stale_check() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_replaces_a_held_stale_check") {
+        return;
+    }
+    let (mut app, written) = app();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let host = app.host.as_ref().clone();
+    let jobs = holding_jobs(&mut app);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1);
+    let stale = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().cancel.clone();
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = host.install_scoped(&ctx);
+    let text = save_summary_to(&mut app, &written, "/tmp/replacement-summary.txt");
+    assert_eq!(jobs.count(), 1, "the command finished while the stale job was still held");
+    drop(host);
+    assert!(stale.is_cancelled());
+    assert!(text.contains("600") && !text.contains("1200"), "{text}");
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(summary(&app), text, "the stale result leaves the replacement in place");
+}
+
+/// A different comparison preset drops a pending press even when the export settings stay the same.
+#[test]
+fn a_pending_save_summary_is_dropped_when_the_comparison_preset_changes() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_is_dropped_when_the_comparison_preset_changes") {
+        return;
+    }
+    let (mut app, written) = app();
+    app.run("pdf.preset.save", json!({"name": "Plain", "thumbnails": false})).unwrap();
+    app.run("pdf.preset.save", json!({"name": "With Thumbnails", "thumbnails": true})).unwrap();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/changed-comparison-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Plain"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    let settings = with_pdf(&app, |d| d.settings().clone());
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+    assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_some());
+
+    set_field(&app, "preset", json!("With Thumbnails"));
+    set_field(&app, "thumbnails", json!(false));
+    assert_eq!(fget(&app, "preset"), "With Thumbnails");
+    assert_eq!(with_pdf(&app, |d| d.settings().clone()), settings);
+    jobs.run_all();
+    pump(&mut app);
+
+    assert!(!summary(&app).contains(CHECKING));
+    assert!(written.borrow().is_empty(), "a Summary pressed for another comparison preset is not written");
+    assert_eq!(app.ui.status, "Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
+}
+
+/// A different artboard range drops a pending press even when the PDF settings stay the same.
+#[test]
+fn a_pending_save_summary_is_dropped_when_the_artboard_range_changes() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_is_dropped_when_the_artboard_range_changes") {
+        return;
+    }
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/changed-range-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "artboards", json!("range"));
+    set_field(&app, "range", json!("1"));
+    set_field(&app, "section", json!("summary"));
+    let settings = with_pdf(&app, |d| d.settings().clone());
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+    assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_some());
+
+    set_field(&app, "range", json!("2"));
+    assert_eq!(with_pdf(&app, |d| d.settings().clone()), settings);
+    jobs.run_all();
+    pump(&mut app);
+
+    assert!(!summary(&app).contains(CHECKING));
+    assert!(written.borrow().is_empty(), "a Summary pressed for another artboard range is not written");
+}
+
+/// Editing a saved preset in place drops a pending press even when the dialog fields stay the same.
+#[test]
+fn a_pending_save_summary_is_dropped_when_a_saved_preset_changes() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_is_dropped_when_a_saved_preset_changes") {
+        return;
+    }
+    for (command, edit) in
+        [("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})), ("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 600}))]
+    {
+        let (mut app, written) = app();
+        app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
+        app.run("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 1200})).unwrap();
+        let jobs = holding_jobs(&mut app);
+        save_panel(&mut app, |_| Some("/tmp/changed-preset-summary.txt".into()));
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Mine", "compatibility": "1.3", "flattenerPreset": "Mine"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.count(), 1);
+        assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_some());
+
+        app.run(command, edit).unwrap();
+        jobs.run_all();
+        pump(&mut app);
+        assert_eq!(jobs.count(), 1, "the edited preset starts another check");
+        jobs.run_all();
+        pump(&mut app);
+
+        assert!(!summary(&app).contains(CHECKING));
+        assert!(written.borrow().is_empty(), "editing a saved preset with {command} drops the press");
+    }
+}
+
+/// A profile refresh keeps a pending Save Summary… press waiting for the current check.
+#[test]
+fn a_pending_save_summary_survives_a_profile_refresh() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_survives_a_profile_refresh") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/refreshed-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+
+    cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some("Summary Refresh RGB".into())).unwrap();
+    jobs.run_all();
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "the press still waits for the current check");
+    assert_eq!(jobs.count(), 1);
+    jobs.run_all();
+    pump(&mut app);
+
+    let written = written.borrow();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].0, "/tmp/refreshed-summary.txt");
+}
+
+/// Saving by command lays out text in the refreshed fonts before checking the document.
+#[test]
+fn save_summary_polls_fonts_without_a_frame() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_polls_fonts_without_a_frame") {
+        return;
+    }
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+
+    const FAMILY: &str = "Summary Relayout Sans";
+    let (mut app, written) = app();
+    let made = app.run("text.create", json!({"x": 10, "y": 40, "text": "Wide words", "font": FAMILY})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let width = |app: &VectorcraftApp| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+        text.cached_bounds.unwrap().width()
+    };
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    let before = width(&app);
+    let font = named_copy(true, (FAMILY, "Regular", "Version 1.000", "SummaryRelayoutSans-Regular")).unwrap();
+    assert!(FontDb::global().add_font(font) > 0);
+    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+
+    app.run(SAVE_SUMMARY, json!({"path": "/tmp/relayout-summary.txt"})).unwrap();
+
+    assert!(width(&app) > before, "the new face is wider than the fallback");
+    assert_eq!(written.borrow().len(), 1);
+}
+
+/// A check canceled because a field changed, when the field is set back before the check ends: its result is
+/// dropped and the fields are checked again, so the Summary shows warnings, not the cancellation.
+#[test]
+fn a_check_canceled_then_current_again_is_run_again() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_check_canceled_then_current_again_is_run_again") {
+        return;
+    }
+    let (mut app, written) = app();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |pick| Some(format!("/tmp/{}", pick.file_name.as_deref().unwrap_or_default())));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1);
+    // Another section with another value cancels the check; the value set back makes its fields current again.
+    set_field(&app, "section", json!("advanced"));
+    set_field(&app, "thumbnails", json!(true));
+    pump(&mut app);
+    set_field(&app, "thumbnails", json!(false));
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1, "the fields are checked again");
+    jobs.run_all();
+    pump(&mut app);
+    let text = summary(&app);
+    assert!(text.contains("1200") && !text.contains(CHECKING), "{text}");
+    press_save_summary(&mut app);
+    assert_eq!(written.borrow().len(), 1, "the Summary of the check run again is written");
+}
+
+/// Save Summary… pressed under automation write roots, with the check still running: the write that follows
+/// the check, on a later frame, stays inside the roots of the press.
+#[test]
+fn a_deferred_save_summary_stays_within_the_automation_roots_of_its_press() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_deferred_save_summary_stays_within_the_automation_roots_of_its_press") {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("vc-pdf-deferred-summary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for d in ["out", "outside"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&base.join("out")]).unwrap();
+    let (mut app, _) = app();
+    // The desktop's file writer, which refuses a path outside the roots in force.
+    app.services.write = Some(Box::new(|p: &str, b: &[u8]| {
+        vectorcraft_engine::file_access::check_write(p)
+            .and_then(|()| vectorcraft_format::write_atomic(std::path::Path::new(p), b).map_err(|e| e.to_string()))
+    }));
+    let jobs = holding_jobs(&mut app);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    // A refused write opens a message over the dialog, so the path inside the roots goes first.
+    for (thumbnails, folder, writes) in [(true, "out", true), (false, "outside", false)] {
+        // A field changed with the press: the press starts the check of the new fields.
+        set_field(&app, "thumbnails", json!(thumbnails));
+        let file = base.join(folder).join("summary.txt");
+        let answer = file.to_string_lossy().into_owned();
+        save_panel(&mut app, move |_| Some(answer.clone()));
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || press(&mut app, "Save Summary…"));
+        assert_eq!(jobs.count(), 1, "the check runs");
+        assert!(!file.exists(), "nothing is written before the check ends");
+        jobs.run_all();
+        pump(&mut app);
+        assert_eq!(file.exists(), writes, "a path in {folder}: {}", app.ui.status);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Place a linked image with a preview to use if the link cannot be read.
+fn place_summary_link(app: &mut VectorcraftApp, path: &std::path::Path) {
+    use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
+
+    image::RgbImage::new(2, 2).save(path).unwrap();
+    let mut preview = ImageBlob::png(std::fs::read(path).unwrap());
+    preview.proxy = Some(preview.bytes.clone());
+    app.session
+        .edit("Place", |doc, _| {
+            let key = "summary-link".to_string();
+            doc.images.insert(key.clone(), preview);
+            let image = ImageObject {
+                key,
+                width: 2,
+                height: 2,
+                xf: craft_geom::Affine::scale(8.0),
+                link: Some(LinkInfo::new(path.to_string_lossy().into_owned())),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A stale worker delays the pressed Summary's check, which reads links under the press's roots.
+#[test]
+fn a_deferred_summary_check_reads_under_the_roots_of_its_press() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_deferred_summary_check_reads_under_the_roots_of_its_press") {
+        return;
+    }
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let dir = vectorcraft_testkit::TempDir::new("pdf-summary-link");
+    let (mut app, written) = app();
+    place_summary_link(&mut app, &dir.join("linked.png"));
+    let roots = AutomationRoots::new(&[], &[dir.as_ref()]).unwrap();
+    let answer = dir.join("summary.txt").to_string_lossy().into_owned();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, move |_| Some(answer.clone()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    unconfined(|| pump(&mut app));
+    assert_eq!(jobs.count(), 1, "{}", summary(&app));
+
+    set_field(&app, "thumbnails", json!(true));
+    confine(roots.as_ref(), || press(&mut app, "Save Summary…"));
+    assert_eq!(jobs.count(), 1, "the replacement waits for the stale check");
+    assert!(written.borrow().is_empty());
+    jobs.run_all();
+    unconfined(|| pump(&mut app));
+    assert_eq!(jobs.count(), 1, "the deferred check has started");
+    jobs.run_all();
+    unconfined(|| pump(&mut app));
+
+    let written = written.borrow();
+    assert_eq!(written.len(), 1);
+    let text = String::from_utf8_lossy(&written[0].1);
+    assert!(text.contains("linked image output as its preview"), "{text}");
+}
+
+/// A confined command checks links again even when the dialog has checked the same settings without roots.
+#[test]
+fn save_summary_checks_links_under_the_commands_read_roots() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_checks_links_under_the_commands_read_roots") {
+        return;
+    }
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let dir = vectorcraft_testkit::TempDir::new("pdf-summary-command-link");
+    let roots = AutomationRoots::new(&[], &[dir.as_ref()]).unwrap();
+    let path = dir.join("summary.txt");
+    let path = path.to_str().unwrap();
+    let warning = "linked image output as its preview";
+    for cached in [false, true] {
+        let (mut app, written) = app();
+        place_summary_link(&mut app, &dir.join("linked.png"));
+        let host = app.host.as_ref().clone();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        unconfined(|| pump(&mut app));
+        assert_eq!(jobs.count(), 1);
+        jobs.run_all();
+        if cached {
+            unconfined(|| pump(&mut app));
+            let text = summary(&app);
+            assert!(!text.contains(warning) && !text.contains(CHECKING), "{text}");
+        }
+
+        // The check started by the command must run while the command waits for it.
+        let ctx = app.ui_ctx.clone().unwrap();
+        let _host = host.install_scoped(&ctx);
+        let text = confine(roots.as_ref(), || save_summary_to(&mut app, &written, path));
+        assert!(text.contains(warning), "cached: {cached}, {text}");
+    }
+}
+
+/// The worker reports the fallback color space in effect when the check starts.
+#[test]
+fn the_document_check_keeps_its_color_context() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_document_check_keeps_its_color_context") {
+        return;
+    }
+    use vectorcraft_color::cms::{self, ColorSettings, DISPLAY_P3, SRGB};
+
+    let (mut app, _) = app();
+    let missing = "Unavailable PDF Summary Test Profile";
+    app.session
+        .edit("Assign profile", |doc, _| {
+            doc.color_profiles.rgb = Some(missing.into());
+            Ok(())
+        })
+        .unwrap();
+    let context = |rgb: &str| Arc::new(cms::Cms::new(&ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+    let jobs = holding_jobs(&mut app);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    cms::with_active(context(DISPLAY_P3), || pump(&mut app));
+    assert_eq!(jobs.count(), 1);
+    cms::with_active(context(SRGB), || jobs.run_all());
+    pump(&mut app);
+
+    let text = summary(&app);
+    assert!(text.lines().any(|line| line.contains(missing) && line.contains(DISPLAY_P3)), "{text}");
+}
+
+/// A worker canceled before it starts reports cancellation before the encoder checks the artboard range.
+#[test]
+fn a_check_canceled_before_start_reports_cancellation() {
+    let (mut app, _) = app();
+    let jobs = holding_jobs(&mut app);
+    pump(&mut app);
+    let check = start_check(&app, egui::Id::unique("canceled-check"), &json!({"range": "7"})).unwrap();
+    assert_eq!(jobs.count(), 1);
+    check.cancel.cancel();
+    jobs.run_all();
+    assert_eq!(check.result.try_recv().unwrap().unwrap_err(), cancel::Cancelled.to_string());
+}
+
+/// The checking line and the warnings that replace it are announced through the window's live region.
+#[test]
+fn the_end_of_the_check_is_announced() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_end_of_the_check_is_announced") {
+        return;
+    }
+    let start = tl!("Checking the document for the Summary.");
+    let end = tl!("The document check finished. The Summary lists its warnings.");
+    let status = |app: &mut VectorcraftApp| {
+        let ctx = app.ui_ctx.clone().expect("a test app has a window");
+        let out = crate::testing::part_frame(app, &ctx, Default::default(), |app, ui| app.ui(ui));
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let announced =
+            |message: &str| nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Status && n.label().is_some_and(|l| l.contains(message)));
+        (announced(start), announced(end))
+    };
+    for save in [false, true] {
+        let (mut app, _) = app();
+        let host = app.host.as_ref().clone();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        let (started, finished) = status(&mut app);
+        assert!(started, "the start of the check is announced while it runs");
+        assert!(!finished, "the end of the check is announced only once it ends");
+        jobs.run_all();
+        if save {
+            let ctx = app.ui_ctx.clone().expect("a test app has a window");
+            // A font or profile refresh can start another check while the command is waiting.
+            let _host = host.install_scoped(&ctx);
+            app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap();
+        } else {
+            pump(&mut app);
+        }
+        assert!(status(&mut app).1, "the end of the check is announced (save: {save})");
+    }
 }
 
 #[test]
@@ -1213,12 +1846,15 @@ fn save_pdf_flattens_transparent_document_without_modal_prompt() {
 
 #[test]
 fn summary_warnings_include_flattener_resolutions_when_flattening_transparency() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::summary_warnings_include_flattener_resolutions_when_flattening_transparency") {
+        return;
+    }
     let (mut app, written) = app();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
 
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
     set_field(&app, "section", json!("summary"));
-    pump(&mut app);
+    settle(&mut app);
     let text = summary(&app);
     assert!(text.contains("1200") && text.contains("300"), "{text}");
 
@@ -1233,15 +1869,16 @@ fn summary_warnings_include_flattener_resolutions_when_flattening_transparency()
     assert!(saved.contains("600") && saved.contains("200") && !saved.contains("1200"), "{saved}");
     pump(&mut app);
     set_field(&app, "section", json!("summary"));
-    pump(&mut app);
+    settle(&mut app);
     assert_eq!(summary(&app), saved);
 
     // An opaque document is not flattened, so there is nothing to warn about.
     let (mut plain, _) = app_without_transparency();
     plain.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
     set_field(&plain, "section", json!("summary"));
-    pump(&mut plain);
-    assert!(!summary(&plain).contains("1200"));
+    settle(&mut plain);
+    let text = summary(&plain);
+    assert!(!text.contains("1200") && !text.contains(CHECKING), "{text}");
 }
 
 /// The default app: nothing in it is transparent.
