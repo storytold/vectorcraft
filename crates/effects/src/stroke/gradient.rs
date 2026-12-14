@@ -327,10 +327,14 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
             // A closed subpath starts after the fan of its first corner and ends with it.
             out.extend(ribs.into_iter().skip(skip));
         } else if before != after {
-            // Emit separate incoming and outgoing ribs at a width step or shifted seam so the
-            // incoming slice/mesh keeps its pre-step band instead of collapsing into the post-step one.
-            out.extend(lay.turn(pts[v], din, dout, reach(v), t, before));
-            out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
+            // Partition any sharp-corner fan between `before` and `after` at the middle rib so
+            // adjacent slices/meshes keep the exact corner geometry without overlapping triangles,
+            // while straight segments (1 rib) still emit coincident pre- and post-step ribs.
+            let pre = lay.turn(pts[v], din, dout, reach(v), t, before);
+            let post = lay.turn(pts[v], din, dout, reach(v), t, after);
+            let mid = pre.len() / 2;
+            out.extend(pre.into_iter().take(mid + 1));
+            out.extend(post.into_iter().skip(mid));
         } else {
             out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
         }

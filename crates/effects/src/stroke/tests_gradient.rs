@@ -217,6 +217,14 @@ fn slices_cover_everything_the_stroke_paints() {
     let sl = slices(&sq, &taper);
     // Just before the shifted seam at t = 0.375 ((100, 50) going down, normal = (1, 0)): at y = 49, x = 125 is halfway to outer edge (+50) -> param ~0.25.
     assert!((param(&sl, Point::new(125.0, 49.0)).unwrap() - 0.25).abs() < 0.05);
+
+    // Shifted seam landing directly on a sharp corner partitions the fan cleanly without overlapping slices.
+    let mut corner_seam = stroke(10.0, StrokeGradientMode::Across);
+    corner_seam.profile = Some(WidthProfile::taper_start());
+    corner_seam.profile_start = 0.25;
+    let sl_corner = slices(&sq, &corner_seam);
+    let corner_hits = sl_corner.iter().filter(|s| s.shape.contains(Point::new(102.0, -2.0))).count();
+    assert_eq!(corner_hits, 1, "corner seam slices must not overlap");
 }
 
 #[test]

@@ -431,12 +431,36 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
     AngleProfile::from_samples(samples)
 }
 
+/// How closed a key's stroke is, so open keys ignore dormant `profile_start` offsets and mixed
+/// keys preserve active offsets on their closed subpaths without rotating open subpaths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrokeClosure {
+    Open,
+    Mixed,
+    Closed,
+}
+
+impl StrokeClosure {
+    fn of(node: &Node) -> Self {
+        let Some((p, ..)) = node_path(node) else { return Self::Closed };
+        if p.subpaths.is_empty() {
+            return Self::Open;
+        }
+        let any = p.subpaths.iter().any(|sp| sp.closed);
+        let all = p.subpaths.iter().all(|sp| sp.closed);
+        match (any, all) {
+            (false, _) => Self::Open,
+            (true, false) => Self::Mixed,
+            (true, true) => Self::Closed,
+        }
+    }
+}
+
 /// Interpolate a stroke's paint, weight, opacity, miter limit, dashes, arrowhead scale, width
 /// profile and the pen pressure, tilt, bearing, rotation and wheel its brush reads into `o` (a
 /// copy of the nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway).
-/// `closed` reports whether each key's stroke runs on closed subpaths (open keys ignore dormant
-/// `profile_start` offsets).
-fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64, closed: (bool, bool)) {
+/// `closure` reports whether each key's stroke runs on open, mixed, or closed subpaths.
+fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64, closure: (StrokeClosure, StrokeClosure)) {
     let tf = t as f32;
     o.paint = lerp_paint(&x.paint, &y.paint, tf);
     o.width = lerp_f64(x.width, y.width, t);
@@ -444,11 +468,16 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64, cl
     o.miter_limit = lerp_f64(x.miter_limit, y.miter_limit, t);
     o.dash = lerp_dash(x.dash.as_ref(), y.dash.as_ref(), t);
     o.arrow_scale = (lerp_f64(x.arrow_scale.0, y.arrow_scale.0, t), lerp_f64(x.arrow_scale.1, y.arrow_scale.1, t));
-    let xs = if closed.0 { x.profile_start_norm() } else { 0.0 };
-    let ys = if closed.1 { y.profile_start_norm() } else { 0.0 };
+    let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
+    let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
     if (xs - ys).abs() <= 1e-12 {
         o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
         o.profile_start = xs;
+    } else if closure.0 == StrokeClosure::Mixed || closure.1 == StrokeClosure::Mixed {
+        // Mixed paths share one profile across open and closed subpaths: keep the profile unshifted
+        // for open subpaths and interpolate the offset for the closed ones.
+        o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
+        o.profile_start = lerp_f64(xs, ys, t);
     } else {
         let shift = |p: &WidthProfile, ps: f64| {
             if ps > 0.0 { reorient_profile_points(p, Orient { start: -ps, closed: true, ..Orient::default() }) } else { p.clone() }
@@ -468,10 +497,10 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64, cl
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
 /// and stroke only (on the structure of the nearer key).
 pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
-    lerp_appearance_with_closure(a, b, t, (true, true))
+    lerp_appearance_with_closure(a, b, t, (StrokeClosure::Closed, StrokeClosure::Closed))
 }
 
-fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closed: (bool, bool)) -> Appearance {
+fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
     let tf = t as f32;
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
     let same = a.items.len() == b.items.len()
@@ -485,7 +514,7 @@ fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closed: 
                     o.paint = lerp_paint(&x.paint, &y.paint, tf);
                     o.opacity = lerp_f32(x.opacity, y.opacity, tf);
                 }
-                (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => lerp_stroke(o, x, y, t, closed),
+                (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => lerp_stroke(o, x, y, t, closure),
                 _ => {}
             }
         }
@@ -502,7 +531,7 @@ fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closed: 
         let (xs, ys) = (a.stroke().cloned(), b.stroke().cloned());
         if let Some(s) = out.stroke_mut() {
             if let (Some(x), Some(y)) = (&xs, &ys) {
-                lerp_stroke(s, x, y, t, closed);
+                lerp_stroke(s, x, y, t, closure);
             }
             s.width = w;
         }
@@ -1009,6 +1038,9 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
         p.points = out;
     }
     if let Some(seam) = o.fold {
+        if !o.closed {
+            s.profile_start = 0.0;
+        }
         fold_stroke(s);
         let doubled: Vec<f64> = lens.iter().map(|l| 2.0 * l).collect();
         reorient_stroke(s, Orient { start: seam, closed: true, ..Orient::default() }, &doubled);
@@ -1806,8 +1838,7 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
-        let all_closed = |node: &Node| node_path(node).is_some_and(|(p, ..)| !p.subpaths.is_empty() && p.subpaths.iter().all(|sp| sp.closed));
-        n.appearance = lerp_appearance_with_closure(&a.appearance, &b.appearance, tc, (all_closed(a), all_closed(b))).into();
+        n.appearance = lerp_appearance_with_closure(&a.appearance, &b.appearance, tc, (StrokeClosure::of(a), StrokeClosure::of(b))).into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;
@@ -4713,6 +4744,31 @@ mod tests {
         // On reversed square, u = 0.5 is now A1 (which was old u = 0.25, profile_start), and u = 0 is A3 (old u = 0.75, peak 1.0).
         assert!((s_rev.profile_start - 0.5).abs() < 1e-9, "profile_start follows the reversed seam: {}", s_rev.profile_start);
         assert!((s_rev.profile.as_ref().unwrap().at(s_rev.profile_t(0.0, true)).0 - 1.0).abs() < 1e-6, "peak stays at A3");
+
+        // Mixed open/closed keys preserve profile_start on closed subpaths without shifting open ones;
+        // open keys discard dormant profile_start when folded.
+        let mixed = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true),
+                SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(10.0, 20.0)], false),
+            ]),
+            &|s| {
+                s.profile = Some(WidthProfile::lens());
+                s.profile_start = 0.25;
+            },
+        );
+        let same_mixed = stroke(&Lerp::new(&mixed, &mixed, (None, None)).at(0.0));
+        assert!((same_mixed.profile_start - 0.25).abs() < 1e-9);
+        assert!((same_mixed.profile.as_ref().unwrap().at(0.5).0 - 1.0).abs() < 1e-6);
+
+        let mut open_dormant = keyed(PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false)), &|s| {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.25;
+        });
+        reorient_strokes(&mut open_dormant, Orient { fold: Some(0.0), ..Orient::default() });
+        let folded_open = stroke(&open_dormant);
+        assert_eq!(folded_open.profile_start, 0.0);
+        assert!((folded_open.profile.as_ref().unwrap().at(0.25).0 - 1.0).abs() < 1e-3, "folded lens peaks at 0.25/0.75");
     }
 
     #[test]
