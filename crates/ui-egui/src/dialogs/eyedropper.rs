@@ -11,8 +11,8 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _};
 use craft::ui::controls::disclosure::Disclosure;
 use craft::ui::display::Text;
-use craft::ui::layout::CellAlign;
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout::{CellAlign, empty_cell};
+use craft::ui::layout_components::Grid;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
@@ -122,6 +122,7 @@ fn trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) ->
 }
 
 fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key: &str, title: &'static str) {
+    const ROW_COLUMNS: &[ColumnWidth] = &[ColumnWidth::Fixed(16.0), ColumnWidth::fill(1.0)];
     form::stacked(ui, fields, |ui, fields| {
         Text::new(title).role(TypeRole::BodyStrong).show(ui);
         let Some(FieldValue::Json(mut value)) = fields.get(key).cloned() else { return };
@@ -140,13 +141,15 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
             let Some(node) = value.pointer_mut(path) else { continue };
             let group = OPEN_GROUPS.iter().position(|&group| group == path);
             let label = tl!(label);
-            Row::new().indent(depth + u8::from(group.is_none())).fill_width().show(ui, |ui, _| {
+            Grid::new(ROW_COLUMNS).indent(depth).fill_width().show(ui, |ui, _| {
                 if let Some(index) = group {
                     let output = Disclosure::new(Bind::given(expanded[index])).id_salt((key, path, "disclosure")).show(ui);
                     output.response().clone().accessible_name(format!("{title} {label} {}", tl!("Options")));
                     if let Some(&open) = output.value() {
                         expanded[index] = open;
                     }
+                } else {
+                    empty_cell(ui);
                 }
                 let name = if in_fill {
                     format!("{title} {} {label}", tl!("Focal Fill"))
