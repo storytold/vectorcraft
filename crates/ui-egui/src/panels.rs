@@ -1091,9 +1091,8 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     run_proxy(app, &out);
 }
 
-/// Draws the Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with the Swap and
-/// Default buttons. Nothing changes until [`run_proxy`] runs what it returns, so a closure that only borrows the app
-/// can draw it.
+/// Draws the Fill/Stroke wells, with the active well in front, and the Swap and Default buttons. The caller can
+/// draw the pair while borrowing the app, then apply its actions with [`run_proxy`].
 pub(crate) fn draw_proxy(app: &VectorcraftApp, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let mut picks = Vec::new();
     let props = ProxyInputs::of(app, ui.ctx(), &mut picks, false);
@@ -1219,7 +1218,7 @@ fn proxy_picks(app: &mut VectorcraftApp, picks: Vec<ProxyPick>) {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread ran a Fill/Stroke proxy ([`show_proxy`]).
+    /// How many times this thread drew the memoized Fill/Stroke proxy ([`show_proxy`]).
     pub(crate) static PROXY_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

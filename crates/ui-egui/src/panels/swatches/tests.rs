@@ -1587,7 +1587,7 @@ fn the_view_buttons_stand_at_the_end_of_the_fill_stroke_row() {
     use craft::ui::contract::Role;
 
     for (surface, draw) in [("panel", show as fn(&mut VectorcraftApp, &mut Ui)), ("popover", popover)] {
-        for (width, find) in [(220.0, false), (220.0, true), (600.0, true)] {
+        for (width, find) in [(220.0, false), (220.0, true), (600.0, false), (600.0, true)] {
             let mut app = app();
             app.ui.swatches_show_recent_colors = false;
             app.ui.swatches_panel.show_find = find;
