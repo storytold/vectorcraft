@@ -160,6 +160,8 @@ editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
+If import discards a degenerate TrueType contour that set the left edge,
+it adjusts the saved bearing to keep the remaining outline in place.
 Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
