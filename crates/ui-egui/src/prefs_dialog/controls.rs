@@ -74,6 +74,8 @@ pub(super) fn modifier_label(key: &str, mac: bool) -> Option<&'static str> {
     Some(match (key, mac) {
         ("ctrlClickSelectsBehind", true) => tl!("Command-Click to Select Objects Behind"),
         ("ctrlClickSelectsBehind", false) => tl!("Ctrl-Click to Select Objects Behind"),
+        ("keepDrawingToolDuringSelectionHold", true) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Command Hold"),
+        ("keepDrawingToolDuringSelectionHold", false) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold"),
         ("ctrlWheelScrollsSideways", true) => tl!("Scroll Sideways with Command + Wheel"),
         ("ctrlWheelScrollsSideways", false) => tl!("Scroll Sideways with Ctrl + Wheel"),
         ("cmdRulerDragArtboardGuides", true) => tl!("Artboard Guides with Command + Ruler Drag"),

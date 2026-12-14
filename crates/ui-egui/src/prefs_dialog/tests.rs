@@ -544,7 +544,7 @@ fn accent_color_shows_each_accents_swatch() {
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
-    let keys = ["ctrlClickSelectsBehind", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
     labels.push(controls::AUTO_THREADS_LABEL);
     for mac in [true, false] {

@@ -194,7 +194,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "keepDrawingToolDuringSelectionHold",
         "Selection & Anchor Display",
         "Selection",
-        "Switch Selection Tools keeps the drawing tool during a Cmd/Ctrl hold",
+        "Switch Selection Tools Keeps the Drawing Tool During a Cmd/Ctrl Hold",
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
