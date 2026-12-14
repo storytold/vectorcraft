@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Selection};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -186,8 +186,10 @@ impl SavedNamesDialog {
         Row::new().show(ui, |ui, _| {
             Field::new(names.list).show(ui, |ui, _| {
                 let order = Shown { rows: &draft.rows, at: &visible };
-                let columns = vec![ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+                // Let the list measure its names before the dialog assigns width to this row.
+                let columns = vec![ColumnSpec::new(NAME, Label::Empty, ColumnWidth::Content)];
                 let out = List::<usize>::new(names.list)
+                    .sizing(Sizing::Content)
                     .surface(SurfaceKind::Sunken)
                     .header(false)
                     .select(SelectMode::Single)
@@ -369,6 +371,45 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_name_dialogs_paint_the_numbered_labels_in_full() {
+        use egui::epaint::Shape;
+
+        for (command, names) in
+            [("select.save", ["Selection 1", "Selection 2", "Selection 3"]), ("view.saved.new", ["Saved View 1", "Saved View 2", "Saved View 3"])]
+        {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            for name in names {
+                app.run(command, json!({"name": name})).unwrap();
+            }
+            if command == "select.save" {
+                crate::dialogs::edit_selection::open(&mut app).unwrap();
+            } else {
+                crate::dialogs::edit_views::open(&mut app).unwrap();
+            }
+
+            let ctx = app.ui_ctx.clone().unwrap();
+            let input =
+                || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+            crate::testing::app_frame(&mut app, &ctx, input());
+            let frame = crate::testing::app_frame(&mut app, &ctx, input());
+            let painted: Vec<String> = crate::tests_labels::painted_shapes(&frame.shapes)
+                .into_iter()
+                .filter_map(|(shape, transform, clip)| match shape {
+                    Shape::Text(text) if clip.contains_rect(transform * text.visual_bounding_rect()) => {
+                        Some(text.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for label in names.into_iter().chain(["Delete"]) {
+                assert!(painted.iter().any(|text| text == label), "{command}: expected the full painted label {label:?}");
+            }
+        }
+    }
 
     struct SavedFile(std::path::PathBuf);
 
