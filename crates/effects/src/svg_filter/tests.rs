@@ -490,7 +490,7 @@ fn a_coarse_filter_with_a_failed_underlay_stays_clear() {
     let data = coarse_stripe_raster(&f, w);
     f.under = None;
     assert_eq!(data, coarse_stripe_raster(&f, w));
-    assert!(data.iter().all(|&v| v == 0), "the filter error clears the output");
+    assert_eq!(data, vec![0; w * w * 4], "the filter error clears the output");
 }
 
 #[test]
