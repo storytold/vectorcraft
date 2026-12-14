@@ -150,7 +150,7 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
 /// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
 /// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
-/// gaps between its title, actions, sections, headings and links use the framework's page tokens. The Compact page
+/// gaps between its title, actions, sections, headings and links use the framework's page tokens. The compact page
 /// gaps for actions, headings and links are set explicitly because otherwise they follow the larger stack gap.
 /// Its outer margin gives two points back to the content so the wider template grid inset fits the default view.
 /// Both densities use the framework's comfortable inline and stack gaps. The compact set also uses the comfortable
@@ -417,7 +417,7 @@ mod tests {
     /// Home keeps the framework's page gaps for each density even as the app widens the general gaps. Compact
     /// Home's margin gives its content two more points to fit the template grid's wider inset.
     #[test]
-    fn home_spacing_follows_the_framework_tokens() {
+    fn home_keeps_its_page_gaps_with_the_larger_form_gaps() {
         use craft::theme::Size;
         use craft::ui::runtime::env::{Env, RootEnv};
         use craft::ui::testing::Fixture;
@@ -432,9 +432,10 @@ mod tests {
             fixture.root(root);
             fixture.frame(vec![]);
             let page = seen.get().expect("the fixture drew a frame");
-            let framework = craft::theme::sizes::builtin(density).base.size.page;
-            assert_eq!(page.gap, framework.gap, "{density:?} page gaps");
-            let margin = if density == Size::Compact { 38.0 } else { framework.margin };
+            let framework = &craft::theme::sizes::builtin(density).base;
+            assert_eq!(page.gap, framework.size.page.gap, "{density:?} page gaps");
+            let wider_inset = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap.inline - framework.space.gap.inline;
+            let margin = framework.size.page.margin - wider_inset;
             assert_eq!(page.margin, margin, "{density:?} page margin");
         }
     }

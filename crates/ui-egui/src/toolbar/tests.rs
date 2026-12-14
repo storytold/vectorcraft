@@ -86,7 +86,7 @@ fn cells(app: &VectorcraftApp, nodes: &[Node]) -> Vec<egui::Rect> {
     found
 }
 
-/// Whether a control is shown whole: one a scrolling body hides, wholly or in part, has bounds of no area.
+/// Whether a control still has a visible area after clipping.
 fn shown(r: &egui::Rect) -> bool {
     r.width() > 0.0 && r.height() > 0.0
 }
@@ -1400,8 +1400,8 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
 }
 
 /// Direct Selection picked from its flyout by a right click and by a press held on its slot, and by its key, in the
-/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves every slot of the
-/// Tools rail that is in view with a visible icon (#10208).
+/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves a visible icon
+/// in every fully visible Tools rail slot (#10208).
 #[test]
 fn selecting_direct_selection_keeps_tool_icons_visible() {
     let mut app = app_with(300, 300);
