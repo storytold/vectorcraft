@@ -562,6 +562,36 @@ mod tests {
     }
 
     #[test]
+    fn custom_metrics_only_collect_the_target_and_its_bearing_master() -> Result<(), String> {
+        let mut doc = metrics_document(600.)?;
+        let layer = doc.layers[0].id;
+        let mut other = doc.artboards[0].clone();
+        other.id += 1;
+        other.name = "B".into();
+        other.rect = Rect::new(650., 0., 1250., 1000.);
+        doc.artboards.push(other);
+        let mut open = craft_geom::BezPath::new();
+        open.move_to((700., 50.));
+        open.line_to((820., 50.));
+        open.line_to((820., 330.));
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&open), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        assert!(studio.set_custom_metrics(&doc), "{}", studio.error);
+        assert_eq!(studio.features.glyph_metrics[&'A'].advance, 600);
+        studio.features.glyph_metrics.clear();
+
+        studio.features.weight_masters = "A=B".into();
+        assert!(!studio.set_custom_metrics(&doc));
+        assert!(studio.error.contains("Close all paths"), "{}", studio.error);
+        studio.metric_character = "B".into();
+        assert!(!studio.set_custom_metrics(&doc));
+        assert!(studio.error.contains("Close all paths"), "{}", studio.error);
+        Ok(())
+    }
+
+    #[test]
     fn selecting_existing_custom_metrics_clears_the_error_without_replacing_them() -> Result<(), String> {
         let doc = metrics_document(600.)?;
         let mut studio = Studio { metric_character: "A".into(), ..Default::default() };

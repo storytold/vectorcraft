@@ -594,6 +594,110 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn font_metric_defaults_keep_fractional_cff_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.2, 0., 200.6, 200.).to_path(0.1);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features { true_type_bearings: Some(false), ..Default::default() };
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features| {
+            let result = session.execute(command, &json!({"format":"otf","family":"Fractional","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features)?;
+        assert_eq!((fitted.0, fitted.2), (50, Some(301)));
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        assert_eq!(ink(&features)?, fitted, "setting the initial CFF metric preserves ink and advance");
+        features.glyph_metrics.get_mut(&'A').unwrap().left_bearing = -25;
+        assert_eq!(ink(&features)?.1 + 25, fitted.1 - fitted.0, "a bearing over the origin preserves width");
+        Ok(())
+    }
+
+    #[test]
+    fn font_metric_suggestions_ignore_inherited_metrics_for_remapped_unsampled_glyphs() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block.clone()), ('B', block)])?, None);
+        let features = json!({"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}});
+        session.execute("document.setFontSettings", &json!({"family":"Remapped","sequence":"AVB","features":features}))?;
+        let command = "document.suggestKerning";
+        let original = session.execute(command, &json!({"sample":"AV"}))?;
+        let remapped = session.execute(command, &json!({"sample":"AV","sequence":"AVC"}))?;
+        assert_eq!(remapped["pairs"], original["pairs"]);
+        assert!(session.execute(command, &json!({"sample":"AB","sequence":"AVC"})).is_err(), "a sampled inherited metric is still validated");
+        assert!(session.execute(command, &json!({"sample":"AV","sequence":"AVC","features":features})).is_err(), "explicit invalid input is still rejected");
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf","sequence":"AVC"})).is_err(), "a full export validates every metric");
+        Ok(())
+    }
+
+    #[test]
+    fn font_metric_overrides_keep_a_fitted_wide_glyph_exportable_and_measurable() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut doc = Document::new(1000., 50.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(900., 5., 920., 40.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| bad(command, error.to_string()))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        for (format, bearing_model) in [("ttf", true), ("otf", false)] {
+            let mut features = Features { true_type_bearings: Some(bearing_model), ..Default::default() };
+            let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+            let advance = letters[&'A'].1;
+            let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+            let fitted = session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"features":features}))?;
+            features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+            let result = session.execute(command, &json!({"format":format,"family":"Wide","autoSpace":true,"features":features}))?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bbox = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing ink."))?;
+            assert_eq!((bbox.x_min, bbox.x_max, face.glyph_hor_advance(id)), (50, 450, Some(500)));
+            let measured = session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"features":features}))?;
+            assert_eq!(measured["pairs"], fitted["pairs"]);
+            features.glyph_metrics.get_mut(&'A').unwrap().left_bearing = 15900;
+            assert!(session.execute(command, &json!({"format":format,"family":"Wide","autoSpace":true,"features":features})).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn font_metric_defaults_ignore_canceled_contours_outside_the_fit() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut doc = Document::new(16020., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let mut glyph = Rect::new(10., 100., 210., 300.).to_path(0.1);
+        let canceled = Rect::new(15950., 100., 16000., 300.).to_path(0.1);
+        glyph.extend(canceled.iter());
+        glyph.extend(canceled.reverse_subpaths());
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&glyph), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| bad(command, error.to_string()))?;
+        let mut features = Features::default();
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(command, &json!({"format":"ttf","family":"Canceled","autoSpace":true,"features":features}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let bbox = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing ink."))?;
+        assert_eq!((bbox.x_min, bbox.x_max, face.glyph_hor_advance(id)), (50, 250, Some(300)));
+        Ok(())
+    }
+
     fn visible_ink_metrics(face: &ttf_parser::Face<'_>, character: char) -> crate::Result<(u32, u32, Option<u16>)> {
         let command = "document.exportFont";
         let glyph = face.glyph_index(character).ok_or_else(|| bad(command, format!("Missing {character}.")))?;
