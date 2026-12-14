@@ -35,6 +35,16 @@ pub struct Features {
     pub preview_width: u8,
     #[serde(skip_serializing_if = "is_default_slant")]
     pub preview_slant: i8,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub small_caps: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stylistic_sets: BTreeMap<u8, String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fractions: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub contextual: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_features: Vec<String>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -114,6 +124,11 @@ impl Default for Features {
             slant_axis: false,
             preview_width: 100,
             preview_slant: 0,
+            small_caps: String::new(),
+            stylistic_sets: BTreeMap::new(),
+            fractions: String::new(),
+            contextual: String::new(),
+            preview_features: Vec::new(),
         }
     }
 }
@@ -132,6 +147,9 @@ pub(crate) struct Plan {
     intermediate_masters: BTreeMap<char, BTreeMap<u16, char>>,
     width_axis: bool,
     slant_axis: bool,
+    replacements: BTreeMap<Tag, BTreeMap<char, char>>,
+    fractions: BTreeMap<Vec<char>, char>,
+    contextual: BTreeMap<(char, char, char), char>,
 }
 
 use write_fonts::{
@@ -139,9 +157,15 @@ use write_fonts::{
         colr::{BaseGlyph, Colr, Layer},
         cpal::{ColorRecord, Cpal},
         fvar::{AxisInstanceArrays, Fvar, InstanceRecord, VariationAxisRecord},
-        gsub::{AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup},
+        gsub::{
+            AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, ReverseChainSingleSubstFormat1,
+            SingleSubstFormat2, SubstitutionChainContext, SubstitutionLookup,
+        },
         gvar::{GlyphDelta, GlyphDeltas, GlyphVariations, Gvar, Tent},
-        layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
+        layout::{
+            ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageTable, Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag,
+            LookupList, Script, ScriptList, ScriptRecord, SequenceLookupRecord,
+        },
         name::NameRecord,
         stat::{AxisRecord, AxisValueFormat1, AxisValueTableFlags, Stat},
     },
@@ -150,7 +174,13 @@ use write_fonts::{
 
 impl Plan {
     pub(crate) fn is_empty(&self) -> bool {
-        self.ligatures.is_empty() && self.alternates.is_empty() && self.layers.is_empty() && !self.is_variable()
+        self.ligatures.is_empty()
+            && self.alternates.is_empty()
+            && self.layers.is_empty()
+            && !self.is_variable()
+            && self.replacements.is_empty()
+            && self.fractions.is_empty()
+            && self.contextual.is_empty()
     }
 
     pub(crate) fn is_variable(&self) -> bool {
@@ -185,6 +215,21 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
                 .ok_or_else(|| "Enter each rule as input=output and separate rules with commas.".into())
         })
         .collect()
+}
+
+fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> {
+    use unicode_normalization::UnicodeNormalization;
+    for (start, _) in sequence.char_indices() {
+        let tail = &sequence[start..];
+        for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
+            let part = &tail[..end];
+            let composed: String = part.nfc().collect();
+            if composed != part && composed.chars().all(|ch| letters.contains_key(&ch)) {
+                return Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{composed}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Features {
@@ -225,6 +270,10 @@ impl Features {
         colors.into_iter().map(|[r, g, b]| (format!("{r:02X}{g:02X}{b:02X}"), [r, g, b])).collect()
     }
 
+    pub fn preview_tags() -> impl Iterator<Item = String> {
+        ["smcp", "frac", "calt"].into_iter().map(str::to_string).chain((1..=20).map(|i| format!("ss{i:02}")))
+    }
+
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
@@ -238,21 +287,11 @@ impl Features {
         self.metadata.validate()?;
         plan.metadata.clone_from(&self.metadata);
         for (seq, dst) in rules(&self.ligatures)? {
-            use unicode_normalization::UnicodeNormalization;
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
-            for (start, _) in seq.char_indices() {
-                let tail = &seq[start..];
-                for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
-                    let part = &tail[..end];
-                    let composed: String = part.nfc().collect();
-                    if composed != part && composed.chars().all(|ch| letters.contains_key(&ch)) {
-                        return Err(format!("Use the normalized characters in the ligature or change the mapped glyphs.\n{composed}"));
-                    }
-                }
-            }
+            check_normalization(letters, seq)?;
             let bidi = unicode_bidi::BidiInfo::new(seq, None);
             if script_runs(seq, 0..seq.len(), false).len() > 1 || bidi.levels.windows(2).any(|p| p[0] != p[1]) {
                 return Err(format!("Keep each ligature in one script and text direction.\n{seq}"));
@@ -358,6 +397,68 @@ impl Features {
                 }
             }
             plan.palettes.push(replacements);
+        }
+        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
+        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
+        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
+            return Err("Choose distinct OpenType preview tags.".into());
+        }
+        let mut add_replacements = |tag, text: &str| -> Result<(), String> {
+            let mut substitutions = BTreeMap::new();
+            for (input, output) in rules(text)? {
+                let (a, b) = (glyph(input)?, glyph(output)?);
+                if a == b || substitutions.insert(a, b).is_some() {
+                    return Err("Map each source to one different replacement glyph.".into());
+                }
+            }
+            if !substitutions.is_empty() {
+                plan.replacements.insert(tag, substitutions);
+            }
+            Ok(())
+        };
+        add_replacements(Tag::new(b"smcp"), &self.small_caps)?;
+        for (&number, rules) in &self.stylistic_sets {
+            if !(1..=20).contains(&number) {
+                return Err("Use stylistic set numbers from 1 to 20.".into());
+            }
+            let tag = Tag::new(&[b's', b's', b'0' + number / 10, b'0' + number % 10]);
+            add_replacements(tag, rules)?;
+        }
+        for (input, output) in rules(&self.fractions)? {
+            let fraction =
+                input.split_once('/').filter(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|n| n.is_ascii_digit()));
+            let chars: Vec<_> = input.chars().collect();
+            if fraction.is_none() || chars.len() > 32 || chars.iter().any(|c| !letters.contains_key(c)) {
+                return Err("Use mapped digits and a slash for fractions, as in 1/2=½.".into());
+            }
+            if plan.fractions.insert(chars, glyph(output)?).is_some() {
+                return Err("Enter each fraction once.".into());
+            }
+        }
+        for (input, output) in rules(&self.contextual)? {
+            let mut chars = input.chars();
+            let (Some(before), Some(base), Some(after), None) = (chars.next(), chars.next(), chars.next(), chars.next()) else {
+                return Err("Enter three characters for each contextual alternate, as in ABA=C.".into());
+            };
+            let replacement = glyph(output)?;
+            check_normalization(letters, input)?;
+            if input.chars().any(|ch| {
+                !matches!(
+                    ch.script(),
+                    WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common
+                ) || matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+            }) {
+                return Err("Use unmixed Latin, Greek, Cyrillic or composed Hangul characters in contextual rules.".into());
+            }
+            let bidi = unicode_bidi::BidiInfo::new(input, None);
+            if [before, base, after].iter().any(|c| !letters.contains_key(c))
+                || replacement == base
+                || script_runs(input, 0..input.len(), false).len() > 1
+                || bidi.levels.windows(2).any(|levels| levels[0] != levels[1])
+                || plan.contextual.insert((before, base, after), replacement).is_some()
+            {
+                return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
+            }
         }
         letters.plan = plan;
         Ok(())
@@ -476,9 +577,9 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
     let mut lookups = Vec::new();
     let required = [b"bng2", b"dev2", b"gjr2", b"gur2", b"knd2", b"mlm2", b"ory2", b"tml2", b"tel2", b"khmr"].map(Tag::new);
     let has_required = plan.ligatures.keys().flatten().any(|&ch| required.contains(&script_tag(ch)));
-    if !plan.ligatures.is_empty() {
+    let ligature_table = |rules: &BTreeMap<Vec<char>, char>| {
         let mut sets = BTreeMap::<GlyphId16, Vec<Ligature>>::new();
-        for (input, output) in &plan.ligatures {
+        for (input, output) in rules {
             let Some((first, rest)) = input.split_first() else { continue };
             sets.entry(id(first)).or_default().push(Ligature::new(id(output), rest.iter().map(id).collect()));
         }
@@ -490,10 +591,14 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
                 LigatureSet::new(v)
             })
             .collect();
-        let sub = LigatureSubstFormat1::new(coverage, sets);
-        features.push(FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])));
+        LigatureSubstFormat1::new(coverage, sets)
+    };
+    if !plan.ligatures.is_empty() {
+        let sub = ligature_table(&plan.ligatures);
+        let index = lookups.len() as u16;
+        features.push(FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![index])));
         if has_required {
-            features.push(FeatureRecord::new(Tag::new(b"rlig"), Feature::new(None, vec![0])));
+            features.push(FeatureRecord::new(Tag::new(b"rlig"), Feature::new(None, vec![index])));
         }
         lookups.push(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), vec![sub])));
     }
@@ -504,12 +609,52 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         features.push(FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![lookups.len() as u16])));
         lookups.push(SubstitutionLookup::Alternate(Lookup::new(LookupFlag::empty(), vec![sub])));
     }
+    if !plan.fractions.is_empty() {
+        let ligature_lookup = lookups.len() as u16;
+        let digits: CoverageTable = ids.keys().filter(|ch| ch.is_ascii_digit()).map(id).collect();
+        let mut rules = Vec::new();
+        let mut inputs: Vec<_> = plan.fractions.keys().collect();
+        inputs.sort_by_key(|input| std::cmp::Reverse(input.len()));
+        for input in inputs {
+            let coverages: Vec<_> = input.iter().map(|ch| CoverageTable::format_1(vec![id(ch)])).collect();
+            let first = vec![coverages[0].clone()];
+            let rest = coverages[1..].to_vec();
+            rules.push(ChainedSequenceContextFormat3::new(vec![digits.clone()], first.clone(), rest.clone(), Vec::new()));
+            let mut followed_by_digit = rest;
+            followed_by_digit.push(digits.clone());
+            rules.push(ChainedSequenceContextFormat3::new(Vec::new(), first, followed_by_digit, Vec::new()));
+            rules.push(ChainedSequenceContextFormat3::new(Vec::new(), coverages, Vec::new(), vec![SequenceLookupRecord::new(0, ligature_lookup)]));
+        }
+        lookups.push(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), vec![ligature_table(&plan.fractions)])));
+        features.push(FeatureRecord::new(Tag::new(b"frac"), Feature::new(None, vec![lookups.len() as u16])));
+        let subtables = rules.into_iter().map(|rule| SubstitutionChainContext::from(ChainedSequenceContext::from(rule))).collect();
+        lookups.push(SubstitutionLookup::ChainContextual(Lookup::new(LookupFlag::empty(), subtables)));
+    }
+    if !plan.contextual.is_empty() {
+        let cover = |ch: &char| CoverageTable::format_1(vec![id(ch)]);
+        let rules = plan
+            .contextual
+            .iter()
+            .map(|((before, source, after), target)| {
+                ReverseChainSingleSubstFormat1::new(cover(source), vec![cover(before)], vec![cover(after)], vec![id(target)])
+            })
+            .collect();
+        features.push(FeatureRecord::new(Tag::new(b"calt"), Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(SubstitutionLookup::Reverse(Lookup::new(LookupFlag::empty(), rules)));
+    }
+    for (&tag, rules) in &plan.replacements {
+        let sub = SingleSubstFormat2::new(rules.keys().map(id).collect(), rules.values().map(id).collect());
+        features.push(FeatureRecord::new(tag, Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(SubstitutionLookup::Single(Lookup::new(LookupFlag::empty(), vec![sub.into()])));
+    }
     if !features.is_empty() {
+        features.sort_unstable_by_key(|feature| feature.feature_tag);
         let mut tags: std::collections::BTreeSet<_> = letters.keys().copied().map(script_tag).collect();
         tags.insert(Tag::new(b"DFLT"));
         let records = tags.into_iter().map(|tag| {
-            let skip = if required.contains(&tag) { 0 } else { 1 };
-            let indices = (0..features.len() as u16).filter(|&i| !has_required || i != skip).collect();
+            let skip = if required.contains(&tag) { Tag::new(b"liga") } else { Tag::new(b"rlig") };
+            let indices =
+                features.iter().enumerate().filter(|(_, feature)| !has_required || feature.feature_tag != skip).map(|(i, _)| i as u16).collect();
             ScriptRecord::new(tag, Script::new(Some(LangSys::new(indices)), vec![]))
         });
         let scripts = ScriptList::new(records.collect());

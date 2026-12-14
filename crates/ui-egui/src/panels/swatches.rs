@@ -1,6 +1,6 @@
-//! Swatches panel: proxy, Recent Colors (hidden by the panel menu's Show Recent Colors), find
-//! field, thumbnail grid or list, colour groups as folders, None/Registration first, footer and
-//! panel menu. The browser, its selection rules and its keyboard are the framework's
+//! Swatches panel: a row of the proxy, the find field and the view buttons, Recent Colors (hidden by
+//! the panel menu's Show Recent Colors), thumbnail grid or list, colour groups as folders,
+//! None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
 //! [`SwatchesPanel`]; this file feeds it the document's swatches and runs what it reports.
 //!
 //! Swatches drag to reorder, into and out of colour groups (`swatch.move`) and onto art (the active
@@ -15,7 +15,7 @@ use craft::color_ui::palette::{SwatchColor, SwatchEntry, SwatchGroup, SwatchKind
 use craft::color_ui::ui::{SwatchEdit, SwatchKey, SwatchesPanel, SwatchesState};
 use craft::theme::Srgba;
 use craft::ui::choice::SwatchFace;
-use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, PopupKind, SelectMode};
+use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, Pad, PadEdges, PopupKind, SelectMode};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
@@ -471,21 +471,13 @@ fn apply(app: &mut VectorcraftApp, name: &str, alt: bool) {
 /// The swatches a row of the grid holds in a Fill/Stroke chip popover, which takes its width from its content.
 const POPOVER_COLUMNS: u16 = 8;
 
-/// The panel's body: the proxy, Recent Colors, the browser and the footer. `columns` is the grid's width in swatches
-/// where the body takes its width from its content (a popover); 0 where it is given its width (the panel).
+/// The panel's body: a row with the proxy at its start, the find field after it and the view buttons at its end, then
+/// Recent Colors, the swatches and the footer. `columns` is the grid's width in swatches where the body takes its
+/// width from its content (a popover); 0 where it is given its width (the panel).
 fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
         super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
-    }
-    super::proxy(app, ui);
-    // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
-    // base color. The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover.
-    if app.ui.swatches_show_recent_colors
-        && let Some(c) = super::recent_colors(app, ui, (columns > 0).then_some(usize::from(columns)))
-    {
-        super::color_guide::choose_base(app, c);
-        apply_click(app, ui, json!({"color": color_json(&c)}));
     }
     // A drag whose rows were all replaced or removed since it started (or that started in another
     // document) is not taken.
@@ -533,6 +525,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     // more than once in a pass, so each run builds its own browser. A list drag is keyed by its browser ID. Each
     // document's contents have their own browser, so rows held across File › Revert are not this list's.
     let mut footed = None;
+    // The proxy and Recent Colors are drawn while the browser borrows the app; what they report runs after it.
+    let show_recent = app.ui.swatches_show_recent_colors;
+    let mut paired = None;
+    let mut recent = None;
     let out = Stack::new()
         .label(tl!("Swatches"))
         .fill()
@@ -556,11 +552,35 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
+                .tools(|ui| paired = Some(super::draw_proxy(shown_app, ui)))
+                .tools_at_start(true)
                 .footer(None);
-            ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
+            // The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover. The
+            // row has the toolbar's padding at its ends, so it starts under the proxy and over the swatches.
+            let per_row = (columns > 0).then_some(usize::from(columns));
+            let browser = if show_recent {
+                browser.band(|ui| {
+                    let row = Stack::new().pad(Pad::Control).pad_edges(PadEdges::Inline);
+                    recent = row.show(ui, |ui, _| super::recent_colors(shown_app, ui, per_row)).inner.flatten();
+                })
+            } else {
+                browser
+            };
+            // The rows are scoped to the document and its reverts; the toolbar keeps its ids, so a focused Fill or
+            // Stroke well keeps the focus when another document shows.
+            browser.document(("swatch-rows", document, reverts)).show(ui)
         })
         .inner;
     app.ui.swatches_panel = model;
+    if let Some(out) = paired {
+        super::run_proxy(app, &out);
+    }
+    // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
+    // base color.
+    if let Some(c) = recent {
+        super::color_guide::choose_base(app, c);
+        apply_click(app, ui, json!({"color": color_json(&c)}));
+    }
     // The rows being dragged from the list are checked on every pass, so the footer's drop finds
     // the ones replaced since the drag started.
     if let Some(PanelDrag::Paint { rows: Some(r), .. }) = craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).as_deref() {
