@@ -163,7 +163,7 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     }
     let st = session.doc()?;
     let ArtboardMapping { mut letters, .. } =
-        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None, &settings.features)
+        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, OutlineUse::Output, &settings.features)
             .map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
@@ -248,7 +248,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let features: Features =
         option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
     let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
-    let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, requested, &features)
+    let use_for = requested.map_or(OutlineUse::Output, OutlineUse::Kerning);
+    let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
         .map_err(|e| bad(cmd, e))?;
     if suggest {
         let gap = p
@@ -290,7 +291,7 @@ pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters,
 }
 
 pub fn collect_spaced(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16) -> Result<Letters, String> {
-    collect_outlines(doc, sequence, baseline, auto_space, margin, None, &Default::default())
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Output, &Default::default())
 }
 
 pub fn collect_with_metrics(
@@ -301,7 +302,26 @@ pub fn collect_with_metrics(
     margin: u16,
     features: &Features,
 ) -> Result<Letters, String> {
-    collect_outlines(doc, sequence, baseline, auto_space, margin, None, features)
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Output, features)
+}
+
+/// Collects the initial values offered when a glyph first gets custom metrics.
+pub fn collect_for_metric_defaults(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::MetricDefaults, features)
+}
+
+#[derive(Clone, Copy)]
+enum OutlineUse<'a> {
+    Output,
+    Kerning(&'a str),
+    MetricDefaults,
 }
 
 type GlyphBoard = (char, craft_geom::Rect, Affine);
@@ -317,9 +337,14 @@ fn map_artboards(
     sequence: &str,
     baseline: u16,
     auto_space: bool,
-    sample: Option<&str>,
+    use_for: OutlineUse<'_>,
     features: &Features,
 ) -> Result<ArtboardMapping, String> {
+    let sample = match use_for {
+        OutlineUse::Kerning(sample) => Some(sample),
+        _ => None,
+    };
+    let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults);
     if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
         return Err("Enter one character for each artboard, in artboard order.".into());
     }
@@ -346,7 +371,14 @@ fn map_artboards(
         if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() {
             return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
         }
-        if letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { width as u16 })).is_some() {
+        let advance = if auto_space {
+            1
+        } else if metric_defaults {
+            width.clamp(1., 16000.) as u16
+        } else {
+            width as u16
+        };
+        if letters.glyphs.insert(ch, (BezPath::new(), advance)).is_some() {
             return Err(format!("Multiple artboards map to this character.\n{ch}"));
         }
         boards.push((ch, r, Affine::new([scale, 0., 0., -scale, -r.x0 * scale, r.y0 * scale + f64::from(baseline)])));
@@ -369,7 +401,7 @@ fn map_artboards(
             }
         }
     }
-    if !auto_space {
+    if !auto_space && !metric_defaults {
         for (ch, r, _) in &boards {
             if sampled.as_ref().is_none_or(|sample| sample.contains(*ch))
                 && !features.glyph_metrics.contains_key(ch)
@@ -388,14 +420,14 @@ fn collect_outlines(
     baseline: u16,
     auto_space: bool,
     margin: u16,
-    sample: Option<&str>,
+    use_for: OutlineUse<'_>,
     features: &Features,
 ) -> Result<Letters, String> {
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled } = map_artboards(doc, sequence, baseline, auto_space, sample, features)?;
+    let ArtboardMapping { mut letters, boards, sampled } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
     let symbols = doc.symbol_boxes();
@@ -468,7 +500,7 @@ fn collect_outlines(
             // Bearing measurement needs the source master contours, even when their signed
             // areas cancel. Validate the fill during outline conversion before comparing them.
             [(p, FillRule::NonZero)] if preserve_metric_contours.contains(&ch) => p.to_bezpath(),
-            [(p, FillRule::NonZero)] if !auto_space && sample.is_none() && p.to_bezpath().area() != 0. => p.to_bezpath(),
+            [(p, FillRule::NonZero)] if !auto_space && !matches!(use_for, OutlineUse::Kerning(_)) && p.to_bezpath().area() != 0. => p.to_bezpath(),
             _ => {
                 let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
                 craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
@@ -627,7 +659,7 @@ mod tests {
         let doc = metric_artboards([('A', glyph), ('V', Rect::new(0., 0., 220., 400.).to_path(0.1))])?;
         let settings = json!({"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
         let features: Features = serde_json::from_value(settings.clone()).map_err(|error| bad(command, error.to_string()))?;
-        let mut positioned = collect_outlines(&doc, "", 800, true, 40, Some("AV"), &features).map_err(|error| bad(command, error))?;
+        let mut positioned = collect_outlines(&doc, "", 800, true, 40, OutlineUse::Kerning("AV"), &features).map_err(|error| bad(command, error))?;
         features.apply_kerning_metrics(&mut positioned, "AV").map_err(|error| bad(command, error))?;
         let suggested_left = positioned[&'A'].0.bounding_box().x0;
 
