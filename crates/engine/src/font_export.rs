@@ -576,6 +576,58 @@ mod tests {
         Ok(())
     }
 
+    fn visible_ink_metrics(face: &ttf_parser::Face<'_>, character: char) -> crate::Result<(u32, u32, Option<u16>)> {
+        let command = "document.exportFont";
+        let glyph = face.glyph_index(character).ok_or_else(|| bad(command, format!("Missing {character}.")))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(glyph, &mut pen).ok_or_else(|| bad(command, "Missing exported outline."))?;
+        let outline = pen.0.finish().ok_or_else(|| bad(command, "Missing exported ink."))?;
+        let mut image = tiny_skia::Pixmap::new(600, 400).ok_or_else(|| bad(command, "Cannot allocate the test image."))?;
+        image.fill_path(
+            &outline,
+            &tiny_skia::Paint { anti_alias: false, ..Default::default() },
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::from_translate(0., 300.),
+            None,
+        );
+        let mut columns = (0..image.width()).filter(|&x| (0..image.height()).any(|y| image.pixel(x, y).is_some_and(|p| p.alpha() != 0)));
+        let left = columns.next().ok_or_else(|| bad(command, "Missing visible ink."))?;
+        Ok((left, columns.next_back().unwrap_or(left) + 1, face.glyph_hor_advance(glyph)))
+    }
+
+    #[test]
+    fn initializing_custom_metrics_keeps_fitted_ink_and_advance() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut glyph = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let canceled = Rect::new(-100., 0., -50., 200.).to_path(0.1);
+        glyph.extend(canceled.iter());
+        glyph.extend(canceled.reverse_subpaths());
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features::default();
+        let letters = collect_with_metrics(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features| {
+            let result =
+                session.execute(command, &json!({"format":"ttf","family":"Initial metrics","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features)?;
+        assert_eq!(fitted, (50, 250, Some(300)));
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        assert_eq!(ink(&features)?, fitted, "initializing metrics must preserve fitted ink");
+        features.glyph_metrics.get_mut(&'A').unwrap().left_bearing += 20;
+        assert_eq!(ink(&features)?, (70, 270, Some(300)), "changing the bearing still moves the ink");
+        features.glyph_metrics.clear();
+        assert_eq!(ink(&features)?, fitted, "resetting custom metrics restores the original fit");
+        Ok(())
+    }
+
     #[test]
     fn weight_base_auto_space_matches_export_when_only_its_master_has_metrics() -> crate::Result<()> {
         let command = "document.exportFont";
@@ -592,11 +644,10 @@ mod tests {
         let bytes =
             result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
-        let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
-        assert_eq!(face.glyph_hor_advance(glyph), Some(400));
+        assert_eq!(visible_ink_metrics(&face, 'A')?, (50, 250, Some(300)), "Auto Space fits only visible ink");
         let suggestions =
             session.execute("document.suggestKerning", &json!({"sample":"VA","autoSpace":true,"margin":50,"gap":50,"features":features}))?;
-        assert_eq!(suggestions["pairs"].as_str(), Some("VA -150"));
+        assert_eq!(suggestions["pairs"].as_str(), Some("VA -50"));
         Ok(())
     }
 
