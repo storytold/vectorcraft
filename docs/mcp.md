@@ -6887,9 +6887,11 @@ already walks Image Trace. Short agent entry points:
   Options and Hide Options items set, largest first, and the smallest is followed by the largest. Align, Attributes,
   Character, Color, Flattener Preview, Gradient, Info, Paragraph, Stroke and Transform have two sizes (options shown,
   options hidden). Transparency has three: thumbnails and options, thumbnails alone, and neither. A panel whose
-  states match none of its sizes goes to its largest. An unknown panel or a panel without display sizes is an error,
-  and then nothing changes. It answers `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes
-  and the panels that have them are VectorCraft's own.
+  states match none of its sizes goes to its largest. Character and Paragraph need a text context: selected text,
+  a caret while editing a text object, or a selected group containing text. Flattener Preview needs a
+  document, and Transform needs its object controls. A panel that cannot change size in the current context returns
+  an error and keeps its saved size, as does an unknown panel or a panel without display sizes. It answers
+  `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes and the panels that have them are VectorCraft's own.
 - The Brushes panel menu's Select All Unused: `brush.unused` (a query) lists the brushes no stroke paints with, in
   library order, and the panel selects them. Strokes in the art (opacity masks included), symbols, graph designs,
   pattern tiles (with the tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
@@ -12789,6 +12791,8 @@ and adds no undo step.
 Reset Preferences also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
 (`__taskBar` takes the value the current workspace was saved with). A category's own reset sets the field of that
 category (Smart Guides, Guides & Grid or General), and File Handling's also resets the app chosen for Edit Original.
+The Preferences window's Reset Section leaves the hidden `scratchPrimary`, `scratchSecondary`, `copyAicb` and
+`aicbMode` settings as they are, and `prefs.reset {category}` still resets them.
 `prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog. In the app, `prefs.reset` also resets Smart Guides,
 Snap to Grid and Enable Contextual Task Bar when it resets every category or their category (Smart Guides, Guides &
 Grid and General), and the app chosen for Edit Original when it resets every category or File Handling. A `category`
