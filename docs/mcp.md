@@ -12704,7 +12704,7 @@ A compound path's stroke is the compound's: width point commands given one of it
 profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On a path whose subpaths are all closed and
-that has a variable width profile, dragging the starting-point triangle (or calling
+that has a variable width profile, dragging the starting-point triangle (hold `Shift` to snap to path anchors and eighths; or call
 `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along the path (`0..1`) in one undo step;
 a path with any open subpath disables the start control for all of its subpaths and rejects
 `stroke.widthProfile.setStart`.

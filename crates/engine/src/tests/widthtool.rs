@@ -331,6 +331,11 @@ fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start, 0.0);
 
+    // Uniform closed strokes without a width profile and open paths both refuse `stroke.widthProfile.setStart`.
+    let (mut s_u, uid, _) = circle();
+    assert!(s_u.execute("stroke.widthProfile.setStart", &json!({"id": uid.0, "start": 0.25})).is_err());
+    assert_eq!(s_u.doc().unwrap().doc.node(uid).unwrap().appearance.stroke().unwrap().profile_start, 0.0);
+
     // Open paths refuse `stroke.widthProfile.setStart`.
     let line = NodeId(s.execute("shape.line", &json!({"x1": 100, "y1": 400, "x2": 300, "y2": 400})).unwrap()["id"].as_u64().unwrap());
     s.execute("stroke.set", &json!({"ids": [line.0], "weight": 10, "profile": "lens"})).unwrap();

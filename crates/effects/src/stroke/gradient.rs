@@ -185,6 +185,28 @@ impl Lay<'_> {
             })
             .collect()
     }
+
+    fn step_turn(&self, out: &mut Vec<Rib>, c: (Point, Vec2, Vec2, f64, f64), bands: ((f64, f64), (f64, f64)), keep_after: bool) {
+        let (p, din, dout, r, t) = c;
+        let (before, after) = bands;
+        let pre = self.turn(p, din, dout, r, t, before);
+        if pre.len() > 1 {
+            // The outline draws the whole join at both before/after widths, so the wider one paints
+            // the corner fan; coincident ribs at the ends keep each adjacent straight slice's band.
+            let join = (before.0.max(after.0), before.1.max(after.1));
+            out.extend(pre.first().copied());
+            out.extend(self.turn(p, din, dout, r, t, join));
+            if keep_after {
+                let post = self.turn(p, din, dout, r, t, after);
+                out.extend(post.last().copied());
+            }
+        } else {
+            out.extend(pre);
+            if keep_after {
+                out.extend(self.turn(p, din, dout, r, t, after));
+            }
+        }
+    }
 }
 
 /// The ribs of each subpath of `bp` (filled with `rule`) under stroke `st`, flattened to `tol`,
@@ -341,28 +363,19 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
             // A closed subpath starts after the fan of its first corner and ends with it.
             out.extend(ribs.into_iter().skip(skip));
         } else if before != after {
-            // A width step at a turn: the outline draws the whole join at the width before it and
-            // again at the width after it, so the wider of the two paints the corner's fan. The
-            // straight slices either side keep their own bands through coincident ribs at the
-            // fan's ends (a straight turn is just those two ribs).
-            let pre = lay.turn(pts[v], din, dout, reach(v), t, before);
-            let post = lay.turn(pts[v], din, dout, reach(v), t, after);
-            if pre.len() > 1 {
-                let join = (before.0.max(after.0), before.1.max(after.1));
-                out.extend(pre.first().copied());
-                out.extend(lay.turn(pts[v], din, dout, reach(v), t, join));
-                out.extend(post.last().copied());
-            } else {
-                out.extend(pre);
-                out.extend(post);
-            }
+            lay.step_turn(&mut out, (pts[v], din, dout, reach(v), t), (before, after), true);
         } else {
             out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
         }
     }
     if closed {
-        let before = lay.bands(1.0, closed, side).0;
-        out.extend(lay.turn(pts[0], dir[seg_count - 1], dir[0], reach(0), 1.0, before));
+        let (before, after) = lay.bands(1.0, closed, side);
+        let (din, dout) = (dir[seg_count - 1], dir[0]);
+        if before != after {
+            lay.step_turn(&mut out, (pts[0], din, dout, reach(0), 1.0), (before, after), false);
+        } else {
+            out.extend(lay.turn(pts[0], din, dout, reach(0), 1.0, before));
+        }
     } else {
         let (d, b) = (dir[seg_count - 1], lay.bands(1.0, closed, side).0);
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));

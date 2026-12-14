@@ -264,6 +264,15 @@ fn across_spans_a_round_join_painted_before_a_seam_step() {
     let got = param(&sl, Point::new(103.0, -1.0)).unwrap();
     assert!(got > 0.05 && got < 0.45, "across the painted join: {got}");
     assert_eq!(sl.iter().filter(|s| s.shape.contains(Point::new(103.0, -1.0))).count(), 1, "join slices must not overlap");
+
+    // Same step at vertex 0 (Taper End with profile_start = 0.0): outgoing width widens after the zero incoming edge.
+    st.profile = Some(WidthProfile::taper_end());
+    st.profile_start = 0.0;
+    assert_covered(&sq, &st);
+    let sl0 = slices(&sq, &st);
+    let got0 = param(&sl0, Point::new(-3.0, -1.0)).unwrap();
+    assert!(got0 > 0.05 && got0 < 0.45, "across the painted join at vertex 0: {got0}");
+    assert_eq!(sl0.iter().filter(|s| s.shape.contains(Point::new(-3.0, -1.0))).count(), 1, "vertex 0 join slices must not overlap");
 }
 
 #[test]
