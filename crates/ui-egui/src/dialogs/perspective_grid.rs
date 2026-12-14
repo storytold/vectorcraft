@@ -27,12 +27,13 @@ use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
+use craft::ui::runtime::edit::watch_gestures;
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::style::TypeRole;
-use craft::ui::text::{NumberField, TextField};
+use craft::ui::text::{NumberField, NumberValue, TextField};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_tools::distort::perspective::define::is_builtin;
@@ -96,9 +97,43 @@ pub(super) struct GridDraft {
     def: GridDefinition,
     /// When Scale shows Custom.
     scale_row: ScaleRow,
-    /// For Artboard and Real World, how many times a script set the value the field already had or proposed. Each one
-    /// drops the pending text; another value replaces the text by itself and keeps the caret.
-    rewrites: [u32; 2],
+    /// How many scales a script has set.
+    write: u32,
+    /// The script write that set each scale part, or 0 for a number set in the dialog.
+    writes: [u32; 2],
+}
+
+/// The value of the Artboard or Real World field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScalePart {
+    /// The number; none for empty text.
+    number: Option<f64>,
+    /// [`GridDraft::write`], or 0 in a value that the field makes.
+    write: u32,
+}
+
+impl NumberValue for ScalePart {
+    fn number(&self) -> Option<f64> {
+        self.number
+    }
+
+    fn of_number(number: f64) -> Self {
+        ScalePart { number: Some(number), write: 0 }
+    }
+
+    fn blank() -> Option<Self> {
+        Some(ScalePart { number: None, write: 0 })
+    }
+
+    /// A field ends its own edit and drops its pending text when the number it is given has another name, also when both
+    /// numbers read the same. No preset lists the name, so the field shows the number.
+    fn named(&self) -> Option<u32> {
+        (self.write != 0).then_some(self.write)
+    }
+
+    fn from_name(_: u32) -> Option<Self> {
+        None
+    }
 }
 
 /// When Scale shows Custom and its Artboard and Real World fields.
@@ -109,8 +144,8 @@ enum ScaleRow {
     AtOtherRatios,
     /// At any ratio: Custom was chosen, or the fields showed or set a ratio of their own.
     AtAnyRatio,
-    /// At any ratio while [`ScaleFields::held`], or a ratio typed in a field is not committed: a script set this scale
-    /// while the fields were held. Committing another ratio makes it [`ScaleRow::AtAnyRatio`].
+    /// Shows Custom after a scripted write while the fields are held or an edit is pending, and becomes
+    /// [`Self::AtAnyRatio`] when a different ratio commits.
     WhileFocused([f64; 2]),
 }
 
@@ -119,8 +154,8 @@ enum ScaleRow {
 struct ScaleFields {
     /// The fields, while they show.
     ids: [Option<egui::Id>; 2],
-    /// The values the fields were last shown with.
-    given: [f64; 2],
+    /// Whether a number typed, scrubbed or wheeled in one of them waits for its commit.
+    proposing: bool,
     /// Whether they showed; none before the first pass.
     shown: Option<bool>,
     /// Whether one of the fields or a menu over the dialog had keyboard focus while the fields showed. The rows keep
@@ -257,7 +292,7 @@ impl GridDialog {
             id: dialog_id(KIND),
             mode,
             source_document,
-            draft: GridDraft { def, scale_row: ScaleRow::AtOtherRatios, rewrites: [0; 2] },
+            draft: GridDraft { def, scale_row: ScaleRow::AtOtherRatios, write: 0, writes: [0; 2] },
             presets: Vec::new(),
             rows: Vec::new(),
             new_name,
@@ -301,6 +336,32 @@ impl GridDialog {
     fn refuse(&mut self, reason: Label) {
         self.refused_at = Some(self.draft.def.clone());
         self.held.answer(Err(reason));
+    }
+
+    /// Sets a field as `GridDefinition::merged` reads it; `units` converts the lengths. The angle takes no input
+    /// in a one-point grid, nor the third vanishing point outside a three-point one.
+    fn set_field(&mut self, field: &str, value: Value) -> Result<(), String> {
+        let rejects = || FieldRefusal::Rejects(&value).message(field);
+        let known = serde_json::to_value(&self.draft.def).map_err(|e| e.to_string())?;
+        if known.get(field).is_none() {
+            return Err(FieldRefusal::Unknown.message(field));
+        }
+        let kind = self.draft.kind();
+        if (field == "angle" && kind == 1) || (field == "thirdVp" && kind != 3) {
+            return Err(FieldRefusal::Inactive.message(field));
+        }
+        if field == "units" {
+            let unit = value.as_str().and_then(Unit::named).filter(|u| *u != Unit::FeetInches).ok_or_else(rejects)?;
+            self.draft.set_units(unit);
+            return Ok(());
+        }
+        self.draft.def = self.draft.def.merged(&json!({ field: value.clone() })).map_err(|_| rejects())?;
+        if field == "scale" {
+            self.draft.write = self.draft.write.saturating_add(1);
+            self.draft.writes = [self.draft.write; 2];
+            self.draft.scale_row = if self.scale_fields.held { ScaleRow::WhileFocused(self.draft.def.scale) } else { ScaleRow::AtOtherRatios };
+        }
+        Ok(())
     }
 
     fn title(&self) -> Label {
@@ -362,7 +423,7 @@ impl Pass<'_> {
                 .placeholder(CUSTOM)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
-                *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, rewrites: draft.rewrites };
+                *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, write: draft.write, writes: [0; 2] };
             }
             let button = Button::new(word("Save Preset…")).tooltip(word("Save these settings as a preset")).show(ui);
             *save |= clicked(&button);
@@ -387,6 +448,7 @@ impl Pass<'_> {
             draft.scale_row = match SCALES.get(i) {
                 Some((_, scale)) => {
                     draft.def.scale = *scale;
+                    draft.writes = [0; 2];
                     ScaleRow::AtOtherRatios
                 }
                 None => ScaleRow::AtAnyRatio,
@@ -395,6 +457,7 @@ impl Pass<'_> {
         let shown = draft.named_scale().is_none();
         if live {
             self.scale_fields.ids = [None; 2];
+            self.scale_fields.proposing = false;
             if self.scale_fields.shown.replace(shown).is_some_and(|before| before != shown) {
                 let message = if shown {
                     tl!("The Artboard and Real World scale fields are shown.")
@@ -411,17 +474,21 @@ impl Pass<'_> {
             }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
-                    let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).edit_target(draft.rewrites[i]);
-                    let edit = field.show(ui).edit;
+                    let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
+                    let field = NumberField::named(label, Bind::given(value)).range(SCALE_RANGE);
+                    let ctx = ui.ctx().clone();
+                    let (shown, proposing) = watch_gestures(&ctx, || field.show(ui));
+                    let edit = shown.edit;
                     if live {
                         self.scale_fields.ids[i] = Some(edit.response.id);
-                        self.scale_fields.given[i] = scale[i];
+                        self.scale_fields.proposing |= proposing;
                     }
-                    if let Some(v) = edit.events.landed().copied().flatten() {
+                    if let Some(ScalePart { number: Some(v), write }) = edit.events.landed().copied() {
                         draft.def.scale[i] = v;
+                        draft.writes[i] = write;
                     }
                     if let ScaleRow::WhileFocused(scripted) = draft.scale_row
-                        && edit.events.committed().copied().flatten().is_some_and(|v| v != scripted[i])
+                        && edit.events.committed().and_then(|part| part.number).is_some_and(|v| v != scripted[i])
                     {
                         draft.scale_row = ScaleRow::AtAnyRatio;
                     }
@@ -432,11 +499,7 @@ impl Pass<'_> {
         if live {
             self.scale_fields.held = shown && (self.scale_fields.has_focus(ui.ctx()) || popup_has_focus(ui));
         }
-        if live
-            && let ScaleRow::WhileFocused(scripted) = draft.scale_row
-            && draft.def.scale == scripted
-            && !self.scale_fields.held
-        {
+        if live && matches!(draft.scale_row, ScaleRow::WhileFocused(_)) && !self.scale_fields.held && !self.scale_fields.proposing {
             draft.scale_row = ScaleRow::AtOtherRatios;
             ui.ctx().request_repaint();
         }
@@ -554,48 +617,15 @@ impl StackDialog for GridDialog {
         serde_json::to_value(&self.draft.def).ok()
     }
 
-    /// Sets a field as `GridDefinition::merged` reads it; `units` converts the lengths. The angle takes no input
-    /// in a one-point grid, nor the third vanishing point outside a three-point one.
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
-        let rejects = || FieldRefusal::Rejects(&value).message(field);
-        let known = serde_json::to_value(&self.draft.def).map_err(|e| e.to_string())?;
-        if known.get(field).is_none() {
-            return Err(FieldRefusal::Unknown.message(field));
-        }
-        let kind = self.draft.kind();
-        if (field == "angle" && kind == 1) || (field == "thirdVp" && kind != 3) {
-            return Err(FieldRefusal::Inactive.message(field));
-        }
-        if field == "units" {
-            let unit = value.as_str().and_then(Unit::named).filter(|u| *u != Unit::FeetInches).ok_or_else(rejects)?;
-            self.draft.set_units(unit);
-            return Ok(());
-        }
-        let before = self.draft.def.scale;
-        self.draft.def = self.draft.def.merged(&json!({ field: value.clone() })).map_err(|_| rejects())?;
-        if field == "scale" {
-            // The fields show three decimals. A field takes a value that reads the same as its own for no change.
-            let shown = |v: f64| (v * 1000.0).round();
-            for (i, rewrites) in self.draft.rewrites.iter_mut().enumerate() {
-                let scripted = shown(self.draft.def.scale[i]);
-                if scripted == shown(before[i]) || scripted == shown(self.scale_fields.given[i]) {
-                    *rewrites = rewrites.wrapping_add(1);
-                }
-            }
-            self.draft.scale_row = if self.scale_fields.held || self.scale_fields.has_focus(ctx) {
-                ScaleRow::WhileFocused(self.draft.def.scale)
-            } else {
-                ScaleRow::AtOtherRatios
-            };
-        }
-        Ok(())
+        self.set_json_fields(ctx, &[(field.to_owned(), value)])
     }
 
     /// Restores the whole draft, including Custom's display mode, when any field is refused.
-    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+    fn set_json_fields(&mut self, _ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
         let before = self.draft.clone();
         for (field, value) in fields {
-            if let Err(reason) = self.set_json_field(ctx, field, value.clone()) {
+            if let Err(reason) = self.set_field(field, value.clone()) {
                 self.draft = before;
                 return Err(reason);
             }
