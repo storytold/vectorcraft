@@ -143,6 +143,10 @@ impl Scratch {
     }
 
     fn plain_inner(&mut self, n: &Node) -> Node {
+        // Keep the glyph clip separate from the frame and run artwork before outlining them.
+        if let Some(group) = effects::separate_type_clip(n) {
+            return self.plain(&group);
+        }
         let made = match &n.kind {
             NodeKind::Text(_) => outlined_text(n),
             NodeKind::SymbolInstance { .. } => {

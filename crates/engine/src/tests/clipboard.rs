@@ -2621,3 +2621,50 @@ fn a_symbol_without_a_recorded_natural_size_is_pasted_without_one() {
     assert_eq!(doc(&s).unknown.get(vectorcraft_doc::SYMBOL_SIZES).and_then(|m| m.get("Plain")), None, "no size is made up for it");
     assert!(before == render(&s), "the pasted instance draws as in the source");
 }
+
+/// A frame's sole resource references travel on copy and relink on name conflicts.
+#[test]
+fn type_path_review_clipboard_transfers_and_relinks_frame_resources() {
+    for conflict in [false, true] {
+        let mut s = session();
+        dots(&mut s, 12.0, "#ff0000");
+        let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 100, "height": 80}})).unwrap());
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+        copy(&mut s, &[id]);
+        new_doc(&mut s);
+        if conflict {
+            dots(&mut s, 30.0, "#0000ff");
+        }
+        let pasted = s.execute("edit.paste", &json!({})).unwrap();
+        let NodeKind::Text(t) = node(&s, ids_of(&pasted)[0]).kind else { panic!("text") };
+        let fill = t.type_path_paint.unwrap().fill_paint();
+        let name = pattern_of(&fill).unwrap();
+        assert!(doc(&s).pattern(name).is_some());
+        assert_eq!(name == "Dots", !conflict);
+        let count = doc(&s).patterns.len();
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(doc(&s).patterns.len(), count);
+    }
+}
+
+/// A custom brush referenced only by a frame stroke is copied and renamed on a conflicting paste.
+#[test]
+fn type_path_review_clipboard_carries_custom_frame_brushes() {
+    let mut s = session();
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"size": 9}})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 100, "height": 80}})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": "Nib"})).unwrap();
+    copy(&mut s, &[id]);
+    assert!(!s.clipboard.brushes.is_empty());
+    new_doc(&mut s);
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"size": 20}})).unwrap();
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    let NodeKind::Text(t) = node(&s, ids_of(&pasted)[0]).kind else { panic!("text") };
+    let ap = t.type_path_paint.unwrap();
+    let name = ap.stroke().unwrap().brush.as_deref().unwrap();
+    assert_ne!(name, "Nib");
+    assert!(vectorcraft_brush::find(doc(&s), name).is_some());
+}

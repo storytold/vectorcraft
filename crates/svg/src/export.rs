@@ -144,6 +144,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         brushes: None,
         knockout: doc.page_knockout,
         anonymous: false,
+        suppress_identity: false,
         knockout_filters: HashMap::new(),
         region_boxes: None,
         art_reach: HashMap::new(),
@@ -339,6 +340,8 @@ struct Writer<'a> {
     knockout: bool,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
+    /// Suppress duplicate object identity while retaining character links.
+    suppress_identity: bool,
     /// The filters that paint art black keeping its alpha (knockout masks), by the region
     /// attributes they were defined with.
     knockout_filters: HashMap<String, String>,
