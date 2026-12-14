@@ -751,6 +751,7 @@ pub(crate) mod testutil {
             isolation: None,
             paint: p,
             outline: false,
+            artboard_background_visible: true,
             smart_guides: true,
             guides: true,
             guides_visible: true,

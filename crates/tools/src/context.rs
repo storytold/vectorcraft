@@ -224,6 +224,8 @@ pub struct ToolContext<'a> {
     pub isolation: Option<NodeId>,
     pub paint: &'a PaintDefaults,
     pub outline: bool,
+    /// Whether the view draws the artboard's background instead of hiding it or showing the transparency grid.
+    pub artboard_background_visible: bool,
     pub smart_guides: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,

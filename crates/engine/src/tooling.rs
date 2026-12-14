@@ -45,6 +45,8 @@ const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
@@ -83,6 +85,7 @@ impl Default for ViewInfo {
         Self {
             zoom: 1.0,
             outline: false,
+            show_artboards: true,
             smart_guides: true,
             guides: true,
             snap_to_grid: false,
@@ -641,6 +644,8 @@ impl Session {
             isolation: st.isolation,
             paint: &self.paint,
             outline: view.outline,
+            artboard_background_visible: view.show_artboards
+                && !(st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent),
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,

@@ -196,7 +196,8 @@ pub(super) fn paper_color(setup: &vectorcraft_doc::DocSetup) -> Color32 {
 /// The color of artboard `ab`'s paper, the paper `paper`: an artboard with a background color
 /// multiplies it with the paper, each sRGB channel artboard × paper / 255, rounded.
 pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> Color32 {
-    ab.color.map_or(paper, |c| crate::panels::c32(&c) * paper)
+    let [r, g, b] = ab.canvas_paper_rgb([paper.r(), paper.g(), paper.b()]);
+    Color32::from_rgb(r, g, b)
 }
 
 /// The transparency grid covers the artboards of document `st`: it is shown, and the Background

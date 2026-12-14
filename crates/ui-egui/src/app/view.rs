@@ -400,6 +400,7 @@ impl VectorcraftApp {
             // The tools measure their tolerances and widgets in the interface's points.
             zoom: self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling())),
             outline: self.outline_view(),
+            show_artboards: self.ui.view.artboards,
             smart_guides: self.ui.view.smart_guides,
             guides: self.ui.view.guides_shown(),
             snap_to_grid: self.ui.view.snap_to_grid,

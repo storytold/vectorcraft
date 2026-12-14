@@ -13,7 +13,7 @@
 //! placed document (a linked PDF page) samples the color its art shows there, the pixels of an
 //! image on the page included.
 //!
-//! A click that hits no visible art samples the document's paper colour when it is inside an
+//! A click that hits no visible art samples the artboard's background colour when it is inside an
 //! artboard (`paint.sampleColor`). That includes a gap inside a layer's bounding box. A gradient
 //! stop still waits for an object, Alt has nothing to paint onto, and a click outside every
 //! artboard does nothing.
@@ -1185,7 +1185,7 @@ enum Click {
     /// gradient stop of `stop` (the tool to switch back to and the stop), else to the active fill
     /// or stroke.
     Sample { color: Color, source: NodeId, meshes: Vec<NodeId>, stop: Option<(String, usize)> },
-    /// The document's paper colour, sampled where no visible art was hit inside an artboard.
+    /// The artboard's background, sampled where no visible art was hit.
     Paper(Color),
 }
 
@@ -1268,11 +1268,24 @@ impl EyedropperTool {
             // A hit-test miss means nothing visible is under the cursor. Sample the artboard
             // paper there, including a gap inside a layer's bounding box. A gradient stop still
             // waits for an object, and Alt has nothing to paint onto.
-            let on_art = cx.doc.artboards.iter().any(|a| a.rect.contains(p));
-            if stop.is_some() || mods.alt || !on_art {
+            if self.stop.is_some() || mods.alt || (cx.fill_active && !picked_meshes(cx, &self.mesh_points).is_empty()) {
                 return None;
             }
-            return Some(Click::Paper(cx.doc.setup.paper()));
+            let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
+            let paper = if cx.doc.setup.simulate_paper { cx.doc.setup.paper() } else { Color::WHITE };
+            let color = if cx.outline {
+                Color::WHITE
+            } else if !cx.artboard_background_visible || board.color.is_none() {
+                paper
+            } else if cx.doc.setup.simulate_paper {
+                let [r, g, b, _] = paper.to_rgba8(1.0);
+                let display = board.canvas_paper_rgb([r, g, b]).map(|v| f32::from(v) / 255.0);
+                let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb(display);
+                Color::rgb(r, g, b)
+            } else {
+                board.color.unwrap_or(Color::WHITE)
+            };
+            return Some(Click::Paper(color));
         };
         let n = cx.doc.node(src)?;
         if mods.alt && stop.is_none() {
@@ -1346,8 +1359,8 @@ mod tests {
     /// samples the paper. The layer's bounding box covers that gap and must not count as art.
     #[test]
     fn a_gap_between_objects_on_one_layer_samples_the_paper() {
+        use craft_geom::shapes;
         use vectorcraft_doc::Appearance;
-        use vectorcraft_geom::shapes;
         let (mut d, _) = doc_with_rect();
         let layer = d.layers[0].id;
         let id = d.alloc_id();
@@ -1361,6 +1374,54 @@ mod tests {
             EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y)),
             vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]
         );
+    }
+
+    #[test]
+    fn an_empty_artboard_samples_its_own_background() {
+        let (mut doc, _) = doc_with_rect();
+        let fill = Color::rgb8(57, 164, 118);
+        doc.artboards[0].color = Some(fill);
+        let selection = Selection::default();
+        let paint = paint();
+        let at = Point::new(400.0, 400.0);
+        let actions = EyedropperTool::default().pointer(&cx(&doc, &selection, &paint), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert_eq!(actions, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&fill)}))]);
+
+        doc.setup.simulate_paper = true;
+        doc.setup.grid_colors[0] = Color::rgb8(128, 128, 255);
+        let tinted = EyedropperTool::default().pointer(&cx(&doc, &selection, &paint), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let expected = Color::rgb8(29, 82, 118);
+        assert_eq!(tinted, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&expected)}))]);
+
+        doc.artboards[0].color = None;
+        let inks = Color::cmyk(0.2, 0.2, 0.2, 0.0);
+        doc.setup.grid_colors[0] = inks;
+        let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+        let mut tool = EyedropperTool::default();
+        assert_eq!(
+            tool.pointer(&cx(&doc, &selection, &paint), &click),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&inks)}))]
+        );
+
+        let mut top = doc.artboards[0].clone();
+        top.id += 1;
+        let top_fill = Color::rgb8(144, 38, 93);
+        top.color = Some(top_fill);
+        doc.artboards.push(top);
+        doc.setup.simulate_paper = false;
+        let mut context = cx(&doc, &selection, &paint);
+        assert_eq!(tool.pointer(&context, &click), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&top_fill)}))]);
+        let white = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::WHITE)}))];
+        context.outline = true;
+        assert_eq!(tool.pointer(&context, &click), white);
+        context.outline = false;
+        context.artboard_background_visible = false;
+        assert_eq!(tool.pointer(&context, &click), white);
+        context.artboard_background_visible = true;
+        let outside = PointerEvent::new(PointerKind::Down, -0.000_000_5, at.y);
+        assert!(tool.pointer(&context, &outside).is_empty());
+        tool.set_option("stop", &json!("gradient"));
+        assert!(tool.pointer(&context, &click).is_empty(), "an armed gradient pick with no stop cannot apply an artboard fill");
     }
 
     /// With points of a selected gradient mesh picked, a click on other art samples the color under
@@ -1405,6 +1466,11 @@ mod tests {
         )];
         assert_eq!(click(&mut t, &s, Mods::default()), sample);
         assert_eq!(click(&mut t, &s, Mods { shift: true, ..Default::default() }), sample);
+        let paper = PointerEvent::new(PointerKind::Down, 400.0, 400.0);
+        let mut context = cx(&d, &s, &p);
+        assert!(t.pointer(&context, &paper).is_empty(), "blank paper leaves the picked mesh fills alone");
+        context.fill_active = false;
+        assert_eq!(t.pointer(&context, &paper), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::WHITE)}))]);
         // Other selected art does not take the sample.
         let mut both = Selection::default();
         both.set([mesh, red]);
