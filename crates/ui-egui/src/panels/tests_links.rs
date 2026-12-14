@@ -1261,3 +1261,29 @@ fn right_click_context_menu_in_links_panel() {
     assert!(!h.menu_item_enabled("Edit Original"));
     assert!(!h.menu_item_enabled("Show in Folder"));
 }
+
+/// In the web build a pick gives no path to relink to, so the row menu's Relink… is dimmed for a linked or an embedded
+/// image, while the desktop with the same file service enables it.
+#[test]
+fn relink_is_dimmed_in_the_web_build() {
+    let dir = Folder::new("web-relink");
+    let (mut app, _, _) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+    let mut h = Panel::new(app, super::links::show);
+    let rows = [("linked.png", "Embed Image"), ("embedded.png", "Unembed…")];
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(h.menu_item_enabled("Relink…"), "{row}: the desktop offers Relink…");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
+    h.app().services.download = Some(Box::new(|_, _| Ok(())));
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(!h.menu_item_enabled("Relink…"), "{row}: Relink… is dimmed in the web build");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
+}
