@@ -710,11 +710,17 @@ mod tests {
             let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
             doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
         }
+        let heavy = doc.layers[0].children().unwrap()[1].id;
         let mut session = crate::Session::new();
         session.add_document(doc, None);
         let features = json!({"weightMasters":"A=B", "glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
-        let result = session.execute("document.suggestKerning", &json!({"sample":"AV","autoSpace":true,"margin":100,"features":features}))?;
+        let options = json!({"sample":"AV","autoSpace":true,"margin":100,"features":features});
+        let result = session.execute("document.suggestKerning", &options)?;
         assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+        // The same helper now extends past +16,000 in font units, while its center remains on B.
+        session.execute("object.move", &json!({"ids":[heavy.0], "dx":160, "dy":0}))?;
+        let shifted = session.execute("document.suggestKerning", &options).expect("an unsampled heavy master can be repositioned");
+        assert_eq!(shifted, result);
 
         for (command, params) in [
             ("document.suggestKerning", json!({"sample":"BV","autoSpace":true,"margin":100,"features":features})),
