@@ -108,17 +108,22 @@
 //!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
 //!   own and sets no file time (`set_modified`, `set_times`) on that file. It follows ordered
 //!   renames, excluding setters on the old destination and handles opened on that old file.
+//!   The rule tracks the source when execution can skip every rename that moves the file.
+//!   A complete `if`/`else` or a `match` with a wildcard arm can establish that the file moved.
 //!   Empty or access-time-only `FileTimes` values and setters on builders do not count. It compares path arguments
 //!   without a leading `&` and without trailing
 //!   calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple
 //!   local path aliases using the bindings in scope at each use. Reassigned paths have unknown
-//!   identities at each use rather than retaining their initializers. The save starts the
+//!   identities after the assignment's right-hand side finishes. Timestamp arguments also retain
+//!   their previous values during right-hand side evaluation. The save starts the
 //!   comparison only when the file's stamp changed, and Windows can give a file rewritten soon
 //!   after a save the same times and length.
 //!   The rule counts writes, time setters and helper calls in closures the function calls itself
 //!   or passes to a recognized standard thread function, scoped spawn, direct iterator consumer
-//!   or `None`/`Err` constructor fallback. Unknown receivers and statically dead sites are excluded.
-//!   A worker rewrite needs a checked join or scope return before a parent setter can cover it.
+//!   or `None`/`Err` constructor fallback. The rule excludes unknown receivers, statically disabled
+//!   sites and skipped short-circuit operands. It evaluates `cfg(test)` as true and leaves feature
+//!   and platform predicates unknown. A worker rewrite needs a checked join that must run or a
+//!   scope return before a parent setter can cover it.
 //!   Invocation expansion is bounded and reports incomplete analysis when exhausted.
 //!   An immediate or bound async closure call counts when its future is awaited directly or
 //!   passed to `block_on`, including through simple local future bindings and aliases.
@@ -126,7 +131,8 @@
 //!   Changed-lines mode checks every line of the assignment
 //!   through its terminating `;` and the calls that lead to the rewrite.
 //!   It also checks closure execution sites, including async polling sites and the closures
-//!   around them. It checks every line of the function that rewrites the file.
+//!   around them. It checks imports that resolve thread runners, the conditional attributes that
+//!   cover those imports and every line of the function that rewrites the file.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -5105,7 +5111,18 @@ fn declared_in(b: &[u8], body: usize, start: usize, name: &str) -> bool {
 /// Whether the left operand of the `&&` or `||` at `op` in the statement starting at `stmt` is the
 /// literal `lit` (`false && …`, `true || …`), which decides the operator without its right side.
 fn literal_operand(b: &[u8], stmt: usize, op: usize, lit: &[u8]) -> bool {
-    let left = b[stmt..op].trim_ascii_end();
+    literal_operand_prefix(&b[stmt..op], lit).is_some_and(|rest| match rest.last() {
+        None | Some(b'(' | b'{' | b',' | b';') => true,
+        Some(b'=') => !matches!(rest.get(rest.len().wrapping_sub(2)), Some(b'=' | b'!' | b'<' | b'>')),
+        // `a && true || …` has `a && true` as its left operand, while `a && false && …` is still false.
+        Some(b'&') => lit == b"false" && rest.ends_with(b"&&"),
+        Some(b'|') => rest.ends_with(b"||"),
+        _ => false,
+    })
+}
+
+fn literal_operand_prefix<'a>(left: &'a [u8], lit: &[u8]) -> Option<&'a [u8]> {
+    let left = left.trim_ascii_end();
     // Parentheses around the literal group it (`(false) && …`); `(ready && true)` stays compound.
     let grouped = || {
         left.len()
@@ -5115,17 +5132,7 @@ fn literal_operand(b: &[u8], stmt: usize, op: usize, lit: &[u8]) -> bool {
             .filter(|&open| ungrouped(&left[open..]) == lit)
             .map(|open| &left[..open])
     };
-    left.strip_suffix(lit).or_else(grouped).filter(|rest| !rest.last().copied().is_some_and(is_ident)).is_some_and(|rest| {
-        let rest = rest.trim_ascii_end();
-        match rest.last() {
-            None | Some(b'(' | b'{' | b',' | b';') => true,
-            Some(b'=') => !matches!(rest.get(rest.len().wrapping_sub(2)), Some(b'=' | b'!' | b'<' | b'>')),
-            // `a && true || …` has `a && true` as its left operand, while `a && false && …` is still false.
-            Some(b'&') => lit == b"false" && rest.ends_with(b"&&"),
-            Some(b'|') => rest.ends_with(b"||"),
-            _ => false,
-        }
-    })
+    left.strip_suffix(lit).filter(|rest| !rest.last().copied().is_some_and(is_ident)).or_else(grouped).map(<[u8]>::trim_ascii_end)
 }
 
 /// Whether `prefix`, the text of a statement before a block's `{`, is `if false`, `else if false` or
@@ -7992,7 +7999,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
     let mut active = file.m.clone();
     let cfg_spans = cfg_spans_of(&file.m, file.src, true);
     for cfg in &cfg_spans {
-        if cfg_expr_value(&cfg.pred, &|_| None) == Some(false) {
+        if cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) == Some(false) {
             blank(&mut active, cfg.span.0, (cfg.span.1 + 1).min(file.m.len()));
         }
     }
@@ -8025,7 +8032,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
                                     .into_iter()
                                     .chain([at])
                                     .flat_map(|site| {
-                                        callback_import_gates(m, site)
+                                        callback_import_gates(m, &cfg_spans, site)
                                             .into_iter()
                                             .chain(enclosing_guard_gates(m, open, site))
                                             .chain(
@@ -8068,7 +8075,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         let mut gates = gates;
         for rewrite in &found {
             for site in run_sites(&closures, rewrite.at).unwrap_or_default() {
-                gates.extend(callback_import_gates(m, site).into_iter().map(|at| file.lines.of(at)));
+                gates.extend(callback_import_gates(m, &cfg_spans, site).into_iter().map(|at| file.lines.of(at)));
             }
         }
         let incomplete =
@@ -8087,7 +8094,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         }
         let body = file.lines.of(signature)..=file.lines.of(close);
         for rewrite in &found {
-            let timed = rewrite_is_timed(m, open, close, rewrite, &found, &setters);
+            let timed = rewrite_is_timed(m, open, close, rewrite, &found, &setters, &closures);
             if !timed {
                 rewrites.entry(rewrite.at).or_default().extend(gates.iter().copied().chain(body.clone()));
             }
@@ -8106,19 +8113,56 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
 
 /// Match the replacement file through ordered renames. A handle keeps naming the file it
 /// opened, even after a rename replaces that path with a different file.
-fn rewrite_is_timed(m: &[u8], open: usize, close: usize, rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
+fn rewrite_is_timed(
+    m: &[u8],
+    open: usize,
+    close: usize,
+    rewrite: &Rewrite,
+    found: &[Rewrite],
+    setters: &[TimeSetter],
+    closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
+) -> bool {
     setters.iter().any(|setter| {
-        if exclusive_execution(m, open, &rewrite.raw_order, &setter.earliest_order) {
+        if exclusive_execution(m, open, &rewrite.raw_order, &setter.earliest_order, true) {
             return false;
         }
         let compatible: Vec<_> = found
             .iter()
             .filter(|r| {
-                !exclusive_execution(m, open, &rewrite.raw_order, &r.raw_order) && !exclusive_execution(m, open, &setter.earliest_order, &r.raw_order)
+                !exclusive_execution(m, open, &rewrite.raw_order, &r.raw_order, true)
+                    && !exclusive_execution(m, open, &setter.earliest_order, &r.raw_order, true)
             })
             .cloned()
             .collect();
         let found = compatible.as_slice();
+        let site_reaches = |order: &[usize], at: usize, target: &[usize], allow_repeated_arms: bool| {
+            let shared = order.iter().zip(target).take_while(|(a, b)| a == b).count();
+            order.iter().enumerate().skip(shared).all(|(index, &site)| {
+                if index == shared
+                    && allow_repeated_arms
+                    && exclusive_execution(m, open, order, target, false)
+                    && !exclusive_execution(m, open, order, target, true)
+                {
+                    return true;
+                }
+                let body = closures.iter().filter(|(body, _)| body.contains(&site)).min_by_key(|(body, _)| body.end() - body.start());
+                let from = body.map_or(open, |(body, _)| *body.start());
+                let to = body.map_or(close, |(body, _)| *body.end());
+                let site = if index + 1 == order.len() {
+                    at
+                } else if m.get(site) == Some(&b')') {
+                    enclosing_open(m, site).unwrap_or(site)
+                } else {
+                    site
+                };
+                let target = target.get(index).copied().filter(|_| index == shared).unwrap_or(to);
+                let from = (from..site)
+                    .rev()
+                    .find(|&block| m[block] == b'{' && block < target && matching(m, block).is_some_and(|end| site < end && target <= end))
+                    .unwrap_or(from);
+                runs_with_assertion(m, from, target.max(site), site)
+            })
+        };
         // Compare in the innermost shared worker. Its completion against its own
         // parent says nothing about the order of operations inside that worker.
         let common = rewrite.raw_order.iter().zip(&setter.earliest_order).take_while(|(a, b)| a == b).count();
@@ -8127,7 +8171,7 @@ fn rewrite_is_timed(m: &[u8], open: usize, close: usize, rewrite: &Rewrite, foun
             .rposition(|&at| m.get(at..at + 5) == Some(b"spawn") && runs_callback_api(m, open, at))
             .map_or(&[][..], |index| &rewrite.raw_order[..=index]);
         if within.is_empty() {
-            return rewrite_is_timed_by(rewrite, found, std::slice::from_ref(setter));
+            return rewrite_is_timed_by(m, open, rewrite, found, setter, &site_reaches);
         }
         let relative = |r: &Rewrite| {
             let (order, workers, unjoined) = worker_order_within(m, open, close, &r.raw_order, within);
@@ -8137,39 +8181,56 @@ fn rewrite_is_timed(m: &[u8], open: usize, close: usize, rewrite: &Rewrite, foun
         let (order, workers, unjoined) = worker_order_within(m, open, close, &setter.earliest_order, within);
         let (opened_order, _, _) = worker_order_within(m, open, close, &setter.earliest_opened_order, within);
         let setter = TimeSetter { order, workers, unjoined, opened_order, ..setter.clone() };
-        rewrite_is_timed_by(&relative(rewrite), &found, &[setter])
+        rewrite_is_timed_by(m, open, &relative(rewrite), &found, &setter, &site_reaches)
     })
 }
 
 /// Compare the first different sites in one invocation, not declaration positions
 /// inside distinct invocations. Opposite arms can coexecute across shared loop iterations.
-fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize]) -> bool {
+fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize], may_repeat: bool) -> bool {
     let Some((&a, &b)) = left.iter().zip(right).find(|(a, b)| a != b) else { return false };
     let (a, b) = (a.min(b), a.max(b));
     if b >= m.len() {
         return false;
     }
-    in_sibling_arm(m, open, a, b, true) || in_opposite_if_branch(m, open, a, b, true)
+    in_sibling_arm(m, open, a, b, may_repeat) || in_opposite_if_branch(m, open, a, b, may_repeat)
 }
 
-fn rewrite_is_timed_by(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
-    let Some(first) = rewrite.paths.first() else { return !setters.is_empty() };
+type StampSiteReaches<'a> = dyn Fn(&[usize], usize, &[usize], bool) -> bool + 'a;
+
+fn rewrite_is_timed_by(
+    m: &[u8],
+    open: usize,
+    rewrite: &Rewrite,
+    found: &[Rewrite],
+    setter: &TimeSetter,
+    site_reaches: &StampSiteReaches<'_>,
+) -> bool {
+    let rename_reaches =
+        |rename: &Rewrite, target: &[usize], allow_repeated_arms| site_reaches(&rename.raw_order, rename.at, target, allow_repeated_arms);
+    let Some(first) = rewrite.paths.first() else { return true };
     let (mut path, mut after) = (first.as_str(), rewrite.order.clone());
     if rewrite.rename {
         // Walk replacement destinations backward to find the write that created this file.
         // This also preserves a source setter through a chain of renames.
+        let mut target = rewrite.raw_order.as_slice();
         loop {
             let previous = found
                 .iter()
                 .filter(|r| {
                     r.order < after
-                        && if r.rename { r.paths.get(1).map(String::as_str) == Some(path) } else { r.paths.first().map(String::as_str) == Some(path) }
+                        && if r.rename {
+                            r.paths.get(1).map(String::as_str) == Some(path) && rename_reaches(r, target, false)
+                        } else {
+                            r.paths.first().map(String::as_str) == Some(path)
+                        }
                 })
                 .max_by(|a, b| a.order.cmp(&b.order));
             match previous {
                 Some(r) if r.rename => {
                     path = &r.paths[0];
                     after = r.order.clone();
+                    target = &r.raw_order;
                 }
                 Some(r) => {
                     after = r.order.clone();
@@ -8184,7 +8245,7 @@ fn rewrite_is_timed_by(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSett
     }
     // Renaming away vacates a path, and renaming onto it replaces its occupant.
     // Ordinary in-place writes leave existing handles valid.
-    let mut since = found
+    let since = found
         .iter()
         .filter(|r| r.rename && r.paths.iter().any(|p| p == path) && r.order < after)
         .map(|r| r.order.clone())
@@ -8192,20 +8253,121 @@ fn rewrite_is_timed_by(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSett
         .unwrap_or_else(|| vec![0]);
     let mut renames: Vec<_> = found.iter().filter(|r| r.rename && r.paths.len() == 2 && r.order > after).collect();
     renames.sort_by(|a, b| a.order.cmp(&b.order));
-    for rename in renames {
-        if rename.paths[0] == path {
-            if setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since) && s.opened_order < rename.order) {
+    let covers = |path: &str, since: &[usize]| setter.path.as_deref() == Some(path) && setter.follows(rewrite, &after, since);
+    let location_since = |moved_by: Option<usize>| moved_by.map_or(since.as_slice(), |prior| renames[prior].order.as_slice());
+    let mut locations = BTreeSet::from([(path, None::<usize>)]);
+    for (index, &rename) in renames.iter().enumerate() {
+        let mut next = BTreeSet::new();
+        for (path, moved_by) in locations {
+            let moves = rename.paths[0] == path;
+            if (!moves && rename.paths[1] != path)
+                || moved_by.is_some_and(|prior| exclusive_execution(m, open, &renames[prior].raw_order, &rename.raw_order, true))
+            {
+                next.insert((path, moved_by));
+                continue;
+            }
+            let since = location_since(moved_by);
+            if covers(path, since) && setter.opened_order < rename.order {
+                continue;
+            }
+            let reaches_target =
+                |order: &[usize], at| site_reaches(order, at, &rewrite.raw_order, false) || site_reaches(order, at, &setter.earliest_order, false);
+            let must_run = rename_reaches(rename, &rewrite.raw_order, true)
+                || rename_reaches(rename, &setter.earliest_order, false)
+                || (moves && stamp_branches_move_file(m, open, &renames[..=index], path, since, reaches_target));
+            if !must_run {
+                next.insert((path, moved_by));
+            }
+            if moves {
+                next.insert((rename.paths[1].as_str(), Some(index)));
+            } else {
+                return false;
+            }
+        }
+        locations = next;
+    }
+    locations.into_iter().all(|(path, moved_by)| covers(path, location_since(moved_by)))
+}
+
+fn stamp_branches_move_file(
+    m: &[u8],
+    open: usize,
+    renames: &[&Rewrite],
+    path: &str,
+    since: &[usize],
+    reaches: impl Fn(&[usize], usize) -> bool,
+) -> bool {
+    let Some(rename) = renames.last() else { return false };
+    let Some((_, invocation)) = rename.raw_order.split_last() else { return false };
+    let mut sites: BTreeSet<_> = renames
+        .iter()
+        .filter(|r| r.order.as_slice() > since && r.paths[0] == path)
+        .filter(|r| r.raw_order.split_last().is_some_and(|(_, prefix)| prefix == invocation))
+        .map(|r| r.at)
+        .collect();
+    if sites.is_empty() {
+        return false;
+    }
+
+    let mut guards = words(m, b"if", open, rename.at);
+    guards.extend(words(m, b"match", open, rename.at));
+    guards.sort_unstable();
+    for guard in guards.into_iter().rev() {
+        let before = m[..guard].trim_ascii_end();
+        if before.ends_with(b"r#") || before.strip_suffix(b"else").is_some_and(|head| !head.last().copied().is_some_and(is_ident)) {
+            continue;
+        }
+        let Some(branches) = stamp_branch_bodies(m, guard) else { continue };
+        if branches.len() <= sites.len()
+            && branches.iter().all(|&(start, end)| sites.range(start..end).any(|&site| runs_with_assertion(m, start, end, site)))
+        {
+            let mut order = invocation.to_vec();
+            order.push(guard);
+            if reaches(&order, guard) {
                 return true;
             }
-            path = &rename.paths[1];
-            since = rename.order.clone();
-        } else if rename.paths[1] == path {
-            // Another file replaced this one. Only a handle opened before that replacement
-            // can still set the original file's time.
-            return setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since) && s.opened_order < rename.order);
+            // An enclosing branch can use this conditional as a single move site.
+            sites.insert(guard);
         }
     }
-    setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since))
+    false
+}
+
+fn stamp_branch_bodies(m: &[u8], guard: usize) -> Option<Vec<(usize, usize)>> {
+    let mut branches = Vec::new();
+    if m[guard..].starts_with(b"if") {
+        let mut keyword = guard;
+        loop {
+            let (open, close) = clock_conditional_body(m, keyword, 2)?;
+            branches.push((open, close));
+            let next = skip_ws(m, close + 1);
+            let rest = m[next..].strip_prefix(b"else").filter(|rest| !rest.first().copied().is_some_and(is_ident))?;
+            keyword = skip_ws(m, m.len() - rest.len());
+            if m.get(keyword) == Some(&b'{') {
+                branches.push((keyword, matching(m, keyword)?));
+                return Some(branches);
+            }
+            m[keyword..].strip_prefix(b"if").filter(|rest| !rest.first().copied().is_some_and(is_ident))?;
+        }
+    }
+
+    let (open, close) = loop_body(m, guard + 5)?;
+    let mut start = skip_ws(m, open + 1);
+    while start < close {
+        let arrow = match_arm_arrow(m, start, close)?;
+        let body = skip_ws(m, arrow + 2);
+        let end = block_arm_end(m, body).unwrap_or_else(|| arm_end(m, body).min(close));
+        let end_of_body = if m[body] == b'{' && matching(m, body) == Some(end - 1) { end - 1 } else { end };
+        branches.push((body, end_of_body));
+        if m[start..arrow].trim_ascii() == b"_" {
+            return Some(branches);
+        }
+        start = skip_ws(m, end);
+        if m.get(start) == Some(&b',') {
+            start = skip_ws(m, start + 1);
+        }
+    }
+    None
 }
 
 /// The inclusive spans of assignments to `held_from_thread` whose right-hand side is not exactly `false`.
@@ -8273,6 +8435,14 @@ fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrit
             let lead = match lead.strip_prefix("let") {
                 Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
                 None => lead.as_str(),
+            };
+            let lead = if word == b"rename"
+                && let Some((_, body)) = lead.rsplit_once("=>")
+                && enclosing_open(m, at).is_some_and(|owner| is_match_body(m, owner))
+            {
+                body
+            } else {
+                lead
             };
             let lead = lead.strip_prefix("std::").unwrap_or(lead);
             lead == path || (path == "File::" && lead == "fs::File::")
@@ -8354,7 +8524,8 @@ fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usiz
             if run_sites(&closures, absolute).is_none() {
                 return false;
             }
-            let orders = operation_orders(&closures, absolute);
+            let (_, effect) = stamp_assignment_effect(m, &closures, absolute);
+            let orders = operation_orders(&closures, effect);
             if orders.iter().any(|order| order == &[usize::MAX]) {
                 incomplete = true;
                 return true;
@@ -8558,7 +8729,7 @@ fn scoped_spawn_owner(m: &[u8], open: usize, at: usize, sites: Option<&[usize]>)
 }
 
 /// Imports that resolve an execution API contribute evidence without becoming invocations.
-fn callback_import_gates(m: &[u8], at: usize) -> Vec<usize> {
+fn callback_import_gates(m: &[u8], cfgs: &[CfgSpan], at: usize) -> Vec<usize> {
     let before = m[..at].trim_ascii_end();
     let prefix = norm(before);
     let name_end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
@@ -8578,7 +8749,13 @@ fn callback_import_gates(m: &[u8], at: usize) -> Vec<usize> {
                 false
             }
         })
-        .flat_map(|u| u..=statement_end(m, u))
+        .flat_map(|u| {
+            std::iter::once((u, statement_end(m, u))).chain(cfgs.iter().filter(move |cfg| cfg.span.0 <= u && u <= cfg.span.1).map(move |cfg| {
+                let start = m[..cfg.at].iter().rposition(|&c| c == b'#').unwrap_or(cfg.at);
+                (start, cfg.end)
+            }))
+        })
+        .flat_map(|(from, to)| from..=to)
         .collect()
 }
 
@@ -8650,11 +8827,18 @@ fn operation_orders(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usi
     visit(closures, at, &mut Vec::new(), &mut 1024).unwrap_or_else(|| vec![vec![usize::MAX]])
 }
 
+/// The assignment takes effect after its right-hand side finishes.
+fn stamp_assignment_effect(m: &[u8], closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], write: usize) -> (usize, usize) {
+    let end = arm_end(m, write);
+    let effect = closures.iter().filter(|(body, _)| body.contains(&write)).map(|(body, _)| *body.end()).fold(end, usize::min);
+    (end, effect)
+}
+
 /// A checked join must run before leaving the worker's owning block. Standard assertions
 /// evaluate their checked operands on success; failure messages and debug assertions do not.
 fn worker_join_reaches(m: &[u8], open: usize, at: usize, to: usize) -> bool {
     fn local_reaches(m: &[u8], open: usize, at: usize, to: usize) -> bool {
-        assignment_reaches(m, at, to, &[])
+        (assignment_reaches(m, at, to, &[]) && stamp_operand_runs(m, open, at, true))
             || macro_calls(m, open, to).iter().any(|assertion| {
                 matches!(assertion.name.as_str(), "assert" | "assert_eq" | "assert_ne")
                     && assignment_reaches(m, assertion.at, to, &[])
@@ -8900,11 +9084,75 @@ fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> V
     }
 }
 
+fn stamp_literal_operand(m: &[u8], start: usize, mut op: usize, literal: &[u8]) -> bool {
+    let operator = &m[op..op + 2];
+    loop {
+        if literal_operand(m, start, op, literal) {
+            return true;
+        }
+        let Some(prefix) = literal_operand_prefix(&m[start..op], literal) else { return false };
+        if [b"if".as_slice(), b"while", b"match", b"return"]
+            .iter()
+            .any(|&keyword| prefix.strip_suffix(keyword).is_some_and(|rest| !rest.last().is_some_and(|&c| is_ident(c) || c == b'#')))
+        {
+            return true;
+        }
+        let Some(left) = prefix.strip_suffix(operator) else { return false };
+        op = start + left.len();
+    }
+}
+
+/// Check the short-circuit operands enclosing an invocation or poll.
+fn stamp_operand_runs(m: &[u8], from: usize, mut at: usize, required: bool) -> bool {
+    while at > from {
+        let open = enclosing_open(m, at).filter(|&open| open >= from);
+        let start = open.map_or(from, |open| open + 1);
+        let mut depth = 0;
+        let mut alternative = false;
+        for i in (start..at).rev() {
+            match m[i] {
+                b'}' if depth == 0 && !matches!(m.get(skip_ws(m, i + 1)), Some(b'.' | b'?' | b'&' | b'|')) => break,
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+                b';' | b',' if depth == 0 => break,
+                _ => {}
+            }
+            if depth != 0 || i == start || !matches!(m[i], b'&' | b'|') || m[i - 1] != m[i] {
+                continue;
+            }
+            let op = i - 1;
+            let left = m[start..op].trim_ascii_end();
+            let closure_head = |kw: &[u8]| left.strip_suffix(kw).is_some_and(|p| !p.last().copied().is_some_and(is_ident));
+            if !left.last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'?' | b'\'' | b'"')) {
+                continue;
+            }
+            let (force, skip) = match &m[op..=i] {
+                b"&&" if !alternative => (b"true".as_slice(), b"false".as_slice()),
+                b"||" if !closure_head(b"move") && !closure_head(b"async") => {
+                    alternative = true;
+                    (b"false".as_slice(), b"true".as_slice())
+                }
+                _ => continue,
+            };
+            if stamp_literal_operand(m, start, op, skip) || required && !stamp_literal_operand(m, start, op, force) {
+                return false;
+            }
+        }
+        let Some(open) = open else { break };
+        at = open;
+    }
+    true
+}
+
 /// Follow directly polled futures and simple local transfers without treating an unknown
 /// consumer as a poll. Each transfer retains its binding and use as changed-line evidence.
 /// A poll at `usize::MAX` marks a remaining transfer with a visible use beyond the search limit.
 fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: usize, depth: usize) -> Vec<CallbackUse> {
-    let direct = polled_expression(m, open, start, end);
+    if !stamp_operand_runs(m, open, start, false) {
+        return vec![];
+    }
+    let mut direct = polled_expression(m, open, start, end);
+    direct.retain(|poll| stamp_operand_runs(m, open, poll.at, false));
     if !direct.is_empty() {
         return direct;
     }
@@ -8931,6 +9179,7 @@ fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: us
     }
     closure_mentions(m, name, bound, until + 1, close)
         .into_iter()
+        .filter(|&at| stamp_operand_runs(m, open, at, false))
         .flat_map(|at| {
             let mut polls = if depth >= 32 {
                 vec![CallbackUse { at: usize::MAX, gates: vec![start] }]
@@ -8988,7 +9237,8 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             let call_end = matching(m, call)? + 1;
             return closure_invocation_sites(m, open, call, paren, call_end, asynchronous, execution);
         }
-        return (!asynchronous && runs_callback_api(m, open, open + before.len() - callee_len)).then(|| vec![open + before.len() - callee_len]);
+        let callee = open + before.len() - callee_len;
+        return (!asynchronous && runs_callback_api(m, open, callee) && stamp_operand_runs(m, open, callee, false)).then(|| vec![callee]);
     }
     if head.ends_with(b"=") && is_assignment(m, open + head.len() - 1) {
         let at = open + head.len() - 1;
@@ -9027,7 +9277,8 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
                     let next = if m.get(next) == Some(&b',') { skip_ws(m, next + 1) } else { next };
                     let alone = matching(m, paren) == Some(next);
                     let callee = before.len() - callee_len;
-                    (!asynchronous && alone && runs_callback_api(m, open, callee)).then(|| if execution { vec![callee] } else { vec![callee, at] })
+                    (!asynchronous && alone && runs_callback_api(m, open, callee) && stamp_operand_runs(m, open, callee, false))
+                        .then(|| if execution { vec![callee] } else { vec![callee, at] })
                 })
                 .flatten(),
         );
@@ -9039,6 +9290,9 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
 /// The call site and, for an async call, its polling sites. An unpolled async call has no
 /// execution sites.
 fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end: usize, asynchronous: bool, execution: bool) -> Option<Vec<usize>> {
+    if !stamp_operand_runs(m, from, start, false) {
+        return None;
+    }
     if asynchronous {
         let polls = stamp_future_polls(m, from, block_close(m, start), start, end, 0);
         let sites: Vec<_> = polls
@@ -9210,10 +9464,7 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
                             {
                                 continue;
                             }
-                            // The old handle remains live throughout evaluation of the RHS.
-                            // A tail assignment ends at its block, even without a semicolon.
-                            let end = statement_end(m, write).min(block_close(m, write));
-                            let effect = closures.iter().filter(|(body, _)| body.contains(&write)).map(|(body, _)| *body.end()).fold(end, usize::min);
+                            let (end, effect) = stamp_assignment_effect(m, &closures, write);
                             for assignment in operation_orders(&closures, effect) {
                                 if assignment == [usize::MAX] {
                                     order = vec![usize::MAX];
@@ -12834,15 +13085,22 @@ fn cfg_brace_macro_end(m: &[u8], mut at: usize) -> Option<usize> {
 
 /// The last byte of an attributed match arm, including patterns and guarded arms.
 fn cfg_match_arm_end(m: &[u8], from: usize) -> Option<usize> {
-    let owner = enclosing_open(m, from).filter(|&open| m[open] == b'{')?;
-    if !words(m, b"match", 0, owner)
-        .into_iter()
-        .rev()
-        .any(|kw| !m[..kw].ends_with(b"r#") && loop_body(m, kw + 5).is_some_and(|(open, _)| open == owner))
-    {
-        return None;
-    }
+    let owner = enclosing_open(m, from).filter(|&open| is_match_body(m, open))?;
     let bound = matching(m, owner)?;
+    let arrow = match_arm_arrow(m, from, bound)?;
+    let first = skip_ws(m, arrow + 2);
+    Some(block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(bound)).saturating_sub(1))
+}
+
+fn is_match_body(m: &[u8], open: usize) -> bool {
+    m[open] == b'{'
+        && words(m, b"match", 0, open)
+            .into_iter()
+            .rev()
+            .any(|kw| !m[..kw].ends_with(b"r#") && loop_body(m, kw + 5).is_some_and(|(body, _)| body == open))
+}
+
+fn match_arm_arrow(m: &[u8], from: usize, bound: usize) -> Option<usize> {
     let mut at = from;
     while at < bound {
         let past = skip_turbofish(m, at).max(qualified_path_end(m, from, at));
@@ -12851,8 +13109,7 @@ fn cfg_match_arm_end(m: &[u8], from: usize) -> Option<usize> {
             continue;
         }
         if m[at..].starts_with(b"=>") {
-            let first = skip_ws(m, at + 2);
-            return Some(block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(bound)).saturating_sub(1));
+            return Some(at);
         }
         match m[at] {
             b'(' | b'[' | b'{' => at = matching(m, at)?,
@@ -19986,6 +20243,16 @@ mod tests {
     }
 
     #[test]
+    fn stamp_race_uses_test_cfg_for_worker_joins() {
+        for (cfg, joined) in [("not(test)", false), ("test", true), ("feature = \"worker\"", true), ("unix", true)] {
+            let body = format!(
+                "let worker = std::thread::spawn(|| {{ fs::write(p, b); }});\n#[cfg({cfg})]\nworker.join().unwrap();\nset_modified(p, later);"
+            );
+            assert_eq!(stamp_review(&body).is_empty(), joined, "{body}");
+        }
+    }
+
+    #[test]
     fn stamp_race_round6_future_transfer_limit() {
         for producer in ["let f0 = async { fs::write(p, b); };", "let put = async || { fs::write(p, b); }; let f0 = put();"] {
             for assigned in [false, true] {
@@ -20034,6 +20301,21 @@ mod tests {
     }
 
     #[test]
+    fn stamp_race_uses_the_original_value_inside_an_assignment() {
+        let times = "let mut times = FileTimes::new();\nlet f = File::open(p).unwrap();\nfs::write(p, b);\ntimes = { f.set_times(times).unwrap(); FileTimes::new().set_modified(later) };";
+        assert_eq!(stamp_review(times), [(5, "stamp-race")]);
+        assert!(stamp_review(&format!("{times}\nf.set_times(times).unwrap();")).is_empty());
+
+        let path = "let mut path = p;\nfs::write(p, b);\npath = { set_modified(path, later); q };";
+        assert!(stamp_review(path).is_empty());
+
+        for assignment in ["path = q", "(path = q)", "[path = q]"] {
+            let body = format!("let mut path = p;\nfs::write(p, b);\nconsume({assignment}, {{ set_modified(path, later); }});");
+            assert_eq!(stamp_review(&body), [(4, "stamp-race")], "{body}");
+        }
+    }
+
+    #[test]
     fn stamp_race_current_import_gate() {
         let src = "use std::thread;\nuse std::collections::BTreeMap;\nfn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nthread::scope(|_| rewrite());\napp.saves.held_from_thread = true;\n}";
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
@@ -20041,6 +20323,18 @@ mod tests {
         assert!(touches(&hits[0], Some(&[1].into_iter().collect())));
         assert!(!touches(&hits[0], Some(&[2].into_iter().collect())));
         assert!(only("stamp-race", &src.replace("use std::thread;", "use crate::jobs as thread;")).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_counts_cfg_edits_on_thread_imports() {
+        let src = "#[allow(unused_imports)]\n#[\ncfg(all())]\nuse std::thread;\n#[cfg(all())]\nuse std::collections::BTreeMap;\nfn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nthread::scope(|_| rewrite());\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        for line in [2, 3] {
+            assert!(touches(&hits[0], Some(&[line].into_iter().collect())));
+        }
+        assert!(!touches(&hits[0], Some(&[1, 5].into_iter().collect())));
+        assert!(only("stamp-race", &src.replacen("cfg(all())", "cfg(any())", 1)).is_empty());
     }
 
     #[test]
@@ -20061,6 +20355,26 @@ mod tests {
             assert_eq!(stamp_review(&format!("let future = async {{ fs::write(p, b); }}; if {guard} {{ future.await; }}")).is_empty(), !runs);
         }
         assert!(!stamp_review("fs::write(p, b); let stamp = || { set_modified(p, later); }; if false { stamp(); }").is_empty());
+    }
+
+    #[test]
+    fn stamp_race_skips_short_circuited_invocations_and_polls() {
+        for (setup, call) in [
+            ("let put = || { fs::write(p, b); };", "put();"),
+            ("let put = async || { fs::write(p, b); };", "put().await;"),
+            ("let future = async { fs::write(p, b); };", "future.await;"),
+            ("", "block_on(async { fs::write(p, b); });"),
+            ("", "std::thread::scope(|_| { fs::write(p, b); });"),
+        ] {
+            for (operator, runs) in [("false &&", false), ("true ||", false), ("true &&", true), ("false ||", true), ("flag &&", true)] {
+                let body = format!("{setup}\nlet _ = {operator} {{ {call} true }};");
+                assert_eq!(stamp_review(&body).is_empty(), !runs, "{body}");
+            }
+            for condition in ["false &&", "true ||"] {
+                let body = format!("{setup}\nif {condition} {{ {call} true }} {{}}");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+            }
+        }
     }
 
     #[test]
@@ -20392,6 +20706,23 @@ mod tests {
     }
 
     #[test]
+    fn stamp_race_requires_same_block_joins_to_run() {
+        let spawn = "let worker = std::thread::spawn(|| { fs::write(p, b); });";
+        for (join, runs) in [
+            ("let _ = flag && worker.join().unwrap();", false),
+            ("let _ = flag || worker.join().unwrap();", false),
+            ("let _ = true && worker.join().unwrap();", true),
+            ("let _ = true && true && worker.join().unwrap();", true),
+            ("let _ = false || worker.join().unwrap();", true),
+            ("worker.join().unwrap();", true),
+            ("assert!(flag && worker.join().unwrap());", true),
+        ] {
+            let body = format!("{spawn}\n{join}\nset_modified(p, later);");
+            assert_eq!(stamp_review(&body).is_empty(), runs, "{body}");
+        }
+    }
+
+    #[test]
     fn stamp_race_current_access_only() {
         for builder in [
             "FileTimes::new().set_accessed(earlier)",
@@ -20708,6 +21039,27 @@ mod tests {
             "fs::write(next, b).unwrap();\nset_modified(next, later);\nfs::rename(next, middle).unwrap();\nfs::rename(middle, dest).unwrap();";
         assert_eq!(stamp_review(chain), []);
         assert_eq!(stamp_review(&chain.replace("set_modified(next", "set_modified(dest")), [(3, "stamp-race"), (5, "stamp-race"), (6, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_keeps_the_source_of_a_conditional_rename() {
+        let body = "fs::write(p, b);\nif flag { fs::rename(p, q).unwrap(); }\nset_modified(q, later);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert!(stamp_review(&body.replace("if flag { fs::rename(p, q).unwrap(); }", "fs::rename(p, q).unwrap();")).is_empty());
+        assert!(stamp_review("if flag { fs::write(p, b); fs::rename(p, q).unwrap(); }\nset_modified(q, later);").is_empty());
+
+        let branches = [
+            "if flag { fs::rename(p, q).unwrap(); } else { fs::rename(p, q).unwrap(); }",
+            "if flag { fs::rename(p, q).unwrap(); } else if other { fs::rename(p, q).unwrap(); }",
+            "if flag { fs::rename(p, q).unwrap(); } else if other { fs::rename(p, q).unwrap(); } else { fs::rename(p, q).unwrap(); }",
+            "match flag { true => { fs::rename(p, q).unwrap(); }, _ => { fs::rename(p, q).unwrap(); } }",
+            "match flag { true => fs::rename(p, q).unwrap(), _ => fs::rename(p, q).unwrap() };",
+            "match flag { _ => { fs::rename(p, q).unwrap(); } }",
+        ];
+        assert_eq!(
+            branches.map(|branch| stamp_review(&format!("fs::write(p, b);\n{branch}\nset_modified(q, later);"))),
+            [vec![], vec![(3, "stamp-race")], vec![], vec![], vec![], vec![]],
+        );
     }
 
     #[test]
