@@ -817,10 +817,15 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, base: LinkBase) -> (Cow<'a
             previews.insert(key);
             continue;
         };
-        let Ok(img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
+        let Ok(mut img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
             previews.insert(key);
             continue;
         };
+        let Ok(blob) = apply_plate_names(img.blob, &g.link) else {
+            previews.insert(key);
+            continue;
+        };
+        img.blob = blob;
         let preview = d.images.get(&key).map(|b| b.bytes.clone());
         // A file read as it is keeps its own type; one turned upright by its orientation is the PNG, or CMYK TIFF, it became.
         let mime = match fileio::format_for_name(g.link.name()) {
@@ -912,6 +917,42 @@ fn linked_image(bytes: &[u8], path: Option<&str>) -> Result<RasterImage> {
     Ok(img)
 }
 
+pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, String>) -> std::result::Result<Option<ImageBlob>, &'static str> {
+    use vectorcraft_doc::separated::Separated;
+
+    if names.is_empty() || !blob.spot_plates().iter().any(|(name, _)| names.contains_key(name)) {
+        return Ok(None);
+    }
+    let mut separated = blob.separated().map(|ink| (*ink).clone()).ok_or("could not read image plates")?;
+    for plate in &mut separated.plates {
+        if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str())
+            && let Some(name) = names.get(&plate.name)
+        {
+            plate.name.clone_from(name);
+        }
+    }
+    let separated = Separated::new(separated.width, separated.height, separated.plates).ok_or("image plate names cannot be stored")?;
+    let mut renamed =
+        ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
+            .ok_or("could not store image plates")?;
+    renamed.proxy = blob.proxy.clone();
+    Ok(Some(renamed))
+}
+
+fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
+    Ok(rename_image_plates(&blob, &link.plate_names).map_err(|reason| EngineError::Other(format!("{}: {reason}", link.path)))?.unwrap_or(blob))
+}
+
+fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
+    if !link.plate_names.is_empty() {
+        let spots = img.blob.spot_plates();
+        link.absent_plates = link.plate_names.keys().filter(|from| !spots.iter().any(|(name, _)| name == *from)).cloned().collect();
+        img.blob = apply_plate_names(img.blob, &link)?;
+        img.key = format!("{}-{}", img.blob.content_key(), hash_bytes(format!("{:?}", link.plate_names).as_bytes()));
+    }
+    Ok((link, img))
+}
+
 /// The file read for a link: the link to it and its image.
 type FileRead = (LinkInfo, RasterImage);
 
@@ -942,6 +983,15 @@ enum Read {
     /// A VectorCraft document or a PDF or `.ai` file read for placed documents: the link to it and
     /// what they show.
     Document(LinkInfo, super::place::document::Source),
+}
+
+impl Read {
+    fn with_plate_names(self) -> Result<Self> {
+        match self {
+            Self::Image(img) => rename_link_image(img).map(Self::Image),
+            read => Ok(read),
+        }
+    }
 }
 
 /// The file at `f` read for group `g`: its image, or the artboard or page `g` shows.
@@ -1945,7 +1995,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| install_read(d, &g.ids, read, force, Some(&g))) {
+                match read_for(&mut f, &g, "document.open", &mut image_reads)
+                    .and_then(Read::with_plate_names)
+                    .and_then(|read| install_read(d, &g.ids, read, force, Some(&g)))
+                {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -1980,6 +2033,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
                 if let Some((blob, hash)) = read_images.get(&f.path).filter(|_| preview && !eps_preview).cloned() {
+                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
+                        out.missing.extend(row);
+                        continue;
+                    };
                     store_image(d, &g.key, blob, true);
                     let link = f.link_hashed(hash, &g.link);
                     if link != g.link {
@@ -1997,6 +2054,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     };
                     let blob = img.blob;
                     read_images.insert(f.path.clone(), (blob.clone(), hash_bytes(b)));
+                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
+                        out.missing.extend(row);
+                        continue;
+                    };
                     store_image(d, &g.key, blob, true);
                 } else if let Some(b) = d.images.get(&g.key).filter(|b| b.proxy.is_none()) {
                     // Linked before links kept a preview.
@@ -2341,6 +2402,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
+    let mut warnings = vec![];
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
@@ -2350,13 +2412,16 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
             (Status::Ok, Some(_)) if !asked && !stale(&st.doc, &g) => {}
             // Unreadable as an image (or a document) counts as missing.
             (_, Some(mut f)) => match read_for(&mut f, &g, "links.update", &mut image_reads) {
-                Ok(read) => reads.push((g, read)),
+                Ok(read) => match read.with_plate_names() {
+                    Ok(read) => reads.push((g, read)),
+                    Err(e) => warnings.push(e.to_string()),
+                },
                 Err(_) => missing.extend(ids_json(&g.ids)),
             },
         }
     }
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
-    let mut warnings = spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read));
+    warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     if !reads.is_empty() {
         s.edit("Update Links", |d, _| {
@@ -2472,6 +2537,19 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
     Ok(out)
 }
 
+type RelinkImageGroups = BTreeMap<BTreeMap<String, String>, Vec<NodeId>>;
+
+fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: RelinkImageGroups) -> Result<Vec<(Vec<NodeId>, FileRead)>> {
+    let Some(img) = img else { return Ok(vec![]) };
+    images
+        .into_iter()
+        .map(|(plate_names, ids)| {
+            let read = rename_link_image((LinkInfo { plate_names, ..link.clone() }, img.clone()))?;
+            Ok((ids, read))
+        })
+        .collect()
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
     // How the new file takes the image's place this time (default: its Placement Options).
@@ -2582,7 +2660,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     for (ids, path) in files {
         let bytes = read_file(&path)?;
         // Images show the file; placed documents each show their artboard or page of it.
-        let mut images = vec![];
+        let mut images = RelinkImageGroups::new();
         let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
         for id in ids {
             match stored(&doc, id).map(|n| &n.kind) {
@@ -2593,7 +2671,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                         None => documents.push((k, vec![id])),
                     }
                 }
-                _ => images.push(id),
+                Some(NodeKind::Image(im)) => {
+                    images.entry(im.link.as_ref().map(|link| link.plate_names.clone()).unwrap_or_default()).or_default().push(id)
+                }
+                _ => images.entry(BTreeMap::new()).or_default().push(id),
             }
         }
         // Read before it is copied: a file that can't be shown isn't copied.
@@ -2618,12 +2699,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The bytes are kept only to be copied, the file as it was checked.
         let link = link_info(&path, &bytes);
+        let image_reads = read_relinked_images(&link, img, images)?;
         let bytes = copy_to.is_some().then_some(bytes);
-        checked.push((path, link, bytes, images, img, sources));
+        checked.push((path, link, bytes, image_reads, sources));
     }
     let mut reads = vec![];
     let (mut copied, mut kept): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
-    for (path, link, bytes, images, img, sources) in checked {
+    for (path, link, bytes, images, sources) in checked {
         let link = match (&copy_to, bytes) {
             (Some(dir), Some(bytes)) => {
                 let (to, new) = copy_or_remove(&path, &bytes, dir, &copied)?;
@@ -2638,8 +2720,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => link,
         };
-        if let Some(img) = img {
-            reads.push((images, Read::Image((link.clone(), img))));
+        for (ids, (mapped, img)) in images {
+            let link = LinkInfo { plate_names: mapped.plate_names, absent_plates: mapped.absent_plates, ..link.clone() };
+            reads.push((ids, Read::Image((link, img))));
         }
         for (page, ids, src) in sources {
             reads.push((ids, Read::Document(LinkInfo { page: Some(page), ..link.clone() }, src)));
