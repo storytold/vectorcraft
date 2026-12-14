@@ -1,5 +1,8 @@
 //! The Stroke panel: weight, cap, join, alignment, dashes, arrowheads, width profiles and brushes.
 //! With type selected it edits the characters' stroke (weight, cap, join, miter limit, dashes).
+//! Selected type paths edit and show their own strokes.
+
+use std::borrow::Cow;
 
 use craft_geom::PathData;
 use serde_json::{Value, json};
@@ -53,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a group's or layer's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's or layer's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -297,10 +300,12 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     let bucket_p = super::paint::tool_color_params(s, p, C, true)?;
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
+    // Selected type paths take the stroke options on their own stroke, not their characters.
+    let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
     // A Live Paint group without edges was still selected or given: the options do not go to new art.
-    let (mut ids, live_paint) = if bucket { (vec![], false) } else { stroke_targets(s, p, item)? };
-    let new_art = bucket || (no_targets(&ids, p) && !live_paint);
+    let (mut ids, live_paint) = if bucket || !type_paths.is_empty() { (vec![], false) } else { stroke_targets(s, p, item)? };
+    let new_art = bucket || (no_targets(&ids, p) && !live_paint && type_paths.is_empty());
     let given = !ids.is_empty() || live_paint;
     // The art of a graph design in a series keeps the design's stroke.
     ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
@@ -373,6 +378,26 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             st.profile = pr.clone();
         }
     };
+    if !type_paths.is_empty() {
+        // As on a path without a stroke: options alone make none, a weight, an arrowhead or a
+        // profile gives it a black one (#6739).
+        let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
+        let rows = super::typepath::row_items(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Stroke", |ap, id, _| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
+            if ap.stroke().is_none() {
+                ap.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
+            }
+            if let Some(st) = ap.stroke_at_mut(index) {
+                set(st);
+            }
+            Ok(())
+        })?;
+        if let Some(w) = change.weight {
+            s.paint.stroke_width = w;
+        }
+        return Ok(json!({"objects": rows.len()}));
+    }
     let of = super::appearance::reference_of(s, p, item, C)?;
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
     // given to it, also when it already showed it.
@@ -432,7 +457,7 @@ pub(crate) fn step_weight(w: f64, unit: Unit, up: bool) -> f64 {
     if up { r.max(w) } else { r.min(w) }
 }
 
-/// `stroke.weightUp` / `stroke.weightDown`: each target stroke stepped from its own weight.
+/// `stroke.weightUp` / `stroke.weightDown`: validate targeting, then step each target stroke from its own weight.
 fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let c = if up { "stroke.weightUp" } else { "stroke.weightDown" };
     let unit = s.stroke_unit();
@@ -441,7 +466,21 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let bucket_p = super::paint::tool_color_params(s, p, c, true)?;
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
+    let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, c)?.of_kind(s, false);
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, false, c)?;
+        let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
+        let mut objects = 0;
+        super::typepath::edit(s, &type_paths, label, |ap, _, _| {
+            if let Some(st) = ap.stroke_at_mut(index) {
+                objects += 1;
+                st.width = step_weight(st.width, unit, up);
+            }
+            Ok(())
+        })?;
+        return Ok(json!({"objects": objects}));
+    }
     let (ids, skipped) = if bucket { (vec![], false) } else { stroke_targets(s, p, item)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);
@@ -489,7 +528,7 @@ impl Session {
     /// ([`DocState::selected_symbol_part`]), that object's as the instance draws it; with nothing
     /// selected, the next object drawn's ([`Session::new_art_stroke`]), and so while the Live Paint
     /// Bucket is the active tool (the stroke it paints with). None without a document or the
-    /// selection's stroke.
+    /// selection's stroke. Selected type paths show their active stroke row when it applies to every target, else their top stroke.
     pub fn shown_stroke(&self) -> Option<StrokeLayer> {
         let st = self.active()?;
         if self.tool_paints(true) {
@@ -497,6 +536,11 @@ impl Session {
         }
         if let Some(part) = st.selected_symbol_part() {
             return node_stroke(&part);
+        }
+        if st.selection.is_type_paths() {
+            let n = super::typepath::shape_of(st.doc.node(*st.selection.objects.first()?)?)?;
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, false, "stroke.set").ok()?;
+            return n.appearance.stroke_at(item).cloned();
         }
         let Some(first) = st.selection.objects.first() else { return Some(self.new_art_stroke()) };
         let first = st.doc.node(*first)?;
@@ -560,10 +604,11 @@ impl Session {
     /// active row. The result is also `None` with nothing selected, with an object inside a symbol
     /// instance selected, with type among the targets while no Appearance row is active for it,
     /// and with a target that has no stroke row, since `stroke.set` gives such a target a plain
-    /// stroke.
+    /// stroke. Selected type paths read their active stroke row when every target has it, else their top strokes.
     pub fn brushed_strokes_profiled(&self) -> Option<bool> {
         let st = self.active()?;
-        let strokes: Vec<&StrokeLayer> = self.edited_strokes(false)?.into_iter().map(|s| s.filter(|s| s.brush.is_some())).collect::<Option<_>>()?;
+        let strokes: Vec<Cow<'_, StrokeLayer>> =
+            self.edited_strokes(false)?.into_iter().map(|s| s.filter(|s| s.brush.is_some())).collect::<Option<_>>()?;
         if strokes.is_empty() {
             return None;
         }
@@ -577,7 +622,8 @@ impl Session {
     /// a brush. Type without an active Appearance row is left out, since `stroke.set` gives its
     /// characters no profile. False with nothing selected, with an object inside a symbol instance
     /// selected, and with a target that has no stroke row, which a profile from `stroke.set` would
-    /// give a plain stroke.
+    /// give a plain stroke. Selected type paths prefer the active Appearance stroke row when it
+    /// applies to every selected type path, falling back to each path's topmost stroke otherwise.
     pub fn edited_strokes_profiled(&self) -> bool {
         self.edited_strokes(true)
             .and_then(|strokes| strokes.into_iter().collect::<Option<Vec<_>>>())
@@ -588,6 +634,10 @@ impl Session {
     /// An active stroke row follows the same targeting as the edit. It returns the default without a document.
     pub fn stroke_mixed(&self) -> StrokeMixed {
         let Some(st) = self.active() else { return StrokeMixed::default() };
+        if st.selection.is_type_paths() {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, false, "stroke.set").ok().flatten();
+            return st.stroke_mixed_at(item);
+        }
         let mixed = st.stroke_mixed();
         let Ok(item) = item_target(self, &json!({}), "stroke.set") else { return mixed };
         if item.of_kind(self, false) == ItemTarget::Top {
@@ -612,7 +662,25 @@ impl Session {
     /// The strokes that `stroke.set` edits without `ids` or `item`, one for each target, `None` for
     /// a target without a stroke row (see [`Session::brushed_strokes_profiled`]). Type without an
     /// active Appearance row is skipped with `skip_type`, and makes the result `None` without it.
-    fn edited_strokes(&self, skip_type: bool) -> Option<Vec<Option<&StrokeLayer>>> {
+    /// Selected type paths use their active stroke row when every target has it, else their top strokes.
+    fn edited_strokes(&self, skip_type: bool) -> Option<Vec<Option<Cow<'_, StrokeLayer>>>> {
+        const C: &str = "stroke.set";
+        let st = self.active()?;
+        if st.selected_symbol_part().is_some() {
+            return None;
+        }
+        if st.selection.is_type_paths() {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, false, C).ok()?;
+            return st
+                .selection
+                .objects
+                .iter()
+                .map(|id| {
+                    let n = super::typepath::shape_of(st.doc.node(*id)?)?;
+                    Some(n.appearance.stroke_at(item).cloned().map(Cow::Owned))
+                })
+                .collect();
+        }
         let mut strokes = vec![];
         for (n, row) in self.edited_stroke_targets()? {
             if row.is_none() && matches!(n.kind, NodeKind::Text(_)) {
@@ -621,7 +689,7 @@ impl Session {
                 }
                 return None;
             }
-            strokes.push(n.appearance.stroke_at(row));
+            strokes.push(n.appearance.stroke_at(row).map(Cow::Borrowed));
         }
         Some(strokes)
     }
@@ -654,9 +722,16 @@ impl DocState {
     /// Which Stroke panel values the selected objects' strokes (type: every run's) don't share,
     /// and whether Align Stroke applies to them (no open path among them). With an object of a
     /// dynamic symbol instance selected ([`DocState::selected_symbol_part`]), that object alone is
-    /// read. One walk of the selection, so callers that ask every frame cache it by revision.
+    /// read. Selected type paths read their own top strokes and path closure. One walk of the
+    /// selection, so callers that ask every frame cache it by revision. Use [`Session::stroke_mixed`]
+    /// to include the session's active type path stroke row.
     pub fn stroke_mixed(&self) -> StrokeMixed {
-        self.stroke_mixed_of(edited_by_stroke_set)
+        self.stroke_mixed_at(None)
+    }
+
+    /// Compare selected strokes, using `item` for type path strokes and their top strokes when absent.
+    fn stroke_mixed_at(&self, item: Option<usize>) -> StrokeMixed {
+        self.stroke_mixed_of_at(edited_by_stroke_set, item)
     }
 
     /// Whether the weights of the strokes the Stroke proxy shows ([`painted`]) differ.
@@ -666,9 +741,19 @@ impl DocState {
 
     /// [`DocState::stroke_mixed`] of the objects `read` lists for each selected object.
     fn stroke_mixed_of(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>)) -> StrokeMixed {
+        self.stroke_mixed_of_at(read, None)
+    }
+
+    fn stroke_mixed_of_at(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>), item: Option<usize>) -> StrokeMixed {
         let part = self.selected_symbol_part();
         let mut nodes = vec![];
-        if let Some(part) = &part {
+        let type_paths = self.selection.is_type_paths();
+        let item = if type_paths { item } else { None };
+        let shapes: Vec<Node> =
+            if type_paths { self.selection.objects.iter().filter_map(|id| super::typepath::shape_of(self.doc.node(*id)?)).collect() } else { vec![] };
+        if type_paths {
+            nodes.extend(shapes.iter());
+        } else if let Some(part) = &part {
             read(part, &mut nodes);
         } else {
             let selected: Vec<&Node> = self.selection.objects.iter().filter_map(|id| self.doc.node(*id)).collect();
@@ -692,7 +777,7 @@ impl DocState {
                 }
                 _ => {
                     can_align &= encloses(n);
-                    strokes.extend(n.appearance.stroke().cloned());
+                    strokes.extend(n.appearance.stroke_at(item).cloned());
                 }
             }
         }
@@ -746,6 +831,9 @@ pub(crate) fn flip_profile(p: &WidthProfile, along: bool) -> WidthProfile {
     WidthProfile { points: pts }
 }
 
+/// Edit arrowheads, profiles, and brushes on the targeted stroke rows. Selected type paths use
+/// their own rows in one undo step, recording none when no row changes; explicit object targets
+/// and new-art defaults retain their usual routing.
 fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.setAdvanced";
     let scale = match p.get("arrowScale") {
@@ -780,16 +868,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
+    let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
-    // A brush goes to the strokes brush.apply gives it to: a group's contents, not its own stroke.
-    let (ids, skipped) = match &brush {
-        _ if bucket => (vec![], false),
-        Some(_) => item.targets_and_skipped(s, p, false)?,
-        None => stroke_targets(s, p, item)?,
-    };
-    let new_art = bucket || (no_targets(&ids, p) && !skipped);
-    // The art of a graph design in a series keeps the design's stroke.
-    let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     let arrows_and_profile = |st: &mut StrokeLayer| {
         if let Some(sc) = scale {
             st.arrow_scale = sc;
@@ -802,6 +882,31 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             st.profile = Some(flip_profile(pr, along));
         }
     };
+    if !type_paths.is_empty() {
+        let rows = super::typepath::row_items(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Stroke", |ap, id, _| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
+            let Some(st) = ap.stroke_at_mut(index) else { return Ok(()) };
+            arrows_and_profile(st);
+            if let Some(b) = &brush {
+                if st.brush != *b {
+                    st.brush_options.clear();
+                }
+                st.brush = b.clone();
+            }
+            Ok(())
+        })?;
+        return ok();
+    }
+    // A brush goes to the strokes brush.apply gives it to: a group's contents, not its own stroke.
+    let (ids, skipped) = match &brush {
+        _ if bucket => (vec![], false),
+        Some(_) => item.targets_and_skipped(s, p, false)?,
+        None => stroke_targets(s, p, item)?,
+    };
+    let new_art = bucket || (no_targets(&ids, p) && !skipped);
+    // The art of a graph design in a series keeps the design's stroke.
+    let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     // As stroke.set: with nothing selected, for the next object drawn.
     if new_art
         && (scale.is_some() || swap || flip.is_some())
