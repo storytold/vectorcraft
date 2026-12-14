@@ -191,6 +191,202 @@ fn the_anchor_under_the_pointer_is_highlighted() {
     assert_eq!(big(&t, &off), None, "off");
 }
 
+/// The rectangle of [`doc_with_rect`] made a 2×2 gradient mesh: the document, the mesh, its
+/// top-left corner point and a point inside it.
+fn doc_with_mesh() -> (vectorcraft_doc::Document, NodeId, Point, Point) {
+    let (mut d, id) = doc_with_rect();
+    let grid = vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+        vectorcraft_color::Color::WHITE
+    });
+    let corner = grid.points.first().map(|q| q.p).unwrap();
+    let inner = grid.points.iter().map(|q| q.p).find(|q| q.x > 101.0 && q.x < 199.0 && q.y > 101.0 && q.y < 199.0).unwrap();
+    d.node_mut(id).unwrap().kind = NodeKind::Mesh(grid);
+    (d, id, corner, inner)
+}
+
+/// The point Highlight anchors on mouse over marks: the center of the ring around it.
+fn hover_mark(t: &DirectSelectionTool, cx: &ToolContext) -> Option<Point> {
+    let side = 2.0 * cx.tol(HOVER_RING);
+    t.overlays(cx).into_iter().find_map(|o| match o {
+        Overlay::Path { path, .. } => {
+            let b = path.bounding_box();
+            ((b.width() - side).abs() < cx.tol(0.5) && (b.height() - side).abs() < cx.tol(0.5)).then(|| b.center())
+        }
+        _ => None,
+    })
+}
+
+/// An arrow-key nudge, an edit outside the tool, leaving the canvas and a double-click each clear
+/// the mesh point's hover mark until the pointer moves again.
+#[test]
+fn the_mesh_point_hover_mark_clears_until_the_next_move() {
+    let (d, id, _, inner) = doc_with_mesh();
+    let p = paint();
+    let big = hover_mark;
+    let mut selected = Selection::default();
+    selected.set([id]);
+    let on = cx(&d, &selected, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&on, &PointerEvent::new(PointerKind::Down, inner.x, inner.y));
+    t.pointer(&on, &PointerEvent::new(PointerKind::Up, inner.x, inner.y));
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), Some(inner), "before the nudge");
+    let squares: Vec<bool> = t
+        .overlays(&on)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Anchor { p, filled, .. } if p == inner => Some(filled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(squares, [true], "the picked point keeps its filled square under the mark");
+    let nudge = t.key(&on, ToolKey::Right, Mods::default());
+    assert!(matches!(nudge.as_slice(), [Action::Exec(cmd, _)] if cmd == "object.mesh.movePoints"), "{nudge:?}");
+    assert_eq!(big(&t, &on), None, "after the nudge");
+
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), Some(inner), "before history moves");
+    Tool::history_moved(&mut t);
+    assert_eq!(big(&t, &on), None, "after history moves");
+
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), Some(inner), "before leaving the canvas");
+    Tool::hover_ended(&mut t, &on);
+    assert_eq!(big(&t, &on), None, "after leaving the canvas");
+
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), Some(inner), "before the double-click");
+    t.pointer(&on, &PointerEvent::new(PointerKind::DoubleClick, 300.0, 300.0));
+    assert_eq!(big(&t, &on), None, "after a double-click on empty canvas");
+}
+
+/// Highlight anchors on mouse over marks a gradient mesh's points, interior and boundary alike,
+/// whether the mesh is selected or not; not with the preference off or away from the points, and
+/// not where the point was before a drag moved it.
+#[test]
+fn the_mesh_point_under_the_pointer_is_highlighted() {
+    let (d, id, corner, inner) = doc_with_mesh();
+    let p = paint();
+    let big = hover_mark;
+    let mut selected = Selection::default();
+    selected.set([id]);
+    for (name, s) in [("unselected", Selection::default()), ("selected", selected)] {
+        let mut t = DirectSelectionTool::new(false);
+        let on = cx(&d, &s, &p);
+        for at in [corner, inner] {
+            t.pointer(&on, &PointerEvent::new(PointerKind::Move, at.x + 2.0, at.y + 1.0));
+            assert_eq!(big(&t, &on), Some(at), "{name}: the mesh point at {at:?}");
+            // A ring around it shows the mark over the square the canvas draws at any anchor
+            // size: wider than the diagonal of the largest square (9 pixels).
+            let ring = t.overlays(&on).into_iter().find_map(|o| match o {
+                Overlay::Path { path, .. } => Some(path.bounding_box()),
+                _ => None,
+            });
+            let ring = ring.unwrap_or_else(|| panic!("{name}: a ring at {at:?}"));
+            assert!(ring.center().distance(at) < 1e-6 && ring.width() > on.tol(9.0) * std::f64::consts::SQRT_2, "{name}: {ring:?}");
+        }
+        let away = Point::new((corner.x + inner.x) / 2.0, (corner.y + inner.y) / 2.0 + 3.0);
+        t.pointer(&on, &PointerEvent::new(PointerKind::Move, away.x, away.y));
+        assert_eq!(big(&t, &on), None, "{name}: inside a patch, away from its points");
+        let off = ToolContext { highlight_anchors: false, ..cx(&d, &s, &p) };
+        t.pointer(&off, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+        assert_eq!(big(&t, &off), None, "{name}: off");
+        // A drag moves the point away from the highlight: the release leaves none behind.
+        t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+        assert_eq!(big(&t, &on), Some(inner), "{name}: before the drag");
+        t.pointer(&on, &PointerEvent::new(PointerKind::Down, inner.x, inner.y));
+        let drag = t.pointer(&on, &PointerEvent::new(PointerKind::Drag, inner.x + 20.0, inner.y + 20.0));
+        assert!(
+            matches!(drag.as_slice(), [Action::Preview(cmd, _)] if cmd == "object.mesh.movePoint" || cmd == "object.mesh.movePoints"),
+            "{drag:?}"
+        );
+        t.pointer(&on, &PointerEvent::new(PointerKind::Up, inner.x + 20.0, inner.y + 20.0));
+        assert_eq!(big(&t, &on), None, "{name}: after the drag");
+    }
+}
+
+/// An unselected mesh's point is not highlighted where a press does not pick it: with Alt held,
+/// under a ruler guide or under a selected path's direction handle, which take the press first.
+#[test]
+fn an_unselected_mesh_point_yields_its_hover_mark_to_what_a_press_takes_first() {
+    let (d, _, corner, inner) = doc_with_mesh();
+    let p = paint();
+    let big = hover_mark;
+    let s = Selection::default();
+    let on = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let alt = Mods { alt: true, ..Mods::default() };
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y).with_mods(alt));
+    assert_eq!(big(&t, &on), None, "Alt");
+    let mut guided = d.clone();
+    guided.add_ruler_guide(&vectorcraft_doc::Guide::new(true, inner.x));
+    let on = cx(&guided, &s, &p);
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), None, "under a ruler guide");
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    assert_eq!(big(&t, &on), Some(corner), "away from the guide");
+    // Nor under a selected path's direction handle, which a press drags first.
+    let mut handled = d.clone();
+    let curve = handled.alloc_id();
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(300.0, 150.0), Point::new(400.0, 150.0)], false);
+    sp.anchors[0].h_out = inner;
+    let layer = handled.layers[0].id;
+    let at = handled.layers[0].children().map_or(0, |children| children.len());
+    handled.insert(Some(layer), at, Node::path(curve, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([curve]);
+    let on = cx(&handled, &s, &p);
+    assert!(hit_handle(&on, inner, on.point_tol()).is_some(), "the handle's end is at the mesh point");
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on), None, "under a direction handle");
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    assert_eq!(big(&t, &on), Some(corner), "away from the handle");
+}
+
+/// A path anchor beneath an unselected mesh's outline, which a press takes first, is marked instead
+/// of the mesh point; a type on a path bracket takes the mark from a mesh point, selected or not.
+#[test]
+fn a_path_anchor_or_a_bracket_takes_the_hover_mark_from_a_mesh_point() {
+    let (d, id, corner, _) = doc_with_mesh();
+    let p = paint();
+    let big = hover_mark;
+    let mut t = DirectSelectionTool::new(false);
+    let mut overlapped = d.clone();
+    let layer = overlapped.layers[0].id;
+    let path = overlapped.alloc_id();
+    let anchor = corner - Vec2::new(2.0, 1.0);
+    let shape = craft_geom::shapes::rectangle(Rect::new(anchor.x - 40.0, anchor.y - 40.0, anchor.x, anchor.y));
+    overlapped.insert(Some(layer), 0, Node::path(path, shape, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let none = Selection::default();
+    let on = cx(&overlapped, &none, &p);
+    assert!(matches!(hit_test(&overlapped, corner, on.selection_hit_options()), Some(Hit { leaf, kind: HitKind::Outline, .. }) if leaf == id));
+    assert_eq!(hit_anchor(&on, corner, on.point_tol()).map(|(id, .., q)| (id, q)), Some((path, anchor)));
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    assert_eq!(big(&t, &on), Some(anchor), "the mesh point yields to the path anchor");
+
+    // The end bracket's stem takes the press before a mesh point, with either selection.
+    let (mut bracketed, text) = doc_with_path_type();
+    let layer = bracketed.layers[0].id;
+    let mesh = bracketed.alloc_id();
+    let at = Point::new(400.0, 290.0);
+    let grid =
+        vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| at + Vec2::new(80.0 * u, 80.0 * v), &|_, _| vectorcraft_color::Color::WHITE);
+    bracketed.insert(Some(layer), 2, Node::new(mesh, NodeKind::Mesh(grid))).unwrap();
+    let mut s = Selection::default();
+    s.set([text, mesh]);
+    let on = cx(&bracketed, &s, &p);
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(big(&t, &on), None, "selected mesh under the bracket");
+    let mut s = Selection::default();
+    s.set([text]);
+    let on = cx(&bracketed, &s, &p);
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(big(&t, &on), None, "unselected mesh under the bracket");
+    t.pointer(&on, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(matches!(t.state, State::Bracket(_)));
+}
+
 #[test]
 fn dragging_a_spine_point_moves_it() {
     let (d, g, _) = blend_doc();

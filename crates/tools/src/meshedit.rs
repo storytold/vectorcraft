@@ -494,6 +494,31 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 90.0, 210.0)), vec![Action::Commit]);
     }
 
+    /// Direct Selection's Highlight anchors on mouse over marks a selected mesh envelope's point
+    /// under the pointer, and nothing over the focused point's handle, which a press drags instead.
+    #[test]
+    fn direct_selection_highlights_a_selected_envelopes_point_but_not_a_handle() {
+        let (d, e) = doc_with_envelope();
+        let mut s = Selection::default();
+        s.set([e]);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let hovered = |t: &crate::direct::DirectSelectionTool| {
+            t.overlays(&c).into_iter().find_map(|o| match o {
+                Overlay::Anchor { p, filled: false, size, .. } if size > 5.0 => Some(p),
+                _ => None,
+            })
+        };
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 202.0, 101.0));
+        assert_eq!(hovered(&t), Some(Point::new(200.0, 100.0)));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 100.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 100.0));
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Handle { .. })), "the clicked point is focused");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 200.0, 133.33333));
+        assert_eq!(hovered(&t), None, "over the focused point's handle");
+    }
+
     /// The rectangle of [`doc_with_rect`] in an arc warp envelope.
     fn doc_with_warp() -> (Document, NodeId) {
         let (mut d, e) = doc_with_envelope();

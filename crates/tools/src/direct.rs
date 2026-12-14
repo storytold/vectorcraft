@@ -70,7 +70,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Vec2};
+use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
@@ -251,6 +251,10 @@ fn reshape_params(items: &[(NodeId, Vec<AnchorRef>)], d: Vec2) -> Value {
 
 /// How far (pt) a snap must move a dragged point for the arrow to say it snapped.
 const SNAPPED: f64 = 1e-9;
+/// The radius in screen pixels of the ring around the point Highlight anchors on mouse over marks:
+/// outside the corners of the largest anchor square (Selection & Anchor Display › Size 7, 9 pixels
+/// wide), so the mark shows over a point the canvas already draws.
+const HOVER_RING: f64 = 7.0;
 
 /// Whether a drag step snapped: the snapped move `d` left where the pointer alone put it
 /// (`unsnapped`). With Shift the constraint (General › Constrain Angle) moves it too, so only a
@@ -299,7 +303,7 @@ pub struct DirectSelectionTool {
     partial_grid: Option<MoveSnap>,
     /// The drag snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
-    /// The anchor under the pointer (Highlight anchors on mouse over): its path, where it is.
+    /// The owner and position of the path anchor or mesh point Highlight anchors on mouse over marks.
     hover: Option<(NodeId, Point)>,
     segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
@@ -350,10 +354,7 @@ impl DirectSelectionTool {
         }
         // Match the controls that take Down before an ordinary path segment. This also
         // keeps Cmd/Ctrl borrowing consistent with the preview.
-        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
-        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
-            || (!over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some())
-            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
+        if self.press_comes_before_mesh_point(cx, p, mods)
             || self.mesh.hit(cx, &cx.selection.objects, p).is_some()
             || hit_spine_point(cx, p, point).is_some()
             || hit_frame_edge(cx, p, cx.pick_tol()).is_some()
@@ -1182,6 +1183,7 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
 impl Tool for DirectSelectionTool {
     /// The pointer hovers nothing for the tool.
     fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
         self.bracket_hover = None;
         self.segment_hover = None;
     }
@@ -1253,16 +1255,18 @@ impl Tool for DirectSelectionTool {
     /// goes back and the tool waits for the next press (#1743).
     /// With Group Selection, E during a marquee drag makes the marquee select only the objects
     /// entirely inside it, whole, and E pressed again makes it select what it selects by default.
-    /// The arrow keys nudge the selected frame anchors of area type.
+    /// The arrow keys nudge picked mesh points and selected frame anchors of area type.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         // Up and Down while a corner widget is pressed: the corners' kind (#2898).
         if let (ToolKey::Up | ToolKey::Down, State::Corner(c)) = (key, &mut self.state) {
             return c.step_kind(key == ToolKey::Up);
         }
         if let Some(out) = self.mesh_nudge(cx, key, mods) {
+            self.hover = None;
             return out;
         }
         if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
+            self.hover = None;
             return vec![Action::Exec("text.reshapeArea".into(), reshape_params(&items, d)), Action::Notify(FRAME_PICKED.into())];
         }
         if self.claims_letter(key)
@@ -1321,6 +1325,11 @@ impl Tool for DirectSelectionTool {
             self.handles_revision = cx.revision;
         }
     }
+    /// An edit, Undo or Redo the tool did not make (an arrow-key nudge of path anchors among them)
+    /// may have moved the highlighted point: the highlight goes until the next hover.
+    fn history_moved(&mut self) {
+        self.hover = None;
+    }
     fn pointer_cmd_released(&mut self) {
         self.cmd.release();
     }
@@ -1336,12 +1345,14 @@ impl Tool for DirectSelectionTool {
         let p = ev.pos;
         // Anchors and handle ends are picked from a little further than segments and objects.
         let (tol, point) = (cx.pick_tol(), cx.point_tol());
+        // A press may move the highlighted point: the next hover marks it again.
+        self.hover = self.hover.filter(|_| ev.kind == PointerKind::Move);
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
-                self.hover = if self.group || !cx.highlight_anchors { None } else { hovered_anchor(cx, p) };
+                self.hover = if self.group || !cx.highlight_anchors { None } else { self.hovered_point(cx, p, ev.mods) };
                 self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
                 vec![]
             }
@@ -1601,8 +1612,16 @@ impl Tool for DirectSelectionTool {
                 if matches!(self.state, State::Handle { .. } | State::Handles { .. } | State::MoveAnchors { .. } | State::MoveObject { .. }) {
                     out.extend(self.guides.iter().cloned());
                 }
-                if let Some((id, p)) = self.hover.filter(|_| matches!(self.state, State::Idle)) {
-                    out.push(Overlay::Anchor { p, color: cx.doc.layer_color(id), filled: false, size: 8.0 });
+                if let Some((id, p)) = self.hover.filter(|_| cx.highlight_anchors && matches!(self.state, State::Idle)) {
+                    let color = cx.doc.layer_color(id);
+                    // A picked mesh point keeps its filled square; the ring marks it.
+                    if !out.iter().any(|o| matches!(o, Overlay::Anchor { p: q, filled: true, .. } if *q == p)) {
+                        out.push(Overlay::Anchor { p, color, filled: false, size: 8.0 });
+                    }
+                    // The canvas draws every anchor square at the Size preference, so the ring
+                    // tells the marked point from the points around it.
+                    let ring = craft_geom::kurbo::Circle::new(p, cx.tol(HOVER_RING)).to_path(cx.tol(0.25));
+                    out.push(Overlay::Path { path: ring, color, width: 1.0, dashed: false });
                 }
                 if let Some(target) = self.segment_hover.filter(|_| matches!(self.state, State::Idle)).and_then(|target| target.overlay(cx)) {
                     out.push(target);
@@ -1754,6 +1773,55 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 }
 
 impl DirectSelectionTool {
+    /// The point Highlight anchors on mouse over marks at `p`: a point of a selected gradient mesh,
+    /// mesh envelope or warp envelope ([`MeshEdit::hit`]); else the path anchor [`hovered_anchor`]
+    /// finds; else the point of the unselected gradient mesh under `p` that a press picks
+    /// ([`crate::meshedit::part_points`]). A mesh point is not marked where a press takes something
+    /// else first (the focused point's handle, a corner widget, a bracket, a spine control, and for
+    /// an unselected mesh also Alt, a handle, a center, a frame edge or a ruler guide); a path
+    /// anchor a press takes first is marked instead.
+    fn hovered_point(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<(NodeId, Point)> {
+        if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
+            if g.handle.is_some() || self.press_comes_before_mesh_point(cx, p, mods) {
+                return None;
+            }
+            return cx.doc.node(g.id).and_then(grid_of).and_then(|grid| grid.points.get(g.index).map(|q| (g.id, q.p)));
+        }
+        let hit = hit_test(cx.doc, p, cx.selection_hit_options());
+        hovered_anchor_with_hit(cx, p, hit.as_ref()).or_else(|| {
+            if mods.alt {
+                return None;
+            }
+            let id = hit?.leaf;
+            let NodeKind::Mesh(m) = &cx.doc.node(id)?.kind else { return None };
+            let (tol, point) = (cx.pick_tol(), cx.point_tol());
+            let q = m.points.get(m.point_near(p, point)?)?.p;
+            if self.press_comes_before_mesh_point(cx, p, mods) || hit_handle(cx, p, point).is_some() || hit_spine_point(cx, p, point).is_some() {
+                return None;
+            }
+            if let Some((id, .., anchor)) = hit_anchor(cx, p, point) {
+                return Some((id, anchor));
+            }
+            if hit_center(cx, p, point).is_some()
+                || hit_frame_edge(cx, p, tol).is_some()
+                || matches!(hit_spine_segment(cx, p, tol), Some((.., false)))
+                || crate::rulerguide::guide_at(cx, p).is_some()
+            {
+                return None;
+            }
+            Some((id, q))
+        })
+    }
+
+    /// Does a corner widget, type on a path bracket or focused spine handle take a press at `p`
+    /// before it reaches the points of a selected mesh?
+    fn press_comes_before_mesh_point(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+            || (BracketDrag::hit_any(cx, &ev).is_some() && !over_path_type_anchor(cx, p))
+            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, cx.point_tol())).is_some()
+    }
+
     /// Press on a frame anchor of area type: Shift toggles it among the selected frame anchors;
     /// without Shift, one not among them becomes the only one, and one among them becomes the only
     /// one when the press is released without a drag. A drag moves them all.
