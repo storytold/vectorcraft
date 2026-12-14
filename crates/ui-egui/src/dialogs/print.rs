@@ -125,6 +125,7 @@ struct Open {
     /// The picture of the art, with what it was made for.
     art: Option<(ArtKey, egui::TextureHandle)>,
     marked: Option<marked_preview::Picture>,
+    marks_warning: bool,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -479,6 +480,7 @@ fn start(
         editing,
         art: None,
         marked: None,
+        marks_warning: false,
         preview: None,
         preview_failed: None,
         driver,
@@ -722,6 +724,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let _ = dialogs.with(|h| h.take_by_id::<HostedPrint>(open.id));
         return false;
     };
+    marked_preview::prepare_frame(ctx, open, &d.moves);
     for event in std::mem::take(&mut d.events) {
         apply_preset_event(app, dialogs, open, &mut d.settings, event);
     }
@@ -839,6 +842,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
     }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
+        open.marks_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
@@ -899,6 +903,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let has_doc = app.session.active().is_some();
     let sheet = pv.as_ref().ok().and_then(|v| print_sheet(app, open, v, d.sheet, &d.settings));
+    announce_marks_warning(ctx, open, sheet.is_some());
     let message = match pv {
         _ if sheet.is_some() => None,
         _ if !has_doc => Some(tl!("Open a document to preview its pages")),
@@ -941,6 +946,21 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
     }
     true
+}
+
+fn marks_warning() -> &'static str {
+    tl!("Printer marks are temporarily unavailable in the preview.")
+}
+
+fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: bool) {
+    let visible = shows_sheet && marked_preview::failed(open);
+    if visible != std::mem::replace(&mut open.marks_warning, visible) {
+        // The pump runs after the sheet has painted.
+        ctx.request_repaint();
+        if visible {
+            announce(ctx, marks_warning(), Politeness::Polite);
+        }
+    }
 }
 
 /// Resolve the Size and language level from the PPD for both live fields and held answers.
@@ -1179,9 +1199,10 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let (image, texture) = marked_preview::picture(app, open, &pv["settings"], index, image, |doc| {
+    let (image, texture) = marked_preview::picture(app, open, &pv["layout"], index, image, crate::print::PpdInstant::now, |doc| {
         art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)))
     })
+    .map(|marked| marked.sheet_image())
     .or_else(|| art_texture(app, open, layers, area, plate).map(|texture| (image, texture)))?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
@@ -1206,7 +1227,11 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         _ => String::new(),
     };
     let size = format!("{} × {}", unit.number(f64::from(paper.x)), unit.format(f64::from(paper.y)));
-    let readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    let mut readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    if marked_preview::failed(open) {
+        readout.push('\n');
+        readout.push_str(marks_warning());
+    }
     let mut out = PrintSheet::new(paper, image, egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), readout.into())
         .count(sheets.len())
         .outlines(outlines);
@@ -1813,40 +1838,6 @@ mod plate_cache_tests {
     use super::*;
     use crate::Services;
     use vectorcraft_engine::Session;
-
-    #[test]
-    fn print_preview_paints_trim_marks_outside_the_art() {
-        use craft::print::ui::SheetContent;
-
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("file.print", json!({})).unwrap();
-        let mut open = app.print_dialog.open.take().unwrap();
-        for enabled in [true, false] {
-            let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": enabled}});
-            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
-            let trim = egui_rect(&rect_of(&preview["sheets"][0]["trim"]).unwrap());
-            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
-            let SheetContent::Image { image, picture, .. } = sheet.content else { panic!("the print preview shows a picture") };
-            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
-            let texture = delta
-                .set
-                .iter()
-                .find(|(id, _)| **id == picture.id)
-                .and_then(|(_, deltas)| deltas.last())
-                .expect("the preview uploads the changed picture");
-            let egui::ImageData::Color(colors) = texture.image.clone();
-            delta.clear();
-            let [width, height] = colors.size;
-            let dark_outside_trim = colors.pixels.iter().enumerate().any(|(pixel, color)| {
-                let x = (pixel % width) as f32 / width as f32;
-                let y = (pixel / width) as f32 / height as f32;
-                let point = image.min + egui::vec2(x * image.width(), y * image.height());
-                !trim.expand(1.0).contains(point) && color.a() > 128 && color.r().max(color.g()).max(color.b()) < 180
-            });
-            assert_eq!(dark_outside_trim, enabled, "trim marks are visible outside the finished art when selected");
-        }
-    }
 
     #[test]
     fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {

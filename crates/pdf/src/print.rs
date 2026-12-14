@@ -571,12 +571,14 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
     })
 }
 
-/// Printer's marks for a preview sheet, with the page-space clip and each copy's transform.
+/// Printer's marks for a preview sheet, with page-space geometry and each copy's transform.
 pub struct PreviewMarks {
     /// The writer's marks, in drawing space and separated for the sheet's ink when applicable.
     pub art: Node,
-    /// Page space shared by the visible paper and the selected tile, if any.
-    pub clip: Rect,
+    /// The paper in page space.
+    pub paper: Rect,
+    /// The visible part of a tile in page space, when tiling.
+    pub tile_clip: Option<Rect>,
     /// Drawing space to page space, including the translation of each copy.
     pub copies: Vec<Affine>,
 }
@@ -596,10 +598,10 @@ pub fn preview_marks(doc: &Document, set: &PrintSettings, index: usize) -> Resul
         Separator::new(&job.doc, set, false).node(&ink.name, &mut art);
     }
     let paper = Rect::new(0.0, 0.0, l.size.0, l.size.1);
-    let clip = l.window.map_or(paper, |window| l.view.transform_rect_bbox(window).intersect(paper));
+    let tile_clip = l.window.map(|window| l.view.transform_rect_bbox(window).intersect(paper));
     let moves = if l.copies.is_empty() { &[Vec2::ZERO] } else { l.copies.as_slice() };
     let copies = moves.iter().map(|m| l.view * Affine::translate(*m)).collect();
-    Ok(Some(PreviewMarks { art, clip, copies }))
+    Ok(Some(PreviewMarks { art, paper, tile_clip, copies }))
 }
 
 /// One sheet of a laid-out job, ready for a writer (PDF here, PostScript in the EPS writer).

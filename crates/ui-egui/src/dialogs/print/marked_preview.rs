@@ -2,84 +2,296 @@
 
 use std::sync::Arc;
 
-use egui::{ColorImage, Rect, TextureHandle, TextureOptions};
-use image::RgbaImage;
-use image::imageops::{FilterType, overlay, resize};
+use craft::behavior::{EditEvent, EditEvents};
+use egui::epaint::Mesh;
+use egui::{Color32, ColorImage, Context, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, ViewportId};
 use serde_json::Value;
 use vectorcraft_doc::{Document, NodeKind};
-use vectorcraft_pdf::{MarkSettings, PreviewMarks, PrintSettings};
+use vectorcraft_pdf::{PreviewMarks, PrintSettings};
 
 use super::{ART_PX, DRect, Open, VectorcraftApp, egui_rect};
+use crate::print::{PPD_RETRY, PpdInstant, PpdStamp, ppd_retry_due};
+
+pub(super) struct MarkedTexture {
+    art: (Rect, TextureHandle),
+    paper: DRect,
+    marks_doc: Document,
+    ink: DRect,
+    raster: Option<(DRect, TextureHandle)>,
+    drag: Vec2,
+}
+
+impl MarkedTexture {
+    pub(super) fn sheet_image(&self) -> (Rect, TextureHandle) {
+        (self.art.0, self.art.1.clone())
+    }
+
+    fn raster_for(&mut self, ctx: &Context, offset: Vec2) -> Result<Option<(DRect, TextureHandle)>, ()> {
+        let paper = self.paper - craft_geom::Vec2::new(f64::from(offset.x), f64::from(offset.y));
+        let visible = self.ink.intersect(paper);
+        if visible.width() <= 0.0 || visible.height() <= 0.0 {
+            return Ok(None);
+        }
+        if let Some((region, _)) = &self.raster
+            && region.intersect(visible) == visible
+        {
+            return Ok(self.raster.clone());
+        }
+
+        // Keep a quarter sheet of overscan on each side so small drag updates reuse the raster.
+        let x = paper.width() / 4.0;
+        let y = paper.height() / 4.0;
+        let region = self.ink.intersect(DRect::new(paper.x0 - x, paper.y0 - y, paper.x1 + x, paper.y1 + y));
+        let paper_scale = ART_PX / self.paper.width().max(self.paper.height()).max(1.0);
+        let max_side = ctx.input(|input| input.max_texture_side) as f64;
+        let scale = paper_scale.min(max_side / region.width().max(region.height()));
+        let marks = crate::graphics::transparent_region(&self.marks_doc, region, scale);
+        if marks.pixels.is_empty() {
+            return Err(());
+        }
+        let texture = ctx.load_texture("print-preview-marks", marks, TextureOptions::LINEAR);
+        self.raster = Some((region, texture));
+        Ok(self.raster.clone())
+    }
+
+    fn drag_offset(&mut self, moves: &EditEvents<Pos2>) -> Vec2 {
+        match moves.last() {
+            Some(EditEvent::Update { value, .. }) => {
+                self.drag = *value - self.art.0.min;
+                self.drag
+            }
+            Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
+                self.drag = Vec2::ZERO;
+                *after - self.art.0.min
+            }
+            Some(EditEvent::Cancel { .. }) => {
+                self.drag = Vec2::ZERO;
+                self.drag
+            }
+            _ => self.drag,
+        }
+    }
+}
+
+struct Frame {
+    art: TextureHandle,
+    paper: Vec2,
+    art_box: Rect,
+    marks: (Rect, TextureHandle),
+}
+
+impl Frame {
+    fn mesh(&self, paper: Rect, tint: Color32) -> Option<Shape> {
+        let place = |p: Pos2| paper.min + (p.to_vec2() / self.paper) * paper.size();
+        let marks = Rect::from_min_max(place(self.marks.0.min), place(self.marks.0.max));
+        let visible = paper.intersect(marks);
+        if !visible.is_positive() {
+            return None;
+        }
+        let uv = |p: Pos2| ((p - marks.min) / marks.size()).to_pos2();
+        let mut mesh = Mesh::with_texture(self.marks.1.id());
+        mesh.add_rect_with_uv(visible, Rect::from_min_max(uv(visible.min), uv(visible.max)), tint);
+        Some(Shape::mesh(mesh))
+    }
+
+    fn paper_without_art(&self, shapes: &[egui::epaint::ClippedShape], ppp: f32) -> Option<(usize, Rect, Color32)> {
+        let paper = Rect::from_min_size(Pos2::ZERO, self.paper);
+        if self.art_box.intersect(paper).is_positive() {
+            return None;
+        }
+        let mut candidates = shapes.iter().enumerate().filter_map(|(index, clipped)| {
+            let Shape::Rect(fill) = &clipped.shape else { return None };
+            let rect = fill.rect;
+            let scale = rect.size() / self.paper;
+            // The opening fade multiplies every channel of the white paper by its opacity.
+            let [r, g, b, a] = fill.fill.to_array();
+            if a == 0 || [r, g, b] != [a; 3] || !fill.stroke.is_empty() || (scale.x - scale.y).abs() > scale.x * 0.001 {
+                return None;
+            }
+            // The pinned preview always draws the paper outline, even when it omits the art quad.
+            // Match its top and right rules, which snap only across the line, after the fill.
+            let tolerance = 1.0 / ppp;
+            let outlined = shapes[index + 1..]
+                .windows(2)
+                .take_while(|pair| matches!(pair[0].shape, Shape::LineSegment { .. }) && pair[0].clip_rect == clipped.clip_rect)
+                .any(|pair| match (&pair[0].shape, &pair[1].shape) {
+                    (Shape::LineSegment { points: [nw, ne], .. }, Shape::LineSegment { points: [top, bottom], .. }) => {
+                        nw.x == rect.left()
+                            && ne.x == rect.right()
+                            && (nw.y - rect.top()).abs() <= tolerance
+                            && top.y == rect.top()
+                            && bottom.y == rect.bottom()
+                            && (top.x - rect.right()).abs() <= tolerance
+                    }
+                    _ => false,
+                });
+            outlined.then_some((index, rect, fill.fill))
+        });
+        let found = candidates.next()?;
+        candidates.next().is_none().then_some(found)
+    }
+}
+
+/// Insert the marks beside the shared preview's paper and art, before its outlines.
+/// The art texture identifies the paper fill immediately before it in the pinned widget.
+#[derive(Default)]
+struct SheetPaint {
+    pending: Option<(ViewportId, Frame)>,
+    ending: Vec<ViewportId>,
+}
+
+impl egui::Plugin for SheetPaint {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft print preview"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        // The output hook runs after egui restores the parent viewport. A viewport
+        // opened by a later pass-end hook finishes before the enclosing output.
+        self.ending.push(ui.ctx().viewport_id());
+    }
+
+    fn output_hook(&mut self, _: &Context, output: &mut egui::FullOutput) {
+        let Some(viewport) = self.ending.pop() else { return };
+        if self.pending.as_ref().map(|(owner, _)| *owner) != Some(viewport) {
+            return;
+        }
+        let Some((_, frame)) = self.pending.take() else { return };
+        let art = output.shapes.iter().enumerate().find_map(|(index, clipped)| {
+            let Shape::Mesh(mesh) = &clipped.shape else { return None };
+            (mesh.texture_id == frame.art.id()).then_some((index, mesh))
+        });
+        let target = match art {
+            Some((index, mesh)) => {
+                let Some(paper_index) = index.checked_sub(1) else { return };
+                let Shape::Rect(paper) = &output.shapes[paper_index].shape else { return };
+                let Some(vertex) = mesh.vertices.first() else { return };
+                Some((index, paper.rect, vertex.color))
+            }
+            None => frame.paper_without_art(&output.shapes, output.pixels_per_point),
+        };
+        if let Some((index, paper, tint)) = target
+            && let Some(marks) = frame.mesh(paper, tint)
+        {
+            let painted = &mut output.shapes[index].shape;
+            *painted = Shape::Vec(vec![std::mem::replace(painted, Shape::Noop), marks]);
+        }
+    }
+}
+
+pub(super) fn prepare_frame(ctx: &Context, open: &mut Open, moves: &EditEvents<Pos2>) {
+    let Some(cached) = open.marked.as_mut() else { return };
+    let Ok(Some(picture)) = &mut cached.result else { return };
+    let offset = picture.drag_offset(moves);
+    let raster = match picture.raster_for(ctx, offset) {
+        Ok(Some(raster)) => raster,
+        Ok(None) => return,
+        Err(()) => {
+            cached.result = Err(PpdInstant::now());
+            ctx.request_repaint();
+            return;
+        }
+    };
+    let frame = Frame {
+        art: picture.art.1.clone(),
+        paper: egui_rect(&picture.paper).size(),
+        art_box: picture.art.0.translate(offset),
+        marks: (egui_rect(&raster.0).translate(offset), raster.1),
+    };
+    if let Some(painter) = ctx.plugin_opt::<SheetPaint>() {
+        painter.lock().pending = Some((ctx.viewport_id(), frame));
+    }
+}
 
 pub(super) struct Picture {
     document: (u64, u64),
-    settings: Value,
-    ppd: Option<crate::print::PpdStamp>,
+    layout: Value,
+    ppd: Option<PpdStamp>,
     sheet: usize,
-    picture: Option<(Rect, TextureHandle)>,
+    result: Result<Option<MarkedTexture>, PpdInstant>,
 }
 
-pub(super) fn picture(
+/// Whether the current sheet's plain artwork is a fallback for a failed mark render.
+pub(super) fn failed(open: &Open) -> bool {
+    open.marked.as_ref().is_some_and(|cached| cached.result.is_err())
+}
+
+pub(super) fn picture<'a>(
     app: &VectorcraftApp,
-    open: &mut Open,
-    settings: &Value,
+    open: &'a mut Open,
+    layout: &Value,
     sheet: usize,
     image_box: Rect,
+    clock: impl Fn() -> PpdInstant,
     art: impl FnOnce(&Document) -> ColorImage,
-) -> Option<(Rect, TextureHandle)> {
+) -> Option<&'a MarkedTexture> {
     let st = app.session.active()?;
     let document = (st.uid, st.revision);
-    if let Some(cached) = &open.marked
-        && cached.document == document
-        && cached.settings == *settings
-        && cached.ppd == open.ppd_stamp
-        && cached.sheet == sheet
-    {
-        return cached.picture.clone();
+    let now = clock();
+    let reusable = open.marked.as_ref().is_some_and(|cached| {
+        cached.document == document
+            && cached.layout == *layout
+            && cached.ppd == open.ppd_stamp
+            && cached.sheet == sheet
+            && !ppd_retry_due(cached.result.as_ref().err().copied(), now)
+    });
+    if !reusable {
+        let result = compose(app, &st.doc, layout, sheet, image_box, art).map_err(|()| clock());
+        if result.is_err()
+            && let Some(ctx) = &app.ui_ctx
+        {
+            ctx.request_repaint_after(PPD_RETRY);
+        }
+        open.marked = Some(Picture { document, layout: layout.clone(), ppd: open.ppd_stamp.clone(), sheet, result });
     }
-    let picture = compose(app, &st.doc, settings, sheet, image_box, art);
-    open.marked = Some(Picture { document, settings: settings.clone(), ppd: open.ppd_stamp.clone(), sheet, picture: picture.clone() });
-    picture
+    let cached = open.marked.as_ref()?;
+    if reusable && let (Err(failed_at), Some(ctx)) = (&cached.result, &app.ui_ctx) {
+        ctx.request_repaint_after(PPD_RETRY.saturating_sub(now.saturating_duration_since(*failed_at)));
+    }
+    cached.result.as_ref().ok()?.as_ref()
 }
 
 fn compose(
     app: &VectorcraftApp,
     doc: &Document,
-    settings: &Value,
+    layout: &Value,
     sheet: usize,
     image_box: Rect,
     art: impl FnOnce(&Document) -> ColorImage,
-) -> Option<(Rect, TextureHandle)> {
-    let marks: MarkSettings = serde_json::from_value(settings["marks"].clone()).ok()?;
-    if !vectorcraft_pdf::printer_marks(&marks).any() {
-        return None;
+) -> Result<Option<MarkedTexture>, ()> {
+    let mut resolved: PrintSettings = serde_json::from_value(layout["settings"].clone()).map_err(|_| ())?;
+    // PrintSettings skips the device's edges in its saved representation.
+    resolved.imageable = serde_json::from_value(layout["imageable"].clone()).map_err(|_| ())?;
+    let marks = vectorcraft_pdf::preview_marks(doc, &resolved, sheet).map_err(|_| ())?;
+    let Some(marks) = marks else { return Ok(None) };
+    let paper = marks.paper;
+    let Some((marks_doc, ink)) = placed_marks(marks) else { return Ok(None) };
+    let ctx = app.ui_ctx.as_ref().ok_or(())?;
+    let art = art(doc);
+    if art.pixels.is_empty() {
+        return Err(());
     }
-    let settings: PrintSettings = serde_json::from_value(settings.clone()).ok()?;
-    let marks = vectorcraft_engine::cmd::print::preview_marks(doc, settings, sheet).ok()??;
-    let (marks_doc, mark_box) = placed_marks(marks)?;
-    let whole = image_box.union(egui_rect(&mark_box));
-    let scale = ART_PX as f32 / whole.width().max(whole.height()).max(1.0);
-    let pixel_size = |r: Rect| ((r.width() * scale).ceil().max(1.0) as u32, (r.height() * scale).ceil().max(1.0) as u32);
-    let (width, height) = pixel_size(whole);
-    let mut raster = RgbaImage::new(width, height);
-    let mut place = |rect: Rect, pixels| {
-        let (w, h) = pixel_size(rect);
-        let source = resize(&pixels, w, h, FilterType::Triangle);
-        let offset = (rect.min - whole.min) * scale;
-        overlay(&mut raster, &source, i64::from(offset.x.round() as u32), i64::from(offset.y.round() as u32));
+    let mut picture = MarkedTexture {
+        art: (image_box, ctx.load_texture("print-preview-marked-art", art, TextureOptions::LINEAR)),
+        paper,
+        marks_doc,
+        ink,
+        raster: None,
+        drag: Vec2::ZERO,
     };
-    place(image_box, rgba(art(doc))?);
-    let marks = crate::graphics::transparent_region(&marks_doc, mark_box, f64::from(scale));
-    place(egui_rect(&mark_box), rgba(marks)?);
-    let image = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], raster.as_raw());
-    let texture = app.ui_ctx.as_ref()?.load_texture("print-preview-marks", image, TextureOptions::LINEAR);
-    Some((whole, texture))
+    picture.raster_for(ctx, Vec2::ZERO)?;
+    // egui takes its pass-end hooks before drawing. Install before the next pass,
+    // when the dialog first paints this picture.
+    if ctx.plugin_opt::<SheetPaint>().is_none() {
+        ctx.add_plugin(SheetPaint::default());
+    }
+    Ok(Some(picture))
 }
 
 fn placed_marks(marks: PreviewMarks) -> Option<(Document, DRect)> {
     use vectorcraft_doc::LayerColor;
 
-    let mut doc = Document::new(marks.clip.width(), marks.clip.height());
+    let mut doc = Document::new(marks.paper.width(), marks.paper.height());
     let layer = doc.alloc_id();
     let mut layer = vectorcraft_doc::Node::layer(layer, "Marks", LayerColor::Preset(0));
     let ink = marks
@@ -93,7 +305,9 @@ fn placed_marks(marks: PreviewMarks) -> Option<(Document, DRect)> {
         .reduce(|a, b| a.union(b))?;
     let mut bounds = None;
     for transform in marks.copies {
-        let rect = transform.transform_rect_bbox(ink).intersect(marks.clip);
+        let rect = transform.transform_rect_bbox(ink);
+        // The sheet painter clips non-tiled ink after applying the current drag.
+        let rect = marks.tile_clip.map_or(rect, |clip| rect.intersect(clip));
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             continue;
         }
@@ -106,8 +320,411 @@ fn placed_marks(marks: PreviewMarks) -> Option<(Document, DRect)> {
     Some((doc, bounds?))
 }
 
-fn rgba(image: ColorImage) -> Option<RgbaImage> {
-    let [width, height] = image.size;
-    let bytes = image.pixels.into_iter().flat_map(|color| color.to_srgba_unmultiplied()).collect();
-    RgbaImage::from_raw(width as u32, height as u32, bytes)
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::super::{HostedPrint, load_preview, marks_warning, print_sheet, rect_of};
+    use super::*;
+
+    fn app() -> (VectorcraftApp, Open) {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let open = app.print_dialog.open.take().unwrap();
+        (app, open)
+    }
+
+    fn art(_: &Document) -> ColorImage {
+        ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT])
+    }
+
+    #[test]
+    fn print_preview_paints_trim_marks_outside_the_art() {
+        let (mut app, mut open) = app();
+        for enabled in [true, false] {
+            let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": enabled}});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let trim = egui_rect(&rect_of(&preview["sheets"][0]["trim"]).unwrap());
+            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
+            let (image, texture) = match open.marked.as_ref().unwrap().result.as_ref().unwrap() {
+                Some(marked) => {
+                    let (region, texture) = marked.raster.as_ref().unwrap();
+                    (egui_rect(region), texture.clone())
+                }
+                None => {
+                    let craft::print::ui::SheetContent::Image { image, picture, .. } = sheet.content else { panic!("expected artwork") };
+                    assert_eq!(image, trim);
+                    (image, open.art.as_ref().filter(|(_, tex)| tex.id() == picture.id).unwrap().1.clone())
+                }
+            };
+            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+            let texture = delta
+                .set
+                .iter()
+                .find(|(id, _)| **id == texture.id())
+                .and_then(|(_, deltas)| deltas.last())
+                .expect("the preview uploads the changed picture");
+            let egui::ImageData::Color(colors) = texture.image.clone();
+            delta.clear();
+            let [width, height] = colors.size;
+            let dark_outside_trim = colors.pixels.iter().enumerate().any(|(pixel, color)| {
+                let x = (pixel % width) as f32 / width as f32;
+                let y = (pixel / width) as f32 / height as f32;
+                let point = image.min + egui::vec2(x * image.width(), y * image.height());
+                !trim.expand(1.0).contains(point) && color.a() > 128 && color.r().max(color.g()).max(color.b()) < 180
+            });
+            assert_eq!(dark_outside_trim, enabled, "trim marks are visible outside the finished art when selected");
+        }
+    }
+
+    #[test]
+    fn marked_preview_long_page_info_preserves_artwork_resolution() {
+        let (mut app, open) = app();
+        app.print_dialog.open = Some(open);
+        app.session.execute("file.info", &json!({"title": "Long print title ".repeat(256)})).unwrap();
+        app.dialogs().unwrap().with(|host| {
+            let print = host.get_mut::<HostedPrint>().unwrap();
+            print.set_field("marks.pageInfo", true.into());
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let output = crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let picture = current_picture(&app);
+        let (region, mark_texture) = picture.raster.as_ref().unwrap();
+        assert!(picture.ink.width() > 4.0 * picture.paper.width(), "the title far exceeds the paper");
+        let mark_quad = output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let Shape::Vec(shapes) = &clipped.shape else { return None };
+                let [Shape::Mesh(art), Shape::Mesh(marks)] = shapes.as_slice() else { return None };
+                (art.texture_id == picture.art.1.id() && marks.texture_id == mark_texture.id()).then_some(marks)
+            })
+            .expect("the dialog paints the artwork and the marks as independent textures");
+        assert!(!mark_quad.vertices.is_empty(), "the marks quad has vertices to check for clipping");
+        assert!(mark_quad.vertices.iter().all(|vertex| vertex.uv.x < 1.0), "the paper clips the far end of the title");
+        let pixels_on_paper = mark_texture.size()[0] as f64 * picture.paper.width() / region.width();
+        assert!(pixels_on_paper > ART_PX / 2.0, "on-paper marks have paper-relative detail, got {pixels_on_paper} pixels");
+        let marked_size = picture.art.1.size();
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedPrint>().unwrap().set_field("marks.pageInfo", false.into());
+        });
+        crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let plain = &app.print_dialog.open.as_ref().unwrap().art.as_ref().unwrap().1;
+        assert_eq!(marked_size, plain.size(), "a long title leaves the artwork resolution intact");
+    }
+
+    #[test]
+    fn marked_preview_overscan_fits_the_host_texture_limit() {
+        let (mut app, mut open) = app();
+        app.session.execute("file.info", &json!({"title": "Long print title ".repeat(256)})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let max_side = 1024;
+        let input = egui::RawInput { max_texture_side: Some(max_side), ..Default::default() };
+        ctx.run_ui(input, |_| {
+            let settings = json!({
+                "media": "custom", "width": 200, "height": 200,
+                "placement": {"origin": "left"}, "marks": {"pageInfo": true}
+            });
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("the marked sheet stays available");
+            let picture = open.marked.as_ref().unwrap().result.as_ref().unwrap().as_ref().unwrap();
+            let (region, marks) = picture.raster.as_ref().expect("the long title still has a marks raster");
+            assert!(region.width() > picture.paper.width(), "the fixture keeps overscan beyond the paper");
+            let [width, height] = marks.size();
+            assert!(width <= max_side && height <= max_side, "the marks texture fits the host limit");
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
+    fn marked_preview_fades_with_paper_when_saved_artwork_is_off_sheet() {
+        struct Fade;
+
+        impl egui::Plugin for Fade {
+            fn debug_name(&self) -> &'static str {
+                "Print preview test opacity"
+            }
+
+            fn output_hook(&mut self, _: &Context, output: &mut egui::FullOutput) {
+                for clipped in &mut output.shapes {
+                    egui::epaint::shape_transform::adjust_colors(&mut clipped.shape, |color| *color = color.gamma_multiply(0.5));
+                }
+            }
+        }
+
+        let (mut app, open) = app();
+        app.print_dialog.open = Some(open);
+        app.dialogs().unwrap().with(|host| {
+            let print = host.get_mut::<HostedPrint>().unwrap();
+            print.set_field("media", "custom".into());
+            print.set_field("width", 200.0.into());
+            print.set_field("height", 200.0.into());
+            print.set_field("placement.origin", "left".into());
+            // Leave the mark band crossing the edge while the artwork is beyond it.
+            print.set_field("margin", 0.0.into());
+            print.set_field("placement.x", 195.0.into());
+            print.set_field("marks.trim", true.into());
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        // Apply the painter's fade before the marks hook sees the dialog shapes.
+        ctx.add_plugin(Fade);
+        crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let output = crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let picture = current_picture(&app);
+        assert!(!picture.art.0.intersect(egui_rect(&picture.paper)).is_positive(), "the saved artwork is entirely beyond the paper");
+        let marks_id = picture.raster.as_ref().unwrap().1.id();
+        let (paper, marks) = output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let Shape::Vec(shapes) = &clipped.shape else { return None };
+                let [Shape::Rect(paper), Shape::Mesh(marks)] = shapes.as_slice() else { return None };
+                (marks.texture_id == marks_id).then_some((paper, marks))
+            })
+            .expect("the translucent sheet paints trim marks even without an artwork quad");
+        assert!(paper.fill.a() > 0 && paper.fill.a() < u8::MAX, "the fixture gives the paper a partial opacity");
+        assert!(marks.calc_bounds().is_positive() && paper.rect.contains_rect(marks.calc_bounds()), "the visible marks stay on the paper");
+        assert!(!marks.vertices.is_empty(), "the marks quad has vertices to check for opacity");
+        assert!(marks.vertices.iter().all(|vertex| vertex.color == paper.fill), "marks use the same fade as the paper");
+    }
+
+    fn current_picture(app: &VectorcraftApp) -> &MarkedTexture {
+        app.print_dialog.open.as_ref().unwrap().marked.as_ref().unwrap().result.as_ref().unwrap().as_ref().unwrap()
+    }
+
+    fn painted_marks(output: &egui::FullOutput, texture: egui::TextureId) -> Option<&Mesh> {
+        output.shapes.iter().find_map(|clipped| {
+            let Shape::Vec(layers) = &clipped.shape else { return None };
+            let Some(Shape::Mesh(marks)) = layers.last() else { return None };
+            (marks.texture_id == texture).then_some(marks.as_ref())
+        })
+    }
+
+    #[test]
+    fn marked_preview_survives_native_preferences_output() {
+        let (mut app, open) = app();
+        app.print_dialog.open = Some(open);
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedPrint>().unwrap().set_field("marks.trim", true.into());
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = [(id, egui::ViewportInfo::default()), (ViewportId::ROOT, egui::ViewportInfo::default())].into_iter().collect();
+            let input = egui::RawInput { viewport_id: id, viewports, ..Default::default() };
+            ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        crate::testing::app_frame(&mut app, &ctx, Default::default());
+        crate::prefs_dialog::open(&mut app, None);
+        let output = crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let preferences = crate::prefs_dialog::viewport(&app).expect("Preferences drew in a viewport");
+        assert_ne!(preferences, ViewportId::ROOT, "Preferences ran as a native child pass");
+        let texture = &current_picture(&app).raster.as_ref().unwrap().1;
+        let marks = painted_marks(&output, texture.id()).expect("Print keeps its overlay when the child finishes first");
+        assert!(marks.calc_bounds().is_positive(), "Print paints visible marks in the root viewport");
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn marked_preview_drag_starts_on_artwork_and_can_reveal_marks_past_the_artwork_edge() {
+        let (mut app, open) = app();
+        app.print_dialog.open = Some(open);
+        app.session.execute("file.info", &json!({"title": "Long print title ".repeat(256)})).unwrap();
+        app.dialogs().unwrap().with(|host| {
+            let print = host.get_mut::<HostedPrint>().unwrap();
+            print.set_field("marks.pageInfo", true.into());
+            print.set_field("marks.trim", true.into());
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        let frame = |app: &mut VectorcraftApp, events| crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() });
+        frame(&mut app, vec![]);
+        let shown = frame(&mut app, vec![]);
+        let picture = current_picture(&app);
+        let art_quad = shown.shapes.iter().position(|clipped| {
+            matches!(&clipped.shape, Shape::Vec(layers) if matches!(layers.first(), Some(Shape::Mesh(mesh)) if mesh.texture_id == picture.art.1.id()))
+        }).expect("artwork and marks are visible");
+        let Shape::Rect(paper) = &shown.shapes[art_quad - 1].shape else { panic!("expected preview paper") };
+        let scale = paper.rect.width() / picture.paper.width() as f32;
+        let art = Rect::from_min_max(paper.rect.min + picture.art.0.min.to_vec2() * scale, paper.rect.min + picture.art.0.max.to_vec2() * scale);
+        let paper_right = paper.rect.right();
+        let margin = egui::pos2(paper_right + 2.0, art.center().y);
+        let placement = |app: &VectorcraftApp| {
+            app.dialogs().unwrap().with(|host| super::super::settings(host.get_mut::<HostedPrint>().unwrap().fields_mut())["placement"].clone())
+        };
+        let before = placement(&app);
+        let moved = margin + egui::vec2(-25.0, 0.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(margin)]);
+        frame(&mut app, vec![pointer_button(margin, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        frame(&mut app, vec![pointer_button(moved, false)]);
+        assert_eq!(placement(&app), before, "pressing beside the paper does not start an artwork drag");
+
+        let start = art.center();
+        // Put the art just beyond the right edge, with its left trim marks still on the paper.
+        let moved = start + egui::vec2(paper_right - art.left() + scale, 0.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![pointer_button(start, true)]);
+        let dragged = frame(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        let picture = current_picture(&app);
+        let mark_texture = &picture.raster.as_ref().unwrap().1;
+        let marks = painted_marks(&dragged, mark_texture.id()).expect("the trim marks remain visible when the artwork leaves the paper");
+        let bounds = marks.calc_bounds();
+        assert!(bounds.is_positive() && bounds.right() <= paper_right + 0.5, "visible dragged marks stay within the paper edge");
+        frame(&mut app, vec![pointer_button(moved, false)]);
+        assert_ne!(placement(&app), before, "dragging from the artwork still commits placement");
+    }
+
+    #[test]
+    fn marked_preview_cached_failure_rearms_the_remaining_delay() {
+        let (mut app, mut open) = app();
+        let ctx = app.ui_ctx.as_ref().unwrap();
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = delays.clone();
+        ctx.set_repaint_observer(move |request| observed.lock().unwrap().push(request.delay));
+        let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"trim": true}}})).unwrap();
+        let mut bad_layout = pv["layout"].clone();
+        bad_layout["settings"] = Value::Null;
+        let area = rect_of_art();
+        let start = PpdInstant::now();
+        assert!(picture(&app, &mut open, &bad_layout, 0, area, || start, art).is_none());
+        assert!(delays.lock().unwrap().contains(&PPD_RETRY));
+        delays.lock().unwrap().clear();
+        assert!(picture(&app, &mut open, &bad_layout, 0, area, || start + PPD_RETRY / 2, art).is_none());
+        assert!(delays.lock().unwrap().contains(&(PPD_RETRY / 2)), "an intervening frame keeps the original retry deadline armed");
+    }
+
+    fn rect_of_art() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0))
+    }
+
+    #[test]
+    fn marked_preview_announces_only_when_fallback_begins() {
+        use egui::accesskit::{Live, Role};
+
+        let (mut app, mut open) = app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let settings = json!({"marks": {"trim": true}});
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedPrint>().unwrap().set_field("marks.trim", true.into());
+        });
+        let st = app.session.active().unwrap();
+        let token = (st.uid, st.revision);
+        assert!(load_preview(&mut app, &mut open, &settings, token, PpdInstant::now()));
+        app.print_dialog.open = Some(open);
+        let raw = |time| egui::RawInput { time: Some(time), ..Default::default() };
+        crate::testing::app_frame(&mut app, &ctx, raw(0.0));
+        let corrupt = |app: &mut VectorcraftApp| {
+            let open = app.print_dialog.open.as_mut().unwrap();
+            let (_, preview) = open.preview.as_mut().unwrap();
+            Arc::make_mut(preview).as_mut().unwrap()["layout"]["settings"] = Value::Null;
+        };
+        let announced = |output: egui::FullOutput| {
+            output.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_, node)| {
+                node.role() == Role::Status && node.live() == Some(Live::Polite) && node.label().is_some_and(|label| label.contains(marks_warning()))
+            })
+        };
+        corrupt(&mut app);
+        assert!(announced(crate::testing::app_frame(&mut app, &ctx, raw(1.0))), "the fallback enters the live region");
+        assert!(!announced(crate::testing::app_frame(&mut app, &ctx, raw(2.0))), "the notice is not repeated for a continuing failure");
+        app.print_dialog.open.as_mut().unwrap().preview = None;
+        assert!(!announced(crate::testing::app_frame(&mut app, &ctx, raw(3.0))), "recovery clears the fallback");
+        corrupt(&mut app);
+        assert!(announced(crate::testing::app_frame(&mut app, &ctx, raw(4.0))), "a later failure is announced again");
+    }
+
+    #[test]
+    fn marked_preview_keeps_the_ppd_snapshot_after_file_changes() {
+        let (mut app, mut open) = app();
+        let dir = vectorcraft_testkit::TempDir::new("marks-snapshot");
+        let path = dir.join("paper.ppd");
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 300]\"\n*ImageableArea A: \"10 20 180 280\"\n");
+        std::fs::write(&path, ppd(200)).unwrap();
+        let settings = json!({"ppd": {"path": path}, "autoRotate": false, "marks": {"trim": true}});
+        let pv = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let trim = egui_rect(&rect_of(&pv["sheets"][0]["trim"]).unwrap());
+        let baseline = picture(&app, &mut open, &pv["layout"], 0, trim, PpdInstant::now, art).unwrap().ink;
+        assert!(
+            egui_rect(&baseline).min.x < trim.min.x && egui_rect(&baseline).max.x > trim.max.x,
+            "marks surround the artwork's trim on the resolved paper"
+        );
+        std::fs::write(&path, ppd(400).replace("180 280", "380 280")).unwrap();
+        for remove in [false, true] {
+            if remove {
+                std::fs::remove_file(&path).unwrap();
+            }
+            open.marked = None;
+            assert_eq!(
+                picture(&app, &mut open, &pv["layout"], 0, trim, PpdInstant::now, art).unwrap().ink,
+                baseline,
+                "marks keep their position on the original preview"
+            );
+        }
+        assert!(
+            app.session.execute("print.preview", &json!({"settings": settings})).is_err(),
+            "a new preview still reports missing paper descriptions"
+        );
+    }
+
+    #[test]
+    fn marked_preview_retries_failures_but_caches_empty_and_successful_results() {
+        let (mut app, mut open) = app();
+        let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"trim": true}}})).unwrap();
+        let image = rect_of_art();
+        let start = PpdInstant::now();
+        let ctx = app.ui_ctx.take();
+        assert!(picture(&app, &mut open, &pv["layout"], 0, image, || start, art).is_none());
+        assert!(failed(&open));
+        app.ui_ctx = ctx;
+        assert!(
+            picture(&app, &mut open, &pv["layout"], 0, image, || start + PPD_RETRY / 2, art).is_none(),
+            "failed renders wait for the bounded retry interval"
+        );
+        let deadline = || start + PPD_RETRY;
+        let first = picture(&app, &mut open, &pv["layout"], 0, image, deadline, art).unwrap().art.1.id();
+        let cached = picture(&app, &mut open, &pv["layout"], 0, image, deadline, |_| panic!("cached art is not rendered again")).unwrap().art.1.id();
+        assert_eq!(first, cached);
+        assert!(!failed(&open));
+        let pv = app.session.execute("print.preview", &json!({})).unwrap();
+        assert!(picture(&app, &mut open, &pv["layout"], 0, image, deadline, |_| panic!("disabled marks need no raster")).is_none());
+        assert!(!failed(&open), "disabled marks are a successful empty result");
+        assert!(picture(&app, &mut open, &pv["layout"], 0, image, deadline, |_| panic!("empty results stay cached")).is_none());
+        app.session = Session::new();
+        assert!(picture(&app, &mut open, &pv["layout"], 0, image, deadline, art).is_none(), "closed documents cannot reuse textures");
+    }
+
+    #[test]
+    fn marked_preview_retains_off_paper_ink_but_clips_tiles() {
+        let doc = Document::new(200.0, 200.0);
+        let options = json!({"media": "custom", "width": 100, "height": 100, "margin": 5,
+            "marks": {"trim": true, "registration": true}});
+        let set: PrintSettings = serde_json::from_value(options.clone()).unwrap();
+        let marks = vectorcraft_pdf::preview_marks(&doc, &set, 0).unwrap().unwrap();
+        let paper = marks.paper;
+        let (_, bounds) = placed_marks(marks).unwrap();
+        let moved = bounds + craft_geom::Vec2::new(paper.x0 - bounds.x0 + 1.0, 0.0);
+        assert!(bounds.x0 < paper.x0 && moved.x0 > paper.x0, "ink beyond the edge can enter the paper during a drag");
+        let mut tiled = options;
+        tiled["scaling"] = json!("tileImageable");
+        let set: PrintSettings = serde_json::from_value(tiled).unwrap();
+        let marks = vectorcraft_pdf::preview_marks(&doc, &set, 0).unwrap().unwrap();
+        let tile = marks.tile_clip.unwrap();
+        assert!(tile.width() < paper.width());
+        let mut marks_without_clip = vectorcraft_pdf::preview_marks(&doc, &set, 0).unwrap().unwrap();
+        marks_without_clip.tile_clip = None;
+        let (_, unclipped) = placed_marks(marks_without_clip).unwrap();
+        assert!(unclipped != unclipped.intersect(tile), "the fixture crosses the tile boundary");
+        let (_, clipped) = placed_marks(marks).unwrap();
+        assert_eq!(clipped, unclipped.intersect(tile));
+        let mut marks = vectorcraft_pdf::preview_marks(&doc, &set, 0).unwrap().unwrap();
+        marks.copies = vec![craft_geom::Affine::translate(craft_geom::Vec2::new(-1000.0, 0.0))];
+        assert!(placed_marks(marks).is_none(), "a fully clipped tile has no mark raster");
+    }
 }
