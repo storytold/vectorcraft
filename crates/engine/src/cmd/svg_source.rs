@@ -130,7 +130,7 @@ fn apply_changes(s: &mut Session, changes: SourceChanges) -> Result<Value> {
             }
         }
         if let Some(ids) = &ids {
-            retain_ids(doc, ids);
+            retain_ids(doc, ids).map_err(|error| bad(EDIT, error))?;
         }
         Ok(())
     })?;
@@ -371,6 +371,15 @@ mod tests {
         let current = session.execute(QUERY, &json!({})).unwrap();
         let source = current["source"].as_str().unwrap();
         assert!(!source.contains(&format!("data-vc-source-node=\"{}\"", hidden.0)));
+        let collision = source.replacen("id=\"D\"", "id=\"C-2\" class=\"collision\"", 1);
+        let request = json!({"uid": current["uid"], "revision": current["revision"], "source": collision});
+        let recorded = session.journal.len();
+        let error = session.execute(EDIT, &request).unwrap_err().to_string();
+        assert!(error.contains("ID is already assigned"), "{error}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), current);
+        assert_eq!(session.journal.len(), recorded);
+        assert_eq!(session.doc().unwrap().doc.svg_source_id(hidden, "C"), Some("C-2"));
+
         let draft = source.replacen("id=\"D\"", "id=\"E\"", 1);
         assert_eq!(apply_source(&mut session, &current, draft)["changed"], 1);
         assert_eq!(session.doc().unwrap().doc.svg_source_id(hidden, "C"), Some("C-2"));

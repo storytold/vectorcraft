@@ -329,20 +329,32 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
     Ok(draft)
 }
 
-/// Records the emitted IDs with the name inputs that still own them after the edit.
-pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>) {
+/// Records the emitted IDs, preserving names still assigned outside the projection.
+pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>) -> Result<(), String> {
+    let projected: HashSet<_> = ids.values().filter_map(Option::as_deref).collect();
+    let mut collision = None;
     let mut retained = Vec::with_capacity(ids.len());
     doc.walk(|node| {
         let Some(base) = object_id_name(node, true).map(sanitize_id) else { return };
         let id = match ids.get(&node.id) {
-            Some(projected) => projected.as_deref(),
-            None => doc.svg_source_id(node.id, &base),
+            Some(id) => id.as_deref(),
+            None => {
+                let id = doc.svg_source_id(node.id, &base);
+                if let Some(id) = id.filter(|id| projected.contains(id)) {
+                    collision = Some(id.to_owned());
+                }
+                id
+            }
         };
         if let Some(id) = id {
             retained.push(SvgSourceId { node: node.id, id: id.to_owned(), base });
         }
     });
+    if let Some(id) = collision {
+        return Err(format!("SVG ID is already assigned to an object outside SVG Source: {id}"));
+    }
     doc.retain_svg_source_ids(retained);
+    Ok(())
 }
 
 #[cfg(test)]
