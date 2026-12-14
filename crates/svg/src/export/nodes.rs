@@ -293,7 +293,7 @@ impl Writer<'_> {
                         p.extend(blend);
                         let a = self.attrs(&p);
                         let editable =
-                            std::mem::take(&mut editable_geometry).then(|| format!(" {}=\"true\"", crate::source::PATH_KEY)).unwrap_or_default();
+                            if std::mem::take(&mut editable_geometry) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() };
                         self.line(&format!("<{tag}{geom}{editable}{a}/>"));
                     }
                 }
