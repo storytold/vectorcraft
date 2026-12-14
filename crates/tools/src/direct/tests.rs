@@ -3183,6 +3183,36 @@ fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
 }
 
 #[test]
+fn a_lone_anchor_stays_occluded_when_a_stroke_is_the_top_hit() {
+    use vectorcraft_color::{Color, Paint};
+
+    let (mut doc, fill) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let (lone, line) = (doc.alloc_id(), doc.alloc_id());
+    let at = Point::new(150.0, 150.0);
+    let lone_path = PathData::single(craft_geom::SubPath::polyline(&[at], false));
+    doc.insert(Some(layer), 0, Node::path(lone, lone_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let line_path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(120.0, 150.0), Point::new(180.0, 150.0)], false));
+    let stroke = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    doc.insert(Some(layer), 2, Node::path(line, line_path, stroke)).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = cx(&doc, &selection, &paint);
+
+    let painted = hit_test(&doc, at, c.selection_hit_options()).unwrap();
+    assert_eq!((painted.leaf, painted.kind), (line, HitKind::Stroke));
+    assert_eq!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).unwrap().leaf, fill);
+    assert_eq!(hovered_anchor(&c, at), None);
+    assert_eq!(hit_anchor(&c, at, c.point_tol()), None);
+    assert_ne!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+
+    doc.remove(fill).unwrap();
+    let c = cx(&doc, &selection, &paint);
+    assert_eq!(hovered_anchor(&c, at), Some((lone, at)));
+    assert_eq!(hit_anchor(&c, at, c.point_tol()), Some((lone, 0, 0, at)));
+    assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+}
+
+#[test]
 fn a_nearby_front_anchor_wins_hover_and_click_over_a_lone_anchor() {
     let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
     let layer = doc.layers[0].id;

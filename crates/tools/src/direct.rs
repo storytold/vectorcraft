@@ -703,7 +703,14 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
     }
     let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
     let fill = hit.as_ref().filter(|h| h.kind == HitKind::Fill);
-    let check_foreground = fill.is_some_and(|h| lone_anchor_near(cx, p, tol, Some(h)));
+    // A stroke can be the top hit even though a fill directly behind it covers a lone anchor.
+    let covered = if fill.is_none() && hit.is_some() && lone_anchor_near(cx, p, tol, None) {
+        vectorcraft_doc::hit::hit_test_fill(cx.doc, p, cx.selection_hit_options())
+    } else {
+        None
+    };
+    let check_foreground = covered.is_some() || fill.is_some_and(|h| lone_anchor_near(cx, p, tol, Some(h)));
+    let fill = fill.or(covered.as_ref());
     let mut candidates = unselected.iter().copied().filter_map(|id| {
         let pd = cx.doc.node(id).and_then(editable_path)?;
         let (si, ai, a) = nearest_anchor(&pd, p, tol, None)?;

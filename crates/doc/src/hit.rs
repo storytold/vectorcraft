@@ -64,6 +64,8 @@ pub struct HitOptions {
     pub outline: bool,
     /// "Object Selection by Path Only" preference.
     pub path_only: bool,
+    /// Find painted fills, passing over strokes, outlines and object bounds.
+    pub fill_only: bool,
     /// "Type Object Selection by Path Only" preference: type is picked on its type path only
     /// (point type's baseline, area type's frame, type on a path's path), not anywhere in its
     /// bounds.
@@ -96,6 +98,7 @@ impl Default for HitOptions {
             tol: 3.0,
             outline: false,
             path_only: false,
+            fill_only: false,
             type_path_only: false,
             skip_guides: false,
             clip_outlines: false,
@@ -657,6 +660,14 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// Topmost editable object under `p`.
 pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, true)
+}
+
+/// Topmost editable painted fill under `p`, even when a stroke is in front of it.
+pub fn hit_test_fill(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
+    if opt.outline || opt.path_only {
+        return None;
+    }
+    hit_test(doc, p, HitOptions { fill_only: true, clip_outlines: false, unfilled_interiors: false, ..opt })
 }
 
 /// Topmost visible art for read-only sampling: locked objects and template layers participate,
@@ -1697,7 +1708,7 @@ fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbo
 
 /// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if opt.outline || opt.type_path_only || !matches!(clip.kind, NodeKind::Text(_)) || clip_contains(clip, p, false) {
+    if opt.fill_only || opt.outline || opt.type_path_only || !matches!(clip.kind, NodeKind::Text(_)) || clip_contains(clip, p, false) {
         return None;
     }
     let background = clip.clip_paint().background?;
@@ -1965,6 +1976,9 @@ fn hit_order<'a>(parent: &Node, children: &'a [std::sync::Arc<Node>], p: Point) 
 /// paints there (arrowheads, alignment, width profile, projecting caps, miter spikes), else its
 /// outline within the tolerance. Outline mode hits the outline only.
 fn hit_stroke(n: &Node, bp: &craft_geom::BezPath, rule: craft_geom::FillRule, p: Point, opt: HitOptions) -> Option<HitKind> {
+    if opt.fill_only {
+        return None;
+    }
     if !opt.outline && n.appearance.stroke_hit(bp, rule, p, opt.tol) {
         return Some(HitKind::Stroke);
     }
@@ -2030,6 +2044,13 @@ thread_local! {
 /// object under it. Except in outline, a path or compound path with geometry effects is hit by the
 /// art they draw ([`drawn_art`]), its own geometry only where that art lies.
 fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    if opt.fill_only && (opt.path_only || opt.outline) {
+        return None;
+    }
+    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)
+}
+
+fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     #[cfg(test)]
     LEAVES_TESTED.with(|c| c.set(c.get() + 1));
     // A path or compound path whose geometry effects reshape it is hit where its art is drawn, and
@@ -2041,6 +2062,9 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     match &n.kind {
         NodeKind::Path { path, rule, .. } => {
             let has_fill = n.appearance.has_visible_fill();
+            if opt.fill_only {
+                return (has_fill && fill_contains(&path.to_bezpath(), *rule, p)).then_some(HitKind::Fill);
+            }
             let interior = !has_fill && path.subpaths.iter().any(|sp| sp.closed);
             let inside = || interior.then(|| unfilled_inside(n, opt, || fill_contains(&closed_subpaths_at([path], p), *rule, p))).flatten();
             if opt.outline
@@ -2092,7 +2116,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         NodeKind::Compound { children, rule } => {
             // Painted strokes follow the whole compound path (alignment, dashes, width profiles):
             // they are measured along all of it, as before.
-            if !opt.outline && n.appearance.painted_strokes().next().is_some() {
+            if !opt.fill_only && !opt.outline && n.appearance.painted_strokes().next().is_some() {
                 let bp = n.stroke_path()?;
                 if n.appearance.stroke_hit(&bp, *rule, p, opt.tol) {
                     return Some(HitKind::Stroke);
@@ -2102,7 +2126,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             // `stroke_contains`'s box check: the box of the members near `p` is smaller than the
             // whole path's, and its far edges would turn away points exactly `tol` away.)
             let near = compound_members_near(children, p, opt.tol);
-            if craft_geom::hit::distance_to_outline(&near, p) <= opt.tol {
+            if !opt.fill_only && craft_geom::hit::distance_to_outline(&near, p) <= opt.tol {
                 return Some(HitKind::Outline);
             }
             if n.appearance.has_visible_fill() {
@@ -2120,6 +2144,9 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         // #3291, and in outline mode where the frame is all that is drawn, #6437), and where its
         // own fills and strokes paint ([`image_paint`]) except in outline mode.
         NodeKind::Image(_) => {
+            if opt.fill_only {
+                return hit_painted(n, p, opt, symbols);
+            }
             // The frame joins the image's corners ([`Node::image_frame`]); a plain image is picked
             // inside by its bounds, without building it.
             if opt.path_only || (opt.outline && !symbols.document().setup.outline_images) {
@@ -2161,7 +2188,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         // walked outside that instance's bounds, it is hit only where its own art paints
         // ([`ArtOnly`]).
         NodeKind::SymbolInstance { .. } => {
-            if !ArtOnly::on() && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+            if !opt.fill_only && !ArtOnly::on() && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
                 return Some(HitKind::Bounds);
             }
             instance_art_hit(n, p, opt, symbols).or_else(|| if opt.outline { None } else { hit_painted(n, p, opt, symbols) })
@@ -2170,7 +2197,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         // art paints: a blend's keys and steps on a spine can reach past the keys and the spine,
         // and the strokes of an envelope's distorted contents past its bounds.
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } => {
-            if n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+            if !opt.fill_only && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
                 return Some(HitKind::Bounds);
             }
             live_art(symbols.document(), n).iter().find_map(|g| hit_any(g, p, opt, symbols))
@@ -2178,7 +2205,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         NodeKind::Repeat(r) => r.expand(Some(symbols.document())).iter().find_map(|g| hit_any(g, p, opt, symbols)),
         NodeKind::Mesh(m) => {
             let bp = m.outline().to_bezpath();
-            if stroke_contains(&bp, 0.0, opt.tol, p) {
+            if !opt.fill_only && stroke_contains(&bp, 0.0, opt.tol, p) {
                 return Some(HitKind::Outline);
             }
             // Outline mode draws the mesh lines, not the colours between them (#6437).
@@ -2226,7 +2253,7 @@ fn hit_painted(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
 /// tests them.
 fn painted_hit(painted: &Painted, p: Point, opt: HitOptions) -> Option<HitKind> {
     painted.iter().rev().find_map(|(bp, rule, item)| match item {
-        AppearanceItem::Stroke(s) => s.hits(bp, *rule, p, opt.tol).then_some(HitKind::Stroke),
+        AppearanceItem::Stroke(s) => (!opt.fill_only && s.hits(bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
         AppearanceItem::Fill(_) => (!opt.path_only && fill_contains(bp, *rule, p)).then_some(HitKind::Fill),
     })
 }
