@@ -151,12 +151,21 @@ filled area after rounding to font units.
 Open **Glyph coverage** to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
 empty to check the sample text. When glyphs are mapped by artboard name,
-select a missing character to add and open its artboard. Coverage checks
-artboard mappings, including blank glyphs.
+select a missing character to add and open its artboard. To switch from a
+character sequence, first rename each glyph artboard to its corresponding
+character or Unicode code, such as `U+0041`. Then clear the sequence and
+click **Save Settings**. Coverage checks artboard mappings, including blank glyphs.
 
 `document.fontCoverage` accepts `characters` and an optional `sequence`.
 It returns mapped glyphs with their artboard indices and lists missing
-and unsupported characters separately.
+and unsupported characters separately. Pass a single missing `character` to
+`document.addGlyphArtboard` when mapping by artboard name. To switch from a
+saved sequence, use `artboard.rename` to name each glyph artboard for its
+corresponding character, then save an empty sequence with
+`document.setFontSettings`. The command returns the new artboard's zero-based
+`index` and reports an error if no placement fits. The search checks around
+the existing layout before sweeping the full canvas, avoids artboard overlap,
+and keeps existing artwork from being assigned to the new glyph.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
@@ -175,8 +184,8 @@ sample preview. Each table row shows the glyph's draw origin, advance before
 and after shaping, and left and right bearings in font units. Monochrome
 glyphs use TrueType metrics, including off-curve points, so their bearings
 can differ from the fitted visible margins. Color glyphs use the combined
-visible layer bounds. **Gap before**
-shows an adjustment applied between shaping runs. For a ligature or mark,
+visible layer bounds. **Gap before** shows an adjustment applied between
+shaping runs. For a ligature or mark,
 **Text** shows the part of the sample associated with that glyph.
 **Save spacing CSV** writes the table. Automation can set `format` to
 `csv` in `document.exportFont` and supply the same optional sample text.
@@ -184,7 +193,7 @@ CSV proofs accept up to 20 lines and reject any line with more than 80 character
 An explicit empty CSV sample writes the column headers without glyph rows.
 The CSV uses UTF-8 and includes the original Unicode code points for each
 sample cluster. Text fields that resemble spreadsheet formulas have a
-leading apostrophe. When a color layer is too complex to resolve its fill,
+leading apostrophe. When the fill of a color layer cannot be resolved,
 the table marks its estimated bearings with a tilde and the CSV marks the row.
 
 ### OpenType features

@@ -23,6 +23,15 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::font_export::coverage
         ),
         cmd!(
+            "document.addGlyphArtboard",
+            "Add Glyph Artboard",
+            [],
+            None,
+            "{character} adds one missing glyph by artboard name. To switch from a saved sequence, rename each glyph artboard to its corresponding character or U+ code, then save an empty sequence with document.setFontSettings. The new artboard matches the size of the first mapped character in Unicode order (or the first artboard if none are mapped), finds canvas space clear of other artboards and artwork centers, and returns {index}. Returns an error if no space fits.",
+            has_doc,
+            crate::font_export::add_glyph_artboard
+        ),
+        cmd!(
             "document.setFontSettings",
             "Save Font Settings",
             [],

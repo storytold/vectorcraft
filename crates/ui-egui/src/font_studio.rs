@@ -13,7 +13,10 @@ use craft::ui::pickers::Select;
 use craft::ui::table::Table;
 #[cfg(test)]
 use vectorcraft_engine::font_export::Letters;
-use vectorcraft_engine::font_export::{Features, KEY, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs};
+use vectorcraft_engine::font_export::{
+    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs,
+    require_saved_artboard_name_mapping,
+};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -243,6 +246,15 @@ impl Studio {
         Ok(())
     }
 
+    fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
+        self.error.clear();
+        self.suggestion = None;
+        let result = if action == "settings" { self.store(&mut app.session) } else { self.build(app, action) };
+        if let Err(error) = result {
+            self.error = error;
+        }
+    }
+
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
@@ -383,9 +395,9 @@ fn coverage_ui(
             }
         }
         if !missing.is_empty() {
-            let can_add = studio.sequence.is_empty();
+            let can_add = studio.sequence.is_empty() && require_saved_artboard_name_mapping(doc).is_ok();
             if !can_add {
-                ui.label(tr("Add artboards from coverage when glyphs are mapped by artboard name."));
+                ui.label(tr(ARTBOARD_NAME_MAPPING_GUIDANCE));
             }
             ui.push_id("missing-glyphs", |ui| {
                 let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
@@ -701,50 +713,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.error.clear();
     }
     if let Some(ch) = add {
-        let name = format!("U+{:04X}", u32::from(ch));
-        let right = app.session.active().and_then(|state| state.doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max));
-        let mut params = serde_json::json!({"name": name});
-        if let Some(right) = right {
-            params["x"] = (right + 20.).into();
-        }
-        if let Some(state) = app.session.active()
-            && !state.doc.artboards.is_empty()
-        {
-            let index = glyph_artboards(&state.doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
-            let bounds = state.doc.artboards[index].rect;
-            params["width"] = bounds.width().into();
-            params["height"] = bounds.height().into();
-            params["y"] = bounds.y0.into();
-            if right.is_some_and(|x| x + 20. + bounds.width() > vectorcraft_doc::MAX_COORD) {
-                use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, MAX_COORD};
-                let (width, height) = (bounds.width(), bounds.height());
-                let fits = |rect: craft_geom::Rect| {
-                    [rect.x0, rect.y0, rect.x1, rect.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD)
-                        && state.doc.artboards.iter().all(|board| board.rect.intersect(rect).area() <= 0.)
-                };
-                let room = state.doc.artboards.iter().find_map(|board| {
-                    let r = board.rect;
-                    ArtboardSide::ALL.into_iter().find_map(|side| {
-                        let (x, y) = match side {
-                            ArtboardSide::Bottom => (r.x0, r.y1 + ARTBOARD_GAP),
-                            ArtboardSide::Left => (r.x0 - width - ARTBOARD_GAP, r.y0),
-                            ArtboardSide::Top => (r.x0, r.y0 - height - ARTBOARD_GAP),
-                            ArtboardSide::Right => (r.x1 + ARTBOARD_GAP, r.y0),
-                        };
-                        let rect = craft_geom::Rect::new(x, y, x + width, y + height);
-                        fits(rect).then_some(rect)
-                    })
-                });
-                if let Some(rect) = room {
-                    params["x"] = rect.x0.into();
-                    params["y"] = rect.y0.into();
-                }
-            }
-        }
-        match app.run("artboard.new", params) {
-            Ok(value) => {
-                jump = value["index"].as_u64().and_then(|i| usize::try_from(i).ok());
-            }
+        match add_glyph_artboard(app, ch) {
+            Ok(index) => jump = Some(index),
             Err(error) => s.error = error,
         }
     }
@@ -758,15 +728,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
     }
     if let Some(ext) = action {
-        s.error.clear();
-        s.suggestion = None;
-        let result = if ext == "settings" { s.store(&mut app.session) } else { s.build(app, ext) };
-        if let Err(e) = result {
-            s.error = e;
-        }
+        s.perform_action(app, ext);
     }
     s.open = open;
     app.ui.font_studio = Some(s);
+}
+
+fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<usize, String> {
+    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch}))?;
+    value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
 }
 
 fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
@@ -827,6 +797,130 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
     use vectorcraft_engine::font_export::collect;
+    fn app_with_artboards(rects: &[Rect]) -> VectorcraftApp {
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        for (index, &rect) in rects.iter().enumerate() {
+            let mut board = doc.artboards[0].clone();
+            board.name = format!("Reference {}", index + 1);
+            board.id = doc.next_artboard_id();
+            board.rect = rect;
+            doc.artboards.push(board);
+        }
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn missing_glyph_artboard_fits_in_a_narrow_strip() -> Result<(), String> {
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[
+            Rect::new(-limit, -limit, -144., -144.),
+            Rect::new(144., -limit, limit, -144.),
+            Rect::new(-limit, 144., -144., limit),
+            Rect::new(144., 144., limit, limit),
+        ]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[0].rect = Rect::new(-900., -900., -625., -625.);
+        // The first fallback candidate starts at the left end of the horizontal strip.
+        let pasteboard_art = Rect::new(-limit + 80., -20., -limit + 120., 20.);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(pasteboard_art), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|e| e.to_string())?;
+        let index = add_glyph_artboard(&mut app, 'B')?;
+        let doc = &app.session.active().ok_or("Missing document")?.doc;
+        let boards = &doc.artboards;
+        let board = &boards[index];
+        assert_eq!(board.name, "U+0042");
+        assert_eq!(board.rect.size(), boards[0].rect.size());
+        assert!(boards[..index].iter().all(|existing| existing.rect.intersect(board.rect).area() <= 0.));
+        assert!(collect(doc, "", 800)?[&'B'].0.is_empty(), "the new glyph captured pasteboard artwork");
+        assert!(!board.rect.contains(pasteboard_art.center()));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyph_artboard_prefers_the_existing_layout_gap() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        add_glyph_artboard(&mut app, 'B')?;
+        let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
+        assert_eq!(boards[1].rect.x0 - boards[0].rect.x1, vectorcraft_doc::ARTBOARD_GAP);
+
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[Rect::new(limit - 300., 0., limit, 300.)]);
+        let index = add_glyph_artboard(&mut app, 'B')?;
+        let boards = &app.session.active().ok_or("Missing document")?.doc.artboards;
+        let rect = boards[index].rect;
+        let source = boards[0].rect;
+        let gaps = [rect.x0 - source.x1, source.x0 - rect.x1, rect.y0 - source.y1, source.y0 - rect.y1];
+        assert!(gaps.contains(&vectorcraft_doc::ARTBOARD_GAP));
+        assert!(boards[..index].iter().all(|existing| existing.rect.intersect(rect).area() <= 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyph_artboard_reports_a_full_canvas() -> Result<(), String> {
+        let limit = vectorcraft_doc::MAX_COORD;
+        let mut app = app_with_artboards(&[
+            Rect::new(-limit, -limit, -144., -144.),
+            Rect::new(144., -limit, limit, -144.),
+            Rect::new(-limit, 144., -144., limit),
+            Rect::new(144., 144., limit, limit),
+        ]);
+        let before = {
+            let state = app.session.active_mut().ok_or("Missing document")?;
+            let doc = std::sync::Arc::make_mut(&mut state.doc);
+            doc.artboards[0].rect = Rect::new(-900., -900., -600., -600.);
+            doc.artboards.clone()
+        };
+        assert_eq!(add_glyph_artboard(&mut app, 'B').as_ref().map_err(String::as_str), Err("There is no room on the canvas for the glyph artboard."));
+        assert_eq!(app.session.active().ok_or("Missing document")?.doc.artboards, before);
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_survives_a_failed_export() -> Result<(), String> {
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[1].name = "B".into();
+        let layer = doc.layers[0].id;
+        for left in [20., 320.] {
+            let shape = shapes::rectangle(Rect::new(left, 50., left + 210., 200.));
+            let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        }
+        let mut studio = Studio {
+            family: "Proof".into(),
+            sample: "A".into(),
+            features: Features { weight_masters: "A=B".into(), ..Default::default() },
+            ..Default::default()
+        };
+        studio.perform_action(&mut app, "spacing");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
+        assert!(studio.preview.is_some());
+        studio.perform_action(&mut app, "otf");
+        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable weights.");
+        assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
+        assert!(studio.preview.is_some());
+
+        studio.perform_action(&mut app, "validate");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert!(studio.spacing.is_some());
+        assert!(studio.preview.is_some());
+
+        studio.kern_left = "A".into();
+        studio.kern_right = "A".into();
+        studio.kern_delta = -20;
+        studio.perform_action(&mut app, "kern-group");
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(studio.pairs, "AA -20");
+        assert!(studio.spacing.is_none() && studio.preview.is_none());
+        Ok(())
+    }
+
     #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
         let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
