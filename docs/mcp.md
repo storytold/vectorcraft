@@ -11496,6 +11496,8 @@ turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turn
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
+When an object edit moves directly selected anchors without copying, it uses the page-aligned bounds of those anchors
+and any whole objects regardless of the requested basis.
 With `"page"`, an unlinked one-side edit scales along the page axes and slants art rotated away from them.
 A proportional edit fits the requested side with a single scale (see Constrain proportions).
 With Use Registration Point for Symbol, typing W or H for a symbol instance passes its registration point as
@@ -16386,7 +16388,8 @@ turn it with the object while its path geometry is still baked, so after a rotat
 stay square to it, as in the reference app. `object.distort` turns it as the warp turns the object at its center
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
 (the Transform and Properties panels' Rotate field), and `object.setBounds` with its default `basis: "box"` measures
-width, height and the reference point along the turned box (x, y stay page coordinates); the panels' X, Y, W and H
+whole-object width, height and the reference point along the turned box. The x and y values stay in page coordinates.
+During an object edit without copy, directly selected anchors use page-aligned bounds. The panels' X, Y, W and H
 send `basis: "page"` and measure the box square to the page. Objects turned together share the box. A new group starts
 square to the page. `object.rotateBoundingBox {angle}` turns the selection's box by `angle` without moving the art
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with

@@ -926,6 +926,25 @@ fn set_bounds_gives_a_butt_line_the_whole_height() {
 }
 
 #[test]
+fn page_bounds_can_scale_an_unlinked_axis_made_only_by_a_stroke() {
+    for (side, to, size) in [("width", (100.0, 200.0), (20.0, 100.0)), ("height", (200.0, 100.0), (100.0, 20.0))] {
+        let mut s = session();
+        let id = butt_line(&mut s, (100.0, 100.0), to);
+        run(&mut s, "stroke.set", json!({"weight": 10}));
+        let before = s.transform_bounds(&[id]).unwrap();
+        let mut params = json!({"basis": "page", "proportional": false, "strokes": false});
+        params[side] = json!(20);
+        run(&mut s, "object.setBounds", params.clone());
+        assert!(close(s.transform_bounds(&[id]).unwrap(), before));
+
+        params["strokes"] = json!(true);
+        run(&mut s, "object.setBounds", params);
+        let fitted = s.transform_bounds(&[id]).unwrap();
+        assert!((fitted.width() - size.0).abs() < 1e-6 && (fitted.height() - size.1).abs() < 1e-6, "{side}: {fitted:?}");
+    }
+}
+
+#[test]
 fn set_bounds_gives_a_diagonal_butt_line_the_size_out_of_proportion() {
     // The stroke's corners follow the line's slope, which a scale out of proportion changes.
     let mut s = session();

@@ -140,8 +140,13 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 /// A conservative check before building a transformed candidate for size fitting.
 fn has_pixel_aligned_art(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
     let symbols = aligned_symbols(d);
-    // A path of a pixel-aligned compound path snaps with the compound path.
-    paths.values().any(|q| d.node_at(q).is_some_and(|n| snaps_after_edit(n, &symbols)) || in_aligned_compound(d, q))
+    let editing = d.symbol_edit.as_ref().filter(|edit| d.symbol_pixel_aligned(&edit.symbol)).and_then(|edit| d.index_path(edit.layer));
+    // A path can snap with an enclosing compound path or when it is written back to a symbol.
+    paths.values().any(|q| {
+        d.node_at(q).is_some_and(|n| snaps_after_edit(n, &symbols))
+            || in_aligned_compound(d, q)
+            || editing.as_ref().is_some_and(|layer| q.starts_with(layer))
+    })
 }
 
 /// A requested page reference or explicit origin is used before snapping. The actual edit
@@ -164,7 +169,6 @@ fn snapped_box(
     xf: Affine,
     frame: &OrientedBox,
 ) -> Option<Rect> {
-    let symbols = d.symbol_boxes();
     let to_local = frame.to_doc().inverse();
     let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
     let at: Vec<&[usize]> = ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice).collect();
@@ -173,6 +177,8 @@ fn snapped_box(
     // The pass that follows every edit ([`Session::edit`]): instances of pixel-aligned symbols that the
     // transform leaves at their symbol's natural size go to whole points.
     refresh_pixel_aligned(d, &mut after);
+    crate::cmd::symboledit::sync(d, &mut after).ok()?;
+    let symbols = after.symbol_boxes();
     at.iter()
         .filter_map(|q| after.node_at(q))
         .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
@@ -409,10 +415,14 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             // A reflected box's reference point also needs measuring: the scale exchanges the
             // two edges on a reflected axis.
             let page_fit = || page && (w < 0.0 || h < 0.0 || rebuilds_corners(false));
-            measure_art = reflows_area || preview_fit && (drawn() || fixed_stroke_needs_measure()) || page_fit();
+            // The drawn fit can change the stroke on a zero-width or zero-height path by
+            // scaling that axis. The geometric span solver leaves such an axis fixed.
+            let stroke_only =
+                geometric_size.map(|side| side <= 1e-9).into_iter().zip(scaling_margins).any(|(empty, margin)| empty && strokes && margin > 1e-9);
+            measure_art = reflows_area || preview_fit && (stroke_only || drawn() || fixed_stroke_needs_measure()) || page_fit();
             if measure_art {
                 let size = std::array::from_fn(|i| drawn_size([w, h][i], scaling_margins[i], fixed_margins[i], strokes));
-                let free = [g.width() > 1e-9, g.height() > 1e-9];
+                let free = std::array::from_fn(|i| geometric_size[i] > 1e-9 || strokes && scaling_margins[i] > 1e-9);
                 fit_drawn_size(measure, refi, size, v, free, least, closed).unwrap_or(closed)
             } else if preview_fit {
                 Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], closed).unwrap_or(closed)

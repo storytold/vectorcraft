@@ -404,6 +404,24 @@ fn set_bounds_measures_the_snap_of_a_pixel_aligned_symbol_instance() {
     assert!((w - 5.67).abs() < 1e-6, "{w} {:?} {:?}", points(&s, id), placed_points(&s, inst));
 }
 
+#[test]
+fn set_bounds_tries_the_nearest_width_inside_a_pixel_aligned_symbol() {
+    let mut s = new_doc();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box", "alignToPixelGrid": true})).unwrap()["id"].clone();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let art = s.doc().unwrap().selection.objects[0];
+    let before = s.transform_box(&[art]).unwrap().rect;
+    assert_eq!((before.x0, before.x1), (100.0, 110.0));
+
+    let reply = s.execute("object.setBounds", &json!({"basis": "page", "width": 11.2, "origin": [105.5, 25], "strokes": false})).unwrap();
+    let after = s.transform_box(&[art]).unwrap().rect;
+    assert_eq!((after.x0, after.x1), (99.0, 110.0), "{after:?}");
+    assert!(reply["warning"].as_str().is_some(), "{reply}");
+}
+
 /// Art moved with its artboard stays on the pixel grid.
 #[test]
 fn it_stays_aligned_when_its_artboard_moves() {
