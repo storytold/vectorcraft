@@ -883,7 +883,7 @@ fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
 /// stand in one column.
 #[test]
 fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
-    use crate::panel_docking::PANEL_MIN_WIDTH;
+    use crate::panel_docking::APPEARANCE_MIN_WIDTH;
     use crate::tests::panel_harness::{Place, floated};
     let one = |shown: &crate::tests::panel_harness::Shown, name: &str, width: f32| {
         let rects = shown.rects(name);
@@ -900,9 +900,14 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
         ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
     };
     let (wide, _) = links(400.0);
-    let (narrow, row) = links(PANEL_MIN_WIDTH);
+    let (narrow, row) = links(APPEARANCE_MIN_WIDTH);
     for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
-        assert!(narrow[at] >= wide[at] - 0.5, "{name:?} is {} pt wide at {PANEL_MIN_WIDTH} pt and {} pt at 400 pt ({row})", narrow[at], wide[at]);
+        assert!(
+            narrow[at] >= wide[at] - 0.5,
+            "{name:?} is {} pt wide at {APPEARANCE_MIN_WIDTH} pt and {} pt at 400 pt ({row})",
+            narrow[at],
+            wide[at]
+        );
     }
 }
 

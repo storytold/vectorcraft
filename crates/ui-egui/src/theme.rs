@@ -150,8 +150,11 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
 /// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
 /// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
-/// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
-/// spaces rows 6 points apart, the framework's comfortable row gap, and takes the reference app's other metrics:
+/// gaps between its title, actions, sections, headings and links use the framework's page tokens. The Compact page
+/// gaps for actions, headings and links are set explicitly because otherwise they follow the larger stack gap.
+/// Its outer margin gives two points back to the content so the wider template grid inset fits the default view.
+/// Both densities use the framework's comfortable inline and stack gaps. The compact set also uses the comfortable
+/// row gap and takes the reference app's other metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
 /// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
@@ -169,12 +172,18 @@ const SIZES: &[u8] = br#"{
         "size.page.action": 36,
         "size.page.button": 28,
         "size.page.button_side": 16,
-        "size.page.link": 24
+        "size.page.link": 24,
+        "space.gap.inline": 6,
+        "space.gap.stack": 8
     },
     "comfortable": {
         "size.icon.lg": 22
     },
     "compact": {
+        "size.page.gap.actions": 6,
+        "size.page.gap.heading": 6,
+        "size.page.gap.link": 6,
+        "size.page.margin": 38,
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
@@ -405,16 +414,28 @@ mod tests {
         assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
     }
 
-    /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow
-    /// the framework's spacing scale.
+    /// Home keeps the framework's page gaps for each density even as the app widens the general gaps. Compact
+    /// Home's margin gives its content two more points to fit the template grid's wider inset.
     #[test]
     fn home_spacing_follows_the_framework_tokens() {
-        let sets: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(SIZES).unwrap();
-        for (set, sizes) in &sets {
-            let keys = sizes.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default();
-            for key in keys {
-                assert!(!key.starts_with("size.page.gap.") && key != "size.page.margin", "{set} sets {key}");
-            }
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        for density in [Size::Compact, Size::Comfortable] {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| seen_in.set(Some(Env::of(ui).tokens.size.page)));
+            let mut root = RootEnv::new().density(density);
+            root.sizes = app_sizes();
+            fixture.root(root);
+            fixture.frame(vec![]);
+            let page = seen.get().expect("the fixture drew a frame");
+            let framework = craft::theme::sizes::builtin(density).base.size.page;
+            assert_eq!(page.gap, framework.gap, "{density:?} page gaps");
+            let margin = if density == Size::Compact { 38.0 } else { framework.margin };
+            assert_eq!(page.margin, margin, "{density:?} page margin");
         }
     }
 }

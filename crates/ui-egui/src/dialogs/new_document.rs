@@ -533,7 +533,7 @@ fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, length
         }
     };
     if compact {
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| (0..2).for_each(|i| side_field(ui, i)));
             Row::new().show(ui, |ui, _| {
                 (2..4).for_each(|i| side_field(ui, i));
@@ -1550,15 +1550,11 @@ mod tests {
         }
     }
 
-    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
-    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
-    /// and each caption touched the field above it.
+    /// The title and tabs stand apart, and Preset Details uses the comfortable stack gap even in the compact layout.
+    /// Height sits that far below Width, and Bleed that far below Height.
     #[test]
     fn preset_details_rows_stand_a_stack_gap_apart() {
-        use craft::ui::contract::Gap;
-        let mut stack = 0.0;
-        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
-        theme.textures_delta.clear();
+        let stack = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.stack;
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
@@ -1578,6 +1574,11 @@ mod tests {
         let caption_below = |text: &str, y: f64| {
             captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
         };
+        let (_, title) = captions.iter().find(|(name, _)| name == "New Document").expect("the dialog title");
+        let title_bottom = f64::from(title.bottom());
+        let recent = caption_below("Recent", title_bottom);
+        let gap = recent - title_bottom;
+        assert!(recent.is_finite() && gap + 0.5 >= f64::from(stack), "Recent sits {gap} points below the title, at least the stack gap {stack}");
         let height_caption = caption_below("Height", width.y1);
         assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
         let gap = height_caption - width.y1;

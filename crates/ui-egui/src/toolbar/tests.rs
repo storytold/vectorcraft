@@ -1069,8 +1069,8 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
 }
 
 /// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
-/// whole pixels at 1x, 1.5x and 2x, and leave an inline gap on each side inside a tool button and an icon cell as the
-/// app draws them at UI scales 1 and 2.
+/// whole pixels at 1x, 1.5x and 2x, and leave a framework compact inline gap on each side inside a tool button and an
+/// icon cell at UI scales 1 and 2. The app's inline gap spaces the groups around the buttons.
 #[test]
 fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
     use craft::theme::{AppSizes, Size};
@@ -1085,7 +1085,7 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         let mut fixture = Fixture::new(move |ui| {
             let env = Env::of(ui);
             let t = env.tokens.tokens();
-            seen_in.set(Some((t.size.icon.lg, t.space.gap.inline)));
+            seen_in.set(Some(t.size.icon.lg));
         });
         let mut root = RootEnv::new().density(density);
         root.sizes = sizes;
@@ -1094,15 +1094,16 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         seen.get().expect("the fixture drew a frame")
     };
     for density in [Size::Compact, Size::Comfortable] {
-        let (glyph, _) = tokens(crate::theme::app_sizes(), density);
-        let (framework, _) = tokens(Arc::new(AppSizes::default()), density);
+        let glyph = tokens(crate::theme::app_sizes(), density);
+        let framework = tokens(Arc::new(AppSizes::default()), density);
         assert!(glyph <= framework, "{density:?}: {glyph}-point rail glyphs, the framework's {framework}");
         for ppp in [1.0_f32, 1.5, 2.0] {
             let pixels = glyph * ppp;
             assert!((pixels - pixels.round()).abs() < 1e-3, "{density:?}: a {glyph}-point glyph covers {pixels} pixels at {ppp}x");
         }
     }
-    let (glyph, gap) = tokens(crate::theme::app_sizes(), Size::Compact);
+    let glyph = tokens(crate::theme::app_sizes(), Size::Compact);
+    let gap = craft::theme::sizes::builtin(Size::Compact).base.space.gap.inline;
     for scale in [1.0_f32, 2.0] {
         let mut app = app_with(200, 200);
         let ctx = reader();
@@ -1352,7 +1353,7 @@ fn flyout_row(nodes: &[Node], tool: &str) -> Option<egui::Rect> {
         .find_map(bounds)
 }
 
-/// Every slot of the toolbar layout has its rail button, and each one in view paints an icon: a textured shape with
+/// Every slot of the toolbar layout has its rail button, and each fully visible button paints an icon: a textured shape with
 /// a tint that is not fully transparent, over a texture that is live in `textures`.
 fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::FullOutput, textures: &Textures, label: &str) {
     use egui::epaint::Shape;
@@ -1365,7 +1366,9 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
             missing.push(format!("{tools:?}: no rail button"));
             continue;
         };
-        if !shown(&cell) {
+        // Accessibility clips a square slot to the scroller. A sliver can show the button's edge
+        // with the centered glyph entirely offscreen.
+        if !shown(&cell) || (cell.width() - cell.height()).abs() > 0.5 {
             continue;
         }
         in_view += 1;
