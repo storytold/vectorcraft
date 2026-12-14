@@ -164,10 +164,10 @@ impl Open {
     }
 }
 
-/// Opens the gallery on the current selection. OK is held: [`commit`] keeps the previewed stack, and a refusal
+/// Opens the gallery on the current Appearance subject. OK is held: [`commit`] keeps the previewed stack, and a refusal
 /// keeps the dialog open with its reason; Cancel takes the canvas preview away.
 pub fn open(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
-    let Some(doc) = app.session.active().filter(|doc| !doc.selection.is_empty()) else {
+    let Some(doc) = app.session.active().filter(|doc| !doc.selection.subjects().is_empty()) else {
         return Err(tl!("Select artwork to apply effects").into());
     };
     let source = (doc.uid, doc.reverts);
@@ -361,8 +361,8 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
     asked: Option<LayerId>,
-    /// The canvas the gallery previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the
-    /// wheel still moves its view.
+    /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
+    /// layer.
     canvas: Option<egui::Id>,
 }
 
@@ -968,6 +968,49 @@ mod tests {
         frame(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert!(effects(&app, node).is_empty());
+    }
+
+    #[test]
+    fn gallery_previews_and_applies_to_a_targeted_layer_without_selected_art() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let layer = app.run("layer.new", json!({"name": "Gallery target"})).unwrap()["id"].as_u64().unwrap();
+        let art = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.lock", json!({"ids": [art]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert!(app.run("ui.effectGalleryDialog", json!({})).is_err());
+        app.run("layer.target", json!({"id": layer})).unwrap();
+        assert!(app.session.doc().unwrap().selection.objects.is_empty());
+
+        let stack = json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]);
+        let steps = app.session.doc().unwrap().history.undo.len();
+        for confirm in [false, true] {
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            set(&app, &ctx, "effects", stack.clone());
+            frame(&mut app, &ctx);
+            assert!(app.session.in_interaction());
+            assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+            assert!(effects(&app, art).is_empty());
+
+            let dialogs = app.dialogs().unwrap();
+            if confirm {
+                assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+                assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+                app.run("edit.undo", json!({})).unwrap();
+            } else {
+                assert!(dialogs.with(|host| host.cancel_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+            }
+            assert!(!app.session.in_interaction());
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
+            assert!(effects(&app, layer).is_empty());
+            assert!(effects(&app, art).is_empty());
+        }
     }
 
     #[test]

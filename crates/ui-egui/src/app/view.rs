@@ -49,6 +49,7 @@ impl VectorcraftApp {
     /// to the documents by the uid each was synced with, a closed document's view is dropped and a
     /// new document gets its saved view.
     pub fn sync_views(&mut self) {
+        panels::gradient::settle_ended_location_scrub(self);
         let docs = self.session.documents();
         let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
         if documents_changed && self.view_uids.len() == self.views.len() {
@@ -414,6 +415,9 @@ impl VectorcraftApp {
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             precise: self.precise_cursors(),
+            // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
+            // handle.
+            theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
         }
     }
 
@@ -432,8 +436,9 @@ impl VectorcraftApp {
         }
         let first_reading = self.canvas.host_caps_lock.is_none();
         self.canvas.host_caps_lock = Some(on);
-        // A `view.capsLock` call that ran before the first reading stays in place; that reading is only the baseline.
-        if first_reading && self.session.caps_lock {
+        // A `view.capsLock` call that set the state before the first reading stays in place, whichever value it set;
+        // that reading is only the baseline.
+        if first_reading && self.session.caps_lock_set {
             return;
         }
         if self.session.caps_lock != on

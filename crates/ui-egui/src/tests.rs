@@ -1,14 +1,17 @@
 mod adjust;
 mod aisave;
+mod altmenubar;
 mod automation;
 pub(super) mod background;
 mod clipboard;
 mod contextmenu;
 mod cut;
+mod dialog_backdrop;
 mod dialog_layout;
 mod distortkeys;
 mod document_drag;
 mod drag_commands;
+mod escape_deselects;
 pub(super) mod folder;
 mod font_menu;
 mod fonts;

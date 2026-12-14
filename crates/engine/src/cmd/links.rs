@@ -26,10 +26,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::links::{Align, Preserve, hash_bytes};
+use vectorcraft_doc::links::{Align, Preserve, hash_bytes, path_separators};
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
@@ -132,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link Info",
             [],
             None,
-            "{id?} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file",
+            "{id?, metadataOnly?: false} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file. With metadataOnly: true, the reply contains only a placed document's stored id, fileName, format, document: true, pageWidth, pageHeight and optional page. It does not read or check the source file. metadataOnly must be true or false, and true requires a placed document.",
             has_doc,
             info
         ),
@@ -367,6 +368,9 @@ struct Found {
     path: String,
     size: u64,
     modified: Option<u64>,
+    /// `modified` when it had settled ([`settled`]) as the file was found, before any of its bytes
+    /// were read.
+    settled: Option<u64>,
     /// Read when telling whether it changed needed them.
     bytes: Option<Vec<u8>>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
@@ -416,7 +420,7 @@ impl Found {
 
     /// [`Self::link`] with the bytes' hash already taken.
     fn link_hashed(&self, hash: String, base: &LinkInfo) -> LinkInfo {
-        LinkInfo { size: Some(self.size), modified: self.modified, hash: Some(hash), ..self.moved(base) }
+        LinkInfo { size: Some(self.size), modified: self.settled, hash: Some(hash), ..self.moved(base) }
     }
 
     /// `base` pointing at this file. A file found away from `base`'s path takes its relative path
@@ -430,26 +434,78 @@ impl Found {
     }
 }
 
-/// The link to the file at `path` whose bytes were just read.
+/// The link to the file at `path` whose bytes were just read. It keeps the file's modification time
+/// when that time has settled ([`settled`]) and the file still has the size of `bytes`.
 pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
     let path = absolute_path(path);
+    let size = bytes.len() as u64;
     LinkInfo {
-        size: Some(bytes.len() as u64),
-        modified: file_stamp(&path).and_then(|(_, m)| m),
+        size: Some(size),
+        modified: settled(file_stamp(&path).filter(|(now, _)| *now == size).and_then(|(_, m)| m)),
         hash: Some(hash_bytes(bytes)),
         ..LinkInfo::new(path)
     }
 }
 
+/// How long after a file's modification time (ms) a link keeps that time. File systems store
+/// modification times in coarse steps (2 s on FAT and exFAT, 1 s on HFS+, the clock tick on NTFS
+/// and ext4), and a write in the same step as the one before it can leave a file with the same size
+/// and time and different content.
+#[cfg(not(target_arch = "wasm32"))]
+const STAMP_SETTLE_MS: u64 = 2_000;
+
+/// `modified`, a file's modification time read just now, when at least [`STAMP_SETTLE_MS`] have
+/// passed since it; `None` for a newer time or one in the future. A link without a time has its
+/// file's content compared by [`probe`].
+#[cfg(not(target_arch = "wasm32"))]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    #[cfg(test)]
+    let set = test_clock::NOW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let set = None;
+    let now = match set {
+        Some(now) => now,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64,
+    };
+    modified.filter(|m| now >= m.saturating_add(STAMP_SETTLE_MS))
+}
+
+/// The time [`settled`] compares with on this thread (ms since the Unix epoch), set by tests.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    thread_local! {
+        pub(crate) static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) struct Clock(Option<u64>);
+
+    pub(crate) fn at(now: u64) -> Clock {
+        Clock(NOW.replace(Some(now)))
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            NOW.set(self.0);
+        }
+    }
+}
+
+/// The web build has no file times.
+#[cfg(target_arch = "wasm32")]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    modified
+}
+
 /// The file at `path` when there is one.
 fn found_at(path: String) -> Option<Found> {
     let (size, modified) = file_stamp(&path)?;
-    Some(Found { path, size, modified, bytes: None, relative: None })
+    Some(Found { path, size, modified, settled: settled(modified), bytes: None, relative: None })
 }
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
 /// relative path from the folder of [`LinkBase::relative`], then from the document's folder, else
-/// by name in the document's folder, then in that of [`LinkBase::relative`]. Only paths
+/// by name in the document's folder, then in that of [`LinkBase::relative`], else after the last
+/// folders of its path ([`path_tails`]) in the document's folder. Only paths
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
     let mut f = places(link, base).find_map(found_at)?;
@@ -471,7 +527,94 @@ fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = St
         (Some(link.name()), base.doc),
         (other.then_some(link.name()), base.relative),
     ];
-    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path))
+    // A file moved with its folders kept (a package's `Links` folder, written by another computer as
+    // an absolute path): the last folders of the stored path, from the document's folder.
+    let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+}
+
+/// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
+const TAIL_FOLDERS: usize = 3;
+
+/// The URL schemes `craft_docpath` refuses on every system even when the rest of the path does not
+/// look like a URL (its `URL_SCHEMES`, pinned with the dependency's `rev`), compared ignoring ASCII
+/// case. `ms-…` is refused too. A colon-separated path is told from them here, as `craft_docpath`
+/// only does it off Windows.
+const URL_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "ftps",
+    "http",
+    "https",
+    "jar",
+    "javascript",
+    "mailto",
+    "news",
+    "nntp",
+    "search-ms",
+    "sftp",
+    "shell",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "vbscript",
+    "view-source",
+    "webdav",
+    "ws",
+    "wss",
+];
+
+/// Whether the first name of a colon-separated path (`Disk:Work:a.png`) is a URL scheme as
+/// `craft_docpath` reads one: the whole name or one of its `+`-separated parts is in
+/// [`URL_SCHEMES`] or starts with `ms-`, or the path ends in its first colon (`shell:`).
+fn names_url_scheme(p: &str) -> bool {
+    let Some((scheme, rest)) = p.split_once(':') else { return false };
+    rest.is_empty()
+        || scheme.split('+').any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("ms-") || URL_SCHEMES.contains(&part.as_str())
+        })
+}
+
+/// Whether the stored path of a link may have its last folders looked for: not a network path, a
+/// device or a URL (`data:` too, without `//`) of another computer. `craft_docpath` follows a local
+/// `file:` URL, so that is ruled out by name. A colon-separated path (a classic Mac one, no slash in
+/// it) is decided by its first name ([`names_url_scheme`]), never by [`craft_docpath::classify`],
+/// which on Windows calls every `name:…` a URL, so it is searched on every system.
+fn tail_candidate(p: &str) -> bool {
+    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return false;
+    }
+    match craft_docpath::classify(p) {
+        PathKind::Network | PathKind::Device => false,
+        PathKind::Url if path_separators(p) == [':'] => !names_url_scheme(p),
+        PathKind::Url => false,
+        _ => true,
+    }
+}
+
+/// The file name of `link` after its last one, two or three folders (`Links/a.png`,
+/// `Art/Links/a.png`), `/`-separated and relative, shortest first. A folder that names a drive or
+/// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
+/// they are looked for from.
+fn path_tails(link: &LinkInfo) -> Vec<String> {
+    if !tail_candidate(link.path.as_str()) {
+        return vec![];
+    }
+    let parts: Vec<&str> = link.path.split(path_separators(&link.path)).filter(|p| !p.is_empty()).collect();
+    let Some((name, folders)) = parts.split_last() else { return vec![] };
+    let usable: Vec<&str> = folders
+        .iter()
+        .rev()
+        .take(TAIL_FOLDERS)
+        .take_while(|f| !matches!(**f, "." | "..") && !f.contains(':') && !f.chars().any(char::is_control))
+        .copied()
+        .collect();
+    (1..=usable.len()).map(|n| usable[..n].iter().rev().chain([name]).copied().collect::<Vec<_>>().join("/")).collect()
 }
 
 pub(crate) fn located_path(link: &LinkInfo, base: LinkBase) -> Option<String> {
@@ -521,8 +664,9 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is and whether it still has
-/// the content shown. Its bytes are read only when its size or modification time changed. An image
-/// placed from a DCS file is modified when one of its plate files of their own changed.
+/// the content shown. Its bytes are read when its size or modification time changed, or when the
+/// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
+/// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
@@ -563,7 +707,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
 }
 
 /// Is image `key` of `d` showing its preview (its file not read)?
-fn previewing(d: &Document, key: &str) -> bool {
+pub(crate) fn previewing(d: &Document, key: &str) -> bool {
     d.images.get(key).is_none_or(ImageBlob::is_proxy)
 }
 
@@ -3355,12 +3499,20 @@ fn scale_rotation(xf: Affine, (px, py): (f64, f64)) -> (Value, Value) {
 
 /// Link Info of placed document `id` (looked up in `doc`, the document of `st` as
 /// [`with_brush_art`] gives it).
-fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value> {
+fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: bool) -> Result<Value> {
     let n = stored(doc, id).ok_or(crate::EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(pl) = &n.kind else { return Err(bad("links.info", format!("object {} is not a placed document", id.0))) };
+    let mut out = document_row(doc, pl);
+    if metadata_only {
+        out["id"] = json!(id.0);
+        out["fileName"] = json!(pl.link.name());
+        if let Some(page) = pl.link.page {
+            out["page"] = json!(page);
+        }
+        return Ok(out);
+    }
     let size = n.geometric_bounds().unwrap_or_default();
     let (scale, rotation) = scale_rotation(pl.xf, (1.0, 1.0));
-    let mut out = document_row(doc, pl);
     let fields = [
         ("id", json!(id.0)),
         ("name", json!(n.display_name())),
@@ -3381,12 +3533,19 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.info";
+    let metadata_only = match p.get("metadataOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`metadataOnly` must be true or false"))?,
+    };
     let id = {
         let st = s.doc()?;
         let doc = with_brush_art(&st.doc);
         let id = linked_param(st, &doc, p, C)?;
         if image_of(&doc, id).is_none() {
-            return placed_info(st, &doc, id);
+            return placed_info(st, &doc, id, metadata_only);
+        }
+        if metadata_only {
+            return Err(bad(C, "`metadataOnly` requires a placed document"));
         }
         id
     };
@@ -3523,6 +3682,34 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[test]
+    fn link_times_are_trusted_only_after_the_settle_interval() {
+        let _clock = test_clock::at(10_000);
+        assert_eq!(settled(Some(8_000)), Some(8_000));
+        assert_eq!(settled(Some(8_001)), None);
+        assert_eq!(settled(Some(10_001)), None);
+        assert_eq!(settled(None), None);
+        {
+            let _nested = test_clock::at(20_000);
+            assert_eq!(settled(Some(10_001)), Some(10_001));
+        }
+        assert_eq!(settled(Some(10_001)), None, "the previous clock is restored");
+    }
+
+    #[test]
+    fn a_link_keeps_a_settled_time_only_for_the_bytes_size() {
+        let dir = Folder::new("link-info-size");
+        let path = dir.file("pic.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        crate::tests::links::settle(&path);
+        let _clock = test_clock::at(1_700_000_010_000);
+        assert!(link_info(&path, &bytes).modified.is_some());
+        assert_eq!(link_info(&path, &bytes[..bytes.len() - 1]).modified, None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(link_info(&path, &bytes).modified, None);
+    }
 
     #[test]
     fn groups_of_one_file_share_one_decoded_image() {

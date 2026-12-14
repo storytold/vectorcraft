@@ -768,7 +768,7 @@ fn a_window_split_by_a_cut_line_is_one_hole() {
     let (b, issues) = check(&lines);
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(b[0].holes.len(), 1);
-    let area = vectorcraft_pathops::area(&b[0].holes[0], FillRule::NonZero);
+    let area = craft_pathops::area(&b[0].holes[0], FillRule::NonZero);
     assert!((area - 400.0).abs() < 1e-3, "{area}");
 }
 

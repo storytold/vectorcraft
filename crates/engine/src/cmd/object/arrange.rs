@@ -183,14 +183,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             };
             let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
+            for c in children {
                 let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
+                // The clipping path keeps its paint (none, unless painted after Make) and loses the
+                // mark only a clip holds.
+                if *clip {
+                    c.set_clipping_path(false);
                 }
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);
@@ -417,7 +415,7 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
     let st = s.doc_mut()?;
-    st.isolation = Some(isolation);
+    st.choose_isolation(Some(isolation));
     st.selection.clear();
     // New art on a locked artboard, now deselected, is protected.
     st.sync_new_art();
@@ -460,7 +458,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
-        st.isolation = Some(layer);
+        st.choose_isolation(Some(layer));
         st.selection.set([left]);
         st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
@@ -507,6 +505,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         st.protect_locked_artboards(&[], &Default::default(), None);
     }
     let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
 }

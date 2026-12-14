@@ -74,8 +74,8 @@ fn escape(rig: &Rig) {
     app.session.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
 }
 
-/// The toolbar shows only with the Quick Pen tool, at the bottom center of the canvas while no path
-/// is being drawn; its action buttons set the tool's action without drawing on the canvas under
+/// The toolbar shows only with the Quick Pen tool, at the bottom center of the canvas above the
+/// horizontal scroll bar while no path is being drawn; its action buttons set the tool's action without drawing on the canvas under
 /// them; Window › Quick Pen Toolbar hides and shows it.
 #[test]
 fn the_toolbar_shows_with_the_tool_and_its_buttons_set_the_action() {
@@ -88,6 +88,8 @@ fn the_toolbar_shows_with_the_tool_and_its_buttons_set_the_action() {
         let flip = rig.target("Flip Arc").unwrap();
         assert!(rig.fx.tree().is_disabled_key(flip.node), "Flip Arc waits for an arc");
         assert!(rests(rig, r), "{r:?} rests at the bottom center of the canvas");
+        let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+        assert!(r.bottom() <= horizontal.top(), "{r:?} reaches over the horizontal scroll bar {horizontal:?}");
 
         let action = |rig: &Rig| rig.app().session.tool_options()["action"].clone();
         rig.click("Sharp Corner Arc");

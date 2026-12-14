@@ -851,6 +851,53 @@ fn insert_menu_item_goes_after_the_given_step_or_at_the_end_runs_nothing_and_pla
     assert_eq!(x(&app), 2.0, "the move of 2 moved the group");
 }
 
+/// Both Collect for Export choices insert engine steps without collecting until playback;
+/// ordinary menu clicks still reveal the collected assets in Asset Export.
+#[test]
+fn collect_for_export_menu_items_insert_engine_steps() {
+    for multiple in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let items: Vec<_> = crate::menus::insertable_items(false, &crate::menus::Listed::of(&app))
+            .into_iter()
+            .filter(|item| item.path == ["Object", "Collect for Export"])
+            .collect();
+        assert_eq!(items.len(), 2, "both choices remain insertable");
+        let params = json!({"multiple": multiple});
+        let item = items.iter().find(|item| item.params == params).unwrap();
+        assert_eq!(item.command, "assets.add");
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("assets.add".to_string(), params.clone())]);
+        assert!(std::sync::Arc::ptr_eq(&before, &app.session.active().unwrap().doc), "insertion runs nothing");
+        assert_eq!(undo_steps(&app), undo);
+        for command in ["assets.add", "ui.collectForExport"] {
+            assert!(app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": command, "params": {"multiple": "yes"}})).is_err());
+        }
+        assert_eq!(steps(&app, 0, 0).len(), 1, "refused insertions leave the action unchanged");
+        app.run("select.none", json!({})).unwrap();
+        assert_names_step(&play(&mut app, 0, 0).unwrap_err(), 1, "assets.add");
+        assert!(app.session.active().unwrap().doc.assets.is_empty());
+        assert_eq!(undo_steps(&app), undo, "failed playback changes nothing");
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.assets.len(), if multiple { ids.len() } else { 1 });
+        assert_eq!(undo_steps(&app), undo + 1);
+
+        let click = crate::menus::menu_entries(&app)
+            .into_iter()
+            .find(|entry| entry.path == ["Object", "Collect for Export"] && entry.params == params)
+            .unwrap();
+        assert_eq!(click.command.as_deref(), Some("ui.collectForExport"));
+        crate::menus::invoke(&mut app, click.command.as_deref().unwrap(), click.params);
+        assert!(crate::panel_docking::visible(&app, crate::panels::asset_export::ID));
+        assert_eq!(crate::panels::asset_export::selected(&app).len(), if multiple { ids.len() } else { 1 });
+        assert_eq!(undo_steps(&app), undo + 1, "collecting the same art adds no undo step");
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]

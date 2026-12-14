@@ -320,6 +320,63 @@ fn window_captures_take_max_side() {
     assert!(r["content"][0]["text"].as_str().unwrap().contains("`scale`"), "{r}");
 }
 
+/// An app whose window capture is `png`, keeping the params of each `ui.screenshot` it is sent.
+struct SeenWindow {
+    png: Vec<u8>,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+impl Backend for SeenWindow {
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if method != "ui.screenshot" {
+            return Err(format!("unexpected {method}"));
+        }
+        self.sent.lock().unwrap().push(p);
+        Ok(json!({"pngBase64": vectorcraft_format::base64_encode(&self.png), "width": 1, "height": 1}))
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "window".into()
+    }
+}
+
+/// `ui_screenshot` and `screenshot {window: true}` pass `viewport` on to `ui.screenshot`, and send none when it is
+/// omitted. A `viewport` that is not a string, or one given to an artboard render, is an error and captures nothing.
+#[test]
+fn window_captures_pass_the_viewport_on() {
+    let raw =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 4]).unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Server::new(Box::new(SeenWindow { png, sent: sent.clone() }));
+    let last = || sent.lock().unwrap().last().cloned();
+    for (name, args) in [("ui_screenshot", json!({})), ("screenshot", json!({"window": true}))] {
+        let r = call(&mut s, name, args.clone());
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert!(last().is_some_and(|p| p.get("viewport").is_none()), "{name}: {:?}", last());
+        let mut with = args.clone();
+        with["viewport"] = json!("swatches");
+        let r = call(&mut s, name, with);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert_eq!(last().map(|p| p["viewport"].clone()), Some(json!("swatches")), "{name}");
+        let count = sent.lock().unwrap().len();
+        for value in [json!(null), json!(2), json!(false), json!([]), json!({})] {
+            let mut bad = args.clone();
+            bad["viewport"] = value;
+            let r = call(&mut s, name, bad);
+            assert_eq!(r["isError"], true, "{name}: {r}");
+            assert!(r["content"][0]["text"].as_str().unwrap().contains("`viewport`"), "{name}: {r}");
+            assert_eq!(sent.lock().unwrap().len(), count, "{name}: nothing is captured");
+        }
+    }
+    let count = sent.lock().unwrap().len();
+    let r = call(&mut s, "screenshot", json!({"viewport": "preferences"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`window: true`"), "{r}");
+    assert_eq!(sent.lock().unwrap().len(), count, "nothing is captured");
+}
+
 /// The path an app from before `ui.screenshot {data}` was sent, with the mode of the folder holding
 /// it on unix (`None` elsewhere).
 type SeenPaths = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u32>)>>>;
@@ -331,12 +388,14 @@ struct OldWindow {
     png: Option<Vec<u8>>,
     reply: Result<Value, String>,
     seen: SeenPaths,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 impl Backend for OldWindow {
     fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if method != "ui.screenshot" {
             return Err(format!("unexpected {method}"));
         }
+        self.sent.lock().unwrap().push(p.clone());
         // Without a path it ignores `data` and sends the size alone.
         let Some(path) = p["path"].as_str().map(str::to_owned) else { return Ok(json!({"width": 2, "height": 1})) };
         #[cfg(unix)]
@@ -363,39 +422,51 @@ impl Backend for OldWindow {
 /// An app without `ui.screenshot {data}` writes the window capture to a file in a new folder of its
 /// own inside the system's temporary folder (owner-only on unix), never to a fixed name in the
 /// shared folder itself. The folder is removed after the capture is read, and also when the app
-/// fails after writing it or the file can't be read.
+/// fails after writing it or the file can't be read. Both capture attempts keep the selected viewport.
 #[test]
 fn an_old_app_captures_the_window_in_a_new_private_folder() {
     let temp = std::env::temp_dir();
     let png = b"window capture".to_vec();
     let size = json!({"width": 2, "height": 1});
     let mut folders = Vec::new();
-    for (written, reply, ok) in [
-        (Some(png.clone()), Ok(size.clone()), true),
-        (Some(png.clone()), Ok(size.clone()), true),
-        (Some(png.clone()), Err("the capture failed".to_string()), false),
-        (None, Ok(size.clone()), false),
-    ] {
-        let seen = SeenPaths::default();
-        let mut s = Server::new(Box::new(OldWindow { png: written, reply, seen: seen.clone() }));
-        let r = call(&mut s, "screenshot", json!({"window": true}));
-        assert_eq!(r["isError"], !ok, "{r}");
-        if ok {
-            assert_eq!(vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap(), png, "{r}");
+    for viewport in [None, Some("preferences")] {
+        for (written, reply, ok) in [
+            (Some(png.clone()), Ok(size.clone()), true),
+            (Some(png.clone()), Ok(size.clone()), true),
+            (Some(png.clone()), Err("the capture failed".to_string()), false),
+            (None, Ok(size.clone()), false),
+        ] {
+            let seen = SeenPaths::default();
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut s = Server::new(Box::new(OldWindow { png: written, reply, seen: seen.clone(), sent: sent.clone() }));
+            let mut args = json!({"window": true});
+            if let Some(viewport) = viewport {
+                args["viewport"] = json!(viewport);
+            }
+            let r = call(&mut s, "screenshot", args);
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "the inline attempt and the file fallback");
+            for params in sent.iter() {
+                assert_eq!(params.get("viewport").and_then(Value::as_str), viewport, "{params}");
+            }
+            assert_eq!(r["isError"], !ok, "{r}");
+            if ok {
+                assert_eq!(vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap(), png, "{r}");
+            }
+            let seen = seen.lock().unwrap().clone();
+            let [(path, mode)] = seen.as_slice() else { panic!("one capture: {seen:?}") };
+            let dir = std::path::Path::new(path).parent().unwrap().to_path_buf();
+            assert_eq!(dir.parent(), Some(temp.as_path()), "{path} is in a folder of its own inside {}", temp.display());
+            assert!(!dir.exists(), "{} is removed", dir.display());
+            if cfg!(unix) {
+                assert_eq!(*mode, Some(0o700), "{path}");
+            }
+            folders.push(dir);
         }
-        let seen = seen.lock().unwrap().clone();
-        let [(path, mode)] = seen.as_slice() else { panic!("one capture: {seen:?}") };
-        let dir = std::path::Path::new(path).parent().unwrap().to_path_buf();
-        assert_eq!(dir.parent(), Some(temp.as_path()), "{path} is in a folder of its own inside {}", temp.display());
-        assert!(!dir.exists(), "{} is removed", dir.display());
-        if cfg!(unix) {
-            assert_eq!(*mode, Some(0o700), "{path}");
-        }
-        folders.push(dir);
     }
     folders.sort();
     folders.dedup();
-    assert_eq!(folders.len(), 4, "each capture has a new folder: {folders:?}");
+    assert_eq!(folders.len(), 8, "each capture has a new folder: {folders:?}");
 }
 
 /// Each tool with another name for the same call names it in its description.

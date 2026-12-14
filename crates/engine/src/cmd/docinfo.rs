@@ -767,7 +767,7 @@ fn closed_path_area(path: &craft_geom::PathData, rule: craft_geom::FillRule) -> 
     if closed.subpaths.is_empty() {
         return 0.0;
     }
-    let a = vectorcraft_pathops::area(&closed, rule);
+    let a = craft_pathops::area(&closed, rule);
     if a.is_finite() && a > 0.0 { a } else { 0.0 }
 }
 

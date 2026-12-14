@@ -62,6 +62,47 @@ fn field(a: &VectorcraftApp, key: &str) -> Value {
 }
 
 #[test]
+fn transparency_grid_preferences_preview_uses_the_draft_colors() {
+    let mut a = app();
+    let initial = a.session.prefs.to_json();
+    open(&mut a, Some("Guides & Grid"));
+    assert!(row_state(&mut a, "transparencyGridPreview").is_some());
+    set_field(&mut a, "transparencyGridSize", json!("large")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#123456")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#abcdef")).unwrap();
+
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+    let mut out = crate::testing::part_frame_uploads(&mut a, &ctx, raw, |a, ui| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: a, w: &mut w }.custom_row(ui, "transparencyGridPreview");
+        a.prefs = Some(w);
+    });
+    let first = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let second = egui::Color32::from_rgb(0xab, 0xcd, 0xef);
+    let painted = out.textures_delta.set.values().flatten().any(|delta| {
+        let egui::ImageData::Color(img) = &delta.image;
+        img.size == [2, 2] && img.pixels == [first, second, second, first]
+    });
+    out.textures_delta.clear();
+    assert!(painted, "the preview paints both draft colors while the override is off");
+    cancel(&mut a);
+    assert_eq!(a.session.prefs.to_json(), initial);
+
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "transparencyGridOverride", json!(true)).unwrap();
+    set_field(&mut a, "transparencyGridSize", json!("small")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#1e1e1e")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#1e1e1e")).unwrap();
+    confirm(&mut a).unwrap();
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["transparencyGridOverride"], json!(true));
+    assert_eq!(prefs["transparencyGridSize"], json!("small"));
+    assert_eq!(prefs["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
+}
+
+#[test]
 fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     use craft::ui::patterns::preferences::PreferencesDraft as _;
     let mut a = app();
@@ -218,7 +259,7 @@ fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
 #[test]
 fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     let mut app = app();
-    for (key, value) in [("uiColorScheme", "classic"), ("uiAccent", "pink"), ("canvasColor", "white")] {
+    for (key, value) in [("uiColorScheme", "modern"), ("uiAccent", "pink"), ("canvasColor", "white")] {
         app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -227,12 +268,34 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
         out.textures_delta.clear();
         let shown = crate::theme::root_theme(&app.session.prefs);
         assert_ne!(shown.0, crate::theme::root_theme(&Prefs::default()).0, "the saved scheme");
-        // Classic keeps its own accent whatever accent is saved, as production's Classic tokens did.
-        let classic = Prefs { ui_color_scheme: "classic".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
-        let want = crate::theme::root_theme(&classic);
-        assert!(shown.0 == want.0 && shown.2 == want.2, "the saved accent");
+        // Modern seeds the theme with the saved accent; its default accent, Coral, is in its theme files.
+        let coral = Prefs { ui_color_scheme: "modern".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
+        let modern = crate::theme::root_theme(&coral);
+        assert!(shown.0 == modern.0 && shown.2.is_some() && shown.2 != modern.2, "the saved accent");
         assert_eq!(canvas_color(&app.session.prefs.canvas_color), Some(egui::Color32::WHITE));
     }
+}
+
+/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
+/// that saved Modern keeps it, and a value this version does not know draws Classic.
+#[test]
+fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
+    use crate::theme::{Scheme, root_theme};
+    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
+    let fresh = app();
+    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
+    let restored = |saved: Value| {
+        let mut a = app();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        a
+    };
+    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
+    let modern = restored(json!({"uiColorScheme": "modern"}));
+    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
+    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
+    let unknown = restored(json!({"uiColorScheme": "sepia"}));
+    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
@@ -402,6 +465,35 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     confirm(&mut c).unwrap();
     assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
     assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
 }
 
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
@@ -825,20 +917,75 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
+/// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
+/// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
+/// reads the scratch disk choices.
 #[test]
-fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() {
+    const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
     let mut a = app();
-    open(&mut a, None);
-    for (key, explanation) in [
-        ("scratchPrimary", "does not use scratch disks yet"),
-        ("scratchSecondary", "does not use scratch disks yet"),
-        ("copyAicb", "do not use a legacy vector clipboard format yet"),
-        ("aicbMode", "does not use it yet"),
-    ] {
-        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
-        assert!(!enabled, "{key} is disabled until its feature is available");
-        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
+    let values = json!({"scratchPrimary": "None", "scratchSecondary": "Startup", "copyAicb": true, "aicbMode": "preservePaths"});
+    a.run("prefs.set", json!({"values": values})).unwrap();
+    for key in UNREAD {
+        assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "prefs.get {key}");
     }
+
+    open(&mut a, None);
+    for key in UNREAD {
+        assert!(row_state(&mut a, key).is_none(), "{key} is not shown");
+    }
+    for key in ["pluginsFolder", "copyAsSvg", "pasteTextFormatting"] {
+        assert!(row_state(&mut a, key).is_some(), "{key} is still shown");
+    }
+    let titles = with_pages(&mut a, |pages| {
+        pages
+            .iter()
+            .flat_map(|p| &p.groups)
+            .filter(|g| g.rows.iter().any(|r| r.visible))
+            .filter_map(|g| g.title.map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert!(!titles.iter().any(|t| t == "Scratch Disks"), "no Scratch Disks section: {titles:?}");
+    let stored = a.session.prefs.clone();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs, stored, "OK keeps them");
+    for (page, shown, default) in
+        [("Plug-ins & Scratch Disks", "pluginInstructionBudget", json!("normal")), ("Clipboard Handling", "copyAsSvg", json!(true))]
+    {
+        a.run("prefs.set", json!({"values": {"pluginInstructionBudget": "large", "copyAsSvg": false}})).unwrap();
+        open(&mut a, Some(page));
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.reset_page(page);
+        a.prefs = Some(w);
+        confirm(&mut a).unwrap();
+        for key in UNREAD {
+            assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "Reset Section of {page} keeps {key}");
+        }
+        assert_eq!(a.run("prefs.get", json!({"key": shown})).unwrap(), default, "Reset Section of {page} resets {shown}");
+    }
+
+    snapshot(&mut a);
+    let saved = serde_json::to_vec(&a.ui).unwrap();
+    let mut b = app();
+    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    restore(&mut b);
+    for key in UNREAD {
+        assert_eq!(b.run("prefs.get", json!({"key": key})).unwrap(), values[key], "the saved UI state keeps {key}");
+    }
+
+    let data = a.run("prefs.export", json!({})).unwrap()["data"].as_str().expect("the file's text").to_string();
+    let mut c = app();
+    c.run("prefs.import", json!({"data": data})).unwrap();
+    assert!(c.session.prefs.copy_aicb, "the exported file keeps copyAicb");
+    assert_eq!(c.session.prefs.aicb_mode, "preservePaths", "the exported file keeps aicbMode");
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"scratchPrimary": "None", "scratchSecondary": "Startup"}});
+    c.run("prefs.import", json!({"data": file.to_string()})).unwrap();
+    assert_eq!(
+        (c.session.prefs.scratch_primary.as_str(), c.session.prefs.scratch_secondary.as_str()),
+        ("None", "Startup"),
+        "import reads the choices"
+    );
 }
 
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
@@ -1838,14 +1985,14 @@ fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
     (root, ctx.global_style().right_to_left)
 }
 
-/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
-/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+/// User Interface › Direction: Language lays an Arabic, Persian or Hebrew interface out right to left and an English one
+/// left to right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
 #[test]
 fn direction_follows_the_language_unless_set() {
     let mut a = app();
     assert_eq!(a.session.prefs.ui_direction, "language");
     assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
-    for rtl in ["ar", "fa"] {
+    for rtl in ["ar", "fa", "he"] {
         a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
         assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
     }
@@ -1872,4 +2019,36 @@ fn direction_shows_before_ok_and_cancel_restores_it() {
     confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs.ui_direction, "rtl");
     assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
+}
+
+/// An unavailable explicit preference keeps its identity and never claims to follow the locale.
+#[test]
+fn unavailable_interface_language_is_not_displayed_as_auto() {
+    use crate::i18n::{Lang, LangExt as _};
+    use craft::ui::patterns::preferences::RowKind;
+    let gu = Lang::from_code("gu").unwrap();
+    for (pref, available, expected, enabled) in [
+        ("gu", false, "gu", false),
+        ("gu", true, "gu", true),
+        ("auto", false, "auto", true),
+        ("en", false, "en", true),
+        ("GU", true, "gu", true),
+        ("unknown", false, "unknown", false),
+    ] {
+        let languages = if available { vec![Lang::EN, gu] } else { vec![Lang::EN] };
+        let RowKind::Choice { value, options, .. } = model::language_choice(pref, languages) else { panic!("language choice") };
+        assert_eq!(value, expected);
+        let entry = options.iter().find(|e| e.value() == Some(&value)).unwrap();
+        assert_eq!(entry.is_enabled(), enabled);
+        if !enabled {
+            assert_eq!(entry.label().as_str(), "Language unavailable");
+        }
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "gu"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    with_pages(&mut a, |_| {});
+    assert_eq!(field(&a, "interfaceLanguage"), json!("gu"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.interface_language, "gu");
 }

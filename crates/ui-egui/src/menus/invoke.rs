@@ -12,6 +12,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
         && !matches!(
             id,
             "effect.dialog"
+                | "edit.preferences"
                 | "window.panel"
                 | "window.brightness"
                 | "view.screenMode"

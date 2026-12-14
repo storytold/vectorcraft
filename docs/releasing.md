@@ -117,8 +117,16 @@ so neither the MSI nor the portable zip needs the Visual C++ redistributable. Th
 to the target triple, so host build scripts aren't affected.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
-  can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window) and
-  that `vectorcraft-cli.exe` is a console program.
+  can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
+  that `vectorcraft-cli.exe` is a console program and that `vectorcraft_thumbnail_handler.dll` is
+  a DLL. When the packaging process has the package's architecture, it also loads the DLL and
+  checks its four COM exports.
+- **Thumbnail handler:** both packages put `vectorcraft_thumbnail_handler.dll` (the Explorer
+  thumbnail handler for `.vectorcraft`, `.drawcraft` and `.vctemplate` files) next to
+  `vectorcraft-cli.exe`, which it runs from its own folder. The MSI writes the handler's
+  registration under `Software\Classes` in the installation's scope and removes it on uninstall;
+  in the portable folder, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the
+  current user.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
@@ -272,3 +280,15 @@ trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`,
 | 2026-10-14 | minor | RPM glibc floor names libm's `GLIBC_2.35`: RHEL 9's glibc 2.34 provides libc's through backports |
 | 2026-10-12 | minor | RPM dependencies use 64-bit runtime capabilities and enforce glibc 2.35 (#1275); real distro install/start-up checks remain pending |
 | 2026-10-12 | minor | Portable mode (#1366): the Windows portable zip ships `portable.txt`; where the marker goes on macOS and Linux, and what Flatpak can't do |
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/vectorcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

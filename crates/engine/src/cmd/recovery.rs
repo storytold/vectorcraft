@@ -889,6 +889,13 @@ struct Meta {
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The `textAs` the document's file opened with, when it is not the default, and whether it
+    /// was read from a PDF's content ([`crate::DocState::opened_text_as`],
+    /// [`crate::DocState::opened_from_pdf_content`]): File › Revert reads the file again with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_as: Option<vectorcraft_pdf::TextAs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    from_pdf_content: bool,
     /// The document's images by key, in entries of the area (none in copies written before
     /// images were kept apart: the document entry holds them).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -898,6 +905,15 @@ struct Meta {
     /// one a script opened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     by_script: bool,
+    /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_standard_sizing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_restored: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_physical: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -1223,9 +1239,15 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             imported_from: st.imported_from.clone(),
             import_losses: st.import_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
+            from_pdf_content: st.opened_from_pdf_content,
             // Filled in as the copy is written.
             images: BTreeMap::new(),
             by_script: st.by_script.is_some(),
+            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+            svg_open_restored: st.svg_open_restored,
+            svg_open_physical: st.svg_open_physical,
+            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
     }
@@ -1561,7 +1583,20 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     st.links_from = links_from;
     st.imported_from = meta.imported_from.clone();
     st.import_losses = meta.import_losses.clone();
+    st.opened_text_as = meta.text_as.unwrap_or_default();
+    st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
+    if meta.svg_open_standard_sizing {
+        st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
+    st.svg_open_restored = meta.svg_open_restored;
+    st.svg_open_physical = meta.svg_open_physical;
+    if matches!(st.format, "svg" | "svgz")
+        && let Some(options) = meta.svg_save_options
+    {
+        st.save_options = options;
+        st.save_artboards = st.doc.artboards.iter().map(|artboard| artboard.id).collect();
+    }
     if meta.by_script {
         st.by_script = Some(crate::doc_state::ByScript::Opened);
     }

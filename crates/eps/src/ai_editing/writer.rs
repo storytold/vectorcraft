@@ -5,12 +5,12 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
+use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
-use vectorcraft_pathops::BoolOp;
 
 use crate::ai_ops::{self, unit};
 use crate::ps;
@@ -155,6 +155,13 @@ struct Charges {
     kept_links: usize,
 }
 
+#[derive(Clone, Copy)]
+struct EnvelopeContents {
+    level: (u32, u32),
+    copied: bool,
+    member: NodeId,
+}
+
 pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
@@ -226,10 +233,9 @@ pub(super) struct Writer<'a> {
     /// The `hidden` and `nest` values at which the objects of the opacity mask's art being written
     /// are written: objects there may be written with their art styles.
     mask_level: Option<(u32, u32)>,
-    /// The `hidden` and `nest` values at which the objects of the envelope contents being written
-    /// are written ([`Self::envelope`]): type there may be written as type. With them, whether the
-    /// contents are in the envelope's dictionary, where the reader reads a copy of each text object.
-    contents_level: Option<(u32, u32, bool)>,
+    /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
+    /// objects to keep their type, and only the direct member can keep a text-variable binding.
+    contents_level: Option<EnvelopeContents>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
     /// The image just written was written as a placed file.
@@ -1391,8 +1397,8 @@ impl<'a> Writer<'a> {
     /// `path` (filled by `rule`) cut to the region the art is cut to, as a non-zero path.
     fn cut(&self, path: &PathData, rule: FillRule) -> PathData {
         match &self.clip {
-            Some(clip) => vectorcraft_pathops::boolean(path, rule, clip, FillRule::NonZero, BoolOp::Intersect),
-            None => vectorcraft_pathops::boolean(path, rule, path, rule, BoolOp::Intersect),
+            Some(clip) => craft_pathops::boolean(path, rule, clip, FillRule::NonZero, BoolOp::Intersect),
+            None => craft_pathops::boolean(path, rule, path, rule, BoolOp::Intersect),
         }
     }
 
@@ -1641,7 +1647,7 @@ impl<'a> Writer<'a> {
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
         let thread = doc.text_threads.iter().find(|th| th.contains(&n.id));
-        let contents = self.contents_level.filter(|(hidden, nest, _)| (*hidden, *nest) == (self.hidden, self.nest));
+        let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         // Type that can't be a stub is written as its outlines, which count their own objects.
         if (self.hidden > 0 && contents.is_none())
             || self.clip.is_some()
@@ -1654,7 +1660,7 @@ impl<'a> Writer<'a> {
         // The stub's objects ([`texts::stub_objects`], [`Self::take_objects`]), and the copy the
         // reader reads of it in an envelope's dictionary; without room for them, the type is left
         // out before its story goes into the text document.
-        let stub = texts::stub_objects(t) + usize::from(contents.is_some_and(|(.., copied)| copied));
+        let stub = texts::stub_objects(t) + usize::from(contents.is_some_and(|contents| contents.copied));
         if !self.take_objects(stub) {
             return;
         }

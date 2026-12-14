@@ -5,6 +5,8 @@ use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
 use super::build::{instanced, style_distance, style_italic, style_weight};
+#[cfg(not(target_arch = "wasm32"))]
+use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
@@ -323,12 +325,17 @@ impl FontDb {
         let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
         paths.sort();
         paths.dedup();
-        let files = paths.into_iter().flat_map(|p| font_files(&p).into_iter().map(move |data| (data, Some(p.clone()))));
+        // Each file's size and time are read before its bytes, so a file written meanwhile is seen
+        // as changed by the next rescan ([`FontDb::load_system_fonts`]).
+        let files = paths.into_iter().flat_map(|p| {
+            let stamp = file_stamp(&p);
+            font_files(&p).into_iter().map(move |data| (data, Some(p.clone()), stamp))
+        });
         self.add_fonts(files) > 0 || self.is_loaded(family)
     }
 
-    /// Resolve a family + style to a face, falling back to the closest style of the family, then to
-    /// Source Sans 3 Regular. Installed system fonts are found by name whatever ran before. `None`
+    /// Resolve a family + style to a face, falling back to the closest style of the family,
+    /// then to an installed metric substitute on Linux, then to Source Sans 3. `None`
     /// only if no font at all is loaded (the bundled fonts failed to parse, or were left out with
     /// the `bundled-fonts` feature and none was added), in which case text has no glyphs. A
     /// composite font gives its base font's face ([`Self::composite_base`]).
@@ -338,6 +345,18 @@ impl FontDb {
         }
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
+        let found = self.named_face(family, style);
+        #[cfg(target_os = "linux")]
+        let found =
+            found.or_else(|| craft::font_catalog::metric_family_candidates(family).iter().find_map(|candidate| self.named_face(candidate, style)));
+        found
+            .or_else(|| self.find(FALLBACK_FAMILY, style))
+            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
+            .or_else(|| self.read_faces().first().cloned())
+    }
+
+    /// Find a canonical family and its best style without substituting another family.
+    fn named_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let found = self.find(family, style);
         if found.as_ref().is_some_and(|f| norm(&f.style) == norm(style)) {
             return found;
@@ -353,9 +372,6 @@ impl FontDb {
             }
         }
         found
-            .or_else(|| self.find(FALLBACK_FAMILY, style))
-            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
-            .or_else(|| self.read_faces().first().cloned())
     }
 
     /// [`FontDb::face`] in version `version` of the family and style (a [`FontFace::version`]), when
@@ -531,6 +547,12 @@ impl FontDb {
         let base = self.read_faces().iter().find(|f| f.id == base).cloned()?;
         let built = Arc::new(instanced(&base, variations, id)?);
         let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        // A rescan that dropped the base while the face was built removed its recipe in the same
+        // locked step as the live face ([`FontDb::load_system_fonts`]): the face built from the old
+        // file is not kept.
+        if !inst.recipes.contains_key(&id) {
+            return None;
+        }
         if inst.live.len() >= MAX_LIVE_INSTANCES {
             inst.live.clear();
         }
@@ -694,10 +716,11 @@ impl FontDb {
             if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
                 continue;
             }
+            let stamp = file_stamp(&p);
             for data in font_files(&p) {
                 let hit =
                     enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
-                if hit && self.add_font_from(data, Some(&p)) > 0 && covered(self) {
+                if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
             }
@@ -761,7 +784,13 @@ impl FontDb {
     /// Glyph `gid`'s colour content in `face`, from its COLR layers or else its SVG document, in
     /// the text's `foreground` (fill) and `stroke` colours where it uses them; cached per (face,
     /// glyph), and per text colours for the glyphs that paint with them.
-    pub(crate) fn glyph_colour(&self, face: &FontFace, gid: u32, foreground: Color, stroke: Option<Color>) -> Option<ColourContent> {
+    pub(crate) fn glyph_colour(
+        &self,
+        face: &FontFace,
+        gid: u32,
+        foreground: crate::colr::Foreground<'_>,
+        stroke: Option<Color>,
+    ) -> Option<ColourContent> {
         if !face.colour_layers && !face.svg_glyphs {
             return None;
         }
@@ -771,15 +800,16 @@ impl FontDb {
         let svg = svg_drawn(face, &f, gid);
         // Kept without colours, or by the text's colours it uses: the fill, and for SVG art the
         // stroke too.
-        let coloured = Some((foreground.key(), stroke.filter(|_| svg).map(|c| c.key())));
+        let link = if svg { None } else { foreground.link.map(|(name, tint)| (name.to_owned(), tint.to_bits())) };
+        let coloured = Some((foreground.color.key(), stroke.filter(|_| svg).map(|c| c.key()), link));
         {
             let cache = self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(c) = [None, coloured].iter().find_map(|k| cache.kept.get(&(face.id, gid, *k))) {
+            if let Some(c) = [None, coloured.clone()].iter().find_map(|k| cache.kept.get(&(face.id, gid, k.clone()))) {
                 return c.clone();
             }
         }
         let (content, used) = if svg {
-            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground, stroke);
+            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground.color, stroke);
             (art.map(ColourContent::Art), used)
         } else {
             crate::colr::colour_glyph(&f, face.location(), face.upem, gid, foreground)

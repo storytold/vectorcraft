@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Production Preflight",
         [],
         None,
-        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font and overflow checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings, limitations}; a pass covers only these checks, not certification of a produced file",
+        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font and overflow checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
         has_doc,
         check
     )]
@@ -35,12 +35,14 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
+    let statuses = super::links::statuses(s.doc()?);
     let context = if output == "print" {
         super::print::preflight_context(s, &indices)?
     } else {
-        let doc = &s.doc()?.doc;
-        let pages = indices.iter().filter_map(|i| doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
-        super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings: vec![] }
+        let st = s.doc()?;
+        let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
+        let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
+        super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
     let st = s.doc()?;
@@ -48,7 +50,6 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
     let typed = super::fonts::preflight_type(&doc, &layers, &areas);
-    let statuses = super::links::statuses(st);
     let mut findings = vec![];
     let db = FontDb::global();
     for (font, ids) in typed.fonts {
@@ -130,6 +131,58 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The links' statuses as [`super::links::statuses`] gives them.
+type LinkStatuses = std::collections::BTreeMap<NodeId, (super::links::Status, Option<String>, bool)>;
+
+/// The document, revision, artboards and link statuses of the last [`cmyk_document_warning`], and
+/// its answer.
+type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses), Option<String>);
+
+thread_local! {
+    static CMYK_CHECKED: std::cell::RefCell<Option<CmykCheck>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CMYK_EXPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The PDF export's warning about the RGB colors and images of the CMYK document of `st`, for the
+/// pages of `artboards` with the default PDF settings (Output › Color conversion › No conversion,
+/// which writes RGB images in RGB); `None` for an RGB document, or when it has none of either. The
+/// export runs in memory and caches its warning by document revision, artboards and link statuses.
+/// Links shown as previews are checked on every call. A failed export produces a warning
+/// with the error, and the next check tries the export again.
+fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &LinkStatuses) -> Option<String> {
+    if st.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk || artboards.is_empty() {
+        return None;
+    }
+    let has_preview = statuses.values().any(|(_, _, preview)| *preview);
+    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone()));
+    if let Some(key) = &key
+        && let Some(warning) = CMYK_CHECKED.with_borrow(|c| c.as_ref().filter(|(k, _)| k == key).map(|(_, w)| w.clone()))
+    {
+        return warning;
+    }
+    #[cfg(test)]
+    CMYK_EXPORTS.with(|n| n.set(n.get() + 1));
+    let p = json!({ "preserveEditing": false, "artboards": artboards });
+    match super::fileio::pdf::encode("document.exportPdf", &st.doc.without_edit_modes(), &p) {
+        Ok((_, notes)) => {
+            let warning = notes.into_iter().map(|n| n.text).find(|t| t.starts_with(vectorcraft_pdf::CMYK_DOCUMENT));
+            if let Some(key) = key {
+                CMYK_CHECKED.set(Some((key, warning.clone())));
+            }
+            warning
+        }
+        // Not kept: the next check tries again.
+        Err(e) => Some(format!("the RGB colors and images of this CMYK document were not checked: {e}")),
+    }
+}
+
 fn finding(kind: &str, code: &str, id: NodeId, doc: &vectorcraft_doc::Document) -> Value {
     json!({ "kind": kind, "code": code, "ids": [id.0], "name": doc.node(id).map(|n| n.display_name()).unwrap_or_else(|| id.0.to_string()) })
 }
+
+#[cfg(test)]
+mod tests;

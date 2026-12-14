@@ -212,13 +212,15 @@ fn overprint_black_refuses_a_param_of_the_wrong_type() {
         (json!({"ids": [k.0], "includeCmyBlacks": "yes"}), "`includeCmyBlacks` must be true or false"),
         (json!({"ids": [k.0], "includeSpotBlacks": 1}), "`includeSpotBlacks` must be true or false"),
         (json!({"ids": [k.0], "percentage": "75"}), "`percentage` must be a number"),
+        (json!({"ids": [k.0], "fill": null}), "`fill` must be true or false"),
+        (json!({"ids": [k.0], "percentage": null}), "`percentage` must be a number"),
     ] {
         let e = s.execute("edit.colors.overprintBlack", &p).unwrap_err().to_string();
         assert!(e.contains(want), "{p}: {e}");
     }
     assert_eq!((overprints(&s, k), undo_len(&s)), ((false, false), before), "nothing changed, no undo step");
-    // A null is read as a key left out.
-    s.execute("edit.colors.overprintBlack", &json!({"ids": [k.0], "fill": null, "percentage": null})).unwrap();
+    // A key left out takes its default.
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [k.0]})).unwrap();
     assert_eq!(overprints(&s, k), (true, true));
 }
 

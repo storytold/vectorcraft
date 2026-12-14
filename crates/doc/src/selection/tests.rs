@@ -4,6 +4,21 @@ use super::*;
 use crate::Node;
 
 #[test]
+fn renumber_anchors_checks_direction_for_each_subpath() {
+    let id = NodeId(1);
+    let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    path.subpaths.push(path.subpaths[0].clone());
+    path.subpaths.push(path.subpaths[0].clone());
+    let mut selection = Selection::default();
+    selection.set([id]);
+    selection.segments.insert(id, BTreeSet::from([(0, 0), (1, 0), (2, 0)]));
+    selection.anchors.insert(id, BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]));
+    selection.renumber_anchors(id, &[vec![Some(1), Some(0), None, Some(2)], vec![Some(0), Some(3), None, Some(2)], vec![Some(0), Some(3)]], &path);
+    assert_eq!(selection.segments[&id], BTreeSet::from([(0, 0), (1, 3)]), "reversed contours keep ordinary and closing segments");
+    assert_eq!(selection.anchors[&id], BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 3)]), "two mapped anchors do not establish reversal");
+}
+
+#[test]
 fn basic_ops() {
     let mut s = Selection::default();
     s.add(NodeId(1));
@@ -117,6 +132,16 @@ fn expand_to_selects_a_member_in_place_of_its_selected_group() {
         assert!(!s.expand_to(&d, target), "{target:?}");
         assert_eq!(s, before);
     }
+    // Several at once: each selected group gives way to its own objects, in its own place, and an
+    // object inside nothing selected or a Shaper Group's original shape is left alone.
+    let mut several = Selection::default();
+    several.set([k, x, g, shaper]);
+    assert!(several.expand_to_each(&d, [b, e, x, shown, o1]));
+    assert_eq!(several.objects, [shown, last, x, e, dd, b, c, shaper]);
+    let before = several.clone();
+    assert!(!several.expand_to_each(&d, [b, x, o1]));
+    assert!(!several.expand_to_each(&d, []));
+    assert_eq!(several, before);
 }
 
 /// A selection with every field set: objects 1 to 6 with 3 listed twice, anchors, segments, a key,

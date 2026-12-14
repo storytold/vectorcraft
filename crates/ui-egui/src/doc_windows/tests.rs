@@ -804,8 +804,16 @@ fn a_floating_os_window_moves_by_the_room_past_its_tab() {
             let mut commands = std::mem::take(&mut host.borrow_mut().commands);
             commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
             assert_eq!(commands.contains(&egui::ViewportCommand::StartDrag), starts_move, "{os:?}: press at {at:?}: {commands:?}");
-            host.borrow_mut().events = vec![button(at, false)];
-            frame(&mut app, &ctx, vec![]);
+            // Motion within a click's reach, release and idle must not send a window move request.
+            let near = at + vec2(1.0, 1.0);
+            for events in [vec![egui::Event::PointerMoved(near)], vec![button(near, false)], vec![]] {
+                host.borrow_mut().commands.clear();
+                host.borrow_mut().events = events;
+                let out = run_frame(&mut app, &ctx, vec![]);
+                let mut ended = std::mem::take(&mut host.borrow_mut().commands);
+                ended.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
+                assert!(!ended.contains(&egui::ViewportCommand::StartDrag), "{os:?}: small motion, release or idle after {at:?}: {ended:?}");
+            }
         }
         let commands = drag_in_window(&mut app, &ctx, &host, room);
         assert!(commands.contains(&egui::ViewportCommand::StartDrag), "{os:?}: the drag of the room moves the window: {commands:?}");
@@ -1569,6 +1577,31 @@ fn fit_all_zooms_a_lone_artboard_as_far_as_fit_artboard() {
         let all = app.views[0].zoom;
         assert!(all >= artboard, "Fit All shows the lone artboard as large as Fit Artboard ({print_ppi:?}): {all} against {artboard}");
         assert!(all * 150.0 <= 400.0, "and all of it fits in the canvas ({print_ppi:?}): {all}");
+    }
+}
+
+/// Fit All in Window shows the art above and left of the first artboard, and a document whose artboards do not start
+/// at zero.
+#[test]
+fn fit_all_shows_content_that_does_not_start_at_zero() {
+    use craft::ui::canvas::ViewCommands;
+    for moved in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let mut owed = craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0);
+        if moved {
+            owed = owed + craft_geom::Vec2::new(-2000.0, 5000.0);
+            std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards[0].rect = owed;
+        } else {
+            app.run("shape.rectangle", json!({"x": -700, "y": -400, "width": 100, "height": 80})).unwrap();
+            owed = owed.union(craft_geom::Rect::new(-700.0, -400.0, -600.0, -320.0));
+        }
+        let win = crate::doc_windows::current(&app).unwrap();
+        run_view(&mut app, win, ViewCommands::FitOnScreen);
+        let v = *crate::doc_windows::view(&app, win).unwrap();
+        assert!((v.center - owed.center()).hypot() < 2.0, "centered on the content (artboard moved: {moved}): {:?} for {owed:?}", v.center);
+        let shown = v.canvas(app.ui_scaling(), egui::Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))).visible();
+        assert!(shown.union(owed) == shown, "all of it shows (artboard moved: {moved}): {owed:?} in {shown:?}");
     }
 }
 

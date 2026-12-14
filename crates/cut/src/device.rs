@@ -1,5 +1,5 @@
 //! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of
-//! Graphtec's vendor id, or whose vendor and product ids the machine table lists
+//! Graphtec's vendor id, or whose vendor and product ids the machine table or the GCC module lists
 //! ([`is_usb_cutter`]), a serial port, a raw network socket (port 9100 by default), or a file such
 //! as a printer device. USB goes through nusb on Linux, Android,
 //! macOS and Windows, and through the system's libusb on FreeBSD (`device/libusb.rs`); on other
@@ -337,11 +337,12 @@ fn bracketed(host: &str) -> String {
 }
 
 /// Whether a USB device of `vendor` and `product` is listed as a cutter: any device of
-/// [`USB_VENDOR`], or the vendor and product ids of a machine in [`crate::MACHINES`]. The CAMEO 5
-/// Alpha line and Roland DG have vendor ids of their own, which those makers' printers and other
-/// devices also carry, so a device of those vendors counts only when its product id is listed.
+/// [`USB_VENDOR`], the vendor and product ids of a machine in [`crate::MACHINES`], or the ids
+/// [`crate::gcc::is_usb_cutter`] takes as a GCC cutter's. The CAMEO 5 Alpha line, Roland DG and GCC
+/// have vendor ids of their own, which those makers' printers and other devices also carry, so a
+/// device of those vendors counts only when its product id is listed.
 pub fn is_usb_cutter(vendor: u16, product: u16) -> bool {
-    vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb == Some((vendor, product)))
+    vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb == Some((vendor, product))) || crate::gcc::is_usb_cutter(vendor, product)
 }
 
 /// How an error asks for the cutter to be chosen by its location.

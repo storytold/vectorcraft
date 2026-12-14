@@ -377,7 +377,8 @@ impl GradientStop {
 /// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
 /// maps to `v` = ½), mixed by `mix`.
 fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
     let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
@@ -627,6 +628,29 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
+    /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
+    /// linearly in their inks: a Classic gradient whose expanded stops (including generated
+    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
+    pub fn mixes_as_inks(&self) -> bool {
+        use crate::cms::Model;
+        let Some(first) = self.stops.first() else { return true };
+        let model = first.color.model();
+        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
+    }
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
+    /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between
+    /// them. `None` when its stops already mix that way ([`Self::mixes_as_inks`]).
+    pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
+        if self.mixes_as_inks() {
+            return None;
+        }
+        let mut g = self.as_classic_curve();
+        for s in &mut g.stops {
+            let [c, m, y, k] = inks(&s.color);
+            s.color = Color::cmyk(c, m, y, k);
+        }
+        Some(g)
+    }
     /// [`Self::expanded_stops`], each stop that stands for a midpoint with that midpoint (`None`
     /// on the gradient's own stops and a Perceptual gradient's other in-between stops).
     pub fn expanded(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
@@ -783,7 +807,7 @@ impl Gradient {
             [c, m, y, k, o]
         };
         if !self.method.is_classic() {
-            return Some(Ramp { stops: self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect() });
+            return Some(Ramp::from_stops(self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect()));
         }
         let mut stops = Vec::with_capacity(inks.len());
         for (i, s) in self.stops.iter().enumerate() {
@@ -794,7 +818,7 @@ impl Gradient {
                 stops.push((s.offset + (n.offset - s.offset) * s.midpoint, entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
             }
         }
-        Some(Ramp { stops })
+        Some(Ramp::from_stops(stops))
     }
     /// The same ramp the other way round: the stops in reverse order at mirrored offsets, each
     /// segment's midpoint mirrored with it, and a hue method turned the other way (red to blue
@@ -831,26 +855,39 @@ impl Gradient {
             g.reverse();
             return g;
         }
+        // Expanded stops retain their source indices, so even coincident source stops with
+        // identical colors keep distinct ink identities. Derived midpoint colors have no index.
+        let copied = |offset: f32, color: Color, opacity: f32, source: Option<usize>| {
+            source.and_then(|i| self.stops.get(i)).map_or_else(
+                || GradientStop { opacity, ..GradientStop::new(offset, color) },
+                |s| GradientStop { offset, color, opacity, midpoint: 0.5, ..s.clone() },
+            )
+        };
         let stop = |offset: f32, t: f32| {
             let (color, opacity) = self.sample(t);
-            GradientStop { opacity, ..GradientStop::new(offset, color) }
+            let source = match self.stops.iter().enumerate().find(|(_, s)| t <= s.offset) {
+                Some((i, s)) if i == 0 || t == s.offset => Some(i),
+                Some(_) => None,
+                None => self.stops.len().checked_sub(1),
+            };
+            copied(offset, color, opacity, source)
         };
         let d = to - from;
-        let expanded = self.expanded_stops();
+        let expanded: Vec<_> = self.expanded_with_stops().collect();
         // Where stops share the offset `from` (a sharp step, as where the runs of a repeating
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity)) if d > 1e-6 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
+            Some(&(_, color, opacity, _, source)) if d > 0.0 => copied(0.0, color, opacity, source),
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
-        if d > 1e-6 {
+        if d > 0.0 {
             stops.extend(
                 expanded
                     .into_iter()
                     .filter(|(t, ..)| *t > from && *t < to)
-                    .map(|(t, color, opacity)| GradientStop { opacity, ..GradientStop::new((t - from) / d, color) }),
+                    .map(|(t, color, opacity, _, source)| copied((t - from) / d, color, opacity, source)),
             );
         }
         stops.push(stop(1.0, to));
@@ -928,7 +965,8 @@ pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
 /// Inverse of [`midpoint_pos`]: the relative midpoint for an absolute position.
 pub fn midpoint_from_pos(stops: &[GradientStop], i: usize, pos: f32) -> Option<f32> {
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     Some(((pos - a.offset) / span).clamp(0.13, 0.87))
 }
 
@@ -1488,6 +1526,9 @@ impl GradientPaint {
 /// vector gradients mix them). `N` counts the channels, with opacity last.
 pub struct Ramp<const N: usize = 4> {
     stops: Vec<(f32, [f32; N])>,
+    // Record-high span ends, with their original stop indices. Binary search preserves the
+    // first matching window even for unsorted offsets; NaN never ends a matching window.
+    ends: Vec<(f32, usize)>,
 }
 
 impl Ramp {
@@ -1499,11 +1540,21 @@ impl Ramp {
                 (t, [r, gr, b, o])
             })
             .collect();
-        Self { stops }
+        Self::from_stops(stops)
     }
 }
 
 impl<const N: usize> Ramp<N> {
+    fn from_stops(stops: Vec<(f32, [f32; N])>) -> Self {
+        let mut ends: Vec<(f32, usize)> = vec![];
+        for (i, (t, _)) in stops.iter().enumerate().skip(1) {
+            if !t.is_nan() && ends.last().is_none_or(|(last, _)| t > last) {
+                ends.push((*t, i));
+            }
+        }
+        Self { stops, ends }
+    }
+
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
@@ -1512,12 +1563,15 @@ impl<const N: usize> Ramp<N> {
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
             return first;
         }
-        for w in self.stops.windows(2) {
-            let ((a, ca), (b, cb)) = (w[0], w[1]);
-            if t <= b {
-                let u = if b - a > 1e-9 { (t - a) / (b - a) } else { 1.0 };
-                return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-            }
+        let span = self.ends.partition_point(|(end, _)| {
+            #[cfg(test)]
+            RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
+            *end < t
+        });
+        if let Some(&(_, i)) = self.ends.get(span) {
+            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
+            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
         }
         self.stops.last().map_or([0.0; N], |s| s.1)
     }
@@ -1542,6 +1596,11 @@ fn mix32(mut v: u32) -> u32 {
 pub fn dither_noise(x: u32, y: u32, channel: u32) -> f32 {
     let h = mix32(x ^ mix32(y ^ mix32(channel ^ DITHER_SEED)));
     ((h & 0xffff) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAMP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

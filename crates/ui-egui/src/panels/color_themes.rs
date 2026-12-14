@@ -16,7 +16,8 @@ use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{SwatchSpacing, SwatchTable};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
@@ -299,29 +300,32 @@ fn sliders(ui: &mut Ui, d: &mut Draft, mode_pick: &mut Option<ColorPanelMode>, h
         .filter(|h| h.sel == d.sel && h.color == color && h.values.model == model_of(mode))
         .map_or_else(|| values_in(&color, mode), |h| h.values);
     let mut set: Option<ModelValues> = None;
-    for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
-        let value = shown.values.get(n).copied().map_or(0.0, f64::from);
-        let track: Vec<_> = (0..TRACK_STOPS)
-            .map(|i| {
-                let mut probe = shown;
-                if let Some(x) = probe.values.get_mut(n) {
-                    *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+    // One group gives the rows' letters one column, so the rails start at the same x.
+    FieldGroup::new(mode_label(mode)).labels(LabelScheme::Inspector).gap(Gap::Tight).show(ui, |ui, _| {
+        for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
+            let value = shown.values.get(n).copied().map_or(0.0, f64::from);
+            let track: Vec<_> = (0..TRACK_STOPS)
+                .map(|i| {
+                    let mut probe = shown;
+                    if let Some(x) = probe.values.get_mut(n) {
+                        *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+                    }
+                    srgba(&color_of_values(&probe))
+                })
+                .collect();
+            let rule = if mode == ColorPanelMode::CmykSliders { super::ink_steps(ui, lo..=hi) } else { super::whole_steps(lo..=hi) };
+            let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
+            for event in row.events {
+                if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
+                    let mut next = set.take().unwrap_or(shown);
+                    if let Some(x) = next.values.get_mut(n) {
+                        *x = nv.clamp(lo, hi) as f32;
+                    }
+                    set = Some(next);
                 }
-                srgba(&color_of_values(&probe))
-            })
-            .collect();
-        let rule = super::whole_steps(lo..=hi);
-        let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
-        for event in row.events {
-            if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
-                let mut next = set.take().unwrap_or(shown);
-                if let Some(x) = next.values.get_mut(n) {
-                    *x = nv.clamp(lo, hi) as f32;
-                }
-                set = Some(next);
             }
         }
-    }
+    });
     if let Some(values) = set {
         d.set_selected(color_of_values(&values));
         if let Some(&color) = d.colors.get(d.sel) {
@@ -1153,6 +1157,23 @@ mod tests {
         assert_eq!((now.colors, now.sel), (harmony::theme(Harmony::Triad, base), 0));
     }
 
+    /// The channel rails start at one x in every mode, whatever the width of each row's letter.
+    #[test]
+    fn the_channel_rails_line_up() {
+        let modes =
+            [(ColorPanelMode::RgbSliders, 3), (ColorPanelMode::CmykSliders, 4), (ColorPanelMode::LabSliders, 3), (ColorPanelMode::HsbSliders, 3)];
+        for (mode, count) in modes {
+            let app = Rc::new(RefCell::new(app()));
+            five_colors(&mut app.borrow_mut());
+            app.borrow_mut().ui.color_themes_panel.mode = Some(mode);
+            let fx = fixture(&app);
+            let rails = rails(&fx);
+            let lefts: Vec<f32> = rails.get(1..).unwrap_or_default().iter().map(|r| r.rect.left()).collect();
+            assert_eq!(lefts.len(), count, "{mode:?}: one rail per channel");
+            assert_eq!(lefts, vec![lefts[0]; count], "{mode:?}: the rails start at one x");
+        }
+    }
+
     /// A CMYK edit keeps the color CMYK, through Save and Add to Swatches in a CMYK document.
     #[test]
     fn cmyk_and_lab_slider_edits_keep_their_models() {
@@ -1171,5 +1192,35 @@ mod tests {
         add_draft_to_swatches(&mut app);
         let g = app.session.doc().unwrap().doc.swatch_groups.last().expect("the group");
         assert_eq!(g.swatches.iter().filter_map(|w| w.paint.color()).collect::<Vec<_>>(), colors);
+    }
+
+    /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.
+    #[test]
+    fn a_cmyk_slider_takes_two_decimals_and_rgb_stays_whole() {
+        use crate::tests::panel_harness::Panel;
+
+        for (mode, name, typed, kept) in [(ColorPanelMode::CmykSliders, "C", "12.34", 12.34_f32), (ColorPanelMode::RgbSliders, "R", "12.34", 12.0)] {
+            let cmyk = mode == ColorPanelMode::CmykSliders;
+            let mut app = app();
+            if cmyk {
+                app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            }
+            five_colors(&mut app);
+            app.ui.color_themes_panel.mode = Some(mode);
+            let mut panel = Panel::new(app, show);
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.frame();
+            let held = panel.app().ui.color_themes_panel.held.clone().expect("the edit holds its numbers");
+            assert!((held.values.values[0] - kept).abs() < 1e-4, "{mode:?}: {typed} keeps {kept}, got {}", held.values.values[0]);
+            if cmyk {
+                let edited = draft(&mut panel.app()).colors.get(2).cloned().expect("the selected color");
+                assert!(matches!(edited, Color::Cmyk { .. }), "the edited color stays CMYK: {edited:?}");
+                let cyan = edited.to_cmyk()[0];
+                assert!((cyan - 0.1234).abs() < 2e-6, "the theme's color takes 12.34% cyan, got {cyan}");
+            }
+        }
     }
 }
