@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use super::clipboard::SwatchChoices;
@@ -1226,6 +1226,13 @@ fn copy_artboards(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
     super::panelcmds::artboard_copy(s, &given, cut)
 }
 
+fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes<'_>) -> bool {
+    if matches!(node.kind, NodeKind::Group { clip: false, .. }) && node.appearance.items.is_empty() && node.appearance.effects.is_empty() {
+        return node.editing_children().iter().any(|child| clipboard_node_on_artboard(child, doc, symbols));
+    }
+    node.visual_bounds_with(symbols).is_some_and(|bounds| doc.artboard_for_bounds(bounds).is_some())
+}
+
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "art", false, "edit.copy")?;
     // The Artboard tool copies its artboard (and the art on it).
@@ -1272,12 +1279,12 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("edit.copy", "`artboard` must be the index of an artboard of the document"))?;
         clip.source_artboard = Some(board.rect);
     }
-    // Pasteboard art keeps its document coordinates in an in-place paste. A selection's combined
-    // bounds can straddle an artboard even when none of the copied objects is on one.
+    // Pasteboard art keeps its document coordinates in an in-place paste. A plain group's combined
+    // bounds can straddle an artboard even when all of its members are on the pasteboard.
     if !clip.nodes.is_empty() {
         clip.source_artboard = clip.source_artboard.filter(|_| {
             let symbols = st.doc.symbol_boxes();
-            clip.nodes.iter().filter_map(|node| node.visual_bounds_with(&symbols)).any(|bounds| st.doc.artboard_for_bounds(bounds).is_some())
+            clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, &st.doc, &symbols))
         });
     }
     clip.guides = guides;
