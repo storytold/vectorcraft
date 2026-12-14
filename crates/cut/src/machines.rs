@@ -397,7 +397,7 @@ pub static MACHINES: [Machine; 65] = [
         usb: None,
         conditions: None,
         verified: false,
-        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked against a published manual: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
+        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked on a machine: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
     },
     graphtec_ce("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0, 484.0, &CE6000_40),
     graphtec_ce("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0, 712.0, &CE_64),
