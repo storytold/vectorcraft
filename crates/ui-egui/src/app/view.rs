@@ -451,7 +451,7 @@ impl VectorcraftApp {
 
 impl VectorcraftApp {
     /// The selection's bounding box, rotated with rotated objects ([`Session::transform_box`]); with
-    /// anchors selected with Direct Selection, the box around them square to the page, which
+    /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
     /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {

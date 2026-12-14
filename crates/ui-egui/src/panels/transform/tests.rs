@@ -1179,12 +1179,12 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
         NodeKind::SymbolInstance { xf, .. } => *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
         k => panic!("not an instance: {k:?}"),
     };
-    for (turn, preview) in [(0.0, true), (30.0, false), (30.0, true)] {
-        let case = format!("{turn}°, preview bounds {preview}");
+    for (turn, preview, aligned) in [(0.0, true, false), (30.0, false, false), (30.0, true, false), (0.0, false, true)] {
+        let case = format!("{turn}°, preview bounds {preview}, pixel-aligned {aligned}");
         let mut app = new_app();
         app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
         app.run("stroke.set", json!({"weight": 10})).unwrap();
-        let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap()["id"].as_u64().unwrap();
+        let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0, "alignToPixelGrid": aligned})).unwrap()["id"].as_u64().unwrap();
         app.run("select.set", json!({"ids": [id]})).unwrap();
         app.run("object.rotate", json!({"angle": turn})).unwrap();
         app.run("prefs.set", json!({"key": "useRegistrationPointForSymbol", "value": true})).unwrap();
@@ -1197,6 +1197,7 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
         let now = registration(&p.app(), id);
         assert!((now - q).hypot() < 1e-6, "{case}: kept {q:?}, now {now:?}");
         assert_eq!(p.value("Width"), Some(pt(150.0)), "{case}: the width on the page");
+        assert!(!p.app().ui.status.contains("Pixel alignment takes precedence"), "{case}: {}", p.app().ui.status);
     }
 }
 
@@ -2172,6 +2173,23 @@ fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() 
             assert!((size.width - 0.5).abs() < 1e-9 && (size.height - 0.6).abs() < 1e-9, "{at}: {size:?}");
             assert_eq!((p.value("Width"), p.value("Height")), (Some("0.5 px".to_owned()), Some("0.6 px".to_owned())), "{at}");
         }
+    }
+}
+
+#[test]
+fn typing_a_page_width_reports_pixel_alignment_when_the_shape_snaps() {
+    for (shape, snaps) in [("shape.rectangle", true), ("shape.ellipse", false)] {
+        let mut app = new_app();
+        app.run(shape, json!({"x": 100, "y": 100, "width": 11, "height": 50})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        app.run("object.setPixelAligned", json!({"on": true})).unwrap();
+        app.ui.transform_panel.reference_point = 4;
+        let mut p = panel(app);
+        p.type_into("Width", "22");
+        let app = p.app();
+        assert_eq!(app.ui.status.contains("Pixel alignment takes precedence"), snaps, "{shape}: {}", app.ui.status);
+        let size = app.session.selection_page_bounds().unwrap();
+        assert!((size.width() - 22.0).abs() < 1e-9, "{shape}: {size:?}");
     }
 }
 

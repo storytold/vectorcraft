@@ -92,12 +92,17 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f)).map(|(v, _)| v)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+        self.edit_reporting_snap(label, f).map(|(v, _)| v)
+    }
+
+    /// Also report whether the passes after `f` ran snapped geometry or rounded a painted stroke.
+    pub(crate) fn edit_reporting_snap<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<(T, bool)> {
         self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
     }
 
@@ -111,7 +116,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f)).map(|(v, _)| v)
     }
 
     fn edit_unwatched<T>(
@@ -121,7 +126,7 @@ impl Session {
         propagate_from_before: bool,
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -146,6 +151,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = vec![];
         let mut dim_changed = false;
+        let mut snapped = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let result = match f(doc, &mut st.selection).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
@@ -155,12 +161,12 @@ impl Session {
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
-            cmd::refresh_pixel_aligned(&before, doc);
+            snapped = cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
             cmd::refresh_color_masks(Some(&*before), doc);
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
-            cmd::keep_aligned_in(doc, &placed);
+            snapped |= cmd::keep_aligned_in(doc, &placed);
             dim_changed = cmd::dimension::refresh(&before, doc)?;
             Ok(v)
         }) {
@@ -174,12 +180,13 @@ impl Session {
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);
                         let placed = cmd::objects_on_path::refresh(&before, doc);
-                        cmd::keep_aligned_in(doc, &placed);
+                        snapped |= cmd::keep_aligned_in(doc, &placed);
                     }
                     // Symbol editing: the symbol follows its art on the editing layer, before
                     // inline graphics follow their symbols.
                     let mut symbol_synced =
-                        if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(()) };
+                        if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(false) };
+                    snapped |= symbol_synced.as_ref().copied().unwrap_or(false);
                     // Inline graphics in text follow their symbols.
                     let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), &before, Arc::make_mut(&mut st.doc));
                     let mut resolved = measured.map(|m| (st.doc.clone(), m));
@@ -212,6 +219,7 @@ impl Session {
                             |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
                         let old = art(&st.doc);
                         symbol_synced = cmd::symboledit::sync(synced, Arc::make_mut(&mut st.doc));
+                        snapped |= symbol_synced.as_ref().copied().unwrap_or(false);
                         let new = art(&st.doc);
                         if symbol_synced.is_ok() && !matches!((&old, &new), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
                             let resynced = st.doc.clone();
@@ -306,7 +314,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r
+        r.map(|v| (v, snapped))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`
@@ -974,13 +982,18 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
-        let rw = cmd::distortcmds::perspective_rewrite(self, cmd, params).or_else(|| cmd::bounds_rewrite(self, cmd, params));
-        let (cmd, params) = rw.as_ref().map_or((cmd, params), |(c, p)| (c.as_str(), p));
+        let rw =
+            cmd::distortcmds::perspective_rewrite(self, cmd, params).map(|(c, p)| (c, p, false)).or_else(|| cmd::bounds_rewrite(self, cmd, params));
+        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, false), |(c, p, warn)| (c.as_str(), p, *warn));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
         let outer = std::mem::replace(&mut self.previewing, true);
-        let r = self.execute(cmd, params);
+        let r = if warn_on_snap {
+            self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
+        } else {
+            self.execute(cmd, params)
+        };
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
         let ran_defaults_only = self.defaults_only_ran.is_some();

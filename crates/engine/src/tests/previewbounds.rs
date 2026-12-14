@@ -706,6 +706,13 @@ fn objects_selected_whole_with_anchors_turn_about_the_box_of_their_offset_shape(
         preview(&mut s, on);
         run(&mut s, "select.set", json!({"ids": [a.0]}));
         run(&mut s, "select.anchors", json!({"id": b.0, "anchors": [[0, 0]], "mode": "add"}));
+        let info = run(&mut s, "info.readout", json!({}));
+        let units = run(&mut s, "addon.units.selectionSize", json!({}));
+        let combined = if on { Rect::new(90.0, 90.0, 300.0, 210.0) } else { Rect::new(100.0, 100.0, 300.0, 200.0) };
+        assert!((info["width"].as_f64().unwrap() - combined.width()).abs() < 1e-6, "{info}");
+        assert!((info["height"].as_f64().unwrap() - combined.height()).abs() < 1e-6, "{info}");
+        assert_eq!(info["width"], units["width"]["points"]);
+        assert_eq!(info["height"], units["height"]["points"]);
         run(&mut s, "object.rotate", json!({"angle": 180}));
         geometric(&s, a).center()
     };

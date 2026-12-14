@@ -6290,8 +6290,8 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 
 `info.readout` takes no params and returns what Window › Info shows for the selection and the tool in use:
 `{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
-on the page in points, square to the page also when its bounding box is rotated (of the box around the anchors
-selected with Direct Selection when there are some). The measurements follow `usePreviewBounds` and are omitted
+on the page in points, square to the page even when its bounding box is rotated. With Direct Selection, the
+measurements include selected anchors and any whole objects. They follow `usePreviewBounds` and are omitted
 when nothing is selected. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
@@ -11339,14 +11339,18 @@ The X, Y, W and H fields of the Transform panel, Properties and the Control bar 
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
 turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
-bar goes to `object.setBounds` with `basis: "page"`, which sets the selection's page size and keeps the reference
-point of the box square to the page in place. The command's default `basis` is `"box"`, which uses the bounding
-box's stored angle. Values other than `"box"` and `"page"` are rejected. With `"page"`, a size given for only one side scales along the page's axes, which slants art turned by
-an angle that is not a multiple of 90° unless `proportional` is on. The proportional edit fits the requested side
-(see Constrain proportions). `object.setBounds` also takes `origin: [x, y]`, a page point that stays in place instead of the
-reference point: with Use Registration Point for Symbol, a W or H typed for a symbol instance sends its registration
-point. Omitted or `null`, the reference point stays. `origin` with `x` or `y`, with anchor points selected and only
-they move (no `copy`, objects transformed), or other than two finite numbers is an error.
+bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
+The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
+With `"page"`, an unlinked one-side edit scales along the page axes and slants art rotated away from them.
+A proportional edit fits the requested side with a single scale (see Constrain proportions).
+With Use Registration Point for Symbol, typing W or H for a symbol instance passes its registration point as
+`origin: [x, y]`. If `origin` is omitted or `null`, the edit uses the reference point. An `origin` must be two finite numbers
+and cannot be combined with `x`, `y`, or a direct selection of anchor points that move on their own. Pixel alignment
+applies after the edit and takes precedence over either point. A page-based edit or an edit with an explicit origin
+reports a `warning` if snapping moves geometry or rounds a painted stroke, including when Objects on Path places its
+members again. A pixel-aligned symbol instance can snap if the edit leaves it at its natural size without rotation or
+shear. A reflection across one axis is allowed.
+
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
@@ -11538,9 +11542,9 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
   nearer the size given. Without `proportional`, the misses of the width and height given are added together. 2 mm
   (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not rounded on its own and does not
-  count toward how near a size is, though the snap can still change its size. With `proportional`, the width leads
-  when it is given and the height otherwise; the other side follows it in proportion, and only the leading side counts
-  toward how near a size is (3 × 20 pt given a width of 5.67 pt becomes 6 × 40 pt). The size measured includes the snap
+  count toward how near a size is, though the snap can still change its size. With `proportional`, only the leading
+  side counts toward how near a size is. The retry adjusts both requested dimensions by the same factor. For example,
+  a 3 × 20 pt path given a width of 5.67 pt becomes 6 × 40 pt. The size measured includes the snap
   of pixel-aligned symbols' instances left at their natural size. When a width and height given are in the proportion
   the objects have, the second size keeps that proportion and only the side the snap leaves further off counts; the
   snap after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
@@ -21820,8 +21824,8 @@ text with it, rounded as the number fields round them (3 decimals in pt, px, pic
 are points.
 
 `addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
-square to the page, using visual bounds with Use Preview Bounds and measuring the selected anchors with
-Direct Selection. It fails with nothing selected. Result: `{width, height}`, each as
+square to the page, using visual bounds with Use Preview Bounds. With Direct Selection, the bounds include
+selected anchors and any objects selected whole. It fails with nothing selected. Result: `{width, height}`, each as
 `addon.units.convert` gives a length.
 
 The panel has one field per unit. A value typed in any field updates the others as it is typed, and text that does not

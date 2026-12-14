@@ -149,13 +149,15 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", 
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
-pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) {
+pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
     if objects {
         n.transform(xf, sc);
-        super::pixelgrid::keep_pixel_aligned(n, sc);
-    } else if sc.patterns {
+        return super::pixelgrid::keep_pixel_aligned(n, sc);
+    }
+    if sc.patterns {
         vectorcraft_doc::pattern::transform_patterns_only(n, xf);
     }
+    false
 }
 
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
@@ -169,6 +171,11 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
 /// copy, only those anchors transform, their handles with them, and the objects selected whole.
 pub(crate) fn apply_transform(s: &mut Session, label: &str, ids: Vec<NodeId>, xf: Affine, p: &Value, anchors: bool) -> Result<Value> {
     apply_transform_moving_guides(s, label, ids, xf, p, anchors, Placing::default())
+}
+
+/// Apply a Set Bounds edit and report pixel alignment for a page reference or explicit origin.
+pub(super) fn apply_bounds_transform(s: &mut Session, ids: Vec<NodeId>, xf: Affine, p: &Value, anchors: bool, warn_on_snap: bool) -> Result<Value> {
+    apply_transform_moving_guides(s, "Transform", ids, xf, p, anchors, Placing { warn_on_snap, ..Placing::default() })
 }
 
 /// [`apply_transform`] for a command that only ever moves, by `(dx, dy)`: its journal entry gets no `guideBox`, as a
@@ -186,6 +193,8 @@ struct Placing {
     below: bool,
     /// The command only ever moves (Move, Nudge, Move Guide), so its journal entry needs no `guideBox`.
     pure_move: bool,
+    /// Report snapping when a Set Bounds edit requested a page reference or an explicit origin.
+    warn_on_snap: bool,
 }
 
 /// [`apply_transform`], with the selected ruler guides moved by `placing.guides` instead of by the
@@ -201,7 +210,7 @@ fn apply_transform_moving_guides(
     anchors: bool,
     placing: Placing,
 ) -> Result<Value> {
-    let Placing { guides, below, pure_move } = placing;
+    let Placing { guides, below, pure_move, warn_on_snap } = placing;
     let copy = bool_or(p, "copy", false);
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
@@ -241,13 +250,16 @@ fn apply_transform_moving_guides(
     let none = paths.is_empty() && !has_guides;
     // A move of direct-selected anchors may re-map the handles beside them (`interpolate`).
     let mut interpolate = None;
+    let mut snapped = false;
     let ids = if anchors && objects && !copy && !s.doc()?.selection.anchors.is_empty() {
         if c[..4] == [1.0, 0.0, 0.0, 1.0] {
             interpolate = Some(crate::cmd::path::interpolates_handles(s, p, label)?);
         }
         let mut ids = ids;
         if xf != Affine::IDENTITY {
-            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?);
+            let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?;
+            ids.extend(guides);
+            snapped = aligned;
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
@@ -258,7 +270,7 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
-        let targets = s.edit(label, |d, sel| {
+        let (targets, refreshed) = s.edit_reporting_snap(label, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -292,7 +304,7 @@ fn apply_transform_moving_guides(
                 if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
                     && !(objects && areas && resize_type_area(n, xf))
                 {
-                    transform_node(n, xf, sc, objects);
+                    snapped |= transform_node(n, xf, sc, objects);
                 }
             }
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
@@ -302,7 +314,7 @@ fn apply_transform_moving_guides(
             if objects {
                 // The transforms above leave every object at its place, so `paths` still holds them.
                 for p in targets.iter().filter_map(|id| paths.get(id)) {
-                    super::pixelgrid::keep_compound_aligned_at(d, p, sc);
+                    snapped |= super::pixelgrid::keep_compound_aligned_at(d, p, sc);
                 }
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {
@@ -320,6 +332,7 @@ fn apply_transform_moving_guides(
             }
             Ok(targets)
         })?;
+        snapped |= refreshed;
         let st = s.doc_mut()?;
         st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
         targets
@@ -348,7 +361,11 @@ fn apply_transform_moving_guides(
         st.last_transform = Some(LastTransform::Matrix(xf, options));
         st.last_perspective = None;
     }
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
+    if warn_on_snap && snapped {
+        reply["warning"] = json!("Pixel alignment takes precedence and can move the reference point or origin.");
+    }
+    Ok(reply)
 }
 
 /// The node at index path `path` of `d`, shared.
@@ -442,6 +459,11 @@ pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
 }
 
 pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
+    transform_with_snap_warning(s, p, false)
+}
+
+/// For a Set Bounds preview rewritten to a matrix, keep the warning context of the original edit.
+pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_snap: bool) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transform")?;
     check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind"], "object.transform")?;
     // An Alt-drag copy in Draw Behind goes directly below its original.
@@ -469,7 +491,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, ..Placing::default() });
+    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
         _ => Ok(false),

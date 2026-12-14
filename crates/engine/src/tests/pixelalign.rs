@@ -147,6 +147,132 @@ fn set_bounds_gives_a_pixel_aligned_path_the_nearest_whole_size() {
     assert!((width(&s, id) - 5.669_291).abs() < 1e-9, "{}", width(&s, id));
 }
 
+#[test]
+fn bounds_warn_only_when_aligned_ellipse_art_snaps() {
+    let mut s = new_doc();
+    let id = s.execute("shape.ellipse", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let move_right = json!({"basis": "page", "reference": 0, "x": 10.25});
+    let resize = json!({"basis": "page", "reference": 0, "width": 45.0, "proportional": true, "strokes": true});
+
+    let moved = s.execute("object.setBounds", &move_right).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    assert!((s.selection_page_bounds().unwrap().x0 - 10.25).abs() < 1e-9);
+
+    // A stored weight without paint can round without changing the drawn ellipse.
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    let preview = s.preview("object.setBounds", &resize).unwrap();
+    assert!(preview.get("warning").is_none(), "{preview}");
+    assert!((s.selection_page_bounds().unwrap().width() - 45.0).abs() < 1e-9);
+    let stroke = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke().unwrap();
+    assert!(stroke.paint.is_none() && stroke.width == 5.0);
+    s.cancel_interaction().unwrap();
+
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "reference": 0, "x": 10.5})).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    let resized = s.execute("object.setBounds", &resize).unwrap();
+    assert!(resized["warning"].is_string(), "{resized}");
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 5.0);
+}
+
+#[test]
+fn page_bounds_ignore_a_live_star_snap_with_unchanged_bounds() {
+    let mut s = new_doc();
+    let id = s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let p = points(&s, id);
+    // Make the first edge horizontal. Its height is strictly inside the star's bounds.
+    let angle = (p[1].1 - p[0].1).atan2(p[1].0 - p[0].0);
+    let xf = craft_geom::Affine::rotate_about(-angle, craft_geom::Point::new(100.0, 100.0));
+    s.execute("object.transform", &json!({"matrix": xf.as_coeffs()})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let before = points(&s, id);
+    let b = s.selection_page_bounds().unwrap();
+    assert!((before[0].1 - before[1].1).abs() < 1e-9 && b.y0 < before[0].1 && before[0].1 < b.y1);
+    let dy = before[0].1.round() + 0.25 - before[0].1;
+    let reply = s.execute("object.setBounds", &json!({"basis": "page", "reference": 0, "y": b.y0 + dy})).unwrap();
+    assert!(before.iter().zip(points(&s, id)).all(|(&(x, y), after)| close((x, y + dy), after)));
+    assert!(reply.get("warning").is_none(), "{reply}");
+}
+
+#[test]
+fn bounds_warning_follows_the_resulting_segments_in_a_compound() {
+    let mut s = new_doc();
+    let diagonal = path(&mut s, "M10.25 10 L20.25 20", 2.0);
+    let horizontal = path(&mut s, "M30 10 H40", 2.0);
+    s.execute("select.set", &json!({"ids": [diagonal, horizontal]})).unwrap();
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [compound]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [diagonal]})).unwrap();
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "reference": 0, "x": 12.25})).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    assert!(close(points(&s, diagonal)[0], (12.25, 10.0)));
+
+    // Moving one selected anchor can make the diagonal segment horizontal. Both ends then
+    // snap if their shared height is fractional.
+    s.execute("select.anchors", &json!({"id": diagonal, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let diagonal_move = s.execute("object.setBounds", &json!({"basis": "page", "x": 12.5, "y": 19.0})).unwrap();
+    assert!(diagonal_move.get("warning").is_none(), "{diagonal_move}");
+    s.execute("select.anchors", &json!({"id": diagonal, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "y": 19.25})).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    s.execute("select.anchors", &json!({"id": diagonal, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let snapped = s.execute("object.setBounds", &json!({"basis": "page", "y": 19.25})).unwrap();
+    assert!(snapped["warning"].is_string(), "{snapped}");
+    assert!(points(&s, diagonal).iter().all(|(_, y)| (*y - 19.0).abs() < 1e-9));
+}
+
+#[test]
+fn page_bounds_report_when_pixel_alignment_takes_precedence() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M100 100 H111 V150 H100 Z", 2.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let original = points(&s, id);
+    let kept = json!({"width": 22, "basis": "page", "origin": [105.5, 125.0]});
+    let resized = s.execute("object.setBounds", &kept).unwrap();
+    assert!(resized.get("warning").is_none(), "{resized}");
+    let p = points(&s, id);
+    assert!(close(p[0], (94.5, 100.0)), "{p:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let no_op = s.execute("object.setBounds", &json!({"width": 11, "basis": "page"})).unwrap();
+    assert!(no_op.get("warning").is_none(), "{no_op}");
+    let warning = |reply: Value| {
+        assert!(reply["warning"].as_str().is_some_and(|message| message.contains("Pixel alignment takes precedence")), "{reply}");
+    };
+    warning(s.execute("object.setBounds", &kept).unwrap());
+    let p = points(&s, id);
+    assert!(whole(&p));
+    assert!((p[1].0 - p[0].0 - 22.0).abs() < 1e-9, "{p:?}");
+    assert!(((p[1].0 + p[0].0) / 2.0 - 105.5).abs() > 0.1, "{p:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&s, id), original);
+
+    let positioned = json!({"x": 105.75, "width": 22, "basis": "page", "reference": 4});
+    s.begin_interaction("Transform").unwrap();
+    warning(s.preview("object.setBounds", &positioned).unwrap());
+    s.commit_interaction().unwrap();
+    assert!(whole(&points(&s, id)));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let steps = undo_len(&s);
+    assert!(s.execute("object.setBounds", &kept).is_err(), "an explicit origin is invalid for direct-selected anchors");
+    assert_eq!(undo_len(&s), steps);
+    assert_eq!(points(&s, id), original);
+    let diagonal_sides = s.execute("object.setBounds", &json!({"width": 22, "basis": "page"})).unwrap();
+    assert!(diagonal_sides.get("warning").is_none(), "{diagonal_sides}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    warning(s.execute("object.setBounds", &json!({"width": 22, "y": 100.25, "basis": "page"})).unwrap());
+}
+
 /// `object.setBounds` rounds only the sides given: a move of two pixel-aligned paths whose snap
 /// changes their combined width does not scale them, and with `proportional`, a null width counts
 /// as omitted, so the height given leads and comes out whole.
@@ -1462,6 +1588,62 @@ fn instance_xf(s: &Session, inst: u64) -> craft_geom::Affine {
     }
 }
 
+#[test]
+fn bounds_warning_follows_a_symbols_resulting_size() {
+    use craft_geom::Point;
+
+    let mut s = new_doc();
+    path(&mut s, "M10 20 H40 V30 H10 Z", 2.0);
+    let inst = s.execute("symbol.new", &json!({"name": "Px", "alignToPixelGrid": true, "registration": 0})).unwrap()["id"].as_u64().unwrap();
+    let size = s.transform_box(&[NodeId(inst)]).unwrap().rect.width();
+    let natural = instance_xf(&s, inst);
+    // A fractional translation at natural size snaps and reports the warning.
+    let placed = s.transform_box(&[NodeId(inst)]).unwrap().rect.x0;
+    let whole_move = |x| json!({"basis": "page", "x": x, "reference": 0});
+    let moved = s.execute("object.setBounds", &whole_move(placed + 1.0)).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "x": placed + 0.3, "reference": 0})).unwrap();
+    assert!(moved["warning"].is_string(), "{moved}");
+    assert_eq!(instance_xf(&s, inst), natural);
+
+    let local = Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF);
+    let origin = natural * local;
+    let resize = json!({"basis": "page", "width": 2.0 * size, "proportional": true, "origin": [origin.x, origin.y]});
+    let assert_origin = |xf: craft_geom::Affine| {
+        let registration: Point = xf * local;
+        assert!(registration.distance(origin) < 1e-9, "{registration:?} != {origin:?}");
+    };
+    s.begin_interaction("Transform").unwrap();
+    let preview = s.preview("object.setBounds", &resize).unwrap();
+    assert_origin(instance_xf(&s, inst));
+    assert!(preview.get("warning").is_none(), "{preview}");
+    s.cancel_interaction().unwrap();
+
+    let resized = s.execute("object.setBounds", &resize).unwrap();
+    assert_origin(instance_xf(&s, inst));
+    assert!(resized.get("warning").is_none(), "{resized}");
+    assert!((s.transform_box(&[NodeId(inst)]).unwrap().rect.width() - 2.0 * size).abs() < 1e-9);
+
+    // Returning a scaled group member to natural size makes it eligible again. The fractional
+    // pivot makes that same resize move the instance to the grid.
+    s.execute("object.move", &json!({"dx": 0.6, "dy": 0.0})).unwrap();
+    let other = path(&mut s, "M20 22 H23 V24 H20 Z", 2.0);
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    s.execute("select.anchors", &json!({"id": other, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    let mixed = s.execute("object.setBounds", &json!({"basis": "page", "x": placed + 1.0, "reference": 0})).unwrap();
+    assert!(mixed.get("warning").is_none(), "{mixed}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.set", &json!({"ids": [inst, other]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let restore = json!({"width": size, "proportional": true, "origin": [origin.x, origin.y]});
+    let resized = s.execute("object.setBounds", &restore).unwrap();
+    assert!(resized["warning"].is_string(), "{resized}");
+    let [.., x, y] = instance_xf(&s, inst).as_coeffs();
+    assert!(whole(&[(x, y)]), "{x}, {y}");
+}
+
 /// Symbol Options › Align to Pixel Grid on a new symbol: the instance that replaces the selection
 /// draws its art's edges on whole points, and goes back to them after a move by a fraction of a
 /// point; a symbol made without it keeps the art where it was drawn.
@@ -1550,16 +1732,24 @@ fn a_reflected_instance_snaps_and_a_half_turned_one_does_not() {
     let mut s = new_doc();
     path(&mut s, "M10.3 20.6 L40.7 20.6 L40.7 30.3 L10.3 30.3 Z", 2.0);
     let inst = s.execute("symbol.new", &json!({"name": "Px", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap();
+    let move_bounds = |s: &mut Session| {
+        let b = s.selection_page_bounds().unwrap();
+        s.execute("object.setBounds", &json!({"basis": "page", "reference": 0, "x": b.x0 + 0.3, "y": b.y0 + 0.45})).unwrap()
+    };
     s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.45})).unwrap();
     let [.., e, f] = instance_xf(&s, inst).as_coeffs();
     assert!(whole(&[(e, f)]), "{e} {f}");
+    let reflected = move_bounds(&mut s);
+    assert!(reflected["warning"].is_string(), "{reflected}");
     s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
     s.execute("object.rotate", &json!({"angle": 180})).unwrap();
     let [.., e0, f0] = instance_xf(&s, inst).as_coeffs();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.45})).unwrap();
     let [.., e1, f1] = instance_xf(&s, inst).as_coeffs();
     assert!((e1 - e0 - 0.3).abs() < 1e-9 && (f1 - f0 - 0.45).abs() < 1e-9, "{e0} {f0} -> {e1} {f1}");
+    let turned = move_bounds(&mut s);
+    assert!(turned.get("warning").is_none(), "{turned}");
 }
 
 /// An instance of a pixel-aligned symbol attached to a path goes back to whole points each time the
@@ -1712,6 +1902,11 @@ fn an_instance_in_an_opacity_mask_snaps_with_its_symbol() {
     let NodeKind::SymbolInstance { xf, .. } = &mask.art.kind else { panic!("the mask art is not the instance") };
     let [.., e, f] = xf.as_coeffs();
     assert!(whole(&[(e, f)]), "{e} {f}");
+
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "x": 80.3, "reference": 0})).unwrap();
+    assert!(moved["warning"].is_string(), "{moved}");
+    let resized = s.execute("object.setBounds", &json!({"basis": "page", "width": 160, "proportional": true})).unwrap();
+    assert!(resized.get("warning").is_none(), "{resized}");
 }
 
 /// An instance snapped to whole points takes the art of its linked opacity mask along by the same
@@ -1761,7 +1956,10 @@ fn art_edited_in_symbol_editing_mode_stays_on_the_pixel_grid() {
     let layer = st.doc.symbol_edit.as_ref().unwrap().layer;
     let part = st.doc.node(layer).unwrap().children().unwrap()[0].id.0;
     s.execute("select.set", &json!({"ids": [part]})).unwrap();
-    s.execute("object.move", &json!({"dx": 0.3, "dy": 0.45})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let b = s.selection_page_bounds().unwrap();
+    let reply = s.execute("object.setBounds", &json!({"basis": "page", "reference": 0, "x": b.x0 + 0.3, "y": b.y0 + 0.45})).unwrap();
+    assert!(reply["warning"].is_string(), "{reply}");
     assert!(s.doc().unwrap().doc.symbol_edit.is_some());
     let pts = placed_points(&s, inst);
     assert!(whole(&pts), "{pts:?}");
@@ -1817,4 +2015,12 @@ fn an_instance_on_another_symbols_editing_layer_is_left_as_it_is() {
     assert_eq!(instance_xf(&s, inner), shown);
     let d = &s.doc().unwrap().doc;
     assert!(std::sync::Arc::ptr_eq(&d.symbols.iter().find(|x| x.name == "Outer").unwrap().art, &outer_art));
+
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    let x = s.transform_box(&[NodeId(inner)]).unwrap().rect.x0;
+    let moved = s.execute("object.setBounds", &json!({"basis": "page", "x": x + 0.3, "reference": 0})).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    let [.., before, _] = shown.as_coeffs();
+    let [.., after, _] = instance_xf(&s, inner).as_coeffs();
+    assert!((after - before - 0.3).abs() < 1e-9, "{before} -> {after}");
 }

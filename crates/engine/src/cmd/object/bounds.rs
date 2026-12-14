@@ -4,7 +4,7 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at, refresh as refresh_pixel_aligned};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
 };
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
@@ -14,7 +14,7 @@ use super::{
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     match bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)? {
         Bounds::Anchors(ids, b) => set_anchor_bounds(s, p, ids, b),
-        Bounds::Objects(ids, xf) => apply_transform(s, "Transform", ids, xf, p, false),
+        Bounds::Objects(ids, xf) => apply_bounds_transform(s, ids, xf, p, false, warns_on_snap(p)),
     }
 }
 
@@ -33,8 +33,9 @@ enum Bounds {
 /// previews `object.setBounds`. The objects are those `object.transform` transforms (a path of a
 /// compound path selected on its own is one), and the art keeps at least 1e-4 of its width and
 /// height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. `None` with anchors selected with
-/// Direct Selection and when the values are not valid.
-pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(String, Value)> {
+/// Direct Selection and when the values are not valid. The optional warning belongs to the
+/// preview reply, since the rewritten command has no bounds reference.
+pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(String, Value, bool)> {
     if cmd != "object.setBounds" {
         return None;
     }
@@ -44,7 +45,7 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(
         p.remove(k);
     }
     p.insert("matrix".into(), json!(xf.as_coeffs()));
-    Some(("object.transform".to_string(), Value::Object(p)))
+    Some(("object.transform".into(), Value::Object(p), warns_on_snap(params)))
 }
 
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
@@ -80,11 +81,8 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let d = &s.doc()?.doc;
-    let symbols = aligned_symbols(d);
     let paths = d.index_paths(ids.iter().copied());
-    // A path of a pixel-aligned compound path snaps with the compound path ([`keep_compound_aligned_at`]).
-    let snaps = |id: &NodeId| d.node(*id).is_some_and(|n| snaps_after_edit(n, &symbols)) || paths.get(id).is_some_and(|q| in_aligned_compound(d, q));
-    if !transforms_objects(p) || !ids.iter().any(snaps) {
+    if !transforms_objects(p) || !has_pixel_aligned_art(d, &paths) {
         return Ok(first);
     }
     let Some(frame) = basis_box(d, ids, s.bounds_measure(), page_basis(p)?) else { return Ok(first) };
@@ -135,11 +133,24 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     }
 }
 
+/// A conservative check before building a transformed candidate for size fitting.
+fn has_pixel_aligned_art(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
+    let symbols = aligned_symbols(d);
+    // A path of a pixel-aligned compound path snaps with the compound path.
+    paths.values().any(|q| d.node_at(q).is_some_and(|n| snaps_after_edit(n, &symbols)) || in_aligned_compound(d, q))
+}
+
+/// A requested page reference or explicit origin is used before snapping. The actual edit
+/// reports whether alignment changed the art, including art the edit re-placed on a path.
+fn warns_on_snap(p: &Value) -> bool {
+    transforms_objects(p) && (page_basis(p).unwrap_or(false) || point_param(p, "origin").is_some())
+}
+
 /// The box of objects `ids`, found at `paths` in `d`'s tree, as `object.setBounds` measures it,
 /// square to `frame`, after `xf` and the snap to the pixel grid that follows it ([`transform_node`]),
 /// the snap of a pixel-aligned compound path whose path is among them included
 /// ([`keep_compound_aligned_at`]), and the snap of pixel-aligned symbols' instances. With `typeAreas`,
-/// area type is measured with its frame reshaped, as [`apply_transform`] applies it ([`resize_type_area`]).
+/// area type is measured with its frame reshaped, as [`apply_bounds_transform`] applies it ([`resize_type_area`]).
 fn snapped_box(
     s: &Session,
     p: &Value,
@@ -152,25 +163,29 @@ fn snapped_box(
     let symbols = d.symbol_boxes();
     let to_local = frame.to_doc().inverse();
     let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
-    let areas = bool_or(p, "typeAreas", false);
     let at: Vec<&[usize]> = ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice).collect();
     let mut after = d.clone();
-    for q in &at {
-        if let Some(n) = after.node_mut_at(q)
-            && !(areas && resize_type_area(n, xf))
-        {
-            transform_node(n, xf, sc, true);
-        }
-    }
-    for q in &at {
-        keep_compound_aligned_at(&mut after, q, sc);
-    }
+    transform_and_snap(&mut after, at.iter().copied(), xf, sc, bool_or(p, "typeAreas", false));
     // The pass that follows every edit ([`Session::edit`]): instances of pixel-aligned symbols that the
     // transform leaves at their symbol's natural size go to whole points.
     refresh_pixel_aligned(d, &mut after);
     at.iter()
         .filter_map(|q| after.node_at(q))
         .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
+}
+
+/// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
+fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+    for q in at.clone() {
+        if let Some(n) = d.node_mut_at(q)
+            && !(areas && resize_type_area(n, xf))
+        {
+            transform_node(n, xf, sc, true);
+        }
+    }
+    for q in at {
+        keep_compound_aligned_at(d, q, sc);
+    }
 }
 
 /// [`bounds_transform`] for the width and height `size` in place of those `p` asks for.
@@ -287,11 +302,20 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     } else {
         None
     };
-    let fit_axis =
-        if page && proportional && g.width() > 1e-9 && g.height() > 1e-9 { keys.iter().position(|key| given(p, key)) } else { auto_height_axis };
+    let strokes = options.strokes;
+    let geometric_size = [g.width(), g.height()];
+    // A stroke can supply all of a line's measured width or height.
+    let linked_axis = if page && proportional {
+        let requested = |axis: usize| given(p, keys[axis]);
+        let has_size = |axis: usize| current[axis] > 1e-9;
+        let can_scale = |axis: usize| geometric_size[axis] > 1e-9 || strokes && scaling_margins[axis] > 1e-9;
+        (0..2).find(|&axis| requested(axis) && has_size(axis)).or_else(|| (0..2).find(|&axis| requested(axis))).filter(|&axis| can_scale(axis))
+    } else {
+        None
+    };
+    let fit_axis = linked_axis.or(auto_height_axis);
     let gp = craft_geom::reference_point(g, refi);
     let sp = craft_geom::reference_point(vs, refi);
-    let strokes = options.strokes;
     let closed_fit = |sx, sy| {
         let scale = about(rp, Affine::scale_non_uniform(sx, sy));
         // The geometric reference moves with the art. The scaling margins grow by the strokes'
@@ -314,7 +338,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 target[axis] = size;
                 unlinked_scales(target, g, vs, scaling_margins, fixed_margins, strokes)[axis]
             } else {
-                fit_uniform(size, [g.width(), g.height()][axis], scaling, fixed, strokes)
+                fit_uniform(size, geometric_size[axis], scaling, fixed, strokes)
             };
             let scales = |k| {
                 let mut scales = [k; 2];
@@ -393,9 +417,8 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             }
         }
     };
-    // A scale below `least` of art with a width (height) keeps `least`, and the reference point
-    // moves with the scales as above.
-    let keep = |s: f64, geo: f64| if geo > 1e-9 && (0.0..least).contains(&s) { least } else { s };
+    // Apply the preview minimum to both axes of a linked scale, even if one has no geometry.
+    let keep = |s: f64, geo: f64| if (linked_axis.is_some() || geo > 1e-9) && (0.0..least).contains(&s) { least } else { s };
     let (kx, ky) = (keep(sx, g.width()), keep(sy, g.height()));
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
     let new_rp = if (kx, ky) == (sx, sy) {
@@ -629,7 +652,8 @@ fn set_anchor_bounds(s: &mut Session, p: &Value, ids: Vec<NodeId>, b: Rect) -> R
     let ratio = |size: f64, now: f64| if now > 1e-9 { size / now } else { 1.0 };
     let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width()), ratio(h, b.height())));
     let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
-    apply_transform(s, "Transform", ids, Affine::translate(to - rp) * scale, p, true)
+    let xf = Affine::translate(to - rp) * scale;
+    apply_bounds_transform(s, ids, xf, p, true, warns_on_snap(p))
 }
 
 /// Whether `object.setBounds` params `p` measure the box square to the page (`basis` "page") instead of

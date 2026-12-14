@@ -19,7 +19,7 @@ impl Session {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info.
-    /// Direct-selected anchors use their own bounds. Other selections use [`Session::transform_bounds`].
+    /// With Direct Selection, the bounds include the selected anchors and any objects selected whole.
     /// Returns `None` when the selection has no bounds.
     pub fn selection_page_bounds(&self) -> Option<Rect> {
         let st = self.active()?;
