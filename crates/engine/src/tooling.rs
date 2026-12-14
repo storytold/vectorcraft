@@ -644,8 +644,8 @@ impl Session {
             isolation: st.isolation,
             paint: &self.paint,
             outline: view.outline,
-            artboard_background_visible: view.show_artboards
-                && !(st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent),
+            show_artboards: view.show_artboards,
+            show_transparency_grid: st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent,
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,

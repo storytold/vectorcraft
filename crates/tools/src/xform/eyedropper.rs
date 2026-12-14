@@ -1273,9 +1273,11 @@ impl EyedropperTool {
             }
             let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
             let paper = if cx.doc.setup.simulate_paper { cx.doc.setup.paper() } else { Color::WHITE };
-            let color = if cx.outline {
+            let color = if cx.outline && cx.show_artboards {
                 Color::WHITE
-            } else if !cx.artboard_background_visible || board.color.is_none() {
+            } else if cx.show_artboards && cx.show_transparency_grid {
+                return None;
+            } else if !cx.show_artboards || board.color.is_none() {
                 paper
             } else if cx.doc.setup.simulate_paper {
                 let [r, g, b, _] = paper.to_rgba8(1.0);
@@ -1415,9 +1417,12 @@ mod tests {
         context.outline = true;
         assert_eq!(tool.pointer(&context, &click), white);
         context.outline = false;
-        context.artboard_background_visible = false;
+        context.show_artboards = false;
         assert_eq!(tool.pointer(&context, &click), white);
-        context.artboard_background_visible = true;
+        context.show_artboards = true;
+        context.show_transparency_grid = true;
+        assert!(tool.pointer(&context, &click).is_empty(), "the checkerboard is not a paper color");
+        context.show_transparency_grid = false;
         let outside = PointerEvent::new(PointerKind::Down, -0.000_000_5, at.y);
         assert!(tool.pointer(&context, &outside).is_empty());
         tool.set_option("stop", &json!("gradient"));
