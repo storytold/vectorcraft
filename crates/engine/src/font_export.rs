@@ -462,8 +462,7 @@ fn collect_outlines(
         }
         shapes.entry(ch).or_default().push((pd, rule));
     }
-    let preserve_metric_contours =
-        if features.glyph_metrics.is_empty() { Default::default() } else { features.metric_contour_glyphs(sample.is_some())? };
+    let preserve_metric_contours = if features.glyph_metrics.is_empty() { Default::default() } else { features.metric_contour_glyphs()? };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
             // Bearing measurement needs the source master contours, even when their signed
@@ -498,7 +497,7 @@ fn collect_outlines(
 mod tests {
     use super::*;
 
-    fn metric_artboards(outlines: [(char, BezPath); 2]) -> crate::Result<Document> {
+    fn metric_artboards(outlines: impl IntoIterator<Item = (char, BezPath)>) -> crate::Result<Document> {
         let mut doc = Document::new(600., 1000.);
         let layer = doc.layers[0].id;
         let template = doc.artboards.pop().unwrap();
@@ -514,6 +513,54 @@ mod tests {
             doc.insert(Some(layer), index, node).map_err(|error| bad("document.exportFont", error.to_string()))?;
         }
         Ok(doc)
+    }
+
+    #[test]
+    fn standalone_metrics_export_visible_glyphs_with_zero_signed_area() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut glyph = Rect::new(0., 0., 160., 200.).to_path(0.1);
+        glyph.extend(Rect::new(260., 0., 420., 200.).to_path(0.1).reverse_subpaths());
+        assert_eq!(glyph.area(), 0.);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [false, true] {
+            let result = session.execute(
+                command,
+                &json!({"format":"ttf","family":"Visible Fill","autoSpace":auto_space,"features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)), (30, 450, Some(600)), "auto spacing {auto_space}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weight_base_auto_space_matches_export_when_only_its_master_has_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let visible = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let canceled = Rect::new(-100., 0., -50., 200.).to_path(0.1);
+        let mut master = visible.clone();
+        master.extend(canceled.iter());
+        master.extend(canceled.reverse_subpaths());
+        let doc = metric_artboards([('A', master.clone()), ('B', master), ('V', visible)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B","glyphMetrics":{"B":{"advance":600,"leftBearing":30}}});
+        let result = session.execute(command, &json!({"format":"ttf","family":"Master Spacing","autoSpace":true,"margin":50,"features":features}))?;
+        let bytes =
+            result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        assert_eq!(face.glyph_hor_advance(glyph), Some(400));
+        let suggestions =
+            session.execute("document.suggestKerning", &json!({"sample":"VA","autoSpace":true,"margin":50,"gap":50,"features":features}))?;
+        assert_eq!(suggestions["pairs"].as_str(), Some("VA -150"));
+        Ok(())
     }
 
     #[test]
