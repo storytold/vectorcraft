@@ -335,11 +335,13 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut points = 8;
     let mut contours = 2;
     let mut right = 600 - bounds.x_max;
+    let mut cff_glyphs = Vec::new();
     for (&ch, (path, width)) in letters.iter() {
         let offset = letters.plan.bearing_offset(ch);
         let bbox = if cff {
-            let path = crate::font_formats::position_outline(path, offset)?;
-            crate::font_formats::cubic_bounds(&path).map_err(|e| format!("{e}\n{ch}"))?
+            let (bbox, program) = crate::font_formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
+            cff_glyphs.push((ch, program));
+            bbox
         } else {
             let g = match letters.plan.masters.get(&ch) {
                 Some(master) => masters(path, &letters[master].0).map(|(regular, _)| regular),
@@ -450,7 +452,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         .map_err(|e| e.to_string())?;
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
-        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(letters, family, [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])?);
+        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])?);
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }

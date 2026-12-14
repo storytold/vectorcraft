@@ -177,9 +177,8 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             })
         } else {
             crate::font_formats::cubic_bounds(&normalized).and_then(|bounds| {
-                let placed = crate::font_formats::position_outline(&normalized, i32::from(bearing) - i32::from(bounds.x_min))?;
-                crate::font_formats::cubic_bounds(&placed)?;
-                crate::font_formats::charstring(&placed, advance as u16).map(|_| ())
+                let offset = i32::from(bearing) - i32::from(bounds.x_min);
+                crate::font_formats::cff_glyph(&normalized, advance as u16, offset).map(|_| ())
             })
         };
         positioned.map_err(|error| format!("The imported glyph cannot be exported with its original metrics.\n{ch} {error}"))?;
