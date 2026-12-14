@@ -14759,12 +14759,13 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
 picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?}` →
-`{pages, path | dataBase64, bytes, warnings}`; `print.preview {settings?}`
+`{pages, path | dataBase64, bytes, warnings}`; `print.preview {settings?, format?}`
 answers what it would print without writing it: `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings}`. `print.setup {settings?}` saves the
+settings}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+`print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
 `width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
 the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps

@@ -471,8 +471,11 @@ impl<'a> Job<'a> {
         set.check()?;
         let doc = printed_document(doc, set);
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
+        if postscript && !separations && !set.color.profile.trim().is_empty() {
+            setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
+        }
+        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
         setting_notes.extend(more);
         let inks: Vec<PrintInk> = document_inks.iter().filter(|i| !i.convert_to_process).cloned().collect();
@@ -536,12 +539,12 @@ impl<'a> Job<'a> {
     }
 }
 
-/// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
+/// What printing `doc` as a PDF with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
     preview_for_output(doc, set, false)
 }
 
-/// The same preview with setting notes for the selected PDF or PostScript output.
+/// Print layout and setting notes for PDF or, when `postscript` is true, PostScript.
 pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, postscript)?;
     let sheets = job

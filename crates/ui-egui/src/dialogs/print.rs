@@ -992,7 +992,7 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
     }
 }
 
-/// Cache successful previews; retry failed PPD previews independently of metadata reads.
+/// Cache the preview for the selected output and retry failed PPD reads independently of metadata.
 fn load_preview(
     app: &mut VectorcraftApp,
     open: &mut Open,
@@ -1992,19 +1992,24 @@ mod ppd_refresh_tests {
         let failed = open.preview.as_ref().unwrap().1.clone();
         assert!(!load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, now), "a format change refreshes a failed preview immediately");
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        let failed = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, now));
+        assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
         let retry = now + crate::print::PPD_RETRY;
-        assert!(load_preview(&mut app, &mut open, &settings, false, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert_eq!(open.preview_failed, Some(retry));
         std::fs::write(&path, contents).unwrap();
         let info = ppd_of(&mut app, path.to_str().unwrap());
         assert_eq!(info, open.ppd.1, "restored metadata is unchanged");
-        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, retry));
-        assert!(load_preview(&mut app, &mut open, &settings, false, doc, retry + crate::print::PPD_RETRY));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY));
         assert!(open.preview.as_ref().unwrap().1.is_ok());
         assert!(open.preview_failed.is_none());
         let successful = open.preview.as_ref().unwrap().1.clone();
-        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, retry + crate::print::PPD_RETRY * 2));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY * 2));
         assert!(Arc::ptr_eq(&successful, &open.preview.as_ref().unwrap().1));
         // Settings without a PPD do not repeatedly retry a persistent settings error.
         let invalid = json!({"copies": 0, "ppd": {"path": ""}});

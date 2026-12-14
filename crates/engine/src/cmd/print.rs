@@ -228,7 +228,7 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "print.preview";
     let doc = &s.doc()?.doc;
-    let postscript = to_postscript(C, str_param(p, "format"), None)?;
+    let postscript = to_postscript(C, p.get("format"), None)?;
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
     let (laid, ppd) = laid_out(C, set.clone())?;
@@ -317,13 +317,13 @@ fn type_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> Vec<Stri
 
 const PRINT: &str = "file.print";
 
-/// Whether to use PostScript: `format`, else a `.ps` output path if there is one.
-fn to_postscript(cmd: &str, format: Option<&str>, path: Option<&str>) -> Result<bool> {
+/// Whether to use PostScript. A named format takes precedence over the path's `.ps` suffix.
+fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
     match format {
-        None => Ok(path.is_some_and(|path| extension(path) == "ps")),
-        Some("postscript") => Ok(true),
-        Some("pdf") => Ok(false),
-        Some(f) => Err(bad(cmd, format!("format `{f}`: pdf or postscript"))),
+        None | Some(Value::Null) => Ok(path.is_some_and(|path| extension(path) == "ps")),
+        Some(Value::String(f)) if f == "postscript" => Ok(true),
+        Some(Value::String(f)) if f == "pdf" => Ok(false),
+        Some(f) => Err(bad(cmd, format!("format `{}`: pdf or postscript", super::fileio::dxf::text(f)))),
     }
 }
 
@@ -332,7 +332,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
     }
-    let postscript = to_postscript(PRINT, str_param(p, "format"), str_param(p, "path"))?;
+    let postscript = to_postscript(PRINT, p.get("format"), str_param(p, "path"))?;
     let spooler_copies = switch_or(p, "spoolerCopies", false, PRINT)?;
     if spooler_copies && (postscript || str_param(p, "path").is_some()) {
         return Err(bad(PRINT, "spoolerCopies is for a PDF that goes to a print queue: a file holds every copy"));
@@ -470,9 +470,6 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         if transparent {
             warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
         }
-    }
-    if !set.color.profile.trim().is_empty() && set.output.mode == vectorcraft_pdf::OutputMode::Composite {
-        setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".to_string());
     }
     let flatness = (!set.graphics.auto_flatness).then_some(set.graphics.flatness);
     let fonts = match set.graphics.fonts {
