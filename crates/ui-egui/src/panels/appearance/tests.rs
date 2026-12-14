@@ -1,6 +1,7 @@
 use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
+use egui::vec2;
 
 #[test]
 fn halftone_inline_editor_normalizes_stored_style_case() {
@@ -30,6 +31,47 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
     let s = &app.ui.appearance_panel.selection;
     (s.items.clone(), s.lead, s.anchor)
+}
+
+/// A row link opened by a real pointer click lays out its panel in a wider window than the dock.
+fn row_popup_height(link: &str, id: &str, title: &str, window_height: f32) -> f32 {
+    use std::{cell::Cell, rc::Rc};
+
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::Env;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.run("stroke.set", json!({"weight": 3})).unwrap();
+    if crate::panel_docking::showing(&app.ui, id) {
+        app.run("window.panel.close", json!({"panel": id})).unwrap();
+    }
+    let dock_width = Rc::new(Cell::new(0.0));
+    let measured = Rc::clone(&dock_width);
+    let mut panel = Panel::showing(app, move |app, ui| {
+        let width = Env::of(ui).tokens.tokens().size.dock.column;
+        measured.set(width);
+        ui.allocate_ui(vec2(width, ui.available_height()), |ui| show(app, ui));
+    });
+    panel.room(vec2(1000.0, window_height)).frame();
+    assert_eq!(panel.ctx().content_rect().height(), window_height);
+    panel.click_role(link, Role::LINK);
+    panel.advance(1.0);
+    panel.frame();
+    panel.frame();
+    let dialog = panel.rect_role(title, Role::DIALOG);
+    assert!(dialog.is_positive(), "{title} has visible bounds");
+    assert!(dialog.width() + 0.5 >= dock_width.get(), "{title}: dialog width {} is below the dock width {}", dialog.width(), dock_width.get());
+    dialog.height()
+}
+
+/// Appearance row editors have room for a dock column of controls and fit their height to the content.
+#[test]
+fn appearance_row_popups_use_dock_width_and_fit_their_contents() {
+    for (link, id, title) in [("Fill:", "color", "Color"), ("Stroke:", "stroke", "Stroke"), ("Opacity:", "transparency", "Transparency")] {
+        let short = row_popup_height(link, id, title, 760.0);
+        let tall = row_popup_height(link, id, title, 1320.0);
+        assert!((short - tall).abs() <= 1.0, "{title} must fit its content at either height, got {short} and {tall}");
+    }
 }
 
 /// Every footer action is announced as a button named by its label, and none announces a pressed state: they are

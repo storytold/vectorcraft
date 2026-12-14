@@ -249,6 +249,18 @@ pub(crate) fn collect(app: &mut VectorcraftApp, ids: Option<&[u64]>, single: boo
     }
 }
 
+/// `ui.collectForExport`: collects art as assets with `assets.add` (params `p`: its `ids` and `multiple`), then shows
+/// the Asset Export panel with those assets selected, also when they were assets already (`added: 0`, no undo
+/// step). A `multiple` other than true, false or null (null: as omitted) is refused before anything runs, and when
+/// `assets.add` refuses the call the panel is left as it was. Returns `assets.add`'s answer.
+pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    crate::menus::run::opt_bool(p, "multiple")?;
+    let answer = app.run("assets.add", p.clone())?;
+    crate::panel_docking::reveal_panel(app, ID)?;
+    select(app, assets_of(&answer));
+    Ok(answer)
+}
+
 /// Does the export of 3D asset `asset` draw a texture for the graphics mapped onto its faces
 /// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? Only objects whose 3D effects map graphics
 /// are built to find out.

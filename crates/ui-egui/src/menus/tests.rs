@@ -165,6 +165,47 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 #[test]
+fn the_type_menu_closes_a_submenu_when_its_row_scrolls_out_of_view() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const SUBMENU: &str = "Insert Break Character";
+    const CHILD: &str = "Forced Line Break";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let text = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.room(egui::vec2(800.0, 600.0)).frame();
+    menu.click("Type");
+
+    assert!(menu.seen_rect_role(SUBMENU, Role::MENU_ITEM).is_some(), "the Insert Break Character row starts visible");
+    menu.hover(SUBMENU);
+    menu.frame();
+    assert!(menu.count_named(CHILD) > 0, "hovering opens the real submenu");
+
+    let back = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).expect("the Type menu overflows");
+    let forward = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_FORWARD).expect("the lower scrolling strip");
+    let scrolled_out = |menu: &Panel| menu.count_named(SUBMENU) == 0 || menu.rect_role(SUBMENU, Role::MENU_ITEM).bottom() <= back.bottom();
+    for _ in 0..80 {
+        menu.advance(0.1);
+        menu.frame_with(vec![egui::Event::PointerMoved(forward.center())]);
+        if scrolled_out(&menu) {
+            break;
+        }
+    }
+    assert!(scrolled_out(&menu), "the Type menu scrolled the opener outside its visible rows");
+    menu.frame();
+    assert!(menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).is_some(), "the parent menu remains open");
+    assert_eq!(menu.count_named(CHILD), 0, "the submenu closes after its opener scrolls out");
+}
+
+#[test]
 fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -428,6 +469,19 @@ fn a_new_font_rebuilds_the_menus() {
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
+}
+
+#[test]
+fn create_font_is_enabled_only_with_an_active_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
+    assert!(!enabled(&app, "type.createFont"), "Create Font needs an open drawing");
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert!(enabled(&app, "type.createFont"));
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
 }
 
 #[test]
@@ -837,18 +891,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
