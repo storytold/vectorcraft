@@ -152,19 +152,69 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
     }
 }
 
-/// Whether one of `files`, the plate files of their own a separated image was read from
-/// ([`ImageBlob::plate_files`]), next to the DCS file at `main`, is gone or changed since.
-/// The missing-link overlay compares only stamps, so it never reads the contents on each look.
-pub(crate) fn plate_files_changed(files: &[PlateFile], main: &str, compare_content: bool) -> bool {
-    files.iter().any(|f| {
-        let Ok((path, _)) = plate_path(Some(main), &f.name) else { return true };
-        let Some((size, modified)) = fileio::file_stamp(&path) else { return true };
-        size != f.size
-            || modified.unwrap_or(0) != f.modified
-            || (compare_content
-                && size <= MAX_PLATE_FILE
-                && f.hash.as_deref().is_some_and(|hash| fileio::hash_file(&path, size).is_some_and(|seen| seen != hash)))
-    })
+#[derive(PartialEq, Eq)]
+pub(crate) enum PlateComparison {
+    Unchanged,
+    Changed,
+    CouldNotRead,
+}
+
+/// Compare external plates next to the DCS file. The missing-link overlay only compares stamps.
+pub(crate) fn compare_plate_files(files: &[PlateFile], main: &str, compare_content: bool) -> PlateComparison {
+    let mut result = PlateComparison::Unchanged;
+    for f in files {
+        let Ok((path, _)) = plate_path(Some(main), &f.name) else { return PlateComparison::Changed };
+        let Some((size, modified)) = fileio::file_stamp(&path) else { return PlateComparison::Changed };
+        if size != f.size || modified.unwrap_or(0) != f.modified {
+            return PlateComparison::Changed;
+        }
+        if compare_content
+            && size <= MAX_PLATE_FILE
+            && let Some(hash) = f.hash.as_deref()
+        {
+            match plate_hash(&path, size) {
+                Some(seen) if seen != hash => return PlateComparison::Changed,
+                Some(_) => {}
+                None => result = PlateComparison::CouldNotRead,
+            }
+        }
+    }
+    result
+}
+
+fn plate_hash(path: &str, size: u64) -> Option<String> {
+    #[cfg(test)]
+    if FingerprintFailure::blocked(path) {
+        return None;
+    }
+    fileio::hash_file(path, size)
+}
+
+/// Inject a fingerprint read failure for one fixture without changing its metadata.
+#[cfg(test)]
+pub(crate) struct FingerprintFailure(std::path::PathBuf);
+
+#[cfg(test)]
+static FAILED_FINGERPRINTS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl FingerprintFailure {
+    pub(crate) fn for_path(path: &str) -> Self {
+        let path = std::path::PathBuf::from(path);
+        FAILED_FINGERPRINTS.lock().unwrap().push(path.clone());
+        Self(path)
+    }
+
+    fn blocked(path: &str) -> bool {
+        FAILED_FINGERPRINTS.lock().unwrap().iter().any(|failed| failed.as_path() == std::path::Path::new(path))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FingerprintFailure {
+    fn drop(&mut self) {
+        FAILED_FINGERPRINTS.lock().unwrap().retain(|failed| *failed != self.0);
+    }
 }
 
 /// Add `spots` to `d` as spot swatches, each whose name no swatch has, in its process equivalent.

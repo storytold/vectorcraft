@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::cmd::links::{LinkBase, PlateLink};
+use crate::cmd::links::{LinkBase, PlateChecks, PlateLink};
 use crate::{Result, Session};
 
 /// A file's last observed metadata and content.
@@ -92,7 +92,7 @@ pub(crate) struct PlateScan {
 /// The fingerprint result can be reused across snapshots with identical external links.
 struct PlateContent {
     links: Vec<PlateLink>,
-    changed: BTreeSet<vectorcraft_doc::NodeId>,
+    checks: PlateChecks,
     read_bytes: u64,
 }
 
@@ -108,7 +108,7 @@ impl PlateScan {
 
 impl PlateContent {
     fn due(&self, age: Duration) -> bool {
-        !self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || age >= Duration::from_secs(30))
+        !self.checks.pending.is_empty() || (!self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || age >= Duration::from_secs(30)))
     }
 
     fn reusable(&self, links: &[PlateLink], age: Duration) -> bool {
@@ -116,8 +116,8 @@ impl PlateContent {
     }
 
     fn read(links: Vec<PlateLink>, base: LinkBase) -> Arc<Self> {
-        let (changed, read_bytes) = crate::cmd::links::changed_plate_links(&links, base);
-        Arc::new(Self { links, changed, read_bytes })
+        let (checks, read_bytes) = crate::cmd::links::check_plate_links(&links, base);
+        Arc::new(Self { links, checks, read_bytes })
     }
 }
 
@@ -353,21 +353,22 @@ impl Session {
         if let Some(plates) = plates
             && self.active().is_some_and(|st| plates.matches(st))
         {
+            self.plate_scan_requested |= !plates.content.checks.pending.is_empty();
             self.plate_scan = Some(plates);
         }
         Some(self.apply_link_stamps(uid, stamps, false))
     }
 
     /// A completed DCS check is reusable only for the document that supplied its link paths and plate hashes.
-    pub(crate) fn scanned_plate_links(&self) -> Option<&BTreeSet<vectorcraft_doc::NodeId>> {
+    pub(crate) fn scanned_plate_links(&self) -> Option<&PlateChecks> {
         let scan = self.plate_scan.as_ref()?;
-        self.active().filter(|st| scan.matches(st)).map(|_| &scan.content.changed)
+        self.active().filter(|st| scan.matches(st)).map(|_| &scan.content.checks)
     }
 
     /// Reuse the last result across edits that leave the external plate links unchanged.
-    pub(crate) fn scanned_plate_links_after_edit(&self, links: &[PlateLink]) -> Option<&BTreeSet<vectorcraft_doc::NodeId>> {
+    pub(crate) fn scanned_plate_links_after_edit(&self, links: &[PlateLink]) -> Option<&PlateChecks> {
         let scan = self.plate_scan.as_ref()?;
-        self.active().filter(|st| scan.same_origin(st) && scan.content.links.as_slice() == links).map(|_| &scan.content.changed)
+        self.active().filter(|st| scan.same_origin(st) && scan.content.links.as_slice() == links).map(|_| &scan.content.checks)
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next
@@ -469,7 +470,7 @@ mod plate_cache_tests {
                 files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
             }]
         };
-        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), read_bytes: 8 * 1024 * 1024 };
+        let cached = PlateContent { links: links("img0000000000000001"), checks: PlateChecks::default(), read_bytes: 8 * 1024 * 1024 };
         let during_cooldown = Duration::from_secs(29);
         assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
         assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));

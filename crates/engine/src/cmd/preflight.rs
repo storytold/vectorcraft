@@ -1,12 +1,11 @@
 //! Production preflight: the existing output-aware type walk, linked-file probes and image
 //! resolution calculation, returned as findings that the interface can locate and recheck.
 
-use std::collections::BTreeSet;
-
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::links::{LinkBase, PlateChecks, check_plate_links, plate_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -25,28 +24,28 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None, &BTreeSet::new())
+    check_with_plates(s, p, None)
 }
 
 impl Session {
     /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
-        let (scanned, pending) = if let Some(scanned) = self.scanned_plate_links() {
-            (scanned.clone(), BTreeSet::new())
+        let checks = if let Some(checks) = self.scanned_plate_links() {
+            checks.clone()
         } else {
-            let links = super::links::plate_links(&self.doc()?.doc);
-            if let Some(scanned) = self.scanned_plate_links_after_edit(&links) {
-                (scanned.clone(), BTreeSet::new())
+            let links = plate_links(&self.doc()?.doc);
+            if let Some(checks) = self.scanned_plate_links_after_edit(&links) {
+                checks.clone()
             } else {
-                (BTreeSet::new(), links.into_iter().flat_map(|link| link.ids).collect())
+                PlateChecks { pending: links.into_iter().flat_map(|link| link.ids).collect(), ..PlateChecks::default() }
             }
         };
-        check_with_plates(self, p, Some(&scanned), &pending)
+        check_with_plates(self, p, Some(checks))
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>, pending_plates: &BTreeSet<NodeId>) -> Result<Value> {
+fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -59,7 +58,9 @@ fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeI
         Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
-    let statuses = super::links::statuses_with_plates(s.doc()?, scanned);
+    let st = s.doc()?;
+    let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st)).0);
+    let statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
         super::print::preflight_context(s, &indices)?
     } else {
@@ -101,7 +102,7 @@ fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeI
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(source.0);
                 findings.push(f);
-            } else if pending_plates.contains(&source) {
+            } else if checks.pending.contains(&source) {
                 links_unchecked += 1;
             }
         }

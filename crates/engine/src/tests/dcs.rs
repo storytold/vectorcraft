@@ -394,10 +394,15 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
     s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 10, "height": 10})).unwrap();
     assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1, "a drawing edit keeps the warning");
+    let view_statuses = |s: &mut Session| {
+        [s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone(), s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"].clone()]
+    };
+    assert_eq!(view_statuses(&mut s), [json!("modified"), json!("modified")], "both views keep the warning across an unrelated edit");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
     assert_eq!(s.execute("addon.select.byLinkStatus", &json!({"status": "modified"})).unwrap()["selected"], json!([id.0]));
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));
+    assert_eq!(view_statuses(&mut s), [json!("ok"), json!("ok")], "updating the link clears the old warning before the next scan");
     assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "an updated link has a new fingerprint");
     s.start_link_scan();
     s.wait_link_scan();
@@ -412,6 +417,52 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
     std::fs::remove_file(dir.join("pic.C")).unwrap();
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified", "a plate file that is gone");
+}
+
+#[test]
+fn an_unreadable_plate_stays_unchecked_until_a_scan_can_read_it() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-unreadable");
+    // A failed check for a large plate must bypass the successful-scan cooldown.
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let plate = write(&dir, "pic.C", &bytes);
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let id = image_of(&s, &placed["ids"][0]).id;
+    let params = json!({"output": "screen"});
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("the background scan completed").unwrap();
+    };
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap())["status"], "passed");
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending);
+
+    let fault = FingerprintFailure::for_path(&plate);
+    scan(&mut s);
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending, "the worker could not verify the fingerprint");
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap()), pending, "explicit Preflight also leaves the plate unchecked");
+
+    let before = std::fs::metadata(&plate).unwrap();
+    let mut rewritten = plate_eps([255, 255, 255, 0]).into_bytes();
+    rewritten.resize(bytes.len(), b' ');
+    std::fs::write(&plate, rewritten).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+    drop(fault);
+    scan(&mut s);
+    assert_eq!(s.links_view_info(&json!({"id": id.0})).unwrap()["status"], "modified", "the next scan retried the pending plate");
+    let report = s.preflight_panel_report(&params).unwrap();
+    assert_eq!(link_check(report.clone())["status"], "failed");
+    assert_eq!(report["findings"][0]["code"], "modifiedLink");
 }
 
 #[test]

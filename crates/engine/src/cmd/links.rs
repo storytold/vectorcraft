@@ -37,6 +37,7 @@ use vectorcraft_doc::{
 };
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
+use super::place::dcs::{PlateComparison, compare_plate_files};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -679,7 +680,7 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     let l = &g.link;
     if !g.plate_files.is_empty()
         && (scanned.is_some_and(|ids| g.ids.iter().any(|id| ids.contains(id)))
-            || super::place::dcs::plate_files_changed(&g.plate_files, &f.path, scanned.is_none()))
+            || compare_plate_files(&g.plate_files, &f.path, scanned.is_none()) == PlateComparison::Changed)
     {
         return (Status::Modified, Some(f));
     }
@@ -705,7 +706,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
     probe_gate::hold(&g.link.path);
     let Some(f) = locate(&g.link, base) else { return true };
     let l = &g.link;
-    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path, false) {
+    if !g.plate_files.is_empty() && compare_plate_files(&g.plate_files, &f.path, false) == PlateComparison::Changed {
         return false;
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
@@ -2948,18 +2949,28 @@ pub(crate) fn plate_links(doc: &Document) -> Vec<PlateLink> {
         .collect()
 }
 
-/// Linked separated images whose external plate data differs, and the total size of the fingerprinted plates.
-pub(crate) fn changed_plate_links(links: &[PlateLink], base: LinkBase) -> (BTreeSet<NodeId>, u64) {
-    let mut changed = BTreeSet::new();
+#[derive(Clone, Default)]
+pub(crate) struct PlateChecks {
+    pub(crate) changed: BTreeSet<NodeId>,
+    pub(crate) pending: BTreeSet<NodeId>,
+}
+
+/// Check external plate contents and total the size of the fingerprinted plates.
+pub(crate) fn check_plate_links(links: &[PlateLink], base: LinkBase) -> (PlateChecks, u64) {
+    let mut checks = PlateChecks::default();
     let mut bytes = 0u64;
     for g in links {
         let hashed = g.files.iter().filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
         bytes = bytes.saturating_add(hashed);
-        if locate(&g.link, base).is_some_and(|main| super::place::dcs::plate_files_changed(&g.files, &main.path, true)) {
-            changed.extend(g.ids.iter().copied());
+        if let Some(main) = locate(&g.link, base) {
+            match compare_plate_files(&g.files, &main.path, true) {
+                PlateComparison::Changed => checks.changed.extend(g.ids.iter().copied()),
+                PlateComparison::CouldNotRead => checks.pending.extend(g.ids.iter().copied()),
+                PlateComparison::Unchanged => {}
+            }
         }
     }
-    (changed, bytes)
+    (checks, bytes)
 }
 
 /// Missing placed objects, using the same file resolution as the Links panel. Hidden ones are
@@ -3707,13 +3718,18 @@ impl Session {
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
         let empty = BTreeSet::new();
-        list_with_plates(self, p, Some(self.scanned_plate_links().unwrap_or(&empty)))
+        let scanned = self.plate_checks_for_links().map_or(&empty, |checks| &checks.changed);
+        list_with_plates(self, p, Some(scanned))
     }
 
     /// Inspect a link for a desktop view using the worker’s DCS content checks.
     pub fn links_view_info(&mut self, p: &Value) -> Result<Value> {
-        let scanned = self.scanned_plate_links().cloned().unwrap_or_default();
+        let scanned = self.plate_checks_for_links().map(|checks| checks.changed.clone()).unwrap_or_default();
         info_with_plates(self, p, Some(&scanned))
+    }
+
+    fn plate_checks_for_links(&self) -> Option<&PlateChecks> {
+        self.scanned_plate_links().or_else(|| self.scanned_plate_links_after_edit(&plate_links(&self.active()?.doc)))
     }
 }
 
