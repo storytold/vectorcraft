@@ -2296,13 +2296,7 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
     assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
     let shift_hold = egui::Modifiers { shift: true, ..hold };
-    let key = |pressed| egui::Event::Key {
-        key: egui::Key::F7,
-        physical_key: Some(egui::Key::F7),
-        pressed,
-        repeat: false,
-        modifiers: shift_hold,
-    };
+    let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
     frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
     frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
