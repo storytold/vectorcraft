@@ -2,7 +2,7 @@ use craft::behavior::IconId;
 use craft::draw::ui::transform::TransformGroups;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Gap, LeastWidth, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{Bind, Gap, LeastWidth, MemoProps, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -179,8 +179,9 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut ran = None;
     ranked(ui, rank::SNAPPING, |ui| {
         let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
+        let checks = SnapChecks::of(app);
         Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-            ran = snapping_menu_contents(app, ui);
+            ran = snapping_menu_contents(checks, ui);
         });
     });
     if let Some((id, params)) = ran {
@@ -188,26 +189,62 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The same live command menu in the Control and Status bars.
-pub(super) fn snapping_menu_contents(app: &VectorcraftApp, ui: &mut Ui) -> Option<(&'static str, Value)> {
+/// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
+#[derive(Clone, Copy, MemoProps)]
+pub(super) struct SnapChecks {
+    /// View › Smart Guides.
+    pub(super) smart_guides: bool,
+    /// View › Snap to Point.
+    pub(super) snap_to_point: bool,
+    /// View › Snap to Grid.
+    pub(super) snap_to_grid: bool,
+    /// View › Snap to Pixel.
+    snap_to_pixel: bool,
+    /// View › Snap to Glyph.
+    snap_to_glyph: bool,
+    /// The Alignment Guides preference.
+    alignment_guides: bool,
+    /// The Snap to Tangent preference.
+    snap_tangent: bool,
+    /// The Snap to Perpendicular preference.
+    snap_perpendicular: bool,
+}
+
+impl SnapChecks {
+    /// The checks as `app` has them.
+    pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
+        let (view, prefs) = (&app.ui.view, &app.session.prefs);
+        SnapChecks {
+            smart_guides: view.smart_guides,
+            snap_to_point: view.snap_to_point,
+            snap_to_grid: view.snap_to_grid,
+            snap_to_pixel: view.snap_to_pixel,
+            snap_to_glyph: view.snap_to_glyph,
+            alignment_guides: prefs.alignment_guides,
+            snap_tangent: prefs.snap_tangent,
+            snap_perpendicular: prefs.snap_perpendicular,
+        }
+    }
+}
+
+/// The same live command menu in the Control and Status bars, with the rows checked as `checks` has them.
+pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let toggle = |label, id, on| CommandRow { label, check: Some(on), id, params: json!({}) };
     let preference =
         |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
-    let view = &app.ui.view;
-    let prefs = &app.session.prefs;
     let sections = [
         vec![
-            toggle(tl!("Smart Guides"), "view.smartGuides", view.smart_guides),
-            toggle(tl!("Snap to Point"), "view.snapToPoint", view.snap_to_point),
-            toggle(tl!("Snap to Grid"), "view.snapToGrid", view.snap_to_grid),
-            toggle(tl!("Snap to Pixel"), "view.snapToPixel", view.snap_to_pixel),
-            toggle(tl!("Snap to Glyph"), "view.snapToGlyph", view.snap_to_glyph),
+            toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
+            toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
+            toggle(tl!("Snap to Grid"), "view.snapToGrid", checks.snap_to_grid),
+            toggle(tl!("Snap to Pixel"), "view.snapToPixel", checks.snap_to_pixel),
+            toggle(tl!("Snap to Glyph"), "view.snapToGlyph", checks.snap_to_glyph),
             CommandRow { label: tl!("Pixel Snapping Options…"), check: None, id: "view.snapToPixel.options", params: json!({}) },
         ],
         vec![
-            preference(tl!("Alignment Guides"), "alignmentGuides", prefs.alignment_guides),
-            preference(tl!("Snap to Tangent"), "snapTangent", prefs.snap_tangent),
-            preference(tl!("Snap to Perpendicular"), "snapPerpendicular", prefs.snap_perpendicular),
+            preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
+            preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
         ],
     ];
     let mut ran = None;
@@ -286,7 +323,9 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::paint_chip(app, ui, false);
         crate::panels::paint_chip(app, ui, true);
     });
-    ranked(ui, rank::GROUP, |ui| stroke_panel::link_field(app, ui, tl!("Stroke:"), weight));
+    ranked(ui, rank::GROUP, |ui| {
+        stroke_panel::link_field(app, ui, tl!("Stroke:"), weight);
+    });
     ranked(ui, rank::DETAIL, |ui| stroke_panel::profile_select(app, ui));
 }
 

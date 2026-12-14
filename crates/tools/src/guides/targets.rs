@@ -924,6 +924,15 @@ impl Targets {
     /// a segment, a construction guide or a target's line), whether or not its guides show. A
     /// point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+        self.snap_result(p, from, tol, true)
+    }
+
+    /// The same snap, counting a construction line alone as direction rather than a target.
+    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+        self.snap_result(p, from, tol, false)
+    }
+
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, bool) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -955,15 +964,15 @@ impl Targets {
         }
         // A construction guide through the point it leaves, else a dragged segment's extension:
         // it lands on the guide, sliding into line with a target crossing it nearby.
-        if let Some((at, dir, q)) = from
-            .and_then(|f| f.construction(p, tol).map(|(dir, q)| (f.at, dir, q)))
-            .or_else(|| self.extension(p, tol))
-            .or_else(|| self.on_angled(p, tol))
+        if let Some((at, dir, q, own_construction)) = from
+            .and_then(|f| f.construction(p, tol).map(|(dir, q)| (f.at, dir, q, true)))
+            .or_else(|| self.extension(p, tol).map(|(at, dir, q)| (at, dir, q, false)))
+            .or_else(|| self.on_angled(p, tol).map(|(at, dir, q)| (at, dir, q, false)))
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
                 Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), true),
-                None => (q, vec![construction(q)], true),
+                None => (q, vec![construction(q)], construction_target || !own_construction),
             };
         }
         let (out, ov, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);

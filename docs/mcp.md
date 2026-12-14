@@ -774,6 +774,10 @@ while an export runs (#2165, #2171, #2172):
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
   same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
   the app cannot be told to stop what it started.
+  Print jobs also check for cancellation while reading separated image plates and between output
+  sheets. In headless mode, the existing output file stays intact if the job observes cancellation
+  before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
+  the app can finish the print job and replace the file.
 - **Progress.** A request with `_meta.progressToken` gets `notifications/progress`
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
@@ -6329,9 +6333,9 @@ the window's edge.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, shows the tool icons of version 0.24, where tools added since then keep their current icon;
-`current` shows this version's tool icons. Preferences saved without the key use `classic`. The change shows at once
-and is saved with the preferences. Any other value is an error and changes nothing.
+`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon. Other tools
+keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
@@ -6883,9 +6887,11 @@ already walks Image Trace. Short agent entry points:
   Options and Hide Options items set, largest first, and the smallest is followed by the largest. Align, Attributes,
   Character, Color, Flattener Preview, Gradient, Info, Paragraph, Stroke and Transform have two sizes (options shown,
   options hidden). Transparency has three: thumbnails and options, thumbnails alone, and neither. A panel whose
-  states match none of its sizes goes to its largest. An unknown panel or a panel without display sizes is an error,
-  and then nothing changes. It answers `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes
-  and the panels that have them are VectorCraft's own.
+  states match none of its sizes goes to its largest. Character and Paragraph need a text context: selected text,
+  a caret while editing a text object, or a selected group containing text. Flattener Preview needs a
+  document, and Transform needs its object controls. A panel that cannot change size in the current context returns
+  an error and keeps its saved size, as does an unknown panel or a panel without display sizes. It answers
+  `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes and the panels that have them are VectorCraft's own.
 - The Brushes panel menu's Select All Unused: `brush.unused` (a query) lists the brushes no stroke paints with, in
   library order, and the panel selects them. Strokes in the art (opacity masks included), symbols, graph designs,
   pattern tiles (with the tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
@@ -7451,7 +7457,9 @@ already walks Image Trace. Short agent entry points:
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
   sends no `to`, and neither does the step. These are VectorCraft's own rules. A
-  View menu step plays as `ui.action.play` describes. With `set` and `action`, the
+  View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
+  Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
+  current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
   step goes into that action, after step `step`, else after its last step, becomes the panel's selected step, and the
   command returns `{set, action, step}`. Without them it goes into the recording in progress and returns
   `{recording: true}`. A command no such item runs, params that are not an object, an index past the last set, action
@@ -9602,6 +9610,12 @@ and `layerRows`, the rows highlighted in the panel.
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.
+  The Label Color submenu at the end of a layer or sublayer row's menu, and the label colors of the eye's menu, run
+  `layer.setProps {ids, color}` on the layer rows they act on (every highlighted layer when the row is one of them),
+  one undo step. Each label sets a layer color: Red, Orange, Yellow, Green, Blue, Magenta, Violet and Gray set the
+  color of the same name, Seafoam sets Teal, Indigo sets Dark Blue, Fuchsia sets Purple, and No Color sets Light
+  Blue. A layer of one of those colors shows its label in the eye cell and checks it in the submenu; a layer of any
+  other color checks No Color. Object, group, guide and spine rows have no Label Color submenu.
   A ruler guide's row has its own eye and lock: `ids` may name ruler guides (their `id` in `guide.list`), which take
   `visible` and `locked`. They can be changed while the guide's layer is hidden or locked, and the guide shows
   or can be edited only when its layer allows it as well. Alt-click on a guide row's eye or lock acts on the other
@@ -9643,6 +9657,8 @@ and `layerRows`, the rows highlighted in the panel.
   started),
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the
   one frontmost in the stacking order, whatever order they were selected in; an `id` locates that object instead;
+  Locate Object in the panel menu and in the menu of a layer, object, ruler guide or blend spine row sends no `id`,
+  so it finds the selection whichever row was right-clicked, and is off with nothing selected;
   the panel opens the rows around it;
   it scrolls to the row on every call when the row is in the list, also when the row was already highlighted;
   Show Layers Only, a search, the filter, or editing an opacity mask on another layer can leave the row out, and then
@@ -10739,13 +10755,32 @@ them together into no more than 131,072 further pieces while it finds where `rad
 the segments in reach. A segment searched after those pieces run out is still smoothed where its middle, or its point
 nearest `points`, is within `radius`. The limit is VectorCraft's own value.
 
-`path.smoothRegion`'s `smoothness` (0 to 100, 50 when left out) sets how strongly the path is smoothed before it is
-refitted within `fidelity`: each point is averaged with the stretch of path around it, over a stretch that grows in
-proportion to `smoothness`, so a higher value leaves a smoother path. At 0 the path is only refitted within
-`fidelity`, and 100 averages over twice the stretch that 50 does. A `smoothness` outside 0 to 100 is refused with
-"`smoothness` must be from 0 to 100" and changes nothing. The default and the way the percentage scales the smoothing
-are VectorCraft's own. The Smooth tool sends its Smooth Tool Options' Smoothness (`tool.setOption {tool: "smooth",
-key: "smoothness"}`, 0 to 100, 50 by default) with each drag.
+`path.smoothRegion`'s `fidelity` and `smoothness` (0 to 100, 50 when left out) set how strongly the path is smoothed
+before it is refitted within `fidelity`: each point is averaged with the stretch of path around it. With a `fidelity` of
+up to 5/24 of `radius` (2.5 px with the Smooth tool's 12 px reach) the stretch is a third of `radius` on either side,
+and the refit also stays within twice the distance the averaging moved the path. Above that the stretch grows with the
+square root of `fidelity`, up to √8 times as long at 5/3 of `radius` (20 px, the top of the Fidelity slider), and grows
+no more past it; the refit is then held only to `fidelity`. Since `fidelity` and `radius` scale together with the
+zoom, a drag smooths as much on screen at any zoom. The stretch grows in proportion to `smoothness`, so a higher value
+leaves a smoother path. At 0 the path is only refitted within `fidelity`, and 100 averages over twice the stretch that
+50 does. A `smoothness` outside 0 to 100 is refused with "`smoothness` must be from 0 to 100" and changes nothing. The
+default, the 5/24 and 5/3 shares and the way the percentage scales the smoothing are VectorCraft's own. The Smooth tool
+sends its Smooth Tool Options' Smoothness (`tool.setOption {tool: "smooth", key: "smoothness"}`, 0 to 100, 50 by
+default) with each drag.
+
+Between two kept corners, `path.smoothRegion` uses a refit only when it leaves no more anchors in the stretch it
+refits than the stretch had, counting the anchors it adds where `radius` cuts a segment. A drag over several anchors
+therefore leaves one flowing curve, or a few, in place of them, and drags repeated over one place add no anchors. Two
+cases may add anchors: a drag over one anchor where the path turns by more than 10° may round it with one curve
+between two new anchors, and a drag over the middle of a segment that bends round a circle smaller than 4 times
+`radius` may replace that part with up to two curves. When the refit within `fidelity` is not used and the stretch has
+an anchor where the path turns by more than 10° between two segments each longer than `radius`, refits within 2 and
+then 4 times `fidelity` are tried, and one is used only when it lessens how far the stretch turns by at least 0.05
+radians. With a `smoothness` of 0 only the refit within `fidelity` is tried. An anchor the drag added where `radius`
+cuts a segment is taken out again when no refit used it, and the segment is as it was. A closed path whose first
+anchor the drag refits starts at the refitted path's point nearest that anchor's place, unless starting there would
+split a segment and leave the path with more anchors than it had before the drag; it then starts at its anchor nearest
+that place. The 10°, 4 times `radius`, 2 and 4 times `fidelity` and 0.05 radian values are VectorCraft's own.
 
 `path.smoothRegion` keeps a subpath's result only when it is smoother. It measures the subpath and the result along
 lines between points on each curved segment, spaced about `step` apart along the segment's control polygon, where
@@ -10789,6 +10824,13 @@ the point is on `center`, when the circle would reach past the canvas, and when 
 `center`, a circle whose radius is so small beside its coordinates that its opposite edges round to the same number is
 an error, and nothing is drawn.
 
+A size gives the circle by number. `{points: [[x, y]], diameter, angle?}` draws the circle of that diameter from the one
+point, its other end in the direction `angle`, in degrees counterclockwise (0, the default, is to the right and 90 is
+up). `{center: [x, y], radius}` or `{center: [x, y], diameter}` draws it around `center`, where `angle` sets only the
+point an `anchors: "points"` anchor goes to. `diameter` and `radius` are points, or a string with a unit (`"30 mm"`).
+These are errors, and nothing is drawn: a size of 0 or less, both `diameter` and `radius`, `radius` without `center`,
+`angle` without a size, and `points` together with `center` and a size.
+
 `anchors` sets where the circle's anchors go. With `"standard"`, the default, the circle has four anchors at 0°, 90°,
 180° and 270°. With `"points"`, the circle is a plain path with an anchor exactly at each point, and more anchors
 between them, evenly spaced, so that no curve turns more than a quarter of the circle: two points give four anchors,
@@ -10804,19 +10846,45 @@ to the nearest tick of the rulers at the current zoom, in the General unit (ever
 points of a circle through three are not rounded. Each point snaps to Smart Guides. Until
 the release, the tool shows the circle as a dashed outline (solid once it is more than 50,000 screen points around)
 with its points, a small cross at its center, a line from
-the center to each point and, with Measurement Labels on, the diameter by the pointer. Three different points on one
+the center to each point and, with Measurement Labels on, the diameter. Before the first point, the pointer shows its
+position from the rulers' zero point, also with Measurement Labels on. Three different points on one
 line, or a circle past the canvas, show "Circle too large" by the pointer instead, and the release draws nothing.
 A press let go within 2 screen points of where it was pressed is a click, also after a drag that came back to it.
 Escape, a dropped press, and an edit, Undo or Redo made outside the tool drop the first point. A second press within 3
 screen points of the first point, or one that snaps to it, is a press on it: let go there (a double-click), it places no second point, and
 dragged out, it draws the circle on the diameter it drags out.
 
+When no layer is shown and unlocked, the first press is refused before it places a point or accepts typed values.
+After the first point, a box on the canvas shows the Diameter, and after Tab the Angle of the line from that point,
+counterclockwise. What is typed goes to it with no click: digits, a decimal sign, `+ - * /` and, after a digit, the
+letters of a unit (`30`, `3cm`, `10+5`). A number without a unit is in the document's unit, as in the other length
+fields, except in picas with Numbers Without Units Are Points on (the default), when it is in points. Changing that
+preference updates the preview and the committed size together; an explicit unit keeps its physical size. Every other key
+does what it does without the box. Until something is typed, the box follows the pointer. A typed Diameter holds the
+circle at that size in the pointer's direction, whatever the pointer snaps to and with Alt too. A typed Angle holds the
+direction, and the pointer's distance from the first point gives the size. With both typed, the circle does not depend
+on the pointer. Enter or a click draws the circle. Text that gives no circle (`30+`,
+`0`, a circle past the canvas) is outlined in the error color, and Enter or a click then draws nothing and keeps the
+first point. Backspace takes off a character. Tab and Shift+Tab go between the values and select the text there, which
+the next character replaces. Escape empties the box and goes back to the size, and the next Escape drops the first
+point. During a held press, Escape cancels the gesture and drops the first point at once. With a value typed there is
+no third point: a press on a second point dragged on moves that point. The box closes once a second point is
+placed or dragged on to a third, and the diameter shows by the pointer instead. The box sits inside the circle above
+the line between the points when it fits there, otherwise beside the pointer. A screen reader hears the active value
+when the box opens, when its text changes and when Tab changes it. In the headless server, `press_key` types in the
+box too (with `shift`, only a letter, in uppercase); `shape.circleThroughPoints` with `diameter` and `angle` draws the same circle without the tool.
+
+The tool's lengths are in the document's unit, which the rulers also show: Document Setup's Units, whatever Preferences
+› Units › General is, or the unit a workspace sets. With Video Rulers on the rulers count pixels, and the tool still
+counts in the document's unit.
+
 Circle Tool Options (`tool.options {tool: "circle"}`, or a double-click on the tool, dialog `circleOptions`) sets the
 tool's options, which `tool.setOption {tool: "circle", values}` also sets and the preferences keep. All are on by
-default except `fromCenter`, which is off, and `color` is `"blue"`:
+default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"` and `centerSize` is `"radius"`:
 
 - `center`, `radii` and `diameter` (Show Center, Show Radii, Show Diameter) show or hide the cross at the center, the
-  lines from the center to the points and the diameter label. The diameter label also needs Measurement Labels on.
+  lines from the center to the points, and the diameter: its label and the box on the canvas, which then shows only once
+  something is typed. With nothing typed, the box also needs Measurement Labels on.
 - `color` (Color) is the color of the cross and the lines: `"red"`, `"blue"`, `"magenta"`, `"green"`, `"black"` or
   `"gray"`. The outline stays blue.
 - `standardAnchors` (Anchors at Standard Positions) off draws the circle with `anchors: "points"`, so its anchors are
@@ -10836,6 +10904,11 @@ default except `fromCenter`, which is off, and `color` is `"blue"`:
   Alt rounds the diameter (twice the distance from the center) to the nearest ruler tick. The tool shows one radius, to
   the pointer. A second click on the center places nothing. The setting in force when the first point is placed applies
   to that circle, and `dragThird` does not apply to it: switching `dragThird` keeps a placed center.
+- `centerSize` (Size, in the Control bar while From Center is on) is the size the box shows and takes for a circle drawn
+  from its center: `"radius"` or `"diameter"`. Changing it while a size is typed empties the size cell and keeps the angle.
+- `roundSizes` (Round Sizes, a checkbox in the Control bar) on steps the diameter to the rulers' ticks at the current
+  zoom without Alt, except where the second point snaps to Smart Guides, an anchor point, the grid or pixels. A typed
+  angle keeps that exception when it leaves the endpoint on the snapped point; Alt still rounds the diameter.
 
 `tool.setOption` returns an error and changes none of the options when a value is not one the option takes
 (`` `radii` must be true or false ``, `` `color` must be one of red, blue, magenta, green, black, gray ``) or the key is
@@ -11485,14 +11558,16 @@ same limit for its four corners), the corners stay circular through uneven scale
 or keeps its size with Scale Corners off), and a rectangle from a file that kept an uneven scale in its transform
 (elliptical corners) gets circular ones in document units when its corners are next set. Dragging a corner widget
 rounds the picked corners (every corner, or the Direct-Selected ones) whose widgets show, on every selected path at once,
-outlining in red those that reach their limit; the Selection tool shows the widgets of live rectangles and polygons,
+outlining in red those that reach their limit (with relative radii, a corner's limit is its own largest radius, and
+the red outline shows each corner at the radius it draws); the Selection tool shows the widgets of live rectangles and polygons,
 the Direct Selection tool those of any path. Direct Selection shows the widget of every corner, picked or not: a
 picked corner's widget has a dot at its center and the others are hollow. A click on a widget that is not picked
 picks its corner alone (`select.anchors` with mode `set`), and a click on a picked widget leaves the picks as they
 are. A Shift-click adds or removes that corner, on any selected path, and keeps the other picks (`select.anchors`
 with mode `toggle`, or `select.anchorsMany` with mode `toggle` on a path selected whole). While every corner of every
 selected path is picked, paths whose widgets are hidden included, a click or Shift-click picks that corner alone. A drag or Alt-click on a widget whose
-corner is not picked edits that corner with the picked ones and does not pick it. A double-click on a
+corner is not picked edits that corner alone, so the picked corners keep their radius and kind, and does not pick
+it; with Shift it edits that corner with the picked ones. A double-click on a
 picked widget opens Corners for the picked corners of its path, and on a widget that is not picked, for its corner
 alone; while every corner is picked, the double-click's first click has already picked the widget's corner alone. A
 selected anchor's handle end, or an anchor as near to the pointer as the center of a widget that is not picked or nearer, takes
@@ -12728,6 +12803,8 @@ and adds no undo step.
 Reset Preferences also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
 (`__taskBar` takes the value the current workspace was saved with). A category's own reset sets the field of that
 category (Smart Guides, Guides & Grid or General), and File Handling's also resets the app chosen for Edit Original.
+The Preferences window's Reset Section leaves the hidden `scratchPrimary`, `scratchSecondary`, `copyAicb` and
+`aicbMode` settings as they are, and `prefs.reset {category}` still resets them.
 `prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog. In the app, `prefs.reset` also resets Smart Guides,
 Snap to Grid and Enable Contextual Task Bar when it resets every category or their category (Smart Guides, Guides &
 Grid and General), and the app chosen for Edit Original when it resets every category or File Handling. A `category`
@@ -13274,6 +13351,12 @@ An eligible group goes with the artboard as a unit, including any locked or hidd
 cut, or resize with `scaleArt` leaves artwork that also overlaps another locked artboard in place. A copy can take
 that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
 selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
+`artboard.move {moveArt: true, matchedArt: id}` also carries the named artwork with the first artboard,
+subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds match
+the pressed artboard within one screen pixel. Managed screen print marks, including matched descendants, move only
+as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
+The parameter has no effect with `copy` or without `moveArt`. The journal retains it for same-document replay;
+recorded Actions omit it and collect artwork geometrically in the playback document.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
 also move the pattern tiles of the copies when `patterns` is true (default: prefs `transformPatternTiles`);
 `edit.paste` leaves the tiles of a pasted artboard's art where they were.
@@ -13766,7 +13849,8 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 `path` and `folder` and relinks each link to its own file. An unknown scope, `paths` without `each`, `each` with `ids`,
 `path` or `folder`, an entry without `path` or `ids`, an id in two entries and `missingInFolder` with `folder` are
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
-(`ui.relinkDialog`) with a Replace menu of these four choices. Its OK relinks only in the document where the dialog
+(`ui.relinkDialog`) with a Replace menu of these four choices; the web build cannot pick a file to link to, so there
+Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
@@ -15083,9 +15167,11 @@ then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to
 left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
 reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
 [book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146)),
-`"dmpl"` (`;:` and `EC1`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
-command per line, in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
-moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, and the program has
+`"dmpl"` (`;:`, `EC1` and `A`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
+command per line, in absolute coordinates in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
+moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, `A` selects absolute
+addressing as section 2.1 of the [Summa Cutters Programmer's Guide](https://support.summa.eu/helpdesk/attachments/43536422444)
+describes, and the program has
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
@@ -15429,7 +15515,11 @@ Layers panel ≡ menu and row menu, File › Export Selection…).
 under it (sublayers included). Art already collected keeps its asset. Assets name their objects, so they follow edits:
 moving the art moves the crop, and deleting it removes it from its asset (an asset left with nothing goes).
 `assets.list` gives each asset's id, name, objects and crop (`bounds`); `assets.rename {asset, name}` and
-`assets.remove {assets}` are undo steps.
+`assets.remove {assets}` are undo steps. Object › Collect for Export and the Layers panel's Collect for Export entries
+run `ui.collectForExport {ids?, multiple?}` (control channel and the app's MCP): `assets.add` with those params, then
+the Asset Export panel is shown with the collected assets selected, also when the art was collected already (then no
+undo step). The Layers panel's entries leave highlighted ruler guide rows out of `ids` and are off when `assets.add`
+would find nothing to collect: a layer with nothing in it but ruler guides and empty sublayers.
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any
@@ -19426,8 +19516,8 @@ value out of range, a `spacing` that is not a string, an `orientation` other tha
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
 spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
-those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). Object › Blend
-› Make's OK runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
+those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). OK in Object ›
+Blend › Make… runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,

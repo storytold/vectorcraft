@@ -219,7 +219,7 @@ pub enum Language {
     /// HP-GL (`IN`, `SP`, `PU`, `PD`), 40 units to the millimeter, y up.
     #[default]
     Hpgl,
-    /// DMPL (`EC1`, `U`, `D`), 0.001 in steps, y up.
+    /// DMPL (`EC1`, `A`, `U`, `D`), 0.001 in steps, y up.
     Dmpl,
     /// GP-GL (`M`, `D`), 0.1 mm steps, each command followed by ETX.
     Gpgl,
