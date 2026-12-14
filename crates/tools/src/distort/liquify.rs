@@ -1094,7 +1094,7 @@ mod tests {
         subdivide(&mut path, &mut origins, &prm, Point::ZERO, prm.detail_spacing());
         assert_eq!(origins.len(), path.anchors.len());
         assert_eq!((origins.first(), origins.last()), (Some(&Some(0)), Some(&Some(1))));
-        let added = &path.anchors[1..path.anchors.len() - 1];
+        let added: Vec<_> = path.anchors.iter().skip(1).take(path.anchors.len() - 2).collect();
         assert!(added.len() >= 9, "{} new anchors across three crossings", added.len());
         assert!(added.iter().all(|anchor| anchor.p.x.abs() <= 10.0 + 1e-6), "{added:?}");
         let turns = added.windows(2).filter(|pair| pair[0].p.x > 9.0 && pair[1].p.x > 9.0 || pair[0].p.x < -9.0 && pair[1].p.x < -9.0).count();
