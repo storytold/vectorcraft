@@ -1085,14 +1085,27 @@ fn paint_wells(fill: &Paint, stroke: &Paint, mixed: (bool, bool)) -> [PairWell; 
     [well(tl!("Fill"), fill, mixed.0), well(tl!("Stroke"), stroke, mixed.1).ring(true)]
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
-/// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
-/// well that is not "?" paints that proxy.
+/// The Fill/Stroke proxy ([`draw_proxy`]), whose clicks and drops run at once ([`run_proxy`]).
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let out = draw_proxy(app, ui);
+    run_proxy(app, &out);
+}
+
+/// Draws the Fill/Stroke wells, with the active well in front, and the Swap and Default buttons. The caller can
+/// draw the pair while borrowing the app, then apply its actions with [`run_proxy`].
+pub(crate) fn draw_proxy(app: &VectorcraftApp, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let mut picks = Vec::new();
-    let mut props = ProxyInputs::of(app, ui.ctx(), &mut picks, false, false);
-    show_proxy(&mut props, ui);
-    proxy_picks(app, picks);
+    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, false, false);
+    draw_proxy_inputs(&props, ui)
+}
+
+/// Runs what [`draw_proxy`] reported: its clicks run commands ([`proxy_events`]), and a paint dropped on a well that
+/// is not "?" paints that proxy.
+pub(crate) fn run_proxy(app: &mut VectorcraftApp, out: &SwatchPairOutput<PanelDrag>) {
+    proxy_events(app, out);
+    if let Some((well, drag)) = &out.dropped {
+        drop_paint(app, *well, drag);
+    }
 }
 
 /// The Fill/Stroke proxy of [`proxy`], replayed while what it shows ([`ProxyInputs`]) holds still and nothing reaches
@@ -1170,25 +1183,30 @@ enum ProxyPick {
 fn show_proxy(p: &mut ProxyInputs<'_>, ui: &mut Ui) {
     #[cfg(test)]
     PROXY_RUNS.with(|n| n.set(n.get() + 1));
-    let mixed = (p.fill_mixed, p.stroke_mixed);
-    let wells = paint_wells(&p.fill, &p.stroke, mixed);
-    let active = if p.fill_active { Well::Primary } else { Well::Secondary };
-    let current = p.current.map(|[uid, reverts]| (uid, reverts));
-    let source = current.map(|c| c.0);
-    let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
-        .swap_button(tl!("Swap Fill and Stroke"))
-        .default_button(tl!("Default Fill and Stroke"))
-        .popover(false)
-        .fill_width(p.fill_width)
-        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
-        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
-        .show(ui);
+    let out = draw_proxy_inputs(p, ui);
     for (cmd, params) in proxy_commands(out.activated.then_some(out.active), out.double_clicked, out.swap, out.defaults) {
         p.picked.send(ProxyPick::Command(cmd, params));
     }
     if let Some((well, drag)) = out.dropped {
         p.picked.send(ProxyPick::Dropped(well, Box::new(drag)));
     }
+}
+
+/// Draws the proxy from the same inputs for deferred actions and replayed views.
+fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
+    let mixed = (p.fill_mixed, p.stroke_mixed);
+    let wells = paint_wells(&p.fill, &p.stroke, mixed);
+    let active = if p.fill_active { Well::Primary } else { Well::Secondary };
+    let current = p.current.map(|[uid, reverts]| (uid, reverts));
+    let source = current.map(|c| c.0);
+    SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
+        .swap_button(tl!("Swap Fill and Stroke"))
+        .default_button(tl!("Default Fill and Stroke"))
+        .popover(false)
+        .fill_width(p.fill_width)
+        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
+        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
+        .show(ui)
 }
 
 /// Runs what a Fill/Stroke proxy reported, in order.
@@ -1205,7 +1223,7 @@ fn proxy_picks(app: &mut VectorcraftApp, picks: Vec<ProxyPick>) {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread ran a Fill/Stroke proxy ([`show_proxy`]).
+    /// How many times this thread drew the memoized Fill/Stroke proxy ([`show_proxy`]).
     pub(crate) static PROXY_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

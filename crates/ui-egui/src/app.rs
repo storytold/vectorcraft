@@ -296,6 +296,7 @@ impl VectorcraftApp {
             three_d: Default::default(),
             export_dialogs: Default::default(),
             cut_dialog: None,
+            canceled_cut_worker: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
