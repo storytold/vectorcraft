@@ -412,6 +412,7 @@ look = "The ResizeH arrow, diagonal from bottom-left to top-right."
 id = "ShearH"
 group = "Transform and resize"
 shown_when = [
+    "Selection just outside the top or bottom edge, clear of the resize handle and corner rotation zone.",
     "Free Transform with Cmd/Ctrl held over the top or bottom handle of the bounding box, and while that drag shears the object sideways.",
     "Without Cmd/Ctrl the same handles show ResizeV.",
 ]
@@ -422,6 +423,7 @@ look = "Two single arrows side by side, one above the other, pointing opposite w
 id = "ShearV"
 group = "Transform and resize"
 shown_when = [
+    "Selection just outside the left or right edge, clear of the resize handle and corner rotation zone.",
     "Free Transform with Cmd/Ctrl held over the left or right handle of the bounding box, and while that drag shears the object up or down.",
     "Without Cmd/Ctrl the same handles show ResizeH.",
 ]
