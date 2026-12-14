@@ -219,7 +219,7 @@ pub enum Language {
     /// HP-GL (`IN`, `SP`, `PU`, `PD`), 40 units to the millimeter, y up.
     #[default]
     Hpgl,
-    /// DMPL (`EC1`, `U`, `D`), 0.001 in steps, y up.
+    /// DMPL (`EC1`, `A`, `U`, `D`), 0.001 in steps, y up.
     Dmpl,
     /// GP-GL (`M`, `D`), 0.1 mm steps, each command followed by ETX.
     Gpgl,
@@ -475,8 +475,26 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         None => layout.place(&design.paths)?,
         Some(page) => on_page(&design.paths, page)?,
     };
+    let start = match (options.language, options.print_and_cut, limits.media_length_mm) {
+        (Language::Hpgl, None, Some(length)) => (0.0, length),
+        // HP-GL measures up from the cut's bottom when no media length is set. Overcut can
+        // change that bottom when an open path reverses, so only use it when it is fixed.
+        (Language::Hpgl, None, None) if options.overcut_mm == 0.0 => {
+            (0.0, craft_plotter::find_bbox(&placed.paths).map_or(0.0, |(_, _, bottom, _)| bottom))
+        }
+        _ => (0.0, 0.0),
+    };
     let mut warnings = design.warnings;
-    let (paths, partly) = order(placed.paths);
+    let (paths, partly) = if options.overcut_mm > 0.0 {
+        order::order_fitting(placed.paths, start, |path| {
+            let cut = craft_plotter::overcut_path(path, options.overcut_mm);
+            let (ox, oy) = options.print_and_cut.map_or((0.0, 0.0), |p| p.marks.origin_mm());
+            craft_plotter::find_bbox(&[cut])
+                .is_none_or(|(y0, x0, y1, x1)| check_cut_bounds(&[x0 - ox, y0 - oy, x1 - ox, y1 - oy], options, &limits).is_ok())
+        })
+    } else {
+        order(placed.paths, start)
+    };
     warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
     check_toolpath_points(&paths, options)?;
@@ -508,28 +526,9 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let (y0, x0, y1, x1) = prepared.bbox_mm;
     let bounds_mm = [x0, y0, x1, y1];
     let marks = options.print_and_cut.map(|p| p.marks);
-    match marks {
-        None => check_media(&bounds_mm, &limits)?,
-        Some(marks) => {
-            // The toolpaths are measured from the marks' origin: on the page they lie that far on.
-            let (ox, oy) = marks.origin_mm();
-            let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
-            let inside = marks.inside();
-            let slack = EDGE_SLACK_MM;
-            if on_page[0] < inside[0] - slack || on_page[1] < inside[1] - slack || on_page[2] > inside[2] + slack || on_page[3] > inside[3] + slack {
-                return Err(Error::PastLimits("the art to cut reaches outside the registration marks: keep it between the marks".into()));
-            }
-            // The machine reads the marks too: they and the art must fit the media.
-            let extent = marks.extent();
-            let reach = [on_page[0].min(extent[0]), on_page[1].min(extent[1]), on_page[2].max(extent[2]), on_page[3].max(extent[3])];
-            check_media(&reach, &limits)?;
-            if matches!(options.language, Language::Silhouette(_)) {
-                check_mark_region(&marks, limits.media_width_mm, limits.media_length_mm)?;
-            }
-            if marks.system().is_roland() {
-                warnings.push(ROLAND_MARKS_UNVERIFIED.to_string());
-            }
-        }
+    check_cut_bounds(&bounds_mm, options, &limits)?;
+    if marks.is_some_and(|m| m.system().is_roland()) {
+        warnings.push(ROLAND_MARKS_UNVERIFIED.to_string());
     }
     // A print-and-cut job's toolpaths are measured from the marks' origin; the document sees them
     // where they lie on the page.
@@ -1054,6 +1053,32 @@ fn machine_limits(o: &Options) -> Result<Limits, Error> {
         limits.cut_width_mm = m.media_width_mm;
     }
     Ok(limits)
+}
+
+/// Validate both candidate overcuts and the final prepared cut against the same boundaries.
+fn check_cut_bounds(bounds_mm: &[f64; 4], options: &Options, limits: &Limits) -> Result<(), Error> {
+    let [x0, y0, x1, y1] = *bounds_mm;
+    match options.print_and_cut.map(|p| p.marks) {
+        None => check_media(bounds_mm, limits)?,
+        Some(marks) => {
+            // The toolpaths are measured from the marks' origin: on the page they lie that far on.
+            let (ox, oy) = marks.origin_mm();
+            let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
+            let inside = marks.inside();
+            let slack = EDGE_SLACK_MM;
+            if on_page[0] < inside[0] - slack || on_page[1] < inside[1] - slack || on_page[2] > inside[2] + slack || on_page[3] > inside[3] + slack {
+                return Err(Error::PastLimits("the art to cut reaches outside the registration marks: keep it between the marks".into()));
+            }
+            // The machine reads the marks too: they and the art must fit the media.
+            let extent = marks.extent();
+            let reach = [on_page[0].min(extent[0]), on_page[1].min(extent[1]), on_page[2].max(extent[2]), on_page[3].max(extent[3])];
+            check_media(&reach, limits)?;
+            if matches!(options.language, Language::Silhouette(_)) {
+                check_mark_region(&marks, limits.media_width_mm, limits.media_length_mm)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An error when the laid-out design reaches left of or above the media's top-left corner, or

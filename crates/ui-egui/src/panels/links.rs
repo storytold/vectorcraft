@@ -695,7 +695,7 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
     let any = !f.rows.is_empty();
     let editable = f.rows.iter().any(|r| r["linked"] == true && !status_is(r, "missing"));
     match act {
-        Act::Relink => any && file_asks::can(app, PickKind::Open),
+        Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),

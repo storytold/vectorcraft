@@ -6,7 +6,8 @@
 //! also shows the widgets of the corners it did not pick, drawn apart from the picked ones, so a
 //! click or Shift-click on any of them picks it (#1232); a plain click on a picked one keeps the
 //! picks, so a double-click opens Corners for all of them; dragging or Alt-clicking one that is
-//! not picked adds its corner to the edit. Alt-clicking a widget cycles their corner
+//! not picked edits its corner alone, and the picked corners keep their radii (with Shift, it
+//! adds its corner to the edit). Alt-clicking a widget cycles their corner
 //! kind (round, inverted round, chamfer), as the Up and Down arrows do while one is dragged
 //! (#2898); double-clicking one opens the Corners dialog with Direct Selection and shows the
 //! Transform panel with the Selection tool. The
@@ -327,9 +328,13 @@ struct Outline {
     base: PathData,
     /// The corners of `base`.
     corners: Vec<Corner>,
+    /// The stored radii in document units, relative ones resolved against each corner's maximum.
     radii: Vec<f64>,
     kinds: Vec<CornerKind>,
     xf: Affine,
+    /// The radii are stored as fractions of each corner's maximum, so a corner draws no larger
+    /// than [`Corner::max_radius`].
+    relative: bool,
 }
 
 /// Dragging a corner widget: the radius follows the pointer along the corner's bisector. An
@@ -353,7 +358,8 @@ pub struct CornerDrag {
     at: Point,
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
-    /// The pressed widget's corner was not picked: the press adds it to the edit.
+    /// The pressed widget's corner was not picked: the press edits it alone, or with Shift adds it
+    /// to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
     /// radius (#2898); None: the corners keep theirs.
@@ -441,8 +447,14 @@ impl CornerDrag {
                 Some(CornerClick { id: path.id, anchors, mode })
             })
             .flatten();
-        // Pressing a widget whose corner is not picked adds that corner to what the press edits;
-        // the press does not pick it.
+        // Pressing a widget whose corner is not picked edits that corner alone, as a click on it
+        // picks it alone, so the picked corners keep their radii and kinds; with Shift the press
+        // adds it to the picked corners. The press does not pick it.
+        if unpicked && !ev.mods.shift {
+            for w in widgets.paths.iter_mut().flat_map(|path| path.widgets.iter_mut()) {
+                w.picked = false;
+            }
+        }
         if let Some(w) = widgets.paths.get_mut(widget.0).and_then(|path| path.widgets.get_mut(widget.1)) {
             w.picked = true;
         }
@@ -452,8 +464,18 @@ impl CornerDrag {
             .map(|w| {
                 let lc = cx.doc.node(w.id).and_then(LiveCorners::of)?;
                 let n = lc.base.anchor_count();
-                let (radii, kinds) = ((0..n).map(|k| lc.radius(k)).collect(), (0..n).map(|k| lc.kind(k)).collect());
-                Some(Outline { corners: lc.corners.clone(), base: lc.base.into_owned(), radii, kinds, xf: w.xf })
+                let relative = lc.radii_relative();
+                let mut radii: Vec<f64> = (0..n).map(|k| lc.radius(k)).collect();
+                if relative {
+                    // As `resolve_stored_radii`, with the corners `LiveCorners::of` already measured.
+                    for c in &lc.corners {
+                        if let Some(r) = radii.get_mut(c.index) {
+                            *r = r.clamp(0.0, 1.0) * c.max_radius();
+                        }
+                    }
+                }
+                let kinds = (0..n).map(|k| lc.kind(k)).collect();
+                Some(Outline { corners: lc.corners.clone(), base: lc.base.into_owned(), radii, kinds, xf: w.xf, relative })
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
@@ -489,10 +511,11 @@ impl CornerDrag {
 
     /// The largest radius `corner` of shown path `path` draws while the drag sets every edited
     /// corner of that path to one radius: up to the cuts of its neighbours, as far as its own
-    /// sides when they are square (#2332).
+    /// sides when they are square (#2332); with relative radii, no larger than its own maximum.
     fn max_radius(&self, path: usize, corner: &Corner) -> f64 {
         let (Some(shown), Some(o)) = (self.widgets.paths.get(path), self.outlines.get(path)) else { return corner.max_radius() };
-        corner.max_shared_radius(&o.corners, &o.radii, |k| shown.edits(k))
+        let shared = corner.max_shared_radius(&o.corners, &o.radii, |k| shown.edits(k));
+        if o.relative { shared.min(corner.max_radius()) } else { shared }
     }
 
     /// The cuts of the edited corners that are at their largest radius, in document coordinates.
@@ -503,7 +526,7 @@ impl CornerDrag {
             let mut radii = o.radii.clone();
             for w in &shown {
                 if let Some(r) = radii.get_mut(w.corner.index) {
-                    *r = self.radius;
+                    *r = if o.relative { self.radius.min(w.corner.max_radius()) } else { self.radius };
                 }
             }
             let full = |k: &usize| shown.iter().any(|w| w.corner.index == *k && self.radius >= self.max_radius(n, &w.corner) - 1e-9);

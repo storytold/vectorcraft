@@ -25,7 +25,8 @@ use crate::panels::transform;
 ///
 /// Every section but Appearance shows in a `MemoView` keyed on what it reads, header and body together,
 /// so a frame that changes none of it replays the whole section. What a section picks comes back
-/// through an `Outbox` and runs after it.
+/// through an `Outbox` and runs after it. Appearance's Fill and Stroke rows show in a `MemoView` of
+/// their own ([`super::appearance_section::fill_stroke_rows`]).
 pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lang = crate::i18n::current();
     let units = app.session.general_unit();
@@ -283,7 +284,7 @@ fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::i18n::LangExt;
     use crate::tests::panel_harness::Panel;
@@ -307,7 +308,8 @@ mod tests {
         static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    pub(super) fn shown_directly() -> bool {
+    /// Whether this thread shows the memoized sections, and the Appearance rows, directly.
+    pub(in crate::panels::properties) fn shown_directly() -> bool {
         DIRECT.with(std::cell::Cell::get)
     }
 

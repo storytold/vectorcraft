@@ -770,8 +770,8 @@ fn artboard_items(items: &mut Vec<Action>) {
 fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Action>) {
     use crate::place::LinkAction;
     let relink = || (tl!("Relink…"), "link", TASK_BAR_RELINK, json!({ "ids": [id] }));
-    // The web build's picks give a file's name and contents, not a path the dialog can relink to.
-    let can_relink = crate::menus::enabled(app, TASK_BAR_RELINK) && !crate::io::is_web(app);
+    // The command's rule leaves Relink out in the web build ([`crate::dialogs::relink::can_ask`]).
+    let can_relink = crate::menus::enabled(app, TASK_BAR_RELINK);
     if !linked {
         if can_relink {
             items.push(relink());
