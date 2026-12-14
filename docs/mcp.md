@@ -19616,6 +19616,7 @@ A turned key's contours all reverse. A step takes its arrowheads from the first 
 halfway through the color transition and from the second after it, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
@@ -19627,8 +19628,8 @@ steps are plain paths, even when the keys are compound paths (the steps between 
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
 painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
 and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
-path), and type, symbol instances and
+one group has grow out of the other's centre), compound paths stay compound paths unless one key is a single point (a step of
+one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
