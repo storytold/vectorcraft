@@ -787,6 +787,11 @@ pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
     if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
 }
 
+/// Whether the panel shows the object controls, whose options have two display sizes.
+pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     end_interrupted_rotate_preview(app, ui);
     if app.session.active().is_none() {

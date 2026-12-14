@@ -39,10 +39,17 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
+            // A Repeater's boundary stays last, outside the slots Arrange can reorder.
+            let boundary = par.and_then(|p| d.node(p)).and_then(|n| match &n.kind {
+                NodeKind::Repeat(r) => r.boundary().map(|b| b.id),
+                _ => None,
+            });
+            group.retain(|id| Some(*id) != boundary);
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
                 // The parent's art, without the ruler guides that stay above it.
                 let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
+                let len = len.saturating_sub(usize::from(boundary.is_some()));
                 if len <= floor {
                     continue;
                 }
@@ -183,14 +190,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             };
             let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
+            for c in children {
                 let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
+                // The clipping path keeps its paint (none, unless painted after Make) and loses the
+                // mark only a clip holds.
+                if *clip {
+                    c.set_clipping_path(false);
                 }
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);

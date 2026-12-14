@@ -465,9 +465,9 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
 /// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
-/// Except for Halftone's `minDot`, numbers out of range pass: the effect clamps them when it draws.
-/// An installed effect plug-in's parameters are checked against its manifest, and an unknown effect
-/// is the command's to report.
+/// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
+/// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
+/// and an unknown effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
@@ -550,8 +550,8 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
     Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
 }
 
-/// The `screening` and `minDot` in `params` of Vector Halftone (`effect`), as command `id` was
-/// given them ([`super::halftone::screening_param`]). `effect.apply` and `effect.setParams` run
+/// The `screening`, `minDot`, `spread` and `seed` in `params` of Vector Halftone (`effect`), as
+/// command `id` was given them ([`super::halftone::screening_param`]). `effect.apply` and `effect.setParams` run
 /// this themselves before they edit, as they run [`check_effect_halftone_style`].
 pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &Value) -> Result<()> {
     if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
@@ -600,12 +600,9 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     for (key, v) in given {
         // Halftone reads null screening settings as their defaults, just as the object command
         // does. Validate those defaults before the generic number check can reject null.
-        let v = if effect == vectorcraft_render::effects::addons::halftone::HALFTONE && matches!(key.as_str(), "screening" | "minDot") && v.is_null()
-        {
-            info.defaults.get(key).unwrap_or(v)
-        } else {
-            v
-        };
+        let screening =
+            effect == vectorcraft_render::effects::addons::halftone::HALFTONE && matches!(key.as_str(), "screening" | "minDot" | "spread" | "seed");
+        let v = if screening && v.is_null() { info.defaults.get(key).unwrap_or(v) } else { v };
         let want = info.defaults.get(key).cloned().or_else(|| undefaulted_type(effect, key));
         match want {
             Some(Value::Number(_)) if !v.is_number() => return Err(bad(id, format!("`{key}` must be a number"))),
