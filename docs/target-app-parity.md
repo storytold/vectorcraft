@@ -398,7 +398,7 @@ documents) moved other rows up.
 
 ## Feature-area details
 
-Each item records one gap, shipped behavior, or piece of assessment evidence.
+Each item records one gap, shipped behavior, or piece of assessment evidence. Items stay separated by a blank line so that edits to neighbouring items merge independently.
 
 <a id="parity-area-selection-transform-align-tools"></a>
 
@@ -407,10 +407,15 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Direct Selection segment click/Delete corrected (#1278);
+
 - deletion splits an ordinary contour into selected sibling objects with bounds-fitted gradients kept in place (#3380, deletion only; `crates/engine/tests/it/delete_path_pieces.rs`);
+
 - open-path anchor Delete keeps gaps;
+
 - Select › Start Global Edit finds the paths, compound paths and symbol instances of the selected object's shape (Appearance, Size and artboard options) and gives an edit of one to all of them in proportion, as one undo step (#3521), and on a group the groups like it, an edit inside one reaching the same object in the others (#4939), and a Shift-click on a highlighted match leaves it out;
+
 - the Align panel menu's Align to Glyph Bounds › Point Text and Area Text measure type by its glyphs' ink for Align and Distribute (#4231);
+
 - remaining: transform nuances (no-op anchor Align history regression-tested, #1180 follow-up)
 
 <a id="parity-area-selection-transform-align-tools-basis"></a>
@@ -418,8 +423,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - fill-stack selection regression-tested (`crates/engine/tests/it/path_fill_hits.rs`, #6625);
+
 - cap/join follow-up CPU regressions passed;
+
 - Global Edit regression-tested (`crates/engine/src/tests/globaledit.rs`; Quick Action, menu label and Escape in `panels::properties::tests::start_global_edit_quick_action_and_escape`)
 
 <a id="parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper"></a>
@@ -429,7 +437,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Shaper construction widget, Pencil/Pen nuances;
+
 - Touch Type (#2469), the Dimension tool (#1788) and the Blob Brush options (#2367) are done;
+
 - see [ui-parity.md](ui-parity.md)
 
 <a id="parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper-basis"></a>
@@ -437,17 +447,29 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Curvature point display regression-tested (#1236, in part);
+
 - Polygon/Star exact-size count persistence regression-covered;
+
 - Live Corners' Relative rounding done (#3091), score unchanged;
+
 - Copy and Cut with the Pen or Curvature tool take the anchors a Cmd/Ctrl-lent Direct Selection picked (#6123), score and hours unchanged;
+
 - the Pen, Smart Pen and Curvature tool show the measurement readout with the rubber band off (#7043), score, gaps and hours unchanged;
+
 - Scissors shares the Pen's path/align/intersect/anchor snaps (#6470), source and headless regressions below;
+
 - Eraser preserves fill-only open-path area outside fixed and varied tip sweeps and Alt-drag marquees, including compound holes;
+
 - clipping masks keep their remaining contours and empty-mask role;
+
 - ordinary Group/Layer paints and evaluated gradient placements are preserved when the stored paint reproduces their appearance;
+
 - replacement-art effects, plug-ins/Rasterize, along/across-stroke gradients and placements that cannot be reproduced keep their existing fitting;
+
 - stroked open paths retain main behavior and result structure (#6582; `crates/engine/tests/it/eraser_open_fill.rs`), score and hours unchanged;
+
 - Scissors cut-point preview covered in tool and Session regressions (#8655), scores and hours unchanged
 
 <a id="parity-area-path-operations-pathfinder-shape-builder-live-paint"></a>
@@ -457,6 +479,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Shape Builder on the reporter's file (#937: art past 4,096 segments is cut by lines again; unconfirmed on the file itself);
+
 - gap detection shares Live Paint’s finder, with a 72 pt custom cap and the existing options
 
 <a id="parity-area-path-operations-pathfinder-shape-builder-live-paint-basis"></a>
@@ -464,15 +487,25 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Shape Builder Gap Detection shares Live Paint’s spatial gap finder and temporary merge bridges (#2526);
+
 - Custom is capped at 72 pt in the existing options dialog;
+
 - compound attributes regression-tested (#1197);
+
 - single-result source names survive SVG export/import (#1293), with [SVG ID semantics](https://www.w3.org/TR/SVG2/struct.html#IDAttribute) and original-shape tests;
+
 - Simplify component selection and preview regression-tested (#1272);
+
 - Simplify of a Direct Selection part of a path regression-tested (`tests/simplify_part.rs`);
+
 - Divide open-cutting-path geometry and appearance regression-tested (#1307);
+
 - the Shape Builder's edge-source grid is bounded in memory and files a segment once per cell (`planar.rs` test `rect_index_holds_a_bounded_number_of_references`);
+
 - live compound shapes (Make, Alt-click, member Shape Modes, Release, Expand, saved and exported) regression-tested (#4522);
+
 - Live Paint Bucket face drags, including narrow faces and one Undo, regression-tested (#6373)
 
 <a id="parity-area-colour-swatches-gradients-patterns-mesh-recolor"></a>
@@ -482,9 +515,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Picker Lab entry, picker libraries and Assign-row menus complete the deferred #4028 UI paths (#8031);
+
 - scores and estimates unchanged;
+
 - Eyedropper copies effective character dimensions across text transforms (#6404);
+
 - 30.0's gradient additions are done (dither, perceptual blending, presets);
+
 - freeform gradients in SVG/PDF, mixed spot/process gradients in SVG, PDF gradients mixing a spot color with RGB or Lab stops, and dithered spot gradient fills and Perceptual spot gradients with RGB or Lab stops other than white or more than 4,096 stops on their curve, which PDF export writes as images in process colors
 
 <a id="parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis"></a>
@@ -492,13 +529,21 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Recolor model selection is available through the engine and MCP (#2520), and the dialog's color sliders (HSB, RGB, CMYK, Lab, Tint for a spot color) edit the selected row's new color in its mode, and the Edit tab's Global Adjust sliders (Saturation, Brightness, Temperature, Luminosity, -100% to 100%) change every recolored color at once (lowered from 96%: target moved);
+
 - unpainted zero-width stroke restoration fixed (#1253), score and hours unchanged;
+
 - Eyedropper source reads regression-tested (#1251);
+
 - screen-bounded Recolor Edit chip list (#3416), score and hours unchanged;
+
 - a point on a gradient mesh's outline locates on its edge on every side (#7006: `mesh_locate_takes_a_point_on_any_side_of_the_outline`, `mesh_add_line_exactly_on_the_edge_needs_no_tolerance`), score and hours unchanged;
+
 - Color panel spectrum grows with the resized panel (#8005);
+
 - the Color Wheel panel's Show Opacity sets the opacity of the fill, stroke, gradient stop or freeform point it edits (part of #978), score and hours unchanged;
+
 - gradient stop editor color-mode menu (#7918)
 
 <a id="parity-area-strokes-brushes-width-profiles"></a>
@@ -508,8 +553,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Shift-double-click adjoining adjustment is implemented;
+
 - brush libraries are done (twenty-one generated libraries including Tech Circuit, Decorative, Engraving, Arrows, Stipple, Pressure Sensitive, Ink and Wash, Bristle Brushes, Game Trails, Energy Beams, Dry Media and Impact Bursts, User Defined, Other Library…, Save Brushes);
+
 - Art brush Overlap and Pattern brush auto corners are done;
+
 - remaining: a hardware check of pen pressure on macOS, more built-in brush libraries, tilt, bearing and rotation on the web (the stylus wheel is read under X11, XWayland and native Wayland, on macOS, on Windows through Wintab and in the web build)
 
 <a id="parity-area-strokes-brushes-width-profiles-basis"></a>
@@ -517,9 +565,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - width-point creation and adjoining adjustment regression-tested;
+
 - dialog layout reviewed;
+
 - evidence below;
+
 - finite-arithmetic follow-up regressions and full CI passed (evidence below)
 
 <a id="parity-area-appearance-transparency-graphic-styles-masks"></a>
@@ -535,6 +587,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Appearance panel row context menus (Duplicate, Delete, Hide/Show, Edit Effect…, Clear Appearance, Reduce to Basic Appearance) with unselected-row targeting, Transform typing, sliders, preview, and undo are covered in `crates/ui-egui/src/panels/tests_appearance.rs`
 
 <a id="parity-area-type-core"></a>
@@ -544,9 +597,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Auto-leading style resets are implemented;
+
 - Hyphenation… and Justification… options are done (#2310, #2755), and a paragraph's Auto Leading also sets the Character panel's Leading, the Alt+↑/↓ leading nudge and Fill with Placeholder Text;
+
 - Optical Margin Alignment is done for point and area type and type on a path, right-to-left paragraphs included;
+
 - remaining: Middle Eastern features beyond bidi layout (the Middle Eastern & South Asian and Standard composers are done per paragraph, #4935; `.ai`/EPS/PDF files carry no composer), optional group font-size preservation;
+
 - transformed character controls fixed (#1034), see [type-parity.md](type-parity.md)
 
 <a id="parity-area-type-core-basis"></a>
@@ -554,19 +611,33 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - eleven-language pattern hyphenation in both composers, with grapheme and shaping-cluster protection (#4947, `hyphen::tests` and `layout::wrapping_tests`);
+
 - Sanskrit patterns pending an allowlisted source;
+
 - recent-font groups in font pickers (#3515);
+
 - full-name font matches regression-tested (#1258);
+
 - mixed paragraph alignment indication implemented;
+
 - headless regressions, full integration CI and visual review pass;
+
 - localized legacy family-name fallback with loaded/catalog regressions (#2208);
+
 - Fractional Widths per type object regression-tested;
+
 - color emoji fonts with bitmap glyphs (`sbix`, `CBDT`) draw and export;
+
 - threading ports: every selected area type and type on a path shows its in and out ports (empty, arrow, red "+"), and the Selection tool threads from either, the in port into a frame before it, and a double-click on a threaded port breaks the thread there (`threads::tests::break_splits_the_thread_and_the_story_flows_into_the_first_part`, `select::tests::a_double_click_on_a_threaded_port_breaks_the_thread`, `canvas::tests::a_double_click_on_a_threaded_out_port_breaks_the_thread`) (#2572; `select::tests::a_click_on_the_in_port_threads_into_a_frame_before_it`, `text::tests::selected_type_shows_its_ports_in_each_state`, `threads::tests::add_before_threads_the_story_from_the_new_frame_into_the_clicked_one`, live screenshot);
+
 - the Glyphs panel highlights and scrolls to the character selected with the Type tool (#4908, `panels::glyphs` tests);
+
 - the OpenType panel lists only `ss01`–`ss20` sets present in the selected font and uses its custom names when supplied;
+
 - Type-range desktop Copy publishes styled art and keeps font family, size and color on canvas Paste after editing (#5636);
+
 - paint-only Arabic harakat keep joining with conditional GDEF-mark ownership and Insert Kashidas base-letter paint (`tests::harakat`)
 
 <a id="parity-area-type-advanced-cjk-spelling-touch-type-retype"></a>
@@ -582,9 +653,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Retype (`type.retype`, exact and tolerance-based outline matches, #4934);
+
 - No Break suppresses automatic breaks within the marked run (a forced line break still breaks);
+
 - upright fallback for fullwidth `！` / `？` regression-tested;
+
 - score and hours unchanged
 
 <a id="parity-area-symbols-blends-envelopes-repeat-perspective"></a>
@@ -594,6 +669,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - remaining: other apps ignore dynamic symbol instance overrides in the `.ai` editing copy, and VectorCraft restores them on instances the copy keeps live, within the limits the File formats row lists (fill and stroke changes to type are not reproduced, none of an instance's changes is written when they take more than 1 MiB together, and a change can apply to a different part when the copy leaves out an earlier one), further built-in symbol libraries (Basic Shapes, UI Frames with default 9-slice, Map Markers, Inventory Icons, Skill Icons, Weather Icons and Media Controls are done), envelope Anti-Alias/Preserve Shape, 9-slice guide settings in the standard SVG data and in the `.ai` editing data written for other apps (the scaled appearance is kept, and `.ai` or SVG saves that embed the VectorCraft document reopen with editable guides when the embedded document is current and readable);
+
 - Symbol Options › Registration, Export Type (Graphic / Movie Clip) and 9-slice guides (drawn and draggable during symbol editing, #5280) and Symbol Type (dynamic on-canvas fill/stroke including gradient/pattern, opacity and blend, #4938) are done
 
 <a id="parity-area-symbols-blends-envelopes-repeat-perspective-basis"></a>
@@ -601,12 +677,19 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Blend panel Type and Ramp control step easing with a separate color Shift (#2539);
+
 - Blend Options retains spacing and orientation;
+
 - polynomial curves are original approximations;
+
 - interactive selected mirror axis implemented;
+
 - bounding-box handles take priority over the axis line (focused regression and native checks passed; full CI blocked by an unrelated text test);
+
 - #2544 spine Anchor Point conversion and picking regression-tested;
+
 - #5179 curved-spine redraw bounds include rotated keys and steps (two focused CPU regressions)
 
 <a id="parity-area-image-trace-graphs-image-tools"></a>
@@ -622,10 +705,15 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated (raised from 72%);
+
 - quick presets reveal adjustment controls, Properties reopens them;
+
 - Live trace result bounds and selection highlights exclude the retained bitmap except in source-image views (scores/hours unchanged);
+
 - Ignore Color canvas sampling reads the original pixels without changing View, keeps a missed pick armed, and retains the manual picker and Preview controls (#8068; scores, gaps and hours unchanged);
+
 - Create Object Mosaic's dialog with New Size, Constrain Ratio, Resize Using Percentages and Use Ratio is covered by `dialogs::object_mosaic::tests` (score, gaps and hours unchanged);
+
 - High Fidelity Photo traces in Full Tone with abutting shapes, summed mean pixel difference over 19 test images 80.5 to 65.6 levels ([quality notes](image-trace-quality.md#high-fidelity-photo-in-full-tone)), score, gaps and hours unchanged Sampler-owned release/Zoom regression source uses the native canvas and covers ordinary navigation, dock rejection, accepted sampling, unchanged non-view state and no idle replay (#8744; runtime pending).
 
 <a id="parity-area-live-vector-effects"></a>
@@ -641,6 +729,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - measured count 50/50 (Pathfinder 13/13 with Trap), depth estimated;
+
 - Warp Options controls verified by focused checks and original-image review
 
 <a id="parity-area-3d-and-materials-and-turntable"></a>
@@ -650,6 +739,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - live Revolve with automatic smooth vector shading and default-on continuous circular caps, Extrude & Bevel (twist, taper, caps, five bevel shapes), Inflate and Rotate with Position presets (colored Inflate uses smooth membrane lighting; white-light Inflate retains its existing shading; Extrude & Bevel and Rotate retain planar shading; one to ten colored lights, shared neutral ambient, original lighting presets, painter visibility), Revolve (Classic) with Angle, Cap, Offset and the Plastic, Diffuse, No Shading and Wireframe surfaces, the Quick Actions › Expand as Wireframes command (#6354), the Render Settings › Wireframe mode on Extrude & Bevel, Revolve, Inflate and Rotate;
+
 - materials, shadows in Classic effects, shadows from lights after the first in shaded output (unless Render Settings › Rendered draws its image rather than the shaded fallback, only the first light can cast a shadow in Revolve, Extrude & Bevel, Inflate and Rotate), ray tracing, Turntable views, shading and paint fidelity in 3D export (gradient stops are averaged, pattern paint is replaced with gray, and graphics mapped onto the sides of Extrude & Bevel objects and Map Art on the Classic effects are left out of Export 3D Object)
 
 <a id="parity-area-3d-and-materials-and-turntable-basis"></a>
@@ -657,11 +747,15 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated (Extrude & Bevel, Inflate and Rotate added 2026-10-12);
+
 - Map Art on Extrude & Bevel (Classic) and Revolve (Classic) is covered by `crates/effects/src/solids/tests_map_art.rs` and `crates/engine/src/cmd/effectcmd/map_art_tests.rs` (score and hours unchanged);
 
 - Revolve (Classic) is covered by the `revolve::classic` tests;
+
 - `a_3d_row_sets_its_param_previews_and_applies_in_one_step` in `crates/ui-egui/src/dialogs/revolve/tests.rs` checks its Angle preview, OK, Cancel and single-step undo;
+
 - Expand as Wireframes is covered by `crates/effects/src/solids/wireframe/tests.rs` and `crates/engine/src/cmd/wireframe/tests.rs`, and Render Settings › Wireframe by `crates/effects/src/solids/wireframe/tests.rs` and `crates/ui-egui/src/panels/tests_three_d.rs` (score, gaps and hours unchanged);
+
 - every 3D seam has round joins (2026-11-12, [three-d.md](three-d.md#seams)), score, gaps and hours unchanged
 
 <a id="parity-area-raster-effects-effect-gallery"></a>
@@ -677,9 +771,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated (raised from 52%: the Effect Gallery's filter thumbnails and in-dialog preview, an original landscape drawing passed through each filter, [Filter Gallery overview](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html), `dialogs::effect_gallery::tests::gallery_shows_thumbnails_and_an_in_dialog_preview`; the gallery itself shipped in #2883, six categories, per-filter settings, ordered stack, live canvas preview, one undo step, `stack_ok_is_one_undo_step`, `stack_preview_is_one_interaction`);
+
 - measured count 57/57 (Artistic complete with Colored Pencil, Fresco, Paint Daubs, Palette Knife, Rough Pastels and Underpainting; Sketch complete with Torn Edges and Conté Crayon, `pixel::tests_sketch::conte_crayon_*`);
+
 - texture redraw distances optimized (#1257), pixels verified;
+
 - the score stays under 100% because the filters are original approximations;
+
 - depth estimated
 
 <a id="parity-area-layers-artboards-document-setup"></a>
@@ -689,7 +787,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Selected-artboard deletion is consistent across panel actions (all-selected retains artboard 1);
+
 - history prunes removed indices while preserving valid multiselection;
+
 - remaining: managing artboards from the canvas (artboard locking and colors, #2532 and #2403, Layers row menus and blend spine row menus are done; guide row menus are done; click-to-fit objects is done, #1227)
 
 <a id="parity-area-layers-artboards-document-setup-basis"></a>
@@ -697,8 +797,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Artboard deletion keys keep artwork and the first of an all-selected set;
+
 - Artboard Options' Show Center Mark and Show Cross Hairs draw on the canvas only (exports and print leave them out), regression-tested;
+
 - Artboard Options' Show Video Safe Areas and Video Ruler Pixel Aspect Ratio (per artboard, native format) are done ([video display options](#evidence-what-ships-today-by-area)), score unchanged
 
 <a id="parity-area-view-navigation"></a>
@@ -708,6 +811,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - depth of floating-window interactions;
+
 - floating windows on Wayland drawn inside the main window
 
 <a id="parity-area-view-navigation-basis"></a>
@@ -715,9 +819,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - Window › Arrange › Tile and Consolidate All Windows done (score/hours unchanged);
+
 - document-tab artwork hover/copy and lossless transfer tested (2026-10-22; score/hours unchanged);
+
 - cached canvas reprojection preserves scale during resize, rotation and DPI changes (regression and contributor original-file evidence below; scores/hours unchanged);
+
 - cached canvas dimensions match the renderer limit before cache-key creation, view construction and worker submission (regression evidence below)
 
 <a id="parity-area-file-formats"></a>
@@ -727,13 +835,21 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - `.ai` files open with a flattened or wrong layer structure in real cases (#951),
+
 - the editing copy that Include Editing Data for Other Apps writes in a saved `.ai` (VectorCraft reopens the embedded VectorCraft document instead when it is current and readable, unless `document.open` chooses pages or sets `linkPages: true` or `editingData: false`) without live effects on objects other than paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (images with a Warp effect keep it editable when they qualify), and with live objects other than grouped column, stacked column, line and area graphs, envelopes, blends, symbols with their instances (except instances the writer writes as their art, with a warning; symbols' 9-slice guides and export types are left out, and a dynamic symbol instance that otherwise qualifies stays live with its parts' fill, stroke, opacity and blend changes, which other apps leave out; the writer keeps them for VectorCraft only when the instance's changes fit in 1 MiB, and fill and stroke changes to type, held as outlines, are not reproduced, and when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none) and gradient meshes (except meshes with a Lab point, more than 128 rows or columns, folded meshes, meshes the reader would open otherwise, meshes in pattern tiles or in art cut to a clipping object, and meshes on a large canvas) the `.ai` reader opens with their settings and as they are drawn, the `.ai` reader reads back whole as their art (#868),
+
 - FreeHand import,
+
 - DWG import in the web build and of R1.x and R2.x drawings (both say to save the drawing as DXF),
+
 - shading and paint fidelity in 3D export (gradient stops are averaged, pattern paint is replaced with gray, and graphics mapped onto the sides of Extrude & Bevel objects and Map Art on the Classic effects are left out of Export 3D Object);
+
 - see [file-format-parity.md](file-format-parity.md);
+
 - EPS legacy mesh/opacity-mask and raster comparison follow-up verified  PDF marked-text batching covered by M4 evidence (#6309);
+
 - cross-line/style ActualText layout (#6165) and styled-cluster limits remain.;
+
 - PDF type filled and stroked at less than full opacity comes in as a filled object and a stroked one (#8015)
 
 <a id="parity-area-file-formats-basis"></a>
@@ -741,36 +857,67 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated (lowered from 85%: open issues);
+
 - DXF control-point SPLINE import closure regression-tested (#1299 follow-up after #1320);
+
 - DXF export's Include Placed Images and Include Fill Hatches options, off in CNC / CAM (`images_and_hatches_are_left_out_independently_and_the_cnc_preset_leaves_out_both`; score, gaps and hours unchanged);
+
 - PDF writer metadata, reader streaming and immutable backend checks in `crates/pdf/src/tests.rs`, `crates/pdf/src/tests/reader_streaming.rs` and `xtask/src/pdf_deps.rs`;
+
 - PDF Place and clipboard paste retain live text (synthetic regressions);
+
 - SVG CSS classes survive export and repeated import in all four styling modes (#2480);
+
 - current-main integration retains event attributes and scripts;
+
 - EPS ordinary Save retains the page frame and editable document (2026-10-26);
+
 - `.ai`/EPS editing data checked against a user's files (2026-10-30): case setting (`ate::tests`, `tests_native::type_from_the_text_document_keeps_its_case_setting`), placed-file placements (`tests_native::a_small_placed_file_goes_where_it_draws_closer_to_the_page`), pages cropped to the art (`tests_native::type_on_the_copies_of_a_page_cropped_to_the_art_is_read_once`), mesh corner weights and state (`ai::mesh::tests::corners_with_handle_weights_of_zero_are_read`, `ai::tests::a_gradient_mesh_takes_the_transparency_written_after_it`), type on a path spacing (`tests_native::type_round_a_circle_is_spaced_as_the_file_lays_it_out`; aligned type lies as far from its path as the file lays it out (`tests_native::aligned_type_lies_as_far_from_its_path_as_the_file_lays_it_out`); the fit under Gravity does not reproduce the file's layout), blend state (`ai::tests::a_blends_transparency_follows_its_record`);
+
 - scores and estimates unchanged.
+
 - Graphs saved to `.ai` in either form open again as live graphs (`ai_editing::tests::graphs_are_written_with_their_records_and_open_live`, `legacy_ai::tests::graphs_are_written_with_their_records_and_open_live`, `cmd::graph::tests::a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns`);
+
 - other graphs are still written as their art (`graphs_the_records_cant_keep_are_written_as_their_art`);
+
 - score and hours unchanged.
+
 - PDF ActualText preserved in editable import (#6165; bounded synthetic coverage below);
+
 - score/hours unchanged.  Save refusal continuation (#6146): `READ_ONLY_LOCATION`, Save As on ordinary UI Save only;
+
 - regression execution pending;
+
 - score/hours unchanged.
+
 - Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`), discretionary hyphens (`T+`, `T-`) and hyphenation language (`XL`) when it opens, and legacy `.ai` saves write manual kerning as `Tk` and soft hyphens as `T+` (`import::ai::tests::legacy_manual_pair_kerning_is_kept`, `legacy_ai::tests::manual_kerning_and_soft_hyphens_are_written_and_read_back`);
+
 - score, gaps and hours unchanged.
+
 - PDF import: stroked type (text rendering modes 1, 2, 5 and 6) keeps the file's line cap, line join and miter limit, as paths do (#7741, `imported_stroked_type_keeps_the_files_cap_join_and_miter_limit` in `crates/pdf/src/tests/textstroke.rs`);
+
 - score, gaps and hours unchanged. `.ai` and EPS import: a path whose Art brush colors its art with Tints of a stroke color linked to a swatch comes in brushed, its tints linked to the swatch (#8200, `an_art_brush_tinting_with_a_spot_color_comes_in_brushed_in_tints_of_it` in `crates/eps/src/import/ai/tests.rs`);
+
 - score, gaps and hours unchanged. `.ai` and EPS import: clipping paths grouped in a compound path are the compound path's subpaths, so the compound clipping path clips its clipping group instead of coming in as nested clipping groups (#8128, `clipping_paths_grouped_in_a_compound_path_are_its_subpaths` in `crates/eps/src/import/ai/tests.rs`);
+
 - score, gaps and hours unchanged.
+
 - PDF import: type filled and stroked by one text-showing operator (rendering modes 2 and 6) comes in as one type object, filled and stroked, not a stroked copy over a filled one (#8015, `a_word_filled_then_stroked_imports_as_one_filled_and_stroked_type` in `crates/pdf/src/tests/textstroke.rs`);
+
 - not for type filled and stroked at less than full opacity, which still comes in as a filled object and a stroked one (`translucent_fill_and_stroke_text_stays_two_objects`);
+
 - score and hours unchanged.
+
 - PDF import: type filled and stroked by a `TJ` whose kerning starts a new line part way through comes in filled and stroked, a type object for each part, also where it draws a glyph again where it drew one, in an `ActualText` span too, where it stays one replacement type object on the first glyph's line and in its style;
+
 - a `TJ` over more than 65 lines (the 64 its fill pass finished, kept back, and the open one) stays a filled object and a stroked one for each part (#8543, `a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked`);
+
 - score and hours unchanged.
+
 - PDF import: a glyph filled only after a glyph filled and stroked comes in filled only, not stroked (#8300, `a_glyph_filled_only_after_one_filled_and_stroked_is_not_stroked` in `crates/pdf/src/tests/textstroke.rs`);
+
 - score and hours unchanged. `.ai` import: type from the text document whose font record keeps no version is set in the installed copy of its font that sets the characters at the widths the file's PDF part gives them, where copies of one PostScript name, family and style differ only in their widths (#8087, `type_from_the_text_document_takes_the_copy_that_sets_the_pages_widths` in `crates/eps/src/import/tests_native.rs`);
+
 - score, gaps and hours unchanged.
 
 <a id="parity-area-guides-grids-smart-guides-snapping-rulers"></a>
@@ -786,11 +933,17 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated (lowered from 85%: target moved);
+
 - View › Snapping groups five existing toggles and Pixel Snapping Options… (G13), retaining top-level commands and shortcuts;
+
 - Control bar snapping quick access includes Snap to Glyph and Alignment Guides (#6164);
+
 - new ruler-guide Alt orientation implemented;
+
 - global/artboard ruler modes (`view.globalRulers`) and video rulers (View › Rulers › Show Video Rulers, #2849) done;
+
 - status-bar X/Y uses the active ruler origin and General units;
+
 - score unchanged
 
 <a id="parity-area-export-for-screens-asset-export-slices-save-for-web"></a>
@@ -800,6 +953,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - TIFF choices and settings are implemented;
+
 - anti-aliasing ghost borders are fixed (#983)
 
 <a id="parity-area-export-for-screens-asset-export-slices-save-for-web-basis"></a>
@@ -807,6 +961,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - depth not measured
 
 <a id="parity-area-print-colour-management-separations-flattener"></a>
@@ -816,6 +971,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Production Preflight available;
+
 - print preview fidelity remains
 
 <a id="parity-area-print-colour-management-separations-flattener-basis"></a>
@@ -837,7 +993,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - MCP `add_text` exposes existing vertical type;
+
 - score and hours unchanged
 
 <a id="parity-area-ui-chrome-panels-properties-workspaces-preferences"></a>
@@ -847,8 +1005,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - Document Info Selection Only (`ui.docInfo.selectionOnly`) counts the selection through `document.info`, and with no artwork selected it shows (No artwork selected) and artboards the Artboard tool has selected still show (`panels::doc_info::tests::test_doc_info_counts_entire_document`, `test_doc_info_selection_only_toggles_and_filters_counts`, `test_doc_info_selection_only_keeps_selected_artboard`, `test_doc_info_panel_menu_toggles_state`);
+
 - Properties Quick Actions offer Ungroup for any selected group, Isolate Group only for one group, and Unite only for selections of at least two objects, each a non-guide path or a compound path (`panels::properties::tests::two_groups_offer_ungroup_without_isolate_group`, `one_group_offers_ungroup_and_isolate_group`, `several_paths_offer_group_clipping_mask_and_unite`);
+
 - Asset Export item context menus implemented (G12);
+
 - Properties per context, 2 Preferences options stored but unused (#394, audited 2026-10-30: Scratch Disks, legacy vector clipboard), context menus in the remaining panels that have none (History rows implemented, #8845), accessibility
 
 <a id="parity-area-ui-chrome-panels-properties-workspaces-preferences-basis"></a>
@@ -856,29 +1017,53 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - floating panels in OS windows of their own on the desktop (#4135), score and hours unchanged;
+
 - macOS save Format menu implemented (#866), score and hours unchanged;
+
 - Eyedropper cursor and precise setting checked (#1269), OS visual QA unverified;
+
 - the line under the Preferences fields describes each General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation, Plug-ins & Scratch Disks, User Interface, Performance, File Handling, Clipboard Handling, Appearance of Black and Devices setting on hover and keyboard focus (#8199, #8223, #8248, #8264, #8360, #8376, #8402, #8429, #8453, #8475, #8483, #8498), score and hours unchanged;
+
 - numeric-field focus and normal text drags regression-tested (#1326);
+
 - a focus click released more than 1 pt from its press keeps the caret and a tap within 1 pt selects all (#6659);
+
 - artboard navigation synchronizes the tool selection before destructive actions;
+
 - status messages and readouts use stable responsive allocations sized for localized labels and ordinary coordinates (sample widths cached by language/unit/DPI; regression and contributor original-file evidence below; scores/hours unchanged);
+
 - effect dialogs' colour fields show a swatch that opens the Color Picker (#5365), score and hours unchanged;
+
 - icon-strip flyouts retain user sizes (#5713);
+
 - floating tab groups collapse into the side icon rail and opened rail panels fold back into it (#5925, in part), scores and hours unchanged ;
+
 - interim macOS cursor delivery (#2292), headless coverage only;
+
 - native validation pending, score and hours unchanged;
+
 - Swatches item context menus have focused regressions and rendered-layout evidence below;
+
 - Character Styles and Paragraph Styles item context menus have focused regressions (panels::text_styles::tests::right_click_context_menu_*);
+
 - scores and estimates unchanged;
+
 - History row context menus have snapshot, pending-edit, typing and clear-history headless regressions (panels::history::tests, #8845);
+
 - swatches dropped on New Swatch or Delete Swatch carry the selected swatches the find field or kind filter hides (#8620);
+
 - scores and estimates unchanged;
+
 - the Artboards panel's list fills the panel, so it resizes with the window (#6085), score and hours unchanged;
+
 - Layers appearance marker uses a hollow diamond and tooltip separate from targeting and selected art (#8710), based on Hassan1305's #8757;
+
 - focused Layers coverage, runtime validation pending;
+
 - scores and hours unchanged;
+
 - Tools toolbar Search entry and retained customization covered in `crates/ui-egui/src/toolbar/tests.rs` (#8758), scores and hours unchanged
 
 <a id="parity-area-libraries-links-package"></a>
@@ -894,7 +1079,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Assessment basis**
 
 - estimated;
+
 - #5804: private native-picked raster editor (scores unchanged);
+
 - #5547: missing-link canvas outlines and badges, View/Links toggles and command API (score and hours unchanged)
 
 <a id="parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text"></a>
@@ -904,6 +1091,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence.
 **Main gaps**
 
 - a pluggable provider and the panels;
+
 - needs an owner decision on models
 
 <a id="parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis"></a>
