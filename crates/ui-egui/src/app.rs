@@ -14,6 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
+use craft::ui::runtime::cursor::ToolCursorSize;
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -1008,6 +1009,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);
+    // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
+    root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
