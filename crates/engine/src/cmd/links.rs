@@ -22,6 +22,7 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -422,7 +423,14 @@ struct Found {
 pub struct LinkBase<'a> {
     pub doc: Option<&'a str>,
     pub relative: Option<&'a str>,
-    pub(crate) alternate: Option<&'a dyn Fn(usize) -> Option<String>>,
+    pub(crate) alternate: Option<AlternatePaths<'a>>,
+}
+
+/// Verified copies of the enclosing placement, produced only as the search needs them.
+#[derive(Clone, Copy)]
+pub(crate) struct AlternatePaths<'a> {
+    pub(crate) get: &'a dyn Fn(usize) -> Option<String>,
+    pub(crate) limited: &'a Cell<bool>,
 }
 
 impl<'a> LinkBase<'a> {
@@ -560,6 +568,26 @@ fn relative_to_document(path: &str, from: &str) -> Option<String> {
 /// The places [`locate`] looks for the file of `link` at, in its order, whether or not a file is
 /// there.
 pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+    OutputSearch::All.places(link, base)
+}
+
+/// Search a placed document's own paths before spending its shared budget verifying outer copies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputSearch {
+    All,
+    Primary,
+    Copies,
+}
+
+impl OutputSearch {
+    pub(super) fn places<'a>(self, link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+        let own = (self != Self::Copies).then(|| primary_places(link, base)).into_iter().flatten();
+        let copies = (self != Self::Primary).then(|| copy_places(link, base)).into_iter().flatten();
+        own.chain(copies)
+    }
+}
+
+fn primary_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
     let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
     let stored = [
         (Some(link.path.as_str()), base.doc),
@@ -571,15 +599,18 @@ pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterato
     // A file moved with its folders kept (a package's `Links` folder, written by another computer as
     // an absolute path): the last folders of the stored path, from the document's folder.
     let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
-    let alternate_paths = (0..).map_while(move |index| base.alternate.and_then(|alternate| alternate(index))).flat_map(move |file| {
-        [relative, Some(link.name())]
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+}
+
+fn copy_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+    (0..).map_while(move |index| base.alternate.and_then(|alternate| (alternate.get)(index))).flat_map(move |file| {
+        [link.relative.as_deref(), Some(link.name())]
             .into_iter()
             .flatten()
             .map(str::to_owned)
             .chain(path_tails(link))
             .filter_map(move |path| follow_from(&path, Some(&file), base.doc, fileio::document_path))
-    });
-    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails).chain(alternate_paths)
+    })
 }
 
 /// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
@@ -853,7 +884,7 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
 /// If `sources` includes art left out of `d`, its links can supply the original pixels for a key
 /// whose included links could not be read.
 pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
-    output_linked_images(d, sources, base, false, OutputArt::All)
+    output_linked_images(d, sources, base, false, OutputArt::All, OutputSearch::All)
 }
 
 #[derive(Clone, Copy)]
@@ -962,6 +993,7 @@ pub(super) fn output_linked_images<'a>(
     base: LinkBase,
     verify_primary: bool,
     art: OutputArt,
+    search: OutputSearch,
 ) -> (Cow<'a, Document>, Vec<String>) {
     let mut keys = BTreeSet::new();
     // The art of the stored brushes draws its images too.
@@ -1004,7 +1036,7 @@ pub(super) fn output_linked_images<'a>(
                     };
                     links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
                 })
-                .find_map(|(link, check)| output_image(&g.key, &link, base, preview, check, &mut seen));
+                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, &mut seen));
             if let Some(image) = image {
                 keys.remove(&g.key);
                 recovered.insert(g.key, image);
@@ -1028,7 +1060,7 @@ pub(super) fn output_linked_images<'a>(
         });
     }
     let mut warnings = vec![];
-    if art.includes_all() {
+    if art.includes_all() && search != OutputSearch::Primary {
         warn_image_previews(keys.len(), &mut warnings);
     }
     (out, warnings)
@@ -1037,8 +1069,12 @@ pub(super) fn output_linked_images<'a>(
 pub(super) fn warn_image_previews(count: usize, warnings: &mut Vec<String>) {
     match count {
         0 => {}
-        1 => warnings.push("1 linked image output as its preview: its file can't be found or read (relink or update it)".to_string()),
-        n => warnings.push(format!("{n} linked images output as their previews: their files can't be found or read (relink or update them)")),
+        1 => {
+            warnings.push("1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)".to_string())
+        }
+        n => warnings.push(format!(
+            "{n} linked images output as their previews: their sources are missing, unreadable, or have changed (relink or update them)"
+        )),
     }
 }
 
@@ -1107,19 +1143,21 @@ fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImag
 fn output_image(
     key: &str,
     link: &LinkInfo,
-    base: LinkBase,
+    (base, search): (LinkBase, OutputSearch),
     proxy: Option<&Arc<Vec<u8>>>,
     check: OutputImageCheck,
     seen: &mut BTreeSet<String>,
 ) -> Option<RecoveredImage> {
     let mut files =
-        places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path)).filter_map(found_at).map(|mut file| {
-            file.relative = Some(base.relative.and_then(|from| relative_to_document(&file.path, from)));
-            file
-        });
+        search.places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path)).filter_map(found_at).map(
+            |mut file| {
+                file.relative = Some(base.relative.and_then(|from| relative_to_document(&file.path, from)));
+                file
+            },
+        );
     let first = files.next()?;
     let primary = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
-    let check = if primary.as_deref() == Some(first.path.as_str()) { check } else { OutputImageCheck::Alternate };
+    let check = if search != OutputSearch::Copies && primary.as_deref() == Some(first.path.as_str()) { check } else { OutputImageCheck::Alternate };
     read_output_image(key, link, first, proxy, check)
         .or_else(|| files.find_map(|file| read_output_image(key, link, file, proxy, OutputImageCheck::Alternate)))
 }

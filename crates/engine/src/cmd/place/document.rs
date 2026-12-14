@@ -27,7 +27,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
-use super::super::links::LinkBase;
+use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 
 /// The largest file placed (bytes).
@@ -525,7 +525,7 @@ pub(crate) fn full_documents_for_svg_links(d: &Document) -> (Cow<'_, Document>, 
 
     let base = LinkBase::default();
     let art = OutputArt::AllWithReadableLinks;
-    let (mut out, mut warnings) = output_linked_images(d, d, base, false, art);
+    let (mut out, mut warnings) = output_linked_images(d, d, base, false, art, OutputSearch::All);
     recover_placed(&mut out, d, d, base, &mut warnings, None, art);
     (out, warnings)
 }
@@ -535,7 +535,7 @@ pub(crate) fn full_documents_for_svg_links(d: &Document) -> (Cow<'_, Document>, 
 pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
     use super::super::links::{OutputArt, output_linked_images};
 
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, false, OutputArt::Visible);
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, false, OutputArt::Visible, OutputSearch::All);
     recover_placed(&mut out, d, sources, base, &mut warnings, None, OutputArt::Visible);
     out
 }
@@ -559,14 +559,9 @@ fn recover_placed(
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && let Some(blob) = out.images.get(&p.key)
             {
+                recoverable.insert(p.key.clone());
                 if blob.is_proxy() {
                     previews.insert(p.key.clone());
-                    recoverable.insert(p.key.clone());
-                } else if vectorcraft_doc::placed_document::read_cached_file(p, &blob.bytes)
-                    .is_some_and(|read| read.doc.images.values().any(ImageBlob::is_proxy))
-                {
-                    // A held outer file can still contain a saved preview of a linked child.
-                    recoverable.insert(p.key.clone());
                 }
             }
         },
@@ -582,36 +577,41 @@ fn recover_placed(
     });
     let mut recovered = BTreeMap::new();
     let mut limited = BTreeSet::new();
-    let mut tried = HashSet::new();
-    for (source, outside) in [(selected, false), (sources, true)] {
-        if recoverable.is_empty() {
-            break;
-        }
-        with_brush_art(source).visit_stored_where(
-            |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-            |n| {
-                let NodeKind::PlacedDocument(p) = &n.kind else { return };
-                if !recoverable.contains(&p.key) || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
-                {
-                    return;
-                }
-                let Some(blob) = out.images.get(&p.key) else { return };
-                let mut exhausted = false;
-                let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-                if let Some(file) = recover_file((p, copies), blob, base, warnings, remaining, art, &mut exhausted) {
-                    let out = out.to_mut();
-                    out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
-                    out.images.insert(p.key.clone(), file.blob);
-                    recovered.insert(p.key.clone(), file.link);
-                    previews.remove(&p.key);
-                    recoverable.remove(&p.key);
-                } else if exhausted {
-                    limited.insert(p.key.clone());
-                }
-            },
-        );
-        if std::ptr::eq(selected, sources) {
-            break;
+    let mut read_held = HashSet::new();
+    let searches: &[_] = if base.alternate.is_some() { &[OutputSearch::Primary, OutputSearch::Copies] } else { &[OutputSearch::All] };
+    for &search in searches {
+        let mut tried = HashSet::new();
+        for (source, outside) in [(selected, false), (sources, true)] {
+            if recoverable.is_empty() || (outside && std::ptr::eq(selected, sources)) {
+                break;
+            }
+            with_brush_art(source).visit_stored_where(
+                |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
+                |n| {
+                    let NodeKind::PlacedDocument(p) = &n.kind else { return };
+                    if !recoverable.contains(&p.key)
+                        || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
+                    {
+                        return;
+                    }
+                    let Some(blob) = out.images.get(&p.key) else { return };
+                    if !blob.is_proxy() && !read_held.insert(p.key.clone()) {
+                        return;
+                    }
+                    let mut exhausted = false;
+                    let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
+                    if let Some(file) = recover_file((p, copies), blob, (base, search), warnings, remaining, art, &mut exhausted) {
+                        let out = out.to_mut();
+                        out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
+                        out.images.insert(p.key.clone(), file.blob);
+                        recovered.insert(p.key.clone(), file.link);
+                        previews.remove(&p.key);
+                        recoverable.remove(&p.key);
+                    } else if exhausted {
+                        limited.insert(p.key.clone());
+                    }
+                },
+            );
         }
     }
     if !recovered.is_empty() {
@@ -658,7 +658,7 @@ struct RecoveredFile {
 fn recover_file(
     (p, copies): (&PlacedDocument, &[&LinkInfo]),
     preview: &ImageBlob,
-    base: LinkBase<'_>,
+    (base, search): (LinkBase<'_>, OutputSearch),
     warnings: &mut Vec<String>,
     remaining: Option<&Cell<usize>>,
     art: super::super::links::OutputArt,
@@ -673,7 +673,7 @@ fn recover_file(
     let budget = Cell::new(vectorcraft_doc::placed_document::MAX_PLACED_READS);
     let remaining = remaining.unwrap_or(&budget);
     let (link, bytes) = if preview.is_proxy() {
-        let (path, bytes) = verified_placed_file(p, preview, base, remaining, exhausted)?;
+        let (path, bytes) = verified_placed_file(p, preview, base, search, remaining, exhausted)?;
         let verified = super::super::links::link_info(&path, &bytes);
         let link = LinkInfo { path, hash: verified.hash, size: verified.size, modified: verified.modified, ..p.link.clone() };
         (link, Arc::new(bytes))
@@ -683,28 +683,39 @@ fn recover_file(
     let name = link.name();
     // The output readers verify the stored identities before any previews are replaced.
     let a = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    // Canvas reads may already have resolved other files. Inspect the saved bytes directly.
+    if !preview.is_proxy() && !a.doc.images.values().any(ImageBlob::is_proxy) {
+        return None;
+    }
     let mut source = a.doc;
     let mut sources = source.clone();
     sources.layers = a.source_layers;
     source.layers.push(Arc::new(group(a.nodes, a.clip)));
 
     let prepared = {
-        let candidates = verified_copy_paths(copies, &link.path, &bytes, base, remaining);
+        let limited = Cell::new(false);
+        let candidates = verified_copy_paths(copies, &link.path, &bytes, base, remaining, &limited);
         let copies = RefCell::new((Vec::new(), candidates.fuse()));
         let alternate = |index| {
             let (verified, candidates) = &mut *copies.borrow_mut();
-            if index == verified.len()
-                && let Some(path) = candidates.next()
-            {
-                verified.push(path);
+            if index == verified.len() {
+                if let Some(path) = candidates.next() {
+                    verified.push(path);
+                } else if base.alternate.is_some_and(|parent| parent.limited.get()) {
+                    limited.set(true);
+                }
             }
             verified.get(index).cloned()
         };
-        let base = LinkBase { alternate: Some(&alternate), ..LinkBase::file(Some(&link.path)) };
-        let (mut prepared, image_warnings) = output_linked_images(&source, &sources, base, true, art);
-        warnings.extend(image_warnings);
+        let base = LinkBase { alternate: Some(AlternatePaths { get: &alternate, limited: &limited }), ..LinkBase::file(Some(&link.path)) };
+        let (mut prepared, _) = output_linked_images(&source, &sources, base, true, art, OutputSearch::Primary);
         recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
-        prepared
+        let (with_copies, image_warnings) = output_linked_images(&prepared, &sources, base, true, art, OutputSearch::Copies);
+        warnings.extend(image_warnings);
+        match with_copies {
+            Cow::Borrowed(_) => prepared,
+            Cow::Owned(output) => Cow::Owned(output),
+        }
     };
     let mut source = match prepared {
         Cow::Borrowed(_) => source,
@@ -728,6 +739,7 @@ fn verified_copy_paths<'a>(
     bytes: &'a [u8],
     base: LinkBase<'a>,
     remaining: &'a Cell<usize>,
+    limited: &'a Cell<bool>,
 ) -> impl Iterator<Item = String> + 'a {
     use super::super::links::{places, watch_output_file};
 
@@ -737,7 +749,11 @@ fn verified_copy_paths<'a>(
         .flat_map(move |link| places(link, base))
         .filter(move |candidate| tried.insert(candidate.clone()))
         .map_while(move |candidate| {
-            remaining.set(remaining.get().checked_sub(1)?);
+            let Some(next) = remaining.get().checked_sub(1) else {
+                limited.set(true);
+                return None;
+            };
+            remaining.set(next);
             watch_output_file(&candidate);
             Some(read_linked_file(&candidate).filter(|copy| copy == bytes).map(|_| candidate))
         })
@@ -748,16 +764,17 @@ fn verified_placed_file(
     p: &PlacedDocument,
     preview: &ImageBlob,
     base: LinkBase<'_>,
+    search: OutputSearch,
     remaining: &Cell<usize>,
     exhausted: &mut bool,
 ) -> Option<(String, Vec<u8>)> {
-    use super::super::links::{follow_from, matches_image_key, places, unread_preview_key};
+    use super::super::links::{follow_from, matches_image_key, unread_preview_key};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
     let unread =
         unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
     let mut seen = HashSet::new();
-    for path in places(&p.link, base).filter(|path| seen.insert(path.clone())) {
+    for path in search.places(&p.link, base).filter(|path| seen.insert(path.clone())) {
         let Some(next) = remaining.get().checked_sub(1) else {
             *exhausted = true;
             return None;
@@ -773,6 +790,7 @@ fn verified_placed_file(
             return Some((path, bytes));
         }
     }
+    *exhausted = search != OutputSearch::Primary && base.alternate.is_some_and(|alternate| alternate.limited.get());
     None
 }
 
