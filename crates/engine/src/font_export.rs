@@ -460,11 +460,10 @@ fn collect_outlines(
         if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
-            [(p, FillRule::NonZero)]
-                if ((!auto_space && sample.is_none()) || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
-            {
-                p.to_bezpath()
-            }
+            // Bearing measurement needs the source master contours, even when their signed
+            // areas cancel. Validate the fill during outline conversion before comparing them.
+            [(p, FillRule::NonZero)] if preserve_metric_contours.contains(&ch) => p.to_bezpath(),
+            [(p, FillRule::NonZero)] if !auto_space && sample.is_none() && p.to_bezpath().area() != 0. => p.to_bezpath(),
             _ => {
                 let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
                 craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
@@ -516,6 +515,40 @@ mod tests {
         let mut session = crate::Session::new();
         session.add_document(doc, None);
         for auto_space in [false, true] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kern_suggestions_preserve_visible_weight_masters_with_zero_signed_area() -> crate::Result<()> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (name, second_x)) in [("A", Some(140.)), ("B", Some(390.)), ("V", None)].into_iter().enumerate() {
+            let x = 640. * index as f64;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let mut path = Rect::new(x + 40., 300., x + 340., 400.).to_path(0.1);
+            if let Some(second_x) = second_x {
+                // Opposite-winding rectangles have equal signed areas. A still has four
+                // visible islands where they cross, while B has two disjoint filled rectangles.
+                path.extend(Rect::new(x + second_x, 200., x + second_x + 100., 500.).to_path(0.1).reverse_subpaths());
+                assert_eq!(path.area(), 0.);
+            }
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [true, false] {
             let result = session.execute(
                 "document.suggestKerning",
                 &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),

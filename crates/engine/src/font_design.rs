@@ -82,7 +82,7 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
         return Err(invalid.into());
     }
     validate_coordinates(&out)?;
-    if out.area() == 0. {
+    if out.area() == 0. && !has_fill(&out)? {
         return Err("Remove stray points and collapsed contours.".into());
     }
     Ok(out)
