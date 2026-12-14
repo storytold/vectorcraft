@@ -6407,10 +6407,11 @@ Lengths are in points. A drag's `angle` is in degrees counter-clockwise from the
 selection's bounding box as the drag has carried it, in document coordinates. A param is an error. In the app's panel, X and Y show the
 pointer's position from the rulers' zero point, or `center` during a Rotate, Reflect or Shear tool drag. W and H show
 the selection's size, `dx` and `dy` during a drag (with the distance and the angle under them), or the Scale tool's
-percentages. The Zoom tool adds the view's magnification and the Paintbrush its brush's name. Several selected objects
-show only the fill, stroke and type values they share, and Show Options adds a tint's swatch and percentage and the
-name of a gradient's swatch. The number formats, the rows shown between drags and the Direct Selection and Group
-Selection readouts are VectorCraft's own. Behavior reference: the Info panel overview in the
+percentages. Between drags, Show Options measures the pointer's distance and angle from the center of the selection's
+bounding box at its stored angle. The Zoom tool adds the view's magnification and the Paintbrush its brush's name.
+Several selected objects show only the fill, stroke and type values they share. Show Options adds a tint's swatch
+and percentage and the name of a gradient's swatch. The number formats, the rows shown between drags and the Direct
+Selection and Group Selection readouts are VectorCraft's own. Behavior reference: the Info panel overview in the
 [archived user guide](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=76).
 
 ```json
@@ -12243,6 +12244,8 @@ flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W an
 stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
+with the bounds of the whole objects, measured according to this preference.
 
 With Use Preview Bounds on, these measures take in each object as it is drawn after its geometry effects. A path is
 measured by its effected shape, and a fill or stroke with geometry effects of its own is measured by the shape it

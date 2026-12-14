@@ -534,6 +534,25 @@ fn the_page_basis_previews_as_it_applies_and_a_wrong_basis_is_refused() {
     assert_eq!((anchors(&s, a), undo_len(&s)), (previewed, n));
 }
 
+#[test]
+fn a_bounds_preview_rejects_parameters_specific_to_matrix_transforms() {
+    let mut s = session();
+    let id = turned_rect(&mut s);
+    let before = anchors(&s, id);
+    let undo = undo_len(&s);
+    let invalid = json!({"basis": "page", "width": 150, "anchors": true});
+    let direct = s.execute("object.setBounds", &invalid).unwrap_err().to_string();
+    assert!(direct.contains("unknown parameter `anchors`"), "{direct}");
+
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.setBounds", &json!({"basis": "page", "width": 150})).unwrap();
+    assert_ne!(anchors(&s, id), before);
+    let error = s.preview("object.setBounds", &invalid).unwrap_err();
+    assert_eq!(error.to_string(), direct);
+    s.commit_interaction().unwrap();
+    assert_eq!((anchors(&s, id), undo_len(&s)), (before, undo));
+}
+
 /// In proportion along the page's axes, a turned rectangle whose Offset Path effect scales with it (Use Preview
 /// Bounds, Scale Strokes & Effects) gets the height given as drawn and keeps its angle and its corner.
 #[test]

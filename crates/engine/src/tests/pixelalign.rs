@@ -255,6 +255,11 @@ fn page_bounds_report_when_pixel_alignment_takes_precedence() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(points(&s, id), original);
 
+    let width_only = json!({"width": 22, "basis": "page", "reference": 4});
+    warning(s.execute("object.setBounds", &width_only).unwrap());
+    assert_eq!(points(&s, id), p, "the default center follows the same snapping rule as an explicit origin");
+    s.execute("edit.undo", &json!({})).unwrap();
+
     let positioned = json!({"x": 105.75, "width": 22, "basis": "page", "reference": 4});
     s.begin_interaction("Transform").unwrap();
     warning(s.preview("object.setBounds", &positioned).unwrap());

@@ -39,6 +39,10 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(
     if cmd != "object.setBounds" {
         return None;
     }
+    // Let Set Bounds report unknown keys, including keys the matrix command accepts.
+    if !s.replaying() {
+        s.check_params(cmd, params).ok()?;
+    }
     let Ok(Bounds::Objects(_, xf)) = bounds_transform(s, params, selected_roots_to_transform(s).ok()?, 1e-4, true) else { return None };
     let mut p = params.as_object().cloned().unwrap_or_default();
     for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin"] {
