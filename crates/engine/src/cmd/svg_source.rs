@@ -334,6 +334,63 @@ mod tests {
     }
 
     #[test]
+    fn replay_accepts_canonical_classes_and_a_cleared_id() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Original", Some("custom-id"));
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let draft = source.replace("id=\"custom-id\"", "id=\"\" class=\"brand  primary\"");
+        let recording = session.journal.len();
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(recording);
+        let (command, params) = &action[0];
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let projected = marked_element(current["source"].as_str().unwrap(), id);
+        assert!(projected.contains("class=\"brand primary\""));
+        assert!(!projected.contains("id=\""));
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0, "canonical output counts as already applied");
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+    }
+
+    #[test]
+    fn an_id_edit_preserves_hidden_assignments_and_can_clear_a_visible_id() {
+        let mut session = editing_session();
+        let first = add_named_path(&mut session, "C", None);
+        let hidden = add_named_path(&mut session, "C", None);
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let draft = original["source"].as_str().unwrap().replacen("id=\"C\"", "id=\"D\"", 1);
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.svg_source_id(hidden, "C"), Some("C-2"));
+        session
+            .edit("Hide the second path", |doc, _| {
+                doc.node_mut(hidden).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let source = current["source"].as_str().unwrap();
+        assert!(!source.contains(&format!("data-vc-source-node=\"{}\"", hidden.0)));
+        let draft = source.replacen("id=\"D\"", "id=\"E\"", 1);
+        assert_eq!(apply_source(&mut session, &current, draft)["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.svg_source_id(hidden, "C"), Some("C-2"));
+        session
+            .edit("Show the second path", |doc, _| {
+                doc.node_mut(hidden).unwrap().visible = true;
+                Ok(())
+            })
+            .unwrap();
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let source = current["source"].as_str().unwrap();
+        assert!(marked_element(source, hidden).contains("id=\"C-2\""));
+        let draft = source.replacen("id=\"E\"", "id=\"\"", 1);
+        assert_eq!(apply_source(&mut session, &current, draft)["changed"], 1);
+        assert!(session.doc().unwrap().doc.svg_source_id(first, "E").is_none());
+        let cleared = session.execute(QUERY, &json!({})).unwrap();
+        assert!(!marked_element(cleared["source"].as_str().unwrap(), first).contains("id=\""));
+    }
+
+    #[test]
     fn retained_projected_ids_survive_saving_and_do_not_follow_pasted_or_removed_nodes() {
         let mut session = editing_session();
         let renamed = add_named_path(&mut session, "C", None);

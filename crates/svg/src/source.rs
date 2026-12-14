@@ -348,6 +348,12 @@ mod tests {
     }
 
     #[test]
+    fn svg_source_refuses_classes_that_export_would_discard() {
+        let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
+        assert!(changes(SOURCE, &rejected).is_err());
+    }
+
+    #[test]
     fn path_edits_require_the_original_native_geometry() {
         let edits = changes(SOURCE, &SOURCE.replace("L10 10", "L20 15")).unwrap();
         let edit = edits[0].path.as_ref().unwrap();
