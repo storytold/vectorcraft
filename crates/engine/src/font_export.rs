@@ -524,16 +524,18 @@ mod tests {
         let doc = metric_artboards([('A', glyph)])?;
         let mut session = crate::Session::new();
         session.add_document(doc, None);
-        let result = session.execute(
-            command,
-            &json!({"format":"ttf","family":"Visible Fill","autoSpace":true,"features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
-        )?;
-        let bytes =
-            result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
-        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
-        let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
-        let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
-        assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)), (30, 450, Some(600)));
+        for auto_space in [false, true] {
+            let result = session.execute(
+                command,
+                &json!({"format":"ttf","family":"Visible Fill","autoSpace":auto_space,"features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)), (30, 450, Some(600)), "auto spacing {auto_space}");
+        }
         Ok(())
     }
 
