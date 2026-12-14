@@ -536,12 +536,18 @@ impl<'a> Job<'a> {
     }
 }
 
+/// The order used by the Print dialog's sheet list and any overlay for a listed sheet.
+fn preview_sheets(sheets: &[(usize, Option<usize>)], reverse: bool) -> impl ExactSizeIterator<Item = &(usize, Option<usize>)> {
+    (0..sheets.len()).map(move |index| {
+        let index = if reverse { sheets.len() - 1 - index } else { index };
+        &sheets[index]
+    })
+}
+
 /// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, false)?;
-    let sheets = job
-        .sheets
-        .iter()
+    let sheets = preview_sheets(&job.sheets, set.reverse)
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
             Some(PageSummary {
@@ -590,7 +596,8 @@ pub fn preview_marks(doc: &Document, set: &PrintSettings, index: usize) -> Resul
         return Ok(None);
     }
     let job = Job::new(doc, set, false)?;
-    let Some((l, plate)) = job.sheets.get(index.min(job.sheets.len().saturating_sub(1))) else { return Ok(None) };
+    let mut sheets = preview_sheets(&job.sheets, set.reverse);
+    let Some((l, plate)) = sheets.nth(index.min(sheets.len().saturating_sub(1))) else { return Ok(None) };
     let l = &job.layouts[*l];
     let ink = job.ink(*plate);
     let Some(mut art) = marks_art(&job.doc, &marks, l, ink, &job.doc.title, vectorcraft_doc::metadata::output_time()) else { return Ok(None) };

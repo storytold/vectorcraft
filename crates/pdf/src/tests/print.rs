@@ -1427,6 +1427,24 @@ fn a_freeform_gradients_points_separate_into_plates() {
 }
 
 #[test]
+fn preview_marks_follow_the_listed_sheet_when_printing_in_reverse() {
+    let mut d = Document::new(300.0, 100.0);
+    let mut second = artboard(2, 400.0);
+    second.rect = Rect::new(400.0, 0.0, 500.0, 300.0);
+    d.artboards.push(second);
+    for reverse in [false, true] {
+        let set = settings(json!({"media": "letter", "reverse": reverse, "marks": {"trim": true}}));
+        let preview = crate::print::preview(&d, &set).unwrap();
+        let [first, second] = &preview.sheets[..] else { panic!("expected two sheets") };
+        assert_ne!(first.orientation, second.orientation);
+        for (index, sheet) in [first, second].into_iter().enumerate() {
+            let marks = crate::print::preview_marks(&d, &set, index).unwrap().expect("trim marks for the listed sheet");
+            assert_eq!((marks.paper.width(), marks.paper.height()), (sheet.width, sheet.height), "sheet {index}, reverse={reverse}");
+        }
+    }
+}
+
+#[test]
 fn trim_marks_surround_the_artboard_on_the_paper() {
     let d = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), rgb(1.0, 0.0, 0.0))]);
     let r = job(&d, json!({"marks": {"trim": true}, "autoRotate": false}));
