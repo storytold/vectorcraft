@@ -79,6 +79,7 @@ impl Session {
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
+            lent_selection_override: None,
             last_part_selection_tool: None,
             press_lent: None,
             behind_armed: None,

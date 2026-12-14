@@ -178,7 +178,7 @@ pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<
 
 /// Applies one event of a number field's edit, as [`apply_number`] does. A cancel clears its settled preview record
 /// even when the gesture no longer owns a preview.
-fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
+pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
     let owned = owns_preview(app, event);
     if let EditEvent::Cancel { id, .. } = event
         && !owned
@@ -231,9 +231,10 @@ fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
 }
 
 /// Ends a gesture's preview as one undo step when it still owns the interaction and its last write.
-fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
+pub(crate) fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
     if removed_preview_may_commit(app, id) {
         app.settled_previews.insert(id);
+        crate::panels::tabs::end_removed_position(app, &[id]);
         if crate::panels::gradient::location_gesture(app) == Some(id) {
             crate::panels::gradient::end_removed_location_scrub(app, &[id]);
         } else {
@@ -449,6 +450,7 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::layers::end_removed_sweep(app, removed);
     crate::panels::tabs::end_removed_ruler_drag(app, removed);
+    crate::panels::tabs::end_removed_position(app, removed);
     for id in removed {
         app.settled_previews.remove(id);
         if let Some(open) = app.edit_scopes.remove(id) {
