@@ -241,6 +241,8 @@ pub struct CanvasCache {
     pub(crate) trace_presets: Option<(u64, Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
+    /// The Repeater panel's information for document identity, revision, and full selection.
+    pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
     pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (vectorcraft_engine::cmd::AttributesInfo, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.

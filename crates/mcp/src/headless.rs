@@ -321,10 +321,12 @@ impl Headless {
         {
             tk = None;
         }
-        // A busy tool (pen path in progress, shape being dragged) gets its keys first, as do keys
-        // the tool claims (the Gradient tool's selected stop takes Delete and the arrows).
+        // An active text edit keeps Backspace and Delete after the pointer has been released.
+        // A busy tool and a tool that claims a specific key also take it before commands.
         if let Some(k) = tk
-            && (self.session.tool_busy() || self.session.tool_claims_key(k, self.view))
+            && (self.session.tool_busy()
+                || self.session.tool_claims_key(k, self.view)
+                || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
