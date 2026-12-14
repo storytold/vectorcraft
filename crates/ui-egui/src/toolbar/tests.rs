@@ -257,6 +257,30 @@ fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hin
     );
 }
 
+/// A double-click on the Rotate View tool's button resets the view's rotation and leaves its zoom, its center and the
+/// document as they were; a single click chooses the tool and leaves the rotation.
+#[test]
+fn double_clicking_the_rotate_view_button_resets_the_rotation() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    app.select_tool("selection");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    settled(&mut app, &ctx, 1.0, 2000.0);
+    let state = |app: &VectorcraftApp| {
+        let v = app.view().unwrap();
+        (v.center, v.zoom, app.session.active().unwrap().revision)
+    };
+    let before = state(&app);
+    click(&mut app, &ctx, 2.0, at, 2000.0);
+    assert_eq!((app.session.tool_id(), app.view().unwrap().rotation), ("rotateView", 30.0), "one click chooses the tool");
+    click(&mut app, &ctx, 2.15, at, 2000.0);
+    assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
+    assert_eq!(state(&app), before);
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {
@@ -484,6 +508,21 @@ fn a_located_tool_in_a_collapsed_group_opens_its_flyout_on_the_tools_panel() {
     assert!(menus(&nodes) > 0, "the located tool's group opens its flyout");
     assert!(nodes.iter().any(|n| n.label() == Some(row.as_str())), "the flyout lists {row}");
     assert_eq!(app.session.tool_id(), "selection", "the link chooses no tool");
+}
+
+/// A tool group's flyout shows a tool's label as written: the Mirror & Cut Tool's row keeps its "&".
+#[test]
+fn a_flyout_row_shows_the_ampersand_in_its_tools_label() {
+    let mut app = app_with(400, 400);
+    let ctx = reader();
+    let row = tool_info("mirrorCut").map(button_name).unwrap_or_default();
+    assert!(row.contains('&'), "the tool's label holds an ampersand: {row}");
+    settled(&mut app, &ctx, 0.0, 900.0);
+    assert_eq!(app.run("learn.locateTool", json!({"tool": "mirrorCut"})).unwrap()["location"], "flyout");
+    let nodes = settled(&mut app, &ctx, 1.0, 900.0);
+    let items = [Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio];
+    let rows: Vec<&str> = nodes.iter().filter(|n| items.contains(&n.role())).filter_map(|n| n.label()).collect();
+    assert!(rows.contains(&row.as_str()), "the flyout's row is named {row}: {rows:?}");
 }
 
 /// How many columns of tool buttons `rects` make.
@@ -878,7 +917,7 @@ fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
 }
 
 #[test]
-fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog() {
+fn review_8758_toolbar_search_accepts_a_tool_query_and_is_blocked_over_a_dialog() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = app_with(300, 300);
     // The two-column rail, whose footer has Search.
@@ -912,10 +951,11 @@ fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog
     let runs = app.run_count;
     let recent = app.ui.recent_commands.clone();
     let search = review_8758_button(&app, &ctx, &nodes, "Search commands");
-    assert!(search.is_disabled(), "screen readers find Search disabled while a modal window is open");
+    // The button keeps its look behind the dialog; `tests::dialog_backdrop` checks that screen readers do not reach the
+    // toolbar there.
     click(&mut app, &ctx, 1.2, bounds(search).unwrap().center(), 1400.0);
-    assert!(!app.ui.palette_open, "the disabled footer cannot open Search over a dialog");
-    assert_eq!(app.run_count, runs, "the disabled footer does not invoke the palette command");
+    assert!(!app.ui.palette_open, "the blocked footer cannot open Search over a dialog");
+    assert_eq!(app.run_count, runs, "the blocked footer does not invoke the palette command");
     assert_eq!(craft::ui::runtime::focus::focused_rec(&ctx), focus, "the existing modal keeps focus");
     assert_eq!(app.ui.recent_commands, recent);
     assert_eq!(tool_dialog(&app), Some(dialog));
@@ -949,6 +989,44 @@ fn a_short_tools_rail_shows_its_scroll_bar_at_rest() {
     };
     assert!(bars(&mut app, 0.0, 400.0) > 0, "a short rail shows its scroll bar with the pointer away");
     assert_eq!(bars(&mut app, 10.0, 2000.0), 0, "a rail with room for every tool shows no scroll bar");
+}
+
+/// Dragging the docked Tools panel's scroll bar down to its end brings the controls under the tools into view, down to
+/// Edit Toolbar, and leaves the panel one column wide.
+#[test]
+fn dragging_the_docked_tools_panels_scroll_bar_reaches_its_last_control() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let height = 700.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
+    let tool = cells(&app, &nodes)[0];
+    let edit = |nodes: &[Node]| nodes.iter().find(|n| n.label() == Some("Edit Toolbar")).and_then(bounds).filter(shown);
+    assert_eq!(edit(&nodes), None, "Edit Toolbar starts out of view");
+
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(0.5), screen_rect, ..Default::default() });
+    let bar = crate::tests_labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| if let egui::Shape::Rect(r) = shape { Some(r.rect) } else { None })
+        .filter(|b| b.is_positive() && b.left() >= tool.right() && rail.expand(0.5).contains_rect(*b) && b.height() >= b.width() * 3.0)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the rail shows its scroll bar with the pointer away");
+
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    let (from, to) = (bar.center(), Pos2::new(bar.center().x, height));
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(from)], height);
+    frame(&mut app, &ctx, 1.05, vec![button(from, true)], height);
+    for k in 1..=4_u8 {
+        frame(&mut app, &ctx, 1.05 + f64::from(k) * 0.05, vec![Event::PointerMoved(from.lerp(to, f32::from(k) / 4.0))], height);
+    }
+    frame(&mut app, &ctx, 1.4, vec![button(to, false)], height);
+    let nodes = settled(&mut app, &ctx, 2.0, height);
+    let edit = edit(&nodes).expect("Edit Toolbar is in view at the end of the scroll bar");
+    assert!(rail.expand(0.5).contains_rect(edit), "Edit Toolbar lies inside the panel: {edit:?} in {rail:?}");
+    assert_eq!(columns(&cells(&app, &nodes).into_iter().filter(shown).collect::<Vec<_>>()), 1, "the panel keeps its one column");
 }
 
 /// In a window too short for the Tools panel, the controls under the tools scroll with them: the tool buttons fill
@@ -1473,4 +1551,145 @@ fn selecting_direct_selection_keeps_tool_icons_visible() {
     let up = named_rect(&nodes, "Fill and Stroke");
     assert!((up.top() - top.top()).abs() < 0.5, "scrolling back up returns Fill and Stroke: {top:?}, then {up:?}");
     assert_slots_show_icons(&app, &nodes, &out, &tex, "one column scrolled back up");
+}
+
+thread_local! {
+    /// How many times this thread ran the rail's Color, Gradient and None chips ([`show_color_chips`]).
+    pub(super) static CHIP_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times this thread ran the rail's drawing mode and screen mode buttons ([`show_draw_modes`]).
+    pub(super) static MODE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread ran the Fill/Stroke proxy, the color chips and the mode buttons.
+fn control_runs() -> (u64, u64, u64) {
+    (crate::panels::PROXY_RUNS.with(std::cell::Cell::get), CHIP_RUNS.with(std::cell::Cell::get), MODE_RUNS.with(std::cell::Cell::get))
+}
+
+/// The height of a window whose Tools rail shows every control under the tools without scrolling.
+const TALL: f32 = 2000.0;
+
+/// A two-column Tools rail over a 200 by 200 point document in a [`TALL`] window, settled; returns the time of its
+/// last frame.
+fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    settled(app, ctx, 0.0, TALL);
+    0.1
+}
+
+/// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
+/// canvas included, and the replayed controls still show and still take clicks.
+#[test]
+fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    for i in 0..10 {
+        t += 0.05;
+        frame(&mut app, &ctx, t, vec![Event::PointerMoved(Pos2::new(700.0 + 7.0 * i as f32, 400.0))], TALL);
+    }
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert_eq!(control_runs(), before, "idle and canvas hover frames run none of the controls");
+    for label in ["Fill and Stroke", "Color (, or Shift+,)", "Draw Behind (Shift+D)", "Change Screen Mode (F)"] {
+        assert!(shown(&named_rect(&nodes, label)), "{label} still shows");
+    }
+    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
+    assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
+#[test]
+fn a_new_drawing_mode_runs_only_the_mode_buttons() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("view.drawMode", json!({ "mode": "behind" })).unwrap();
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.2 > before.2, "a new drawing mode runs the mode buttons");
+    assert_eq!((after.0, after.1), (before.0, before.1), "the proxy and the chips replay");
+    let pressed = |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).and_then(Node::toggled);
+    assert_eq!(pressed(&nodes, "Draw Behind (Shift+D)"), Some(Toggled::True));
+    assert_eq!(pressed(&nodes, "Draw Normal (Shift+D)"), Some(Toggled::False));
+    app.ui.toolbar_show.screen_mode = false;
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().2 > after.2, "a Show choice runs the mode buttons");
+    assert!(!nodes.iter().any(|n| n.label() == Some("Change Screen Mode (F)")), "a hidden button leaves");
+}
+
+/// A new last solid color runs the chips alone, and the Color chip paints it.
+#[test]
+fn a_new_last_color_runs_only_the_chips() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let t = settled_two_columns(&mut app, &ctx);
+    let painted = |app: &mut VectorcraftApp, time: f64| {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
+        let mut out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+        let nodes: Vec<Node> = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
+        let chip = named_rect(&nodes, "Color (, or Shift+,)");
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter(|s| chip.expand(0.01).contains_rect(s.visual_bounding_rect()))
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        fills
+    };
+    let old = painted(&mut app, t + 0.05);
+    let before = control_runs();
+    app.session.last_solid = vectorcraft_color::Color::rgb(0.2, 0.6, 0.9);
+    let new = painted(&mut app, t + 0.1);
+    let after = control_runs();
+    assert!(after.1 > before.1, "a new last color runs the chips");
+    assert_eq!((after.0, after.2), (before.0, before.2), "the proxy and the mode buttons replay");
+    assert_ne!(old, new, "the Color chip paints the new color");
+}
+
+/// A new fill or stroke, or a swap of the active proxy, runs the Fill/Stroke proxy alone.
+#[test]
+fn a_new_proxy_paint_runs_only_the_proxy() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("paint.swap", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.0 > before.0, "swapped paints run the proxy");
+    assert_eq!((after.1, after.2), (before.1, before.2), "the chips and the mode buttons replay");
+    app.run("paint.toggleActive", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().0 > after.0, "a new active proxy runs the proxy");
+}
+
+/// Another RGB profile changes how the same paints display, so assigning one runs the chips and the proxy. The active
+/// color settings are the whole process's, so the test runs in its own.
+#[test]
+fn a_new_color_profile_runs_the_chips_and_the_proxy() {
+    if !crate::testing::in_own_process("toolbar::tests::a_new_color_profile_runs_the_chips_and_the_proxy") {
+        return;
+    }
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let key = crate::panels::color_key();
+    let before = control_runs();
+    app.run("edit.assignProfile", json!({ "rgb": vectorcraft_color::cms::DISPLAY_P3 })).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert_ne!(crate::panels::color_key(), key, "the new profile changes the color settings the previews use");
+    let after = control_runs();
+    assert!(after.0 > before.0, "the proxy runs");
+    assert!(after.1 > before.1, "the chips run");
+    assert_eq!(after.2, before.2, "the mode buttons replay");
 }

@@ -165,15 +165,22 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<V
 fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<bool, String> {
     app.session.set_active(i);
     let r = io::save(app, SaveMode::Save, &json!({}), false)?;
+    close_if_saved(app, i, front, &r)
+}
+
+/// Closes document `i` after the save that replied `r`, once its file is written. `false` while the
+/// save waits on a dialog. A background save is waited for first. A document that is still
+/// modified afterwards stays open, with any existing recovery copy, and the reply is an error
+/// whatever the save answered: closing it would lose its changes.
+fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, r: &Value) -> Result<bool, String> {
     if r.get("pending").is_some() {
         return Ok(false);
     }
-    // Closing needs the file written: wait for a background save, and stop if it failed.
     if r["background"] == true {
         crate::background::wait_all(app);
-        if let Some(d) = app.session.documents().get(i).filter(|d| d.is_dirty()) {
-            return Err(format!("{}: not saved, so not closed", d.title()));
-        }
+    }
+    if let Some(d) = app.session.documents().get(i).filter(|d| d.is_dirty()) {
+        return Err(format!("{}: not saved, so not closed", d.title()));
     }
     close_now(app, i, front)?;
     Ok(true)
@@ -630,5 +637,79 @@ mod tests {
         app.run("file.save", json!({"path": "/docs/saved.vectorcraft"})).unwrap();
         assert_eq!(quit(&mut app), json!({"ok": true, "result": null}));
         assert_eq!(app.ui.status, "quit");
+    }
+
+    /// #11305: a Save that replied as written but left the document modified closed it, and closing
+    /// removed its recovery copy.
+    #[test]
+    fn a_save_that_leaves_the_document_modified_keeps_it_open_with_its_recovery_copy() {
+        use std::sync::Arc;
+        use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+        let store = Arc::new(MemoryStore::default());
+        let services = crate::Services {
+            recovery_store: Some(store.clone()),
+            write: Some(Box::new(|_: &str, _: &[u8]| Ok(()))),
+            write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))),
+            ..Default::default()
+        };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        new_doc(&mut app, true);
+        app.run("file.recovery.save", json!({})).unwrap();
+        let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
+        assert_eq!(copies(&store), 1);
+        let written = json!({ "path": "/docs/a.vectorcraft", "format": "vectorcraft" });
+        let e = close_if_saved(&mut app, 0, None, &written).unwrap_err();
+        assert_eq!(e, "Untitled-1: not saved, so not closed");
+        assert_eq!((docs(&app), copies(&store)), (1, 1));
+        // Once the file is written, the same reply closes it.
+        app.run("file.save", json!({ "path": "/docs/a.vectorcraft" })).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(close_if_saved(&mut app, 0, None, &written), Ok(true));
+        assert_eq!(docs(&app), 0);
+    }
+
+    /// Quit answered with Save: a save that fails keeps the document open with its recovery copy,
+    /// and the quit stops with the other modified document still open.
+    #[test]
+    fn quit_stops_when_the_save_answer_leaves_the_document_modified() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+        for background in [false, true] {
+            let store = Arc::new(MemoryStore::default());
+            let failing = Arc::new(AtomicBool::new(false));
+            let fail = failing.clone();
+            let write = move |_: &str, _: &[u8]| if fail.load(Ordering::SeqCst) { Err("disk full".to_string()) } else { Ok(()) };
+            let services = crate::Services {
+                recovery_store: Some(store.clone()),
+                write: Some(Box::new(write.clone())),
+                write_shared: Some(Arc::new(write)),
+                ..Default::default()
+            };
+            let mut app = VectorcraftApp::new(Session::new(), services);
+            app.session.prefs.background_save = background;
+            for path in ["/docs/a.vectorcraft", "/docs/b.vectorcraft"] {
+                new_doc(&mut app, false);
+                app.run("file.save", json!({ "path": path })).unwrap();
+                crate::background::wait_all(&mut app);
+                app.run("shape.rectangle", json!({ "x": 0, "y": 0, "width": 10, "height": 10 })).unwrap();
+            }
+            app.run("file.recovery.save", json!({})).unwrap();
+            let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
+            assert_eq!(copies(&store), 2);
+            let ctx = ready_for_test(&mut app);
+            failing.store(true, Ordering::SeqCst);
+            assert_eq!(app.run("app.quit", json!({})).unwrap(), json!({ "pending": KIND }));
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            assert_eq!((docs(&app), copies(&store)), (2, 2));
+            let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
+            assert_eq!(dirty, vec![true, true]);
+            assert!(app.closing.is_none() && !question_open(&app));
+            if background {
+                assert!(app.ui.status.ends_with(": not saved, so not closed"), "{}", app.ui.status);
+            } else {
+                assert_eq!(app.ui.status, "disk full");
+            }
+        }
     }
 }

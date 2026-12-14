@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::host::{Host, PickRequest, Picked};
+use craft::i18n::WordSet as _;
 use craft::keymap::{
     AssignError, Binding, CommandDef, CommandKind, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, PressKind, Profiles, Trigger,
 };
-use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutsDialog, summary};
+use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog, summary};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::runtime::commands;
+use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
@@ -580,6 +582,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.spotColors", "Window › Swatches"),
     ("ui.symbolOptions", "Window › Symbols"),
     ("ui.tateChuYokoSettings", "Window › Character"),
+    ("ui.transform.", "Window › Transform"),
     ("ui.warichuSettings", "Window › Character"),
 ];
 
@@ -1321,7 +1324,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     {
         state.show_error(e.to_string());
     }
-    let outcome = dialog(keymap, sets, hold, &options).show(ui, state).outcome;
+    let words = ShortcutWords::word("keyboardShortcuts.holdExplanation").map(|word| {
+        WordsOverride::Overlay(WordRows::new().row(word, tl!(
+            "Tap a key to run its usual shortcut. Hold it past the delay to run its Hold assignment once. For example, assign Hold V to Direct Selection and tap V for Selection. Hold assignments take priority over temporary tool shortcuts in Preferences › General."
+        )))
+    });
+    let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
     let setting = hold.clone();
@@ -2465,7 +2473,11 @@ mod tests {
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let nodes = crate::testing::app_frame(&mut app, &ctx, raw()).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        let painted = crate::tests_labels::shapes_text(&output);
+        assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
+        assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
+        let nodes = output.platform_output.accesskit_update.expect("dialog access tree").nodes;
         let (_, areas) = nodes.iter().find(|(_, n)| n.role() == Role::TabList && n.label() == Some("Show:")).expect("area tabs");
         let labels: Vec<_> = areas
             .children()
@@ -3000,15 +3012,20 @@ mod tests {
         assert_eq!(hold(&mut app), Value::Null, "a null hold removes it");
     }
 
-    /// A hold shortcut is a key that types a character, alone or with Shift; other keys, a clash
-    /// without `force` and a hold that is not a string are refused and change nothing.
+    /// A hold shortcut is a key that types a character, alone or with Alt, Shift or both; other keys,
+    /// a clash without `force` and a hold that is not a string are refused and change nothing.
     #[test]
     fn hold_shortcuts_refuse_keys_that_cannot_wait() {
         let (mut app, _ctx) = app();
         let sets = app.ui.shortcut_sets.clone();
-        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Alt+X", "Ctrl+X", "Left", "F5", "Enter", "Delete"] {
+        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Ctrl+X", "Cmd+Alt+X", "Left", "F5", "Enter", "Delete"] {
             let r = app.run("shortcuts.set", json!({"id": "paint.swap", "hold": bad}));
             assert!(r.is_err(), "{bad}: {r:?}");
+        }
+        for good in ["Alt+X", "Alt+Shift+X"] {
+            let (mut fresh, _ctx) = self::app();
+            let r = fresh.run("shortcuts.set", json!({"id": "paint.swap", "hold": good}));
+            assert!(r.is_ok(), "{good}: {r:?}");
         }
         assert_eq!(app.run("shortcuts.set", json!({"id": "paint.swap", "hold": 5})), Err("`hold` must be a string".to_string()));
         assert_eq!(app.ui.shortcut_sets, sets);
@@ -3118,6 +3135,14 @@ mod tests {
         assert!(!listed(&Overrides::default(), &entry) && listed(&saved, &entry));
         assert!(needs_a_value("document.setUnits"));
         assert!(crate::palette::items().iter().all(|(_, id)| id != "document.setUnits"));
+    }
+
+    #[test]
+    fn percentage_scaling_is_listed_under_the_transform_panel() {
+        let scale = entry(crate::panels::transform::SCALE_PERCENTAGE).expect("percentage scaling has a shortcut entry");
+        assert_eq!(scale.group, "Window › Transform");
+        assert!(listed(&Overrides::default(), &scale));
+        assert_ne!(scale.group, entry("object.scale").unwrap().group, "panel scaling keeps its own reference point");
     }
 
     /// A command no menu holds is grouped under the menu path of the item of the menu bar that runs

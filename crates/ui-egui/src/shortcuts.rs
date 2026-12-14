@@ -137,9 +137,19 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    #[cfg(windows)]
+    let original_read = if fired.source == FireSource::Key && command.id.starts_with("edit.paste") {
+        crate::sysclip::shortcut_offer(ctx, fired.time).map(|offer| app.services.clipboard_read_later.replace(offer))
+    } else {
+        None
+    };
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
+    }
+    #[cfg(windows)]
+    if let Some(original_read) = original_read {
+        app.services.clipboard_read_later = original_read;
     }
     if picked {
         crate::palette::record_pick(app, command);

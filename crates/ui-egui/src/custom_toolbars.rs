@@ -914,7 +914,8 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 /// name and shortcut in its tooltip (never the button's own label), with the reason under it while
 /// the command can't run; a screen reader says [`CommandLook::said`]. A click runs what the
 /// command's menu item runs, and the button is dimmed while that item is dimmed and pressed while
-/// it is checked. An item that is not built yet is dimmed and its tooltip says so. A command that is
+/// it is checked, or, for a Show or Hide item, while the setting its label follows is on
+/// ([`crate::menus::flip_state`]). An item that is not built yet is dimmed and its tooltip says so. A command that is
 /// gone shows its own label or its id, dimmed. Its context menu moves it up or down among the
 /// toolbar's command buttons (`place`: its place and how many there are), gives it a label of its
 /// own (Rename Button…) and takes it out; `measuring`: the rail measures its footer, which draws the
@@ -941,10 +942,16 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     let row = Row::new()
         .show(ui, |ui, _| {
             let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
+            // A Show or Hide command reports no checked state, so its button reads the state its label follows.
+            let shown = command.as_ref().and_then(|c| crate::menus::flip_state(app, &c.id));
             if let Some(icon) = look.icon.map(IconId::new) {
                 let button = match command {
                     Some(command) => IconButton::command(icon, command).label(look.said()),
                     None => IconButton::new(icon).label(look.said()).enabled(false),
+                };
+                let button = match shown {
+                    Some(on) => button.selected(on),
+                    None => button,
                 };
                 response = Some(button.tooltip(tip.clone()).show(ui).response);
                 return;
@@ -952,6 +959,10 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             let button = match command {
                 Some(command) => Button::command(command).label(look.said()),
                 None => Button::new(look.said()).enabled(false),
+            };
+            let button = match shown {
+                Some(on) => button.selected(on),
+                None => button,
             };
             // The face paints the label; the accessible name stays `said`.
             let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };

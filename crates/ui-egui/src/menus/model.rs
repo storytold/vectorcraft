@@ -18,6 +18,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
+use super::state::why_off_with_graph_selection;
 use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
@@ -124,7 +125,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
         let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
         (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
-    (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts().len()).hash(&mut h);
+    (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
@@ -409,7 +410,9 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     app.menus.rows = Some(rows);
     app.menus.bar = MenuBar::new(menus);
     lay_out(app, target);
-    app.menus.states.edit(|s| *s = states);
+    if *app.menus.states != states {
+        app.menus.states.edit(|s| *s = states);
+    }
 }
 
 /// What the catalog's rows are made from: the editor's entries, the platform, the actions' function keys, the menu
@@ -563,15 +566,18 @@ fn toolbar_item_states(app: &VectorcraftApp, states: &mut CommandStates, checks:
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks(std::collections::HashMap<String, Option<Option<String>>>);
+struct Checks {
+    by_command: std::collections::HashMap<String, Option<Option<String>>>,
+    graph_selection: Option<bool>,
+}
 
 impl Checks {
     fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
-        if let Some(why) = self.0.get(id) {
+        if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
-        let why = why_off(app, id);
-        self.0.insert(id.to_owned(), why.clone());
+        let why = why_off_with_graph_selection(app, id, &mut self.graph_selection);
+        self.by_command.insert(id.to_owned(), why.clone());
         why
     }
 }
@@ -677,11 +683,12 @@ impl Build<'_> {
             Node::Heading(text) => Node::Heading(self.title(&text, true)),
             // A plug-in's submenu shows its name as it is, as its items do, and so does a subfolder of
             // the Scripts folder.
-            Node::Submenu { label, children, role, platforms, .. } => {
+            Node::Submenu { label, children, role, platforms, open_with_disabled_children, .. } => {
                 let named = holds_plugin_commands(&children) || crate::scripts_menu::is_folder(&children);
                 let shown = self.title(&label, !named);
                 let translated = shown != label;
-                let mut submenu = Node::submenu(shown, self.nodes(children)).platforms(platforms);
+                let mut submenu =
+                    Node::submenu(shown, self.nodes(children)).platforms(platforms).open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }
@@ -808,18 +815,20 @@ mod tests {
             let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
             catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
         };
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"), "Classic is the default");
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"), "Classic is the default");
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
         let classic = app.menus.catalog_generation();
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("dc-rect"));
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
         assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
         refresh(&mut app, &ctx);
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.
@@ -848,6 +857,23 @@ mod tests {
         assert_eq!(remade, 0, "11 rebuilds after edits and selection changes made the catalog's rows again");
         assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled), "the states follow the edits");
         assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled));
+    }
+
+    #[test]
+    fn rebuilding_the_menu_only_publishes_changed_command_states() {
+        let (mut app, _) = app_with_document();
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let target = app.menus.target.unwrap();
+        rebuild(&mut app, target);
+        let revision = app.menus.states.revision();
+        rebuild(&mut app, target);
+        assert_eq!(app.menus.states.revision(), revision);
+
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        rebuild(&mut app, target);
+        assert_ne!(app.menus.states.revision(), revision);
+        assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled));
     }
 
     /// A new Scripts revision that leaves the menu's rows as they were (the note before the first listing, or a read
@@ -992,6 +1018,57 @@ mod tests {
             assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
             assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
         }
+    }
+
+    #[test]
+    fn a_rebuild_shares_the_graph_selection_across_graph_rows() {
+        let (mut app, ctx) = app_with_document();
+        let rows = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+        let check = |app: &mut VectorcraftApp, walks, enabled| {
+            super::super::state::GRAPH_SELECTION_WALKS.set(0);
+            refresh(app, &ctx);
+            assert_eq!(super::super::state::GRAPH_SELECTION_WALKS.get(), walks);
+            for id in rows {
+                let row = app.menus.states.get(&CommandRef::new(id)).unwrap();
+                assert_eq!(row.is_enabled(), enabled, "{id}");
+            }
+        };
+
+        let rectangle = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        check(&mut app, 1, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("select a graph".into())));
+
+        let graph = app
+            .run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 120, "height": 100, "rows": [[3, 2], [5, 4]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        check(&mut app, 1, true);
+        let series = app
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .node(vectorcraft_doc::NodeId(graph))
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .find(|child| child.extras().series_index == Some(1))
+            .unwrap()
+            .id;
+        app.run("select.set", json!({"ids": [rectangle, series.0]})).unwrap();
+        check(&mut app, 1, true);
+        let mixed = vectorcraft_engine::graph_type_subject(&app.session).unwrap();
+        assert_eq!(mixed.id.0, graph);
+        assert!(mixed.series.is_empty());
+        app.run("select.set", json!({"ids": [series.0]})).unwrap();
+        check(&mut app, 1, true);
+        assert_eq!(vectorcraft_engine::graph_type_subject(&app.session).unwrap().series, [1]);
+
+        app.run("select.none", json!({})).unwrap();
+        check(&mut app, 0, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("nothing selected".into())));
     }
 
     /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.

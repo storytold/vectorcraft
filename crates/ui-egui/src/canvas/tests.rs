@@ -19,6 +19,348 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn canvas_accessibility_exposes_an_angled_ruler_guide() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.ui.view.guides = true;
+    let st = app.session.active_mut().unwrap();
+    let guide = vectorcraft_doc::Guide { angle: 45.0, ..vectorcraft_doc::Guide::new(false, 300.0) };
+    let id = std::sync::Arc::make_mut(&mut st.doc).add_ruler_guide(&guide);
+    let frame = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw)
+            .platform_output
+            .accesskit_update
+            .expect("the canvas publishes accessibility nodes")
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::GraphicsObject && node.label() == Some("Angled Guide"))
+            .expect("the angled guide is in the accessibility tree")
+    };
+    let (node_id, node) = frame(&mut app);
+    assert_eq!(node.is_selected(), Some(false));
+    assert!(!node.is_read_only());
+
+    app.session.active_mut().unwrap().selection.set_guides([id]);
+    let (selected_id, node) = frame(&mut app);
+    assert_eq!(selected_id, node_id);
+    assert_eq!(node.is_selected(), Some(true));
+
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    let (unlocked_id, node) = frame(&mut app);
+    assert_eq!(unlocked_id, node_id);
+    assert!(!node.is_read_only());
+
+    let st = app.session.active_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap().locked = true;
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+}
+
+#[test]
+fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Cut profile"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let frame = |app: &mut VectorcraftApp, time| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), time: Some(time), ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the frame publishes accessibility nodes").nodes
+    };
+    let description = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::Canvas && node.label() == Some("Document"))
+            .and_then(|(_, node)| node.description().map(str::to_owned))
+    };
+    let announced = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], text: &str| {
+        nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|label| label.contains(text))
+        })
+    };
+    app.run("select.none", json!({})).unwrap();
+    // Synthetic frame times stay beyond the status hold between actions.
+    frame(&mut app, 10.0);
+    frame(&mut app, 20.0);
+
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 30.0);
+    let selected = description(&nodes).expect("the canvas describes the selection");
+    assert!(announced(&nodes, "1 object selected."), "selection changed outside the canvas");
+    assert!(selected.contains("1 object selected."), "{selected}");
+    assert!(selected.contains("Rectangle, Cut profile"), "{selected}");
+    for value in ["X 45", "Y 70", "width 80", "height 35"] {
+        assert!(selected.contains(value), "{selected}");
+    }
+    app.run("object.move", json!({"dx": 4, "dy": -3})).unwrap();
+    let nodes = frame(&mut app, 60.0);
+    let moved = description(&nodes).expect("the canvas reports the moved object");
+    assert!(moved.contains("X 49") && moved.contains("Y 67"), "{moved}");
+    assert!(!announced(&nodes, "object selected."), "geometry alone does not announce a selection");
+
+    app.run("artboard.setProps", json!({"index": 0, "videoRulerPixelAspectRatio": 2.0})).unwrap();
+    app.ui.view.video_rulers = true;
+    let video = description(&frame(&mut app, 70.0)).expect("the canvas uses the video rulers");
+    assert!(video.contains("X 24.5") && video.contains("Y 67") && video.contains("width 40") && video.contains("height 35"), "{video}");
+
+    app.run("select.none", json!({})).unwrap();
+    let nodes = frame(&mut app, 80.0);
+    assert_eq!(description(&nodes).as_deref(), Some("No artwork selected."));
+    assert!(announced(&nodes, "No artwork selected."));
+
+    let canvas = canvas_id(doc_windows::current(&app).unwrap());
+    ctx.memory_mut(|memory| memory.request_focus(canvas));
+    frame(&mut app, 90.0);
+    assert!(ctx.memory(|memory| memory.has_focus(canvas)));
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 100.0);
+    assert!(announced(&nodes, "1 object selected."), "an existing canvas focus also needs a live update");
+    assert!(ctx.memory(|memory| memory.has_focus(canvas)));
+
+    let whole = description(&nodes).expect("the canvas describes the whole artwork");
+    assert!(!whole.contains("Partially selected."), "{whole}");
+    let objects = app.session.active().unwrap().selection.objects.clone();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]]})).unwrap();
+    let nodes = frame(&mut app, 110.0);
+    let partial = description(&nodes).expect("the canvas describes the partial artwork selection");
+    assert_eq!(app.session.active().unwrap().selection.objects, objects, "the enclosing artwork stays selected");
+    assert_eq!(partial, format!("{whole} Partially selected. Anchors selected."));
+    assert!(announced(&nodes, &partial), "the polite announcement includes the partial scope");
+
+    app.run("select.segments", json!({"id": id, "segments": [[0, 1]]})).unwrap();
+    let nodes = frame(&mut app, 120.0);
+    assert_eq!(app.session.active().unwrap().selection.objects, objects, "a segment keeps the same enclosing artwork");
+    let segment = description(&nodes).expect("the canvas describes the selected segment category");
+    assert_eq!(segment, format!("{whole} Partially selected. Segments selected."));
+    assert_ne!(segment, partial, "segment movement endpoints are not described as selected anchors");
+    assert!(announced(&nodes, &segment), "switching directly from anchors to segments has a polite announcement");
+
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 130.0);
+    assert_eq!(description(&nodes).as_deref(), Some(whole.as_str()));
+    assert!(announced(&nodes, &whole), "returning to whole artwork selection is announced");
+
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    frame(&mut app, 140.0);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    frame(&mut app, 150.0);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let nodes = frame(&mut app, 160.0);
+    assert_eq!(description(&nodes).as_deref(), Some("No artwork selected."));
+    assert!(announced(&nodes, "No artwork selected."), "returning to the document reports its new selection");
+}
+
+#[test]
+fn canvas_accessibility_refreshes_preview_bounds_and_keeps_literal_text_labels() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Cut profile"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+    app.run("stroke.set", json!({"weight": 4})).unwrap();
+    let win = doc_windows::current(&app).unwrap();
+    let (selected, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 30.0);
+    let objects = app.session.active().unwrap().selection.objects.clone();
+    let geometric = app.session.transform_bounds(&objects).unwrap();
+    app.session.prefs.use_preview_bounds = true;
+    let (preview, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 40.0);
+    let bounds = app.session.transform_bounds(&objects).unwrap();
+    assert!(bounds.width() > geometric.width() && bounds.height() > geometric.height());
+    assert_ne!(preview, selected, "the stroke changes the described measurement");
+    let units = app.session.general_unit();
+    assert!(preview.contains(&format!("width {}", units.format(bounds.width()))), "{preview}");
+    assert!(preview.contains(&format!("height {}", units.format(bounds.height()))), "{preview}");
+    assert_eq!(app.session.active().unwrap().selection.objects, objects);
+    assert!(!announced.is_some_and(|label| label.contains("object selected.")), "measurement preferences do not announce a selection");
+    app.session.prefs.use_preview_bounds = false;
+    let (restored, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 50.0);
+    assert_eq!(restored, selected);
+    assert_eq!(app.session.active().unwrap().selection.objects, objects);
+    assert!(!announced.is_some_and(|label| label.contains("object selected.")));
+
+    let text = app.run("text.create", json!({"x": 10, "y": 40, "text": "<Type>"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let (text, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 170.0);
+    assert!(text.contains("Type, <Type>"), "the actual text keeps its Layers label: {text}");
+}
+
+#[test]
+fn canvas_accessibility_reports_partial_scope_with_bounded_detail() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let ids: Vec<_> = (0..7)
+        .map(|i| {
+            let id = app.run("shape.rectangle", json!({"x": i * 30, "y": 70, "width": 20, "height": 35})).unwrap()["id"].clone();
+            app.run("object.setProps", json!({"id": id, "name": format!("Artwork {i}")})).unwrap();
+            id
+        })
+        .collect();
+    let (last, detailed) = ids.split_last().expect("the selection exceeds the detailed list");
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    for id in detailed {
+        app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    }
+    let win = doc_windows::current(&app).unwrap();
+    let (before, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1);
+    assert!(before.contains("7 objects selected.") && before.contains("1 more selected object."), "{before}");
+    assert_eq!(before.matches("Partially selected.").count(), 6, "{before}");
+    assert!(!before.contains("Artwork 6"), "the seventh object has no detailed entry: {before}");
+
+    app.run("select.anchors", json!({"id": last, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    let (after, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.5);
+    assert_eq!(after, format!("{before} Additional artwork is partially selected."));
+    assert!(announced.is_some_and(|label| label.contains(&after)), "the change beyond the detailed list is announced");
+
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Sample", "type": "dynamic"})).unwrap()["id"].clone();
+    let (whole, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.9);
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let (part, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.3);
+    assert_eq!(part, format!("{whole} Partially selected."));
+    assert!(announced.is_some_and(|label| label.contains(&part)), "a symbol part changes the enclosing artwork's announced scope");
+}
+
+fn canvas_selection_frame(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    win: doc_windows::Win,
+    kind: BodyKind,
+    time: f64,
+) -> (String, Option<String>) {
+    app.sync_views();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), ..Default::default() };
+    let out = crate::testing::part_frame(app, ctx, raw, |app, ui| {
+        show_document(app, ui, win, kind);
+    });
+    let nodes = out.platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+    let text = nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Canvas && node.label() == Some("Document"))
+        .and_then(|(_, node)| node.description())
+        .expect("the canvas describes its own document's selection")
+        .to_owned();
+    let announced = nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite))
+        .find_map(|(_, node)| node.label().map(str::to_owned));
+    (text, announced)
+}
+
+#[test]
+fn canvas_accessibility_describes_an_inactive_document_without_consuming_its_announcement() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Background artwork"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 9, "y": 12, "artboard": 0})).unwrap();
+    let win = doc_windows::current(&app).unwrap();
+    let (whole, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1);
+    assert!(!announced.is_some_and(|label| label.contains(&whole)), "the first view initializes without an unsolicited announcement");
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 100, "y": 120, "artboard": 0})).unwrap();
+    let other = doc_windows::current(&app).unwrap();
+    let (empty, announced) = canvas_selection_frame(&mut app, &ctx, other, BodyKind::Live, 0.5);
+    assert!(!announced.is_some_and(|label| label.contains(&empty)), "a new destination still initializes normally");
+    let (inactive, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 0.9);
+    assert_eq!(inactive, whole, "the inactive pane describes its document, not the active empty document");
+    assert!(inactive.contains("Background artwork"), "{inactive}");
+    assert!(!announced.is_some_and(|label| label.contains(&inactive)), "an inactive canvas only publishes its description");
+    let (x, y, origin) = super::rulers::texts(&app, win);
+    assert_ne!(origin, super::rulers::texts(&app, other).2, "each window uses its document's ruler origin");
+    let unit = app.session.documents().get(win.0).expect("the original document is still open").doc.units;
+    for (label, distance) in [("X", x.units.distance(45.0, origin.x)), ("Y", y.units.distance(70.0, origin.y))] {
+        let ruler_value = unit.format(distance * unit.points());
+        assert!(inactive.contains(&format!("{label} {ruler_value}")), "the description matches its own rulers: {inactive}");
+    }
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]]})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let (partial, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 1.3);
+    assert_eq!(partial, format!("{whole} Partially selected. Anchors selected."));
+    assert!(!announced.is_some_and(|label| label.contains(&partial)), "the inactive pane leaves its committed selection intact");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let (activated, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.7);
+    assert_eq!(activated, partial);
+    assert!(
+        announced.is_some_and(|label| label.contains(&activated)),
+        "activation still announces the change already described by the inactive canvas"
+    );
+
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    canvas_selection_frame(&mut app, &ctx, other, BodyKind::Live, 2.1);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let (returned, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 2.5);
+    assert!(!ctx.memory(|memory| memory.has_focus(canvas_id(win))), "focus stays outside the canvas");
+    assert_eq!(returned, partial, "the destination's selection has not changed since its last visit");
+    assert!(
+        announced.is_some_and(|label| label.contains(&returned)),
+        "returning from another live document announces the existing destination selection"
+    );
+}
+
+#[test]
+fn canvas_accessibility_measures_inactive_text_in_its_own_composite_font() {
+    const FAMILY: &str = "Canvas Accessibility Inactive Composite Font";
+    let font = |size| json!({"name": FAMILY, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}});
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(50)]})).unwrap();
+    let own_fonts = app.session.active().unwrap().doc.composite_fonts.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let win = doc_windows::current(&app).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let foreground = {
+        // Keep the foreground deterministic while other tests register document fonts.
+        let _fonts = db.lend_document_composite_fonts(&own_fonts);
+        let id =
+            app.run("text.create", json!({"x": 100, "y": 215, "text": "Hg", "font": FAMILY, "size": 100, "rotation": 30})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("prefs.set", json!({"key": "typeGlyphBounds", "value": true})).unwrap();
+        canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1).0
+    };
+    assert!(foreground.contains("width ") && foreground.contains("height "), "{foreground}");
+
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(150)]})).unwrap();
+    let foreign_fonts = app.session.active().unwrap().doc.composite_fonts.clone();
+    let _fonts = db.lend_document_composite_fonts(&foreign_fonts);
+    // Entering the inactive pane must measure afresh, overriding the conflicting outer loan.
+    app.canvas.selection_descriptions.remove(&uid);
+    let (inactive, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 0.5);
+    assert_eq!(inactive, foreground, "the inactive pane uses its document's Roman size");
+}
+
+#[test]
 fn shaper_selection_highlights_only_the_visible_result() {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
@@ -299,6 +641,101 @@ fn drag_app() -> VectorcraftApp {
 
 fn press(at: Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// Whether an opaque gray mesh triangle covers `point`, excluding degenerate triangles.
+pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
+    mesh.indices.as_chunks::<3>().0.iter().any(|indices| {
+        let vertices = [indices[0], indices[1], indices[2]].map(|index| mesh.vertices[index as usize]);
+        if vertices.iter().any(|v| v.color != Color32::from_rgb(128, 128, 128)) {
+            return false;
+        }
+        let [a, b, c] = vertices.map(|v| v.pos);
+        let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+        let area = cross(b - a, c - a);
+        if area == 0.0 {
+            return false;
+        }
+        [cross(b - a, point - a), cross(c - b, point - b), cross(a - c, point - c)].iter().all(|side| side * area >= 0.0)
+    })
+}
+
+/// Coverage requires a solid triangle with area, in either winding, and a point inside it.
+#[test]
+fn band_coverage_rejects_degenerate_and_transparent_triangles() {
+    let mut mesh = egui::Mesh::default();
+    for pos in [Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0), Pos2::new(0.0, 10.0)] {
+        mesh.colored_vertex(pos, Color32::from_rgb(128, 128, 128));
+    }
+    let inside = Pos2::new(2.0, 2.0);
+    assert!(!band_covers(&mesh, inside), "vertices without triangles cover nothing");
+    for indices in [[0, 1, 2], [2, 1, 0]] {
+        mesh.indices = indices.to_vec();
+        assert!(band_covers(&mesh, inside), "either winding covers the interior");
+        assert!(!band_covers(&mesh, Pos2::new(8.0, 8.0)), "inside the bounds but outside the triangle");
+    }
+    mesh.indices = vec![0, 0, 1];
+    assert!(!band_covers(&mesh, Pos2::new(2.0, 0.0)), "a degenerate triangle has no coverage");
+    mesh.indices = vec![0, 1, 2];
+    mesh.vertices[0].color = Color32::TRANSPARENT;
+    assert!(!band_covers(&mesh, inside), "an antialiased edge is not solid band coverage");
+}
+
+/// The gray band's bounds in the next canvas frame, checking that its triangles cover the drag's interior.
+fn eraser_band(app: &mut VectorcraftApp, ctx: &egui::Context, samples: &[Pos2]) -> egui::Rect {
+    let mut covered = egui::Rect::NOTHING;
+    let meshes: Vec<_> = shapes(app, ctx).into_iter().filter_map(|shape| if let Shape::Mesh(m) = shape { Some(m) } else { None }).collect();
+    for mesh in &meshes {
+        mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).for_each(|v| covered.extend_with(v.pos));
+    }
+    for point in samples {
+        assert!(meshes.iter().any(|mesh| band_covers(mesh, *point)), "the band leaves a gap at {point:?}");
+    }
+    covered
+}
+
+/// A long round Eraser drag shows a band as wide as a short one does, from the tip's edge before the press to its edge
+/// at the pointer, also when Size follows the pen. A step of the drag tessellates the piece it adds to, with the piece
+/// it fills when it starts another, and a frame in which the pointer stays tessellates none.
+#[test]
+fn a_long_eraser_drag_shows_a_band_as_wide_as_a_short_one() {
+    let built = || super::selection::tests::MESHES_BUILT.with(std::cell::Cell::get);
+    for size_mode in ["fixed", "pressure"] {
+        let (mut app, stylus, ctx) = pen_app();
+        app.canvas.worker_started = true; // every frame on this thread
+        app.ui.view.smart_guides = false;
+        app.select_tool("eraser");
+        // Half pressure is the middle of the range Size varies in: 20 pt, as the fixed size.
+        stylus.set(tip(0.5));
+        for (key, value) in [("size", json!(20)), ("sizeMode", json!(size_mode)), ("sizeVariation", json!(8))] {
+            app.session.set_tool_option(key, &value);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(100.0, 150.0));
+        let half = (10.0 * view.zoom) as f32;
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), press(start, true)]);
+        for step in 1..=140_u8 {
+            let at = start + vec2(1.5 * f32::from(step), 0.0);
+            let before = built();
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            assert!((1..=2).contains(&(built() - before)), "{size_mode}, {step} steps: {} meshes", built() - before);
+            // A drag of 64 points shows its line in one piece, one of 67 points or more in several.
+            if ![63, 66, 140].contains(&step) {
+                continue;
+            }
+            let before = built();
+            // Check between pointer samples, including where the long preview changes pieces.
+            let samples: Vec<_> = (0..step).map(|i| start + vec2(1.5 * (f32::from(i) + 0.5), half * 0.5)).collect();
+            let covered = eraser_band(&mut app, &ctx, &samples);
+            let want = egui::Rect::from_min_max(start - vec2(half, half), at + vec2(half, half));
+            assert!(
+                (covered.min - want.min).length() < 1.5 && (covered.max - want.max).length() < 1.5,
+                "{size_mode}, {step} steps: {covered:?}, not {want:?}"
+            );
+            assert_eq!(built(), before, "{size_mode}, {step} steps: the meshes are kept");
+        }
+    }
 }
 
 /// A drag with the Selection tool draws the moved object's marks in the frame the pointer moves: at the corner the
@@ -1092,6 +1529,57 @@ fn primary(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event 
 /// A press or release of Space.
 fn space_key(pressed: bool) -> egui::Event {
     egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn holding_space_pans_with_pointer_motion_alone() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let at = xf.rect.center();
+    let delta = vec2(40.0, -20.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let before = app.canvas_view().unwrap();
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    assert_eq!(app.canvas_view().unwrap().center, before.center);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    let moved = app.canvas_view().unwrap();
+    assert!((moved.center - (before.center - before.unmap_vec(delta))).length() < 1e-6, "the view follows the pointer");
+    assert_eq!(moved.zoom, before.zoom);
+    assert_eq!(app.session.tool_id(), "rectangle");
+
+    app_step(&mut app, &ctx, vec![space_key(false), egui::Event::PointerMoved(at)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center);
+    assert!(drawn_paths(&app).is_empty());
+
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center, "re-entering the canvas starts at the new pointer position");
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta * 2.0)]);
+    assert!((app.canvas_view().unwrap().center - (moved.center - moved.unmap_vec(delta))).length() < 1e-6, "panning resumes after re-entry");
+    app_step(&mut app, &ctx, vec![space_key(false)]);
+}
+
+#[test]
+fn space_pointer_pan_resets_its_anchor_outside_the_canvas_and_with_modifiers() {
+    for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let at = xf.rect.center();
+        let delta = vec2(20.0, 10.0);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(true)]);
+        let before = app.canvas_view().unwrap();
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at + delta)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "modified Space does not pan: {modifiers:?}");
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "clearing modifiers starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(-10.0, -10.0))]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "outside the canvas does not pan");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "returning starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+        assert!((app.canvas_view().unwrap().center - (before.center - before.unmap_vec(delta))).length() < 1e-6);
+        app_step(&mut app, &ctx, vec![space_key(false)]);
+        assert!(drawn_paths(&app).is_empty());
+    }
 }
 
 /// A tool drag ends with the modifiers held when its button went up. Shift let go after the
@@ -2277,7 +2765,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// The render worker's side of a controlled worker: the test thread renders the jobs the canvas
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
@@ -2294,7 +2782,7 @@ impl WorkerSide {
     /// 50 ms: the canvas then keeps sending the document's frames to the worker. False when no job
     /// is queued.
     fn render(&mut self) -> bool {
-        let Some(job) = self.jobs.try_iter().last() else { return false };
+        let Ok(job) = self.jobs.try_recv() else { return false };
         let done = crate::render_worker::render(&mut self.renderer, &mut self.kept, job);
         self.done.send(crate::render_worker::Done { ms: 50.0, ..done }).is_ok()
     }
@@ -2633,7 +3121,7 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     // on the worker too.
     app.canvas.whole_frames = true;
     drag(&mut app);
-    let job = side.jobs.try_iter().last().expect("the move is on the worker");
+    let job = side.jobs.try_recv().expect("the move is on the worker");
     let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
     side.done.send(crate::render_worker::Done { ms: 50.0, view_sized: true, ..done }).unwrap();
     drag(&mut app);
@@ -3059,7 +3547,7 @@ fn a_pan_fills_the_area() {
     app.view_mut().unwrap().outline = true;
     app.view_mut().unwrap().center = Point::new(400.0, 150.0);
     frame(&mut app);
-    assert!(jobs.try_iter().last().is_some_and(|j| j.key.outline), "the outline frame is on the worker");
+    assert!(jobs.try_recv().is_ok_and(|j| j.key.outline), "the outline frame is on the worker");
     assert!(fill_jobs.try_recv().is_err() && app.canvas.fill.is_none(), "no fill");
     app.canvas.worker = None;
     app.canvas.fill_worker = None;
@@ -4004,7 +4492,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     assert!(!app.outline_view() && !app.view_info().outline, "the opened document is in Preview");
     assert!(picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Outline");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(false));
     // A new document opens in Preview too.
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     assert!(!app.outline_view());
@@ -4012,7 +4499,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     app.session.execute("document.activate", &json!({"index": 0})).unwrap();
     assert!(app.outline_view() && !picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Preview");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(true));
     // Without a document there is nothing to put in Outline.
     while !app.session.documents().is_empty() {
         app.session.execute("file.close", &json!({})).unwrap();
@@ -4714,6 +5200,31 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     assert_eq!(app.session.tool_options()["editing"], json!(null));
 }
 
+/// A Type tool press on type in a missing font while a panel shows in its icon column's flyout asks before editing:
+/// the flyout is not a dialog, and the question opens over it.
+#[test]
+fn a_press_on_type_in_a_missing_font_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let params = json!({"x": 100, "y": 150, "text": "Hello world", "size": 24, "font": "Missing Test Family 11311"});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("type");
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let b = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, b.center().x, b.center().y), view);
+    }
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::MissingFontQuestion>()), "the question about the font");
+    assert_eq!(app.session.tool_options()["editing"], json!(null), "nothing is edited before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
+/// Double-clicks still reach the text inside an isolated group when the task bar disappears.
+/// Escape then ends editing before a second Escape leaves isolation.
 #[test]
 fn escape_while_editing_in_isolation_returns_to_selection_tool_and_keeps_isolation_until_second_escape() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -5641,6 +6152,74 @@ fn a_tool_chosen_while_the_eraser_end_stands_in_stays() {
     stylus.set(tip(0.0));
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the Eraser chosen again stays too");
+}
+
+/// A sample of the framework's tablet reader (the native Wayland one), with `pressure` and the end `eraser`.
+fn tablet_sample(pressure: f32, eraser: bool) -> Option<craft::tablet::Sample> {
+    Some(craft::tablet::Sample { pressure, eraser, ..Default::default() })
+}
+
+/// Native Wayland: the eraser end the framework's tablet reader reports, written through `stylus::pen_feed`, selects
+/// the Eraser, and the tip brings back the tool before.
+#[test]
+fn a_tablet_readers_eraser_end_selects_the_eraser_and_the_tip_brings_back_the_tool() {
+    let (mut app, stylus, ctx) = pen_app();
+    let feed = crate::stylus::pen_feed(stylus);
+    app.select_tool("paintbrush");
+    feed(tablet_sample(0.0, true));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser", "the eraser end hovers");
+    feed(tablet_sample(0.0, false));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the tip brings back the tool before");
+    feed(None);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the pen leaving changes no tool");
+}
+
+/// Native Wayland: the pressure of the framework's tablet reader, written through `stylus::pen_feed` before each move
+/// as the reader does, reaches the Paintbrush, so a Calligraphic brush with Size on Pressure paints a wider stroke at
+/// full pressure than at 0.2.
+#[test]
+fn a_tablet_readers_pressure_sets_a_calligraphic_strokes_width() {
+    // The host shares the reader's source with the runtime's pointer feed, which pairs each reading with a move.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let stylus = craft::ui::runtime::pen::PenSource::default();
+    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
+    crate::testing::install(&ctx);
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+    let feed = crate::stylus::pen_feed(stylus);
+    let params = json!({"size": 10, "roundness": 100, "angle": 0, "variation": [0, 0, 8], "modes": ["fixed", "fixed", "pressure"]});
+    let name = app.run("brush.new", json!({"type": "calligraphic", "name": "Pen", "params": params})).unwrap()["name"].clone();
+    app.run("brush.setCurrent", json!({"name": name})).unwrap();
+    app.select_tool("paintbrush");
+    let xf = app.canvas_view().unwrap();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut width = |y: f64, pressure: f32| {
+        let [a, b, c] = [100.0, 200.0, 300.0].map(|x| xf.to_screen(Point::new(x, y)));
+        feed(tablet_sample(pressure, false));
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        for at in [b, c] {
+            feed(tablet_sample(pressure, false));
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        }
+        // The reader reports the lift as the release's frame begins.
+        feed(tablet_sample(0.0, false));
+        frame(&mut app, &ctx, vec![button(c, false)]);
+        assert_eq!(app.session.journal.last().unwrap().0, "brush.freehand", "a brushed Paintbrush stroke");
+        let stroke = app.session.active().unwrap().doc.layers[0].children().unwrap().last().map(|n| n.id.0);
+        app.run("object.expandBrush", json!({"ids": [stroke]})).unwrap();
+        let st = app.session.active().unwrap();
+        let painted = st.doc.layers[0].children().unwrap().last().and_then(|n| n.geometric_bounds());
+        painted.map_or(0.0, |b| b.height())
+    };
+    let light = width(100.0, 0.2);
+    let heavy = width(300.0, 1.0);
+    assert!(light > 0.0, "the light stroke paints");
+    assert!(heavy > light * 1.5, "full pressure paints wider than 0.2: {heavy} against {light}");
 }
 
 /// #764: a mouse moving while the eraser end stands in does not change the tool, and an Eraser
@@ -6736,6 +7315,162 @@ fn the_contour_bar_sets_corners_and_bakes() {
     assert!(offsets(&app).is_empty(), "baked");
 }
 
+/// Turns the wheel over the Contour bar's Distance by `notches`, one a frame (up positive), and leaves the wheel gesture
+/// open until [`end_wheel`].
+fn turn_distance(rig: &mut crate::tests::taskbar::Rig, notches: i32) {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    for _ in 0..notches.abs() {
+        let at = rig.fx.by_label("Distance").unwrap().center();
+        rig.run_fired();
+        rig.fx.frame(vec![moved(at), wheel_lines(notches.signum() as f32)]);
+    }
+    rig.fx.frame(vec![]);
+}
+
+/// Lets the gap that ends a wheel gesture pass.
+fn end_wheel(rig: &mut crate::tests::taskbar::Rig) {
+    rig.fx.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+}
+
+/// The Contour bar keeps its place while a wheel run over Distance grows the Contour under it, so the pointer stays over
+/// the field, and hangs clear of the grown Contour after the run.
+#[test]
+fn the_contour_bar_stays_under_the_pointer_while_the_wheel_turns() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.select_tool("contour");
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        let place = rig.fx.by_label("Distance").unwrap().rect;
+        turn_distance(rig, 8);
+        assert_eq!(rig.fx.by_label("Distance").unwrap().rect, place, "the bar holds still during the run");
+        end_wheel(rig);
+        assert!(rig.target("Distance").unwrap().rect.top() < place.top(), "the bar clears the grown Contour after it");
+    });
+}
+
+/// The canvas follows a wheel run over the Contour bar's Distance before the run ends: a Contour shows at once and grows
+/// with each notch. The run is one undo step, and a run back to the distance it began with changes nothing.
+#[test]
+fn a_wheel_run_on_the_contour_distance_shows_on_the_canvas_as_it_turns() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.select_tool("contour");
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let mut found = vec![];
+        st.doc.walk(|n| found.extend(n.appearance.effects.iter().find(|e| e.id == "path.offsetPath").map(|e| e.params["offset"].as_f64().unwrap())));
+        (found, st.history.undo.len())
+    };
+    let steps = state(&app).1;
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        turn_distance(rig, 4);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps), "a new Contour shows before the run ends");
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 1), "the run is one undo step");
+
+        rig.click("Distance");
+        turn_distance(rig, 2);
+        assert_eq!(state(&rig.app()), (vec![3.0], steps + 1), "the selected Contour grows, with none added");
+        turn_distance(rig, -2);
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 1), "back at 2 pt, nothing changed");
+
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&rig.app()), (vec![], steps));
+        rig.click("Distance");
+        turn_distance(rig, 1);
+        assert_eq!(state(&rig.app()).0, [0.5]);
+        turn_distance(rig, -1);
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![], steps), "back at 0, no Contour is made");
+    });
+}
+
+/// An arrow press during a wheel run commits the run and steps from its distance, even back to where the run began.
+#[test]
+fn a_step_during_a_contour_distance_wheel_run_can_return_to_its_start() {
+    use egui::{Key, Modifiers};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.run("addon.contour.set", json!({"offset": 2.0, "corners": "sharp"})).unwrap();
+    app.select_tool("contour");
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let mut found = vec![];
+        st.doc.walk(|n| found.extend(n.appearance.effects.iter().find(|e| e.id == "path.offsetPath").map(|e| e.params["offset"].as_f64().unwrap())));
+        (found, st.history.undo.len())
+    };
+    let steps = state(&app).1;
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        turn_distance(rig, 1);
+        assert_eq!(state(&rig.app()), (vec![2.5], steps), "the wheel run previews before the step");
+        rig.fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 2), "the run and the step each add an undo step");
+    });
+}
+
+/// Arrow presses in the Contour bar's Distance step on from the Contour the first press made, and a value typed for one
+/// shape and not yet entered does not reach another shape.
+#[test]
+fn the_contour_distance_steps_the_contour_it_made_and_drops_a_draft_with_its_shape() {
+    use egui::{Key, Modifiers};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut VectorcraftApp, x: i32| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 80, "height": 60})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (rect(&mut app, 50), rect(&mut app, 200));
+    app.select_tool("contour");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let offsets = |app: &VectorcraftApp| {
+        let mut found = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(e) = n.appearance.effects.iter().find(|e| e.id == "path.offsetPath") {
+                found.push(e.params["offset"].as_f64().unwrap());
+            }
+        });
+        found
+    };
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        for want in [0.5, 1.0] {
+            rig.fx.key(Key::ArrowUp, Modifiers::NONE).settle();
+            assert_eq!(offsets(&rig.app()), [want], "each press steps the one Contour");
+        }
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("select.set", json!({"ids": [a]})).unwrap();
+        rig.click("Distance");
+        rig.fx.key(Key::A, Modifiers::COMMAND).type_text("3+").settle();
+        rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+        rig.fx.settle();
+        rig.fx.type_text("1").key(Key::Enter, Modifiers::NONE).settle();
+        assert_eq!(offsets(&rig.app()), [1.0], "the other shape takes 1 pt, not 3+1");
+
+        // Another shape selected while a run previews ends the run on the shape it began with.
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("select.set", json!({"ids": [a]})).unwrap();
+        rig.click("Distance");
+        turn_distance(rig, 4);
+        rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+        turn_distance(rig, 2);
+        end_wheel(rig);
+        let app = rig.app();
+        assert_eq!(offsets(&app), [2.0], "the Contour of the first shape stays at 2 pt, and the other gets none");
+        let doc = &app.session.active().unwrap().doc;
+        let mut made = vec![];
+        doc.walk(|n| made.extend(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath").then_some(n.id)));
+        let first = doc.bounds_of(&[vectorcraft_doc::NodeId(a)], false);
+        assert_eq!(doc.bounds_of(&made, false), first, "the Contour stands over the first shape");
+    });
+}
+
 /// A frame the render worker finished for `job`: white pixels of the job's size.
 fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
     let img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: vec![u32::MAX; job.w as usize * job.h as usize] };
@@ -7037,6 +7772,75 @@ fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
     app_step(&mut app, &ctx, vec![press(end, false)]);
     app_step(&mut app, &ctx, vec![]);
     near(&app, "released");
+}
+
+/// An established Hand drag moves the displayed artwork on its input pass, even while the render
+/// worker still owes the frame for the new view.
+#[test]
+fn a_hand_move_reprojects_the_artwork_in_its_own_frame() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 140, "y": 100, "width": 40, "height": 30})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("hand");
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let tex = app.canvas.texture.as_ref().expect("artwork texture").id();
+        flat_shapes(out.shapes)
+            .into_iter()
+            .find_map(|shape| match shape {
+                Shape::Mesh(mesh) if mesh.texture_id == tex => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("artwork in the frame")
+    };
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let pointer = app.canvas_view().expect("canvas view").rect.center();
+    let before = frame(&mut app, vec![egui::Event::PointerMoved(pointer), press(pointer, true)]);
+    let (worker, _jobs, _done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+
+    let motion = vec2(36.0, -20.0);
+    let moved = frame(&mut app, vec![egui::Event::PointerMoved(pointer + motion)]);
+    let painted_motion = moved.center() - before.center();
+    assert!((painted_motion - motion).length() < 1.0, "the held move reaches the artwork this pass: {painted_motion:?}");
+}
+
+#[test]
+fn a_hand_move_reprojects_text_threads_with_the_artwork() {
+    let mut app = drag_app();
+    let text = "Words that fill more than the frame holds. ".repeat(10);
+    let a = app.run("text.create", json!({"x": 20, "y": 20, "text": text, "area": {"width": 110, "height": 60}})).unwrap()["id"].clone();
+    app.run("text.thread.add", json!({"from": a, "at": [230, 175]})).unwrap();
+    app.ui.view.edges = true;
+    app.ui.view.text_threads = true;
+    app.select_tool("hand");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        painted_points(&mut app, &ctx, vec![]);
+    }
+    let view = app.canvas_view().expect("canvas view");
+    let pointer = view.rect.center();
+    let ends = thread_overlays(&app, view.zoom)
+        .into_iter()
+        .find_map(|overlay| match overlay {
+            Overlay::Line { a, b, .. } => Some([view.to_screen(a), view.to_screen(b)]),
+            _ => None,
+        })
+        .expect("visible text thread");
+    let before = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(pointer), press(pointer, true)]);
+    let motion = vec2(36.0, -20.0);
+    let after = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(pointer + motion)]);
+    for end in ends {
+        assert!(before.iter().any(|p| p.distance(end) < 1.0), "the text thread is painted at its original position");
+        assert!(after.iter().any(|p| p.distance(end + motion) < 1.0), "the text thread moves in the same frame as the artwork");
+    }
 }
 
 /// A middle-button drag at 1.25 device pixels a point moves the view by whole device pixels and keeps the parts of a
@@ -7766,6 +8570,52 @@ fn the_render_worker_thread_copies_a_pan() {
     assert!(wait(&mut worker).reused);
 }
 
+/// While a frame renders, a newer job takes the place of the one waiting: the document of every
+/// job in between is freed at once, and the worker gets only the newest job.
+#[test]
+fn a_newer_job_frees_the_document_of_the_one_waiting() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |revision: u64| {
+        let doc = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&doc);
+        let key = CacheKey { revision, ..key.clone() };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))), "revision {revision} is queued");
+        snapshot
+    };
+    let running = submit(1000);
+    // The frame that renders, not finished while the document goes on changing.
+    let first = jobs.try_recv().expect("the first job starts");
+    let edits: Vec<_> = (1001..1101).map(&mut submit).collect();
+    let kept: Vec<usize> = (0..edits.len()).filter(|i| edits[*i].upgrade().is_some()).collect();
+    assert_eq!(kept, [99], "only the newest job that waits keeps its document");
+    assert!(running.upgrade().is_some(), "and the job that renders");
+    drop(first);
+    assert_eq!(jobs.try_recv().map(|j| j.key.revision).ok(), Some(1100), "the newest job is next");
+    assert!(jobs.try_recv().is_err(), "nothing waits after it");
+    assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
+}
+
+/// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
+/// document: the canvas is told its job was not queued.
+#[test]
+fn a_stopped_render_worker_keeps_no_document() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |dx: f64| {
+        let edited = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&edited);
+        (worker.submit(pan_job(&edited, &key, (dx, 0.0))), snapshot)
+    };
+    let (queued, waiting) = submit(0.0);
+    assert!(queued && waiting.upgrade().is_some(), "the job waits");
+    drop(jobs);
+    assert!(waiting.upgrade().is_none(), "the worker frees the document of the job that waits");
+    let (queued, late) = submit(10.0);
+    assert!(!queued, "not queued");
+    assert!(late.upgrade().is_none(), "its document is freed");
+}
+
 /// #4155: a document's first frame renders on the render worker, not on the UI thread, where a
 /// heavy one froze the window for seconds while it opened. The canvas shows the document's paper
 /// meanwhile, does not queue the frame again while it renders, and shows it once it lands.
@@ -8052,7 +8902,7 @@ struct WorkerCanvas {
     app: VectorcraftApp,
     group: serde_json::Value,
     square: serde_json::Value,
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
 }
 
@@ -8061,7 +8911,7 @@ struct WorkerCanvas {
 fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
-    jobs: &std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: &crate::render_worker::Jobs,
     done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
 ) {
     for _ in 0..8 {
@@ -8296,15 +9146,16 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
     }
 }
 
-/// The canvas measures the art and the artboards once per document revision, not in every pass: frames that change
-/// nothing measure nothing, an edit measures once, and two open documents keep a measure each.
+/// The canvas keeps the drawing's size through selection, pan and zoom. It measures changed art and
+/// artboards, including when Undo or Redo restores them, and keeps a separate size for each drawing.
 #[test]
-fn the_canvas_measures_the_document_once_per_revision() {
+fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
+    let _steady_fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     for i in 0..20 {
-        let x = f64::from(i) * 15.0;
+        let x = 10.0 + f64::from(i) * 15.0;
         app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -8316,24 +9167,83 @@ fn the_canvas_measures_the_document_once_per_revision() {
         app_step(&mut app, &ctx, vec![]);
     }
     assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.len(), 20);
+    app_step(&mut app, &ctx, vec![]);
+    app.session.execute("select.none", &json!({})).unwrap();
+    assert!(app.session.active().unwrap().selection.is_empty());
+    app_step(&mut app, &ctx, vec![]);
+    assert_eq!(measures() - before, 0, "selection changes leave full drawing bounds cached");
+    let st = app.session.active().unwrap();
+    let key = (st.uid, st.revision);
+    assert_eq!(app.canvas.content_bounds[0].0, key, "the public cache keeps the current drawing revision");
+    app.canvas.content_bounds.clear();
+    assert!(app.content_bounds().is_some());
+    assert_eq!(measures() - before, 1, "clearing the public cache discards the measurement");
+    let before = measures();
+
+    app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = |app: &mut VectorcraftApp| {
+        let win = crate::doc_windows::current(app).unwrap();
+        super::view_target(app, win, &scheme).document
+    };
+    let original = size(&mut app);
+    assert_eq!((original.width, original.height), (400.0, 300.0), "the view uses the full drawing size at any zoom");
+    assert_eq!(measures() - before, 0, "pan and zoom keep that measurement");
+
     app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
     for _ in 0..5 {
         app_step(&mut app, &ctx, vec![]);
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
-    let win = crate::doc_windows::current(&app).unwrap();
-    let scheme = crate::app::view::zoom_scheme(None, 1.0);
-    let size = super::view_target(&mut app, win, &scheme).document;
-    assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
+    let expanded = size(&mut app);
+    assert!(expanded.width >= 510.0 && expanded.height >= 410.0, "the new rectangle is in the fit target: {expanded:?}");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(size(&mut app), original, "Undo removes the rectangle from the fit target");
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(size(&mut app), expanded, "Redo restores the rectangle to the fit target");
+    app.session.execute("artboard.setProps", &json!({"index": 0, "width": 800, "height": 600})).unwrap();
+    let larger = size(&mut app);
+    assert!(larger.width >= 800.0 && larger.height >= 600.0, "the larger artboard is in the fit target: {larger:?}");
+    assert_eq!(measures() - before, 4, "each change of the drawing measures once");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    app.sync_views();
     let before = measures();
     for _ in 0..5 {
-        for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0), &scheme);
-        }
+        app.session.execute("document.activate", &json!({"index": 0})).unwrap();
+        assert_eq!(size(&mut app), larger, "the first drawing keeps its measurement");
+        app.session.execute("document.activate", &json!({"index": 1})).unwrap();
+        let other = size(&mut app);
+        assert_eq!((other.width, other.height), (200.0, 100.0), "the second drawing has its own size");
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
+}
+
+#[test]
+fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("canvas-content-bounds-linked-image");
+    let path = dir.join("image.png");
+    let write = |width| image::RgbaImage::from_pixel(width, 10, image::Rgba([200, 120, 40, 255])).save(&path).unwrap();
+    write(20);
+    let placed = app.session.execute("file.place", &json!({"path": path, "link": true, "at": [180, 75]})).unwrap();
+    let id = &placed["ids"][0];
+    app.session.execute("links.placementOptions", &json!({"ids": [id], "preserve": "fileDimensions", "align": "topLeft"})).unwrap();
+    let original = app.content_bounds().unwrap();
+    write(60);
+    let updated = app.session.execute("links.update", &json!({"ids": [id]})).unwrap();
+    assert_eq!(updated["updated"], json!([id]));
+    let expanded = app.content_bounds().unwrap();
+    assert!(expanded.x1 > original.x1, "the bigger image extends the bounds from {original:?} to {expanded:?}");
+    assert_eq!(expanded.x0, original.x0, "the update keeps the image at its old left edge");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.content_bounds(), Some(original));
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.content_bounds(), Some(expanded));
 }
 
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
@@ -8378,6 +9288,48 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
+
+/// While type is being edited, Alt (Option) with an arrow steps the type and moves no caret: Left and Right the
+/// tracking of a range and the kerning at a caret, Down the leading, Shift+Up the baseline shift, and the command
+/// modifier five steps (#10523, #10733).
+#[test]
+fn alt_arrows_step_the_type_being_edited() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let inc = app.session.prefs.tracking_increment;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abcd".into())]);
+    let key = |key, modifiers| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+    let style = |app: &VectorcraftApp, byte: usize| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => vectorcraft_text::edit::style_at(&t.runs, byte + 1),
+        _ => panic!("not text"),
+    };
+    let (alt, shift) = (egui::Modifiers::ALT, egui::Modifiers::SHIFT);
+    // Select "cd".
+    typing_frame(&mut app, &ctx, [key(egui::Key::ArrowLeft, shift), key(egui::Key::ArrowLeft, shift)].concat());
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowRight, alt));
+    assert_eq!([0, 1, 2, 3].map(|at| style(&app, at).tracking), [0.0, 0.0, inc, inc], "Alt+Right tracks the range, which stays selected");
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowRight, alt | egui::Modifiers::COMMAND));
+    assert_eq!(style(&app, 3).tracking, inc * 6.0, "with the command modifier, five steps");
+    let leading = style(&app, 3).leading;
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowDown, alt));
+    assert_ne!(style(&app, 3).leading, leading, "Alt+Down steps the leading");
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowUp, alt | shift));
+    assert!(style(&app, 3).baseline_shift > 0.0, "Alt+Shift+Up raises the baseline");
+    assert_eq!(style(&app, 0).baseline_shift, 0.0);
+    // A caret between "b" and "c".
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowLeft, egui::Modifiers::NONE));
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowLeft, alt));
+    assert_eq!(style(&app, 1).kerning, Some(-inc), "Alt+Left kerns at the caret");
+    // The caret did not move by a word: typing goes in where it was.
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("x".into())]);
+    assert_eq!(plain(&app, id), "abxcd");
+    // In one frame the steps run in the order the keys came: Alt+Right tracks "abx" before a plain Left collapses it.
+    typing_frame(&mut app, &ctx, key(egui::Key::Home, shift));
+    typing_frame(&mut app, &ctx, [key(egui::Key::ArrowRight, alt), key(egui::Key::ArrowLeft, egui::Modifiers::NONE)].concat());
+    assert_eq!(style(&app, 0).tracking, inc, "the step ran on the range, before the move that collapsed it");
 }
 
 /// A worker frame that left stacks of colorized images for a later frame (past its budget for

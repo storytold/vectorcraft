@@ -60,7 +60,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
     };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
+    // on the baked pieces so only pieces that survive export report lost ink.
+    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
@@ -397,11 +399,6 @@ pub(crate) struct RgbInCmyk {
 /// ([`RgbInCmyk::warning`]).
 pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
 
-/// `n` `thing`s, in the plural unless `n` is 1.
-fn count(n: usize, thing: &str) -> String {
-    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
-}
-
 impl RgbInCmyk {
     pub(super) fn merge(&mut self, other: RgbInCmyk) {
         self.colours.extend(other.colours);
@@ -413,7 +410,11 @@ impl RgbInCmyk {
     pub(super) fn warning(&self) -> Option<String> {
         let (c, i, k) = (self.colours.len(), self.converted.len(), self.kept.len());
         let mut sentences = vec![];
-        let converted: Vec<_> = [(c, "RGB colour"), (i, "RGB image")].into_iter().filter(|(n, _)| *n > 0).map(|(n, t)| count(n, t)).collect();
+        let converted: Vec<_> = [(c, "RGB colour", "RGB colours"), (i, "RGB image", "RGB images")]
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, other)| format!("{n} {}", if n == 1 { one } else { other }))
+            .collect();
         if !converted.is_empty() {
             sentences.push(format!(
                 "{}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink",
@@ -421,10 +422,13 @@ impl RgbInCmyk {
             ));
         }
         if k > 0 {
-            let (it, is) = if k == 1 { ("it", "is") } else { ("them", "are") };
+            let kept_in_rgb = if k == 1 {
+                format!("{k} RGB image that is written in RGB, not CMYK: to write it in CMYK")
+            } else {
+                format!("{k} RGB images that are written in RGB, not CMYK: to write them in CMYK")
+            };
             sentences.push(format!(
-                "{} that {is} written in RGB, not CMYK: to write {it} in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset",
-                count(k, "RGB image")
+                "{kept_in_rgb}, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset"
             ));
         }
         (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))

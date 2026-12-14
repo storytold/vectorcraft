@@ -576,6 +576,11 @@ impl Recovery {
         self.store = Some(store);
     }
 
+    /// The installed host's clock, also available when the system clock is unavailable in WebAssembly.
+    pub(crate) fn host_time(&self) -> Option<i64> {
+        self.store.as_deref().and_then(RecoveryStore::now)
+    }
+
     /// The folder copies go to while the `recoveryFolder` preference is empty (desktop; `None`:
     /// none, so Data Recovery is off until the preference names one).
     pub fn set_default_folder(&mut self, folder: Option<String>) {
@@ -905,6 +910,15 @@ struct Meta {
     /// one a script opened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     by_script: bool,
+    /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_standard_sizing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_restored: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_physical: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -1235,6 +1249,10 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             // Filled in as the copy is written.
             images: BTreeMap::new(),
             by_script: st.by_script.is_some(),
+            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+            svg_open_restored: st.svg_open_restored,
+            svg_open_physical: st.svg_open_physical,
+            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
     }
@@ -1573,6 +1591,17 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     st.opened_text_as = meta.text_as.unwrap_or_default();
     st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
+    if meta.svg_open_standard_sizing {
+        st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
+    st.svg_open_restored = meta.svg_open_restored;
+    st.svg_open_physical = meta.svg_open_physical;
+    if matches!(st.format, "svg" | "svgz")
+        && let Some(options) = meta.svg_save_options
+    {
+        st.save_options = options;
+        st.save_artboards = st.doc.artboards.iter().map(|artboard| artboard.id).collect();
+    }
     if meta.by_script {
         st.by_script = Some(crate::doc_state::ByScript::Opened);
     }

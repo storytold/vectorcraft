@@ -270,7 +270,7 @@ fn presets_import_refuses_replace_given_as_text() {
         refuses_non_boolean(&mut s, "perspective.presets.import", &json!({"data": text, "replace": v}), "replace");
         assert_eq!(s.prefs.perspective_presets, before, "{v}");
     }
-    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": null}))["imported"], json!(["Street 2"]));
+    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text}))["imported"], json!(["Street 2"]));
     assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": true}))["imported"], json!(["Street"]));
     assert_eq!(s.prefs.perspective_presets.len(), 2);
 }

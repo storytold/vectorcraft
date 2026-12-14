@@ -128,6 +128,56 @@ fn unrelated_transparency_leaves_cmyk_colours_as_they_are() {
     assert!(!Renderer::blends_in_cmyk(&d, &outline));
 }
 
+/// A node's thumbnail (Layers, Links, Symbols) shows a CMYK document's colors as the page does,
+/// through the ink planes: a Gray fill and an RGB fill, in bytes and in words. In Outline view
+/// neither draws through the planes.
+#[test]
+fn thumbnails_show_colors_as_the_page_does() {
+    let mut d = Document::new_with_mode(20.0, 10.0, ColorMode::Cmyk);
+    let grey = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.9));
+    add(&mut d, grey);
+    let red = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, red);
+    let page = Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true);
+    let thumbnail = |n: &Node, opts: &RenderOptions| {
+        let mut r = Renderer::new();
+        let bytes = r.render_node_thumbnail_with(&d, n, 20, None, opts).unwrap();
+        let words = r.render_node_thumbnail_words_with(&d, n, 20, None, opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == bytes.pixels.as_slice(), "both pixel layouts draw the same");
+        bytes.pixel(10, 10)
+    };
+    let nodes = d.layers[0].children().unwrap().to_vec();
+    for (n, at) in nodes.iter().zip([(5, 5), (15, 5)]) {
+        let got = thumbnail(n, &RenderOptions::default());
+        assert!(near(got, page.pixel(at.0, at.1), 1), "{got:?} vs the page's {:?}", page.pixel(at.0, at.1));
+        // A node render through the page's view draws the same pixel.
+        let drawn = Renderer::new().render_node(&d, n, 20, 10, Affine::IDENTITY).unwrap().pixel(at.0, at.1);
+        assert!(near(drawn, page.pixel(at.0, at.1), 1), "{drawn:?} vs the page's {:?}", page.pixel(at.0, at.1));
+    }
+    // Screen colors draw the Gray fill darker than its black ink shows; Outline view draws no fill.
+    assert!(!near(page.pixel(5, 5), Color::gray(0.9).to_rgba8(1.0), 2));
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    assert_eq!(thumbnail(&nodes[0], &outline)[3], 0, "an outline thumbnail leaves the fill's inside empty");
+}
+
+/// A translucent node's thumbnail on white paper takes the paper on its ink planes, as the page
+/// does, so its color matches the page, supersampled too; the margin keeps the paper's exact color.
+#[test]
+fn a_translucent_thumbnail_takes_its_paper_as_the_page_does() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let top = d.layers[0].children().unwrap()[0].clone();
+    let page = centre(&d);
+    let supersampled = RenderOptions { supersample: true, ..Default::default() };
+    for opts in [RenderOptions::default(), supersampled] {
+        let mut r = Renderer::new();
+        let thumb = r.render_node_thumbnail_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(near(thumb.pixel(10, 10), page, 1), "{:?} vs the page's {page:?}", thumb.pixel(10, 10));
+        assert_eq!(thumb.pixel(0, 0), [255; 4], "the margin shows the paper's exact color");
+        let words = r.render_node_thumbnail_words_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == thumb.pixels.as_slice(), "both pixel layouts draw the same");
+    }
+}
+
 /// A 200 × 150 pt CMYK page drawn by ink planes: a Gray background, translucent ellipses in each
 /// blend mode, an object with an opacity mask, one with a drop shadow, a gradient with a
 /// translucent stop, an overprinting fill and objects across the page's edges.
@@ -590,5 +640,194 @@ fn pattern_caches_keep_vector_and_image_black_coverage_separate() {
         let fallback = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
         assert_eq!(missing, fallback, "a missing resource uses its fallback after a cached frame");
         assert_ne!(missing, warm.pixel(10, 10), "a missing pattern cannot reuse the cached tile");
+    }
+}
+
+/// Ink-plane thumbnails keep both effect rasters between draws and retire art no longer drawn.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_ink_passes_share_the_effect_cache_lifetime() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = doc(mode, None, Color::gray(0.9), Blend::Normal, 0.5);
+        let mut child = (**d.layers[0].children().unwrap().first().unwrap()).clone();
+        child.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            params: serde_json::json!({"radius": 1}),
+            visible: true,
+        });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        let mut r = Renderer::new();
+        let draw = |r: &mut Renderer| r.render_node_thumbnail(&d, &group, 32, Some([255; 4])).unwrap().pixels;
+        let cold = draw(&mut r);
+        let images: Vec<_> = r.pixel_fx.values().map(|e| e.image.clone()).collect();
+        assert!(!images.is_empty(), "the child has a cached effect");
+        let before = crate::fx::RASTERIZED.get();
+        assert_eq!(draw(&mut r), cold, "a warm thumbnail keeps its appearance");
+        assert_eq!(crate::fx::RASTERIZED.get(), before, "neither plane rebuilds the child's effect");
+        assert!(images.iter().all(|image| r.pixel_fx.values().any(|e| Arc::ptr_eq(image, &e.image))));
+        let empty = Node::group(d.alloc_id(), Vec::new());
+        let blank = r.render_node(&d, &Arc::new(empty), 32, 32, Affine::IDENTITY).unwrap();
+        assert!(!blank.pixels.is_empty(), "an empty scene still returns its pixel buffer");
+        assert!(blank.pixels.iter().all(|b| *b == 0), "missing art cannot reuse cached pixels");
+        assert!(r.pixel_fx.is_empty(), "unused planes leave together");
+    }
+}
+
+/// Empty margins preserve the requested paper in premultiplied screen bytes, at every alpha.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_margins_preserve_translucent_paper() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let n = &d.layers[0].children().unwrap()[0];
+    for alpha in [0, 128, 255] {
+        let bg = [255, 17, 31, alpha];
+        let mut expected = [0; 4];
+        crate::renderer::over_background(&mut expected, bg);
+        for supersample in [false, true] {
+            let opts = RenderOptions { supersample, ..Default::default() };
+            let mut r = Renderer::new();
+            let thumb = r.render_node_thumbnail_with(&d, n, 32, Some(bg), &opts).unwrap();
+            let pixels = thumb.pixels.as_chunks::<4>().0;
+            assert_eq!(pixels[0], expected, "alpha={alpha}, supersample={supersample}");
+            assert_ne!(pixels[16 * thumb.width as usize + 16], expected, "art still paints over the paper");
+            let words = r.render_node_thumbnail_words_with(&d, n, 32, Some(bg), &opts).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), thumb.pixels);
+        }
+    }
+}
+
+/// Retained contexts keep the profiles they resolved, even after the same registry name is replaced.
+#[test]
+fn retained_profile_contexts_have_distinct_render_keys() {
+    let _serial = super::placed_document::serial();
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    for (rgb, first, second, sample) in [
+        (true, cms::DISPLAY_P3, cms::SRGB, Color::rgb(0.2, 0.7, 0.4)),
+        (false, cms::GENERIC_CMYK, cms::FOGRA51_CMYK, Color::cmyk(0.2, 0.7, 0.1, 0.1)),
+    ] {
+        let name = format!("Retained render profile {rgb}");
+        cms::register_icc(&cms::icc_bytes(first).unwrap(), Some(name.clone())).unwrap();
+        let mut settings = ColorSettings::default();
+        if rgb {
+            settings.rgb = name.clone();
+        } else {
+            settings.cmyk = name.clone();
+        }
+        let old = Cms::new(&settings).unwrap();
+        cms::register_icc(&cms::icc_bytes(second).unwrap(), Some(name.clone())).unwrap();
+        let new = Cms::new(&settings).unwrap();
+        let same = Cms::new(&settings).unwrap();
+        assert_eq!(old.settings(), new.settings(), "the contexts have the same registered names and options");
+        assert_ne!(old.display_rgb(&sample), new.display_rgb(&sample), "the retained profile still converts with its original data");
+        assert_ne!(crate::color_settings_key(&old), crate::color_settings_key(&new), "different resolved profiles cannot share a picture");
+        assert_eq!(crate::color_settings_key(&new), crate::color_settings_key(&same), "equivalent contexts reuse a key");
+        assert!(cms::unregister_icc(&name));
+    }
+}
+
+/// Region coverage distinguishes vector black from image inks and stays empty when the screen
+/// does not use the rich-black pass, including a mask view and a non-CMYK document.
+#[test]
+fn region_black_coverage_follows_the_screen_pass() {
+    let mut d = Document::new_with_mode(40.0, 20.0, ColorMode::Cmyk);
+    let image = black_image(&mut d);
+    add(&mut d, image);
+    let mut vector = rect(&mut d, Rect::new(20.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mask = rect(&mut d, Rect::new(20.0, 0.0, 40.0, 20.0), Color::WHITE);
+    vector.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let id = vector.id;
+    add(&mut d, vector);
+    let region = d.artboards[0].rect;
+    let on = RenderOptions { rich_black: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let coverage = r.render_region_black_coverage(&d, region, 1.0, &on);
+    assert_eq!(coverage.len(), 40 * 20);
+    assert_eq!(coverage[10 * 40 + 10], 0, "native image inks have no vector eligibility");
+    assert!(coverage[10 * 40 + 30] > 0, "vector black has coverage");
+    for opts in [RenderOptions::default(), RenderOptions { mask_view: Some(id), ..on.clone() }] {
+        let before = crate::renderer::frame_draws();
+        let skipped = r.render_region_black_coverage(&d, region, 1.0, &opts);
+        if !opts.rich_black {
+            assert_eq!(crate::renderer::frame_draws(), before, "disabled coverage needs no scene draws");
+        }
+        assert!(!skipped.is_empty());
+        assert_eq!(skipped.len(), coverage.len());
+        assert!(skipped.iter().all(|v| *v == 0), "a skipped pass has no coverage");
+    }
+    d.color_mode = ColorMode::Rgb;
+    let rgb = r.render_region_black_coverage(&d, region, 1.0, &on);
+    assert!(!rgb.is_empty());
+    assert_eq!(rgb.len(), coverage.len());
+    assert!(rgb.iter().all(|v| *v == 0), "RGB does not use an ink coverage pass");
+}
+
+/// A bundled sample retains exactly the existing display, ink and eligibility results, including
+/// supersampling, transparent art, and views in which ink or coverage passes are skipped.
+#[test]
+fn region_sample_reuses_planes_without_changing_outputs() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = doc(mode, None, Color::cmyk(0.0, 0.0, 0.0, 1.0), Blend::Normal, 0.5);
+        let image = black_image(&mut d);
+        add(&mut d, image);
+        let mut vector = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mask = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 20.0), Color::WHITE);
+        vector.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let id = vector.id;
+        add(&mut d, vector);
+        let region = d.artboards[0].rect;
+        for opts in [
+            RenderOptions::default(),
+            RenderOptions { rich_black: true, ..Default::default() },
+            RenderOptions { supersample: true, ..Default::default() },
+            RenderOptions { rich_black: true, supersample: true, ..Default::default() },
+            RenderOptions { rich_black: true, mask_view: Some(id), ..Default::default() },
+            RenderOptions { outline: true, ..Default::default() },
+        ] {
+            let mut r = Renderer::new();
+            let before = crate::renderer::frame_draws();
+            let sample = r.render_region_sample(&d, region, 1.0, &opts);
+            let bundled = crate::renderer::frame_draws() - before;
+            let before = crate::renderer::frame_draws();
+            let display = r.render_region_with(&d, region, 1.0, &opts);
+            let display_draws = crate::renderer::frame_draws() - before;
+            assert_eq!(bundled, display_draws, "sampling must add no scene draws");
+            assert_eq!(sample.display.pixels, display.pixels);
+            if mode == ColorMode::Cmyk && !opts.outline && opts.mask_view.is_none() {
+                assert_eq!(sample.inks.unwrap(), r.render_region_inks(&d, region, 1.0, &opts));
+            } else {
+                assert!(sample.inks.is_none());
+            }
+            if mode == ColorMode::Cmyk && opts.rich_black && !opts.outline && opts.mask_view.is_none() {
+                assert_eq!(sample.black_coverage.unwrap(), r.render_region_black_coverage(&d, region, 1.0, &opts));
+                let separate = crate::renderer::frame_draws() - before;
+                assert!(bundled < separate, "bundled={bundled}, separate={separate}");
+            } else {
+                assert!(sample.black_coverage.is_none());
+            }
+        }
+        let opts = RenderOptions { hidden: d.layers.iter().map(|l| l.id).collect(), rich_black: true, ..Default::default() };
+        let empty = Renderer::new().render_region_sample(&d, region, 1.0, &opts);
+        assert!(!empty.display.pixels.is_empty());
+        assert!(empty.display.pixels.iter().all(|v| *v == 0));
+        if let Some(inks) = empty.inks {
+            assert_eq!(inks.len(), empty.display.pixels.len());
+            assert!(inks.iter().all(|v| *v == 0));
+        }
+        if let Some(coverage) = empty.black_coverage {
+            assert_eq!(coverage.len() * 4, empty.display.pixels.len());
+            assert!(coverage.iter().all(|v| *v == 0));
+        }
+    }
+}
+
+/// The public ink conversion agrees byte for byte with a rendered solid ink at off-grid values.
+#[test]
+fn display_inks_matches_canvas_between_table_nodes() {
+    let values = (0..=255).map(|k| [0.0, 0.0, 0.0, k as f32]).chain([[37.0, 123.0, 9.0, 71.0]]);
+    for values in values {
+        let inks = values.map(|v| v / 255.0);
+        let d = doc(ColorMode::Cmyk, Some(Color::cmyk(inks[0], inks[1], inks[2], inks[3])), Color::WHITE, Blend::Normal, 0.0);
+        let expected = display_inks(inks).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert_eq!(&centre(&d)[..3], &expected);
     }
 }

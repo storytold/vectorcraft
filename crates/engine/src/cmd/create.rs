@@ -13,10 +13,12 @@ use super::{
 use crate::EngineError;
 
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-    if p.get("onLayer").is_none() {
-        return run(s);
-    }
-    let parent = object_param(p, "onLayer", cmd)?;
+    // A null `onLayer` draws normally on the active layer, as the params text says.
+    let parent = match p.get("onLayer") {
+        None => return run(s),
+        Some(Value::Null) => None,
+        Some(_) => object_param(p, "onLayer", cmd)?,
+    };
     let d = &s.doc()?.doc;
     if let Some(id) = parent
         && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
@@ -101,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -482,7 +484,8 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
-/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. With
+/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. A
+/// size gives the circle from one point or a center ([`sized_circle`]). With
 /// `anchors: "points"` the circle is a plain path with an anchor at each point
 /// ([`shapes::circle_with_anchors_at`]); otherwise it is a live ellipse. One undo step, named as an
 /// Ellipse tool drag is.
@@ -490,6 +493,8 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.circleThroughPoints";
     const SAME: &str = "no circle passes through these points: two are the same or all three lie on one line";
     let (center, radius, points) = match p.get("center") {
+        // A size given as a number.
+        _ if SIZE_KEYS.iter().any(|k| crate::cmd::given(p, k).is_some()) => sized_circle(p, C)?,
         // From a center: the circle at `center` whose edge passes through the one point. A null
         // `center` is refused, as a null `points` with a center is.
         Some(c) => {
@@ -508,7 +513,7 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
             (c, r, vec![q])
         }
         None => {
-            let points = match p.get("points").filter(|v| !v.is_null()) {
+            let points = match crate::cmd::given(p, "points") {
                 Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
                 None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
             };
@@ -538,6 +543,42 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
     Ok(out)
+}
+
+/// The params that give a circle's size, or the direction it is drawn in, by number.
+const SIZE_KEYS: [&str; 3] = ["diameter", "radius", "angle"];
+
+/// The center, radius and points of the circle `p` gives `cmd` by its size: `diameter` from the one
+/// point in `points` in the direction `angle`, or `diameter` or `radius` around `center`, with its
+/// point on the outline at `angle`.
+fn sized_circle(p: &Value, cmd: &str) -> Result<(Point, f64, Vec<Point>)> {
+    use vectorcraft_tools::value_box::point_at;
+    let given = |key: &str| crate::cmd::given(p, key);
+    let size = |key: &str| super::pathops::length_given(p, key, cmd);
+    let angle = number_or(p, "angle", 0.0, cmd)?;
+    let (diameter, radius) = match (size("diameter")?, size("radius")?) {
+        (Some(d), None) => (d, d / 2.0),
+        (None, Some(r)) if given("center").is_some() => (r * 2.0, r),
+        (None, Some(_)) => return Err(bad(cmd, "`radius` needs `center`")),
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `diameter` or `radius`, not both")),
+        (None, None) => return Err(bad(cmd, "`angle` needs `diameter` or `radius`")),
+    };
+    if !(radius > 0.0 && diameter.is_finite() && angle.is_finite()) {
+        return Err(bad(cmd, "the circle's size must be greater than 0"));
+    }
+    if let Some(c) = given("center") {
+        if given("points").is_some() {
+            return Err(bad(cmd, "with `center`, give `points` or a size, not both"));
+        }
+        let c = pair(c).ok_or_else(|| bad(cmd, "`center` must be an [x, y] pair of numbers"))?;
+        return Ok((c, radius, vec![point_at(c, radius, angle)]));
+    }
+    let one = given("points").and_then(Value::as_array).and_then(|v| match v.as_slice() {
+        [q] => pair(q),
+        _ => None,
+    });
+    let a = one.ok_or_else(|| bad(cmd, "with `diameter`, `points` must hold one [x, y] pair of numbers, or give `center`"))?;
+    Ok((point_at(a, radius, angle), radius, vec![a, point_at(a, diameter, angle)]))
 }
 
 /// The point an `[x, y]` pair of finite numbers gives.
@@ -658,10 +699,10 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
-    if p.get("edgeLength").is_none_or(Value::is_null) {
+    if super::given(p, "edgeLength").is_none() {
         return Ok(None);
     }
-    let edge = f64_req(p, "edgeLength", command)?;
+    let edge = super::number_or(p, "edgeLength", 0.0, command)?;
     if edge <= 0.0 {
         return Err(bad(command, "edgeLength must be greater than zero"));
     }
@@ -927,24 +968,21 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     Ok(json!({ "id": id.0 }))
 }
 
-/// A grid's divider count `count` (5 when absent or null; a whole number of 0 or more, so 4.0 gives
-/// 4, and anything else, such as 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]).
+/// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
+/// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
+/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5, cmd)?.min(999) as u32;
-    let skew = match p.get(key) {
-        None | Some(Value::Null) => 0.0,
+    let skew = match super::given(p, key) {
+        None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
     Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
 }
 
-/// A grid's on/off option `key` (`default` when absent).
+/// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
 fn switch(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
-    }
+    super::switch_or(p, key, default, cmd)
 }
 
 fn rect_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1181,7 +1219,7 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
-    let leading = match p.get("leadingModel").filter(|v| !v.is_null()) {
+    let leading = match crate::cmd::given(p, "leadingModel") {
         Some(v) => match v.as_str() {
             Some("romanBaseline") => LeadingModel::RomanBaseline,
             Some("emBoxTop") => LeadingModel::EmBoxTop,

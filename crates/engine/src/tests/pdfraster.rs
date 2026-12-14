@@ -108,13 +108,13 @@ fn assert_written(what: &str, d: &Document) {
 
 #[test]
 fn raster_pass_keeps_layers_and_a_previously_generated_image() {
-    use crate::cmd::rasterfx::effect_image;
+    use crate::cmd::rasterfx::{Holds, effect_image};
 
     let mut d = Document::new(200.0, 200.0);
     let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
     let original_layer = Arc::clone(&d.layers[0]);
-    let first = effect_image(&mut d, &art, None, 1.0).unwrap();
-    let second = effect_image(&mut d, &first, None, 1.0).unwrap();
+    let first = effect_image(&mut d, &art, Holds::Everything, 1.0, Default::default()).unwrap();
+    let second = effect_image(&mut d, &first, Holds::Everything, 1.0, Default::default()).unwrap();
 
     assert_eq!(d.layers.len(), 1);
     assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
@@ -421,4 +421,51 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
 
     assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// The group a shadow's image and an image go into does not take the image's embedded-profile
+/// flag; the image inside keeps it.
+#[test]
+fn the_group_under_an_images_shadow_does_not_take_its_embedded_profile() {
+    let mut d = Document::new(200.0, 200.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png(40, 30)));
+    let image = ImageObject {
+        key: "pic".into(),
+        width: 40,
+        height: 30,
+        xf: Affine::translate((40.0, 50.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut im = with(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))), shadow());
+    im.extras_mut().embedded_profile = true;
+    let id = im.id;
+    add(&mut d, im);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let outer = flat.node(id).unwrap();
+    assert!(matches!(outer.kind, NodeKind::Group { clip: false, .. }), "the shadow and the image are grouped");
+    assert!(!outer.extras().embedded_profile, "a group has no embedded profile");
+    let inner: Vec<_> = outer.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Image(_))).collect();
+    assert_eq!(inner.len(), 2, "the shadow's image and the image");
+    let (pic, shadow): (Vec<&&Arc<Node>>, Vec<_>) = inner.iter().partition(|c| matches!(&c.kind, NodeKind::Image(im) if im.key == "pic"));
+    assert_eq!((pic.len(), shadow.len()), (1, 1), "the image and the shadow's image");
+    assert!(pic[0].extras().embedded_profile, "the image keeps its embedded profile");
+    assert!(!shadow[0].extras().embedded_profile, "the shadow's image has none");
+}
+
+/// Checks that PDF export preserves the shadow on a group fill below its members.
+#[test]
+fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
+    let mut d = Document::new(100.0, 100.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let a = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), red);
+    let b = rect(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0), red);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+    add(&mut d, g);
+
+    assert_written("a group's fill below its members", &d);
 }

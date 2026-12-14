@@ -127,6 +127,8 @@ impl crate::Renderer {
         self.measured.clear();
         self.measured_bytes = 0;
         self.pass_bounds.clear();
+        self.pass_pieces.clear();
+        self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
     }
@@ -177,7 +179,15 @@ struct Diff<'a, 'r> {
 impl Diff<'_, '_> {
     /// Members in the same order compare one by one. Members added, removed or restacked count
     /// before and after, except those that kept their place unchanged.
-    fn children(&mut self, old: &[Arc<Node>], new: &[Arc<Node>]) {
+    fn children(&mut self, mut old: &[Arc<Node>], mut new: &[Arc<Node>]) {
+        if old.len() >= 1024 && old.len() == new.len() {
+            // On wide layers the unchanged ends already agree in order and draw identically.
+            let same_node = |(a, b)| Arc::ptr_eq(a, b);
+            let Some(first) = old.iter().zip(new).position(|pair| !same_node(pair)) else { return };
+            let suffix = old[first..].iter().zip(&new[first..]).rev().take_while(|&pair| same_node(pair)).count();
+            let end = old.len() - suffix;
+            (old, new) = (&old[first..end], &new[first..end]);
+        }
         if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id) {
             for (a, b) in old.iter().zip(new) {
                 self.node(a, b);
@@ -292,11 +302,15 @@ enum Side {
     New,
 }
 
-/// The members of a group or layer whose members draw each on their own: no clipping mask, and no
-/// effects of its own.
+/// The members of a group or layer whose members draw each on their own: no clipping mask, no
+/// effects of its own and no Pathfinder effect.
 fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !crate::fx::has_object_fx(n) => Some(children),
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+        {
+            Some(children)
+        }
         _ => None,
     }
 }
