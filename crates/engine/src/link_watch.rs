@@ -84,6 +84,8 @@ pub(crate) struct PlateScan {
     document: std::sync::Weak<vectorcraft_doc::Document>,
     path: Option<String>,
     links_from: Option<String>,
+    /// When the contents were last checked, preserved when the scan reuses them.
+    checked_at: Instant,
     content: Arc<PlateContent>,
 }
 
@@ -91,7 +93,6 @@ pub(crate) struct PlateScan {
 struct PlateContent {
     links: Vec<PlateLink>,
     changed: BTreeSet<vectorcraft_doc::NodeId>,
-    at: Instant,
     read_bytes: u64,
 }
 
@@ -106,17 +107,17 @@ impl PlateScan {
 }
 
 impl PlateContent {
-    fn due(&self, now: Instant) -> bool {
-        !self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || now.saturating_duration_since(self.at) >= Duration::from_secs(30))
+    fn due(&self, age: Duration) -> bool {
+        !self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || age >= Duration::from_secs(30))
     }
 
-    fn reusable(&self, links: &[PlateLink], now: Instant) -> bool {
-        !self.due(now) && self.links.as_slice() == links
+    fn reusable(&self, links: &[PlateLink], age: Duration) -> bool {
+        !self.due(age) && self.links.as_slice() == links
     }
 
     fn read(links: Vec<PlateLink>, base: LinkBase) -> Arc<Self> {
         let (changed, read_bytes) = crate::cmd::links::changed_plate_links(&links, base);
-        Arc::new(Self { links, changed, at: Instant::now(), read_bytes })
+        Arc::new(Self { links, changed, read_bytes })
     }
 }
 
@@ -127,7 +128,6 @@ mod plate_cache_tests {
 
     #[test]
     fn large_plate_scan_reuse_depends_on_links_and_scan_age() {
-        let at = Instant::now();
         let links = |hash: &str| {
             vec![PlateLink {
                 ids: vec![NodeId(1)],
@@ -135,11 +135,11 @@ mod plate_cache_tests {
                 files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
             }]
         };
-        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), at, read_bytes: 8 * 1024 * 1024 };
-        let during_cooldown = at + Duration::from_secs(29);
+        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), read_bytes: 8 * 1024 * 1024 };
+        let during_cooldown = Duration::from_secs(29);
         assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
         assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));
-        assert!(!cached.reusable(&links("img0000000000000001"), at + Duration::from_secs(30)));
+        assert!(!cached.reusable(&links("img0000000000000001"), Duration::from_secs(30)));
     }
 }
 
@@ -300,9 +300,9 @@ impl Session {
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
         let plate_doc = (self.plate_scan_requested
-            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(Instant::now())))
+            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
         .then(|| {
-            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| Arc::clone(&scan.content));
+            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
             (Arc::clone(&st.doc), previous)
         });
         self.plate_scan_requested = false;
@@ -332,11 +332,18 @@ impl Session {
                     let plates = plate_doc.map(|(document, previous)| {
                         let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                         let links = crate::cmd::links::plate_links(&document);
-                        let content = match previous {
-                            Some(previous) if previous.reusable(&links, Instant::now()) => previous,
-                            _ => PlateContent::read(links, base),
+                        let (content, checked_at) = match previous {
+                            Some((previous, checked_at)) if previous.reusable(&links, checked_at.elapsed()) => (previous, checked_at),
+                            _ => (PlateContent::read(links, base), Instant::now()),
                         };
-                        PlateScan { uid, document: Arc::downgrade(&document), path: doc_path.clone(), links_from: links_from.clone(), content }
+                        PlateScan {
+                            uid,
+                            document: Arc::downgrade(&document),
+                            path: doc_path.clone(),
+                            links_from: links_from.clone(),
+                            checked_at,
+                            content,
+                        }
                     });
                     (stamps, markers, plates)
                 })
