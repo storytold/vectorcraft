@@ -1242,6 +1242,36 @@ fn the_shear_field_shows_the_error_for_an_angle_with_no_shear() {
     }
 }
 
+/// Types `first` into the number field `name`, checks that it shows in the document, then empties the field, types
+/// `then` (nothing when empty) and presses Enter: the document is as it was, with no preview open and no undo step.
+fn a_field_puts_back(app: VectorcraftApp, name: &str, first: &str, then: &str) {
+    use egui::{Key, Modifiers};
+    let before = app.session.doc().unwrap().doc.clone();
+    let steps = undo_depth(&app);
+    let mut p = panel(app);
+    p.click_role(name, craft::ui::contract::Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text(first);
+    assert_ne!(*p.app().session.doc().unwrap().doc, *before, "{name}: {first} shows as it is typed");
+    p.key(Key::A, Modifiers::COMMAND);
+    p.key(Key::Backspace, Modifiers::NONE);
+    p.type_text(then);
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    assert!(!app.session.in_interaction(), "{name}: {first}, then {then:?}: no preview is open");
+    assert_eq!(*app.session.doc().unwrap().doc, *before, "{name}: {first}, then {then:?}: the document is as it was");
+    assert_eq!(undo_depth(&app), steps, "{name}: {first}, then {then:?}: no undo step");
+}
+
+/// Rotate and the two Shear fields put the art back when a value that showed is replaced by a blank field, and Shear also
+/// when it is replaced by 0°.
+#[test]
+fn rotate_and_shear_put_the_art_back_when_left_blank_or_at_0() {
+    for (name, then) in [("Rotate", ""), ("Shear", ""), ("Shear", "0"), ("Vertical Shear", ""), ("Vertical Shear", "0")] {
+        a_field_puts_back(shear_app(), name, "5", then);
+    }
+}
+
 /// An asymmetric path selected with the top-left reference point at (30, 40).
 fn vertical_shear_app() -> (VectorcraftApp, vectorcraft_doc::NodeId) {
     let mut app = new_app();

@@ -764,6 +764,177 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
+/// The Tabs panel over a text whose stops are at `positions`, each with its own leader (`a`, `b`, …), with stop `picked`
+/// picked, and the text's id.
+fn stops_panel(positions: &[f64], picked: usize) -> (crate::tests::panel_harness::Panel, u64) {
+    let (mut app, ids) = decimal_stops_app(1, positions);
+    let stops: Vec<_> = positions.iter().zip('a'..).map(|(p, leader)| json!({"position": p, "leader": leader.to_string()})).collect();
+    app.run("text.tabs.set", json!({"stops": stops})).unwrap();
+    app.ui.tabs_panel.stop = picked;
+    (crate::tests::panel_harness::Panel::new(app, show), ids[0])
+}
+
+/// Each stop's position and leader in the panel's document.
+fn led_stops(panel: &crate::tests::panel_harness::Panel, id: u64) -> Vec<(f64, String)> {
+    stops_of(&panel.app(), id).into_iter().map(|(position, leader, _)| (position, leader)).collect()
+}
+
+fn led(stops: &[(f64, &str)]) -> Vec<(f64, String)> {
+    stops.iter().map(|(position, leader)| (*position, (*leader).to_string())).collect()
+}
+
+/// A wheel run over X moves the picked stop at each notch, past a neighbor that keeps its place, also after the two met.
+/// The panel shows the moving stop, which stays picked after the run, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_x_moves_the_picked_stop_past_its_neighbor_as_it_turns() {
+    use craft::ui::contract::Role;
+    let (mut panel, id) = stops_panel(&[30.0, 32.0], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 1);
+    assert_eq!(led_stops(&panel, id), led(&[(31.0, "a"), (32.0, "b")]), "the first notch shows");
+    panel.wheel_on("X:", 1);
+    assert_eq!(led_stops(&panel, id).len(), 1, "the two stops meet at 32 pt");
+    panel.wheel_on("X:", 2);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]), "the neighbor is back in its place");
+    assert_eq!(panel.value_role("Leader:", Role::TEXT_INPUT).as_deref(), Some("a"), "the panel shows the moving stop");
+    let revision = panel.app().session.active().unwrap().revision;
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.app().session.active().unwrap().revision, revision, "a still pointer changes nothing");
+    assert_eq!(undo_steps(&panel.app()), before, "the run is not over");
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]));
+    assert_eq!((undo_steps(&panel.app()), panel.app().ui.tabs_panel.stop), (before + 1, 1), "one undo step, the moved stop picked");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(30.0, "a"), (32.0, "b")]));
+}
+
+/// The text follows a value as it is typed in X. Escape and an emptied field put the stop back with no undo step and keep
+/// it picked, and Enter keeps the typed position as one undo step.
+#[test]
+fn typing_in_x_moves_the_picked_stop_as_it_is_typed() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    let before = undo_steps(&panel.app());
+    let at_first = led(&[(30.0, "a"), (50.0, "b")]);
+    let moved = led(&[(50.0, "b"), (70.0, "a")]);
+    for (clears, end, stops, steps, picked) in
+        [(false, Key::Escape, &at_first, before, 0), (true, Key::Enter, &at_first, before, 0), (false, Key::Enter, &moved, before + 1, 1)]
+    {
+        draft(&mut panel, "X:", Role::SPIN_BUTTON, "70");
+        assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (moved.clone(), before), "the typed position shows");
+        if clears {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.key(end, Modifiers::NONE);
+        assert_eq!((&led_stops(&panel, id), undo_steps(&panel.app())), (stops, steps), "{end:?}, emptied: {clears}");
+        assert_eq!(panel.app().ui.tabs_panel.stop, picked, "{end:?}, emptied: {clears}");
+        assert!(!panel.app().session.in_interaction(), "{end:?}, emptied: {clears}: no preview is open");
+    }
+}
+
+/// A wheel run over X in a paragraph with no stops adds one stop at its first notch and moves it.
+#[test]
+fn a_wheel_run_on_x_without_stops_adds_one_stop() {
+    let (mut panel, id) = stops_panel(&[], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 2);
+    let shown = led_stops(&panel, id);
+    assert!(shown.len() == 1 && shown[0].0 > 0.0, "the stop shows before the run ends: {shown:?}");
+    panel.end_wheel();
+    assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (shown, before + 1));
+}
+
+/// A wheel run over X with the first-line marker picked moves the first line at each notch: alone in one paragraph, and to
+/// the same place in paragraphs whose left indents differ, where a run back to where it began changes nothing.
+#[test]
+fn a_wheel_run_on_x_moves_the_first_line_marker_as_it_turns() {
+    for second_left in [24.0, 40.0] {
+        let mut app = indent_app(24.0, 12.0);
+        let id = current(&app).unwrap().0.id.0;
+        app.run("text.setFormat", json!({"paragraphIndents": [{"id": id, "start": 4, "leftIndent": second_left}]})).unwrap();
+        app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+        let before = undo_steps(&app);
+        let indents = |panel: &crate::tests::panel_harness::Panel| (indent_values(&panel.app(), 0), indent_values(&panel.app(), 1));
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        let began = indents(&panel);
+        let moved = ((24.0, 15.0), (second_left, 39.0 - second_left));
+        panel.wheel_field("X:", 3);
+        assert_eq!((indents(&panel), undo_steps(&panel.app())), (moved, before), "left indent {second_left}: the notches show");
+        panel.end_wheel();
+        assert_eq!((indents(&panel), undo_steps(&panel.app())), (moved, before + 1), "left indent {second_left}: one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(indents(&panel), began);
+        if second_left == 24.0 {
+            panel.wheel_field("X:", 3);
+            panel.wheel_on("X:", -3);
+            panel.end_wheel();
+            assert_eq!((indents(&panel), undo_steps(&panel.app())), (began, before), "a run back changes nothing");
+        }
+    }
+}
+
+/// A wheel run past the place an indent marker's bounds allow goes on: the marker waits there and comes back with the
+/// wheel, and the run stays one undo step.
+#[test]
+fn a_wheel_run_past_a_markers_bounds_stays_one_edit() {
+    let mut app = indent_app(0.0, 296.0);
+    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+    let before = undo_steps(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let span = current(&panel.app()).unwrap().2;
+    panel.wheel_field("X:", 8);
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, span), "the marker stops at the end of the ruler");
+    panel.wheel_on("X:", -6);
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, 298.0));
+    panel.end_wheel();
+    assert_eq!((indent_values(&panel.app(), 0), undo_steps(&panel.app())), ((0.0, 298.0), before + 1));
+}
+
+/// A wheel run over X ends where another command changes the stops, and leaves that command's stops alone. One whose text
+/// is no longer selected keeps what it set there and leaves the newly selected text alone.
+#[test]
+fn a_wheel_run_on_x_ends_with_the_stops_it_moves() {
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    panel.wheel_field("X:", 1);
+    panel.app().run("text.tabs.set", json!({"stops": [{"position": 80, "leader": "c"}, {"position": 90, "leader": "d"}]})).unwrap();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(80.0, "c"), (90.0, "d")]), "the command's stops stay");
+
+    let (app, ids) = decimal_stops_app(2, &[40.0]);
+    let other = stops_of(&app, ids[1]);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.wheel_field("X:", 1);
+    panel.app().run("select.set", json!({"ids": [ids[1]]})).unwrap();
+    panel.frame();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(stops_of(&panel.app(), ids[0])[0].0, 41.0, "the first text keeps the notch it took");
+    assert_eq!(stops_of(&panel.app(), ids[1]), other, "the second takes none");
+}
+
+/// A panel command during a wheel run over X acts on the moved stop, which the panel shows, and a panel that goes away
+/// during a run leaves the moved stop picked.
+#[test]
+fn the_moved_stop_is_picked_when_a_command_or_a_closed_panel_ends_the_run() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+    tab_command(&mut panel.app(), DELETE_TAB);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (60.0, "c")]), "Delete Tab takes the stop that moved");
+
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    let gesture = panel.app().ui.tabs_panel.edit.as_ref().unwrap().id;
+    crate::edits::end_removed(&mut panel.app(), &[gesture]);
+    assert_eq!(panel.app().ui.tabs_panel.stop, 1);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+}
+
 /// A position typed in the X field of a paragraph with no stops adds a stop there with the chosen
 /// alignment, keeps its hundredths of a point, picks it, and is one undo step.
 #[test]
