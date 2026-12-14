@@ -459,7 +459,7 @@ fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -
 fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     let paint = clip.clip_paint();
     let mut out = None;
-    for (part, clipped) in [(paint.fill, true), (paint.stroke, false)] {
+    for (part, clipped) in [(paint.background, false), (paint.fill, true), (paint.stroke, false)] {
         let Some(part) = part else { continue };
         match drawn_bounds(&part, symbols) {
             Drawn::Unknown => return Drawn::Unknown,
