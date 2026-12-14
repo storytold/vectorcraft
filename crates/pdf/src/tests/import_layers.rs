@@ -273,6 +273,10 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         (format!("q {clip} q 0 0 20 20 re W n /OC /A BDC EMC Q {blue} Q"), "", true),
         (format!("q {clip} q BT 7 Tr ET /OC /A BDC EMC Q {blue} Q"), "", true),
         (format!("q {clip} S /OC /A BDC EMC {blue} Q"), "", true),
+        // A clip ended by a paint operator: the paint is outside the clip, so it does not claim it.
+        (format!("q 0 0 12 12 re W f /OC /A BDC EMC {blue} Q"), "", true),
+        (format!("q 0 0 12 12 re W S /OC /A BDC EMC {blue} Q"), "", true),
+        ("/Form Do".into(), "q 0 0 12 12 re W f /OC /A BDC EMC 0 0 1 rg 10 10 4 4 re f Q", true),
     ] {
         let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", form_content);
         let page = PdfPage { resources: resources.clone(), ..PdfPage::new(20.0, 20.0, &format!("0 1 0 rg 0 0 4 4 re f /OC /B BDC {draw} EMC")) };
@@ -299,7 +303,7 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
         results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
     }
-    assert_eq!(results.len(), 14, "{results:?}");
+    assert_eq!(results.len(), 17, "{results:?}");
     assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
 }
 

@@ -876,12 +876,12 @@ fn shows_glyphs(op: &TypedInstruction<'_, '_>) -> bool {
     }
 }
 
-/// The sides painted by a path operator. An empty path never uses its selected paint.
-fn path_paint(op: &TypedInstruction<'_, '_>, has_path: &mut bool) -> [bool; 2] {
+/// Returns the painted sides when an operator ends the path. Both sides are false for an empty or unpainted path.
+fn path_paint(op: &TypedInstruction<'_, '_>, has_path: &mut bool) -> Option<[bool; 2]> {
     let sides = match op {
         TypedInstruction::RectPath(_) | TypedInstruction::MoveTo(_) => {
             *has_path = true;
-            return [false; 2];
+            return None;
         }
         TypedInstruction::EndPath(_) => [false; 2],
         TypedInstruction::FillPathEvenOdd(_) | TypedInstruction::FillPathNonZero(_) | TypedInstruction::FillPathNonZeroCompatibility(_) => {
@@ -892,9 +892,9 @@ fn path_paint(op: &TypedInstruction<'_, '_>, has_path: &mut bool) -> [bool; 2] {
         | TypedInstruction::FillAndStrokeNonZero(_)
         | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
         | TypedInstruction::CloseFillAndStrokeNonZero(_) => [true, true],
-        _ => return [false; 2],
+        _ => return None,
     };
-    if std::mem::take(has_path) { sides } else { [false; 2] }
+    Some(if std::mem::take(has_path) { sides } else { [false; 2] })
 }
 
 pub(crate) struct Walker<'w, 'p> {
@@ -1174,6 +1174,7 @@ impl<'p> Walker<'_, 'p> {
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
         let mut has_path = false;
+        let mut pending_clip = false;
         let mut text_clip = TextClip::default();
         let mut iter = TypedIter::new(&data);
         while let Some(op) = iter.next() {
@@ -1184,8 +1185,13 @@ impl<'p> Walker<'_, 'p> {
             if self.hidden_ops > self.max_ops {
                 return false;
             }
-            if path_paint(&op, &mut has_path) != [false; 2] {
-                self.reopen_drawn();
+            if let Some(sides) = path_paint(&op, &mut has_path) {
+                if sides != [false; 2] {
+                    self.reopen_drawn();
+                }
+                if std::mem::take(&mut pending_clip) {
+                    self.open_frame();
+                }
             }
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
@@ -1210,7 +1216,7 @@ impl<'p> Walker<'_, 'p> {
                         text_mode = mode;
                     }
                 }
-                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => self.open_frame(),
+                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => pending_clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
                 TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(),
                 TypedInstruction::TextRenderingMode(mode) => text_mode = mode.0.as_i64(),
@@ -1522,7 +1528,7 @@ impl<'p> Walker<'_, 'p> {
                 return None;
             }
             let (visible, reopened) = visibility.last().copied().unwrap_or((true, true));
-            let sides = path_paint(&op, &mut has_path);
+            let sides = path_paint(&op, &mut has_path).unwrap_or_default();
             let paint = sides != [false; 2] || matches!(op, TypedInstruction::Shading(_));
             if visible && paint {
                 self.paint_mask(state.mask);
@@ -1981,8 +1987,9 @@ impl<'p> Walker<'_, 'p> {
             state.images.mask = mask;
         }
         let mut has_path = false;
+        let mut pending_clip = false;
         let mut text_clip = TextClip::default();
-        self.walk_ops(&mut iter, res, depth, &mut has_path, &mut text_clip);
+        self.walk_ops(&mut iter, res, depth, &mut has_path, &mut pending_clip, &mut text_clip);
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
         self.states.truncate(saved);
     }
@@ -1999,11 +2006,12 @@ impl<'p> Walker<'_, 'p> {
         let limit = max_window();
         let mut exhausted = false;
         let mut has_path = false;
+        let mut pending_clip = false;
         let mut text_clip = TextClip::default();
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut has_path, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut has_path, &mut pending_clip, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2106,15 +2114,27 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, has_path: &mut bool, text_clip: &mut TextClip) {
+    fn walk_ops(
+        &mut self,
+        iter: &mut TypedIter<'_>,
+        res: &Resources<'p>,
+        depth: u32,
+        has_path: &mut bool,
+        pending_clip: &mut bool,
+        text_clip: &mut TextClip,
+    ) {
         while let Some(op) = iter.next() {
             self.ops += 1;
             if self.ops > self.max_ops || self.out.tags.len() >= MAX_TAGS {
                 self.out.cut = true;
                 return;
             }
-            let sides = path_paint(&op, has_path);
-            self.follow_path_paint(sides, res);
+            if let Some(sides) = path_paint(&op, has_path) {
+                self.follow_path_paint(sides, res);
+                if std::mem::take(pending_clip) {
+                    self.open_state_frame();
+                }
+            }
             if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
                 && let Some(state) = self.states.last_mut()
             {
@@ -2142,7 +2162,7 @@ impl<'p> Walker<'_, 'p> {
                         state.variable_storage = true;
                     }
                     if !matches!(op, TypedInstruction::DashPattern(_)) {
-                        self.open_state_frame();
+                        *pending_clip = true;
                     }
                 }
                 TypedInstruction::TextRenderingMode(mode) => {
