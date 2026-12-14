@@ -424,6 +424,7 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
         cancel(&mut a);
     }
     let mut a = app();
+    let before = a.session.prefs.to_json();
     open(&mut a, Some("Performance"));
     let in_use = i64::from(vectorcraft_render::automatic_default_threads());
     let cached = controls::MAX_THREADS + 1;
@@ -438,6 +439,9 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     // A count the dimmed field commits in the pass that turned the box on leaves the box on.
     set_in_window(&mut a, "renderThreads", PrefValue::Int(8));
     assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+    apply(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json(), before, "Apply after toggling Automatic off and back on keeps the preferences");
+    assert!(!a.prefs_changed, "nothing to save after toggling Automatic off and back on");
     // `ui.dialog.set` sets a count, written as a whole number or not.
     set_field(&mut a, "renderThreads", json!(8.0)).unwrap();
     assert_eq!(threads_rows(&mut a), (false, true, 8));

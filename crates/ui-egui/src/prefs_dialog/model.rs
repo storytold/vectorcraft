@@ -505,6 +505,9 @@ impl PreferencesModel for Live<'_> {
                     self.w.automatic_threads.min(controls::MAX_THREADS)
                 };
                 let _ = self.w.put("renderThreads", &json!(threads));
+                if threads == i64::from(self.app.session.prefs.render_threads) && self.w.source.get::<i64>("renderThreads") == Some(threads) {
+                    self.w.touched.remove("renderThreads");
+                }
             }
             return;
         }
