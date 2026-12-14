@@ -327,15 +327,42 @@ fn thread(app: &mut VectorcraftApp, t: u64) {
 
 /// Places a 2 by 2 pixel image from `dir` and returns its id.
 fn place_image(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    place_tile(app, dir, false)
+}
+
+/// Places a 2 by 2 pixel image from `dir`, `link`ed or embedded, and returns its id.
+fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link: bool) -> u64 {
     let raw = [0u8, 128, 255, 255].repeat(4);
     let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let path = dir.file("tile.png", &png);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    app.run("file.place", json!({"path": path, "link": link})).unwrap();
     let img = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, img), NodeKind::Image(_)));
+    assert!(matches!(kind(app, img), NodeKind::Image(im) if im.link.is_some() == link));
     img
+}
+
+/// Gives `app` a file service that can ask for a file, as the desktop's does, and returns it.
+fn can_pick(app: &mut VectorcraftApp) -> std::sync::Arc<craft::host::ScriptedFiles> {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    crate::tests::picks::install_files(app, files.clone());
+    files
+}
+
+/// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
+/// returns the placed document's id.
+fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    let path = dir.join("badge.vectorcraft").to_string_lossy().into_owned();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    app.run("document.save", json!({ "path": path })).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let placed = app.session.active().unwrap().selection.objects[0].0;
+    assert!(matches!(kind(app, placed), NodeKind::PlacedDocument(_)));
+    placed
 }
 
 /// An image selected with a new ellipse.
@@ -445,7 +472,54 @@ fn selection_kinds_offer_their_actions() {
         app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
         select(app, &[l]);
     };
+    let files = std::rc::Rc::new(crate::tests_folder::Folder::new("ui-taskbar-links"));
+    let (linked, embedded, placed, unpicked, web) = (files.clone(), files.clone(), files.clone(), files.clone(), files);
     check(vec![
+        row(
+            "a linked image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &linked, true);
+            },
+            &["Image Trace", "Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &[],
+        ),
+        row(
+            "an embedded image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &embedded, false);
+            },
+            &["Image Trace", "Relink…", "relink"],
+            &["Embed", "Edit Original"],
+        ),
+        row(
+            "a placed document",
+            move |app| {
+                can_pick(app);
+                place_document(app, &placed);
+            },
+            &["Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &["Edit Path", "Offset Path", "Simplify", "Image Trace"],
+        ),
+        row(
+            "an embedded image where no file can be picked",
+            move |app| {
+                place_tile(app, &unpicked, false);
+            },
+            &["Image Trace"],
+            &["Relink…", "relink"],
+        ),
+        row(
+            "a linked image in the web build",
+            move |app| {
+                can_pick(app);
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                place_tile(app, &web, true);
+            },
+            &["Embed", "Edit Original"],
+            &["Relink…", "relink"],
+        ),
         row(
             "an open path",
             |app| {
@@ -1151,6 +1225,53 @@ fn clicking_an_action_runs_it() {
     click(&mut app, "Make Clipping Mask");
     let st = app.session.active().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Group { clip: true, .. }));
+}
+
+/// A selected placed document's Edit Original opens its file as a document of its own, and Embed embeds it with the
+/// Links panel's report; a linked image's Embed embeds its pixels.
+#[test]
+fn the_link_actions_run_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-link-actions");
+    let mut app = app();
+    let placed = place_document(&mut app, &dir);
+    let tabs = app.session.documents().len();
+    click(&mut app, "Edit Original");
+    assert_eq!(app.session.documents().len(), tabs + 1, "the placed file opens in a tab of its own");
+    app.run("file.close", json!({})).unwrap();
+    select(&mut app, &[placed]);
+    click(&mut app, "Embed");
+    assert!(app.session.active().unwrap().doc.node(NodeId(placed)).is_none_or(|n| !matches!(n.kind, NodeKind::PlacedDocument(_))));
+    assert!(app.ui.status.starts_with("Embedded 1 linked file"), "the Links panel's report: {}", app.ui.status);
+
+    let mut app = self::app();
+    let img = place_tile(&mut app, &dir, true);
+    click(&mut app, "Embed");
+    assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Relink… opens the Links panel's Relink dialog on the selected image, linked or embedded, or placed document.
+#[test]
+fn relink_opens_the_relink_dialog_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-relink");
+    let relink_ids = |app: &VectorcraftApp| {
+        crate::tests::picks::open_dialogs(app)
+            .into_iter()
+            .find(|d| d.key.as_deref() == Some("relink"))
+            .and_then(|d| d.fields)
+            .map(|f| f["ids"].clone())
+    };
+    for (case, linked) in [("a linked image", Some(true)), ("an embedded image", Some(false)), ("a placed document", None)] {
+        let mut app = app();
+        can_pick(&mut app);
+        let id = match linked {
+            Some(link) => place_tile(&mut app, &dir, link),
+            None => place_document(&mut app, &dir),
+        };
+        assert_eq!(relink_ids(&app), None, "{case}: no Relink dialog before the click");
+        click(&mut app, "Relink…");
+        assert_eq!(relink_ids(&app), Some(json!([id])), "{case}: Relink opens on the selected object");
+    }
 }
 
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,

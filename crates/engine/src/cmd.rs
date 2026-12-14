@@ -1062,6 +1062,10 @@ pub use brushsym::reset_transformation_changes;
 /// the selected ones).
 pub use brushsym::is_symbol_set;
 
+/// The objects the brush commands change, and the brush an object's top stroke draws with (the Brushes
+/// panel and Brush Options read them).
+pub use brushsym::{brush_targets, drawn_brush};
+
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).
 pub use brushsym::current_symbol;

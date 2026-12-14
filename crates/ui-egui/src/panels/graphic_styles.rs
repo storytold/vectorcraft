@@ -48,7 +48,7 @@ use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::{styled_node, stylelib};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
-use super::{alt_held, selection_len};
+use super::{alt_held, popup_view, selection_len};
 use crate::VectorcraftApp;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panel_drag::PanelDrag;
@@ -137,8 +137,28 @@ pub(crate) struct GraphicStylesPanel {
     looks: Option<Looks>,
 }
 
-/// The thumbnails of the document's styles (`"vc-style-thumbs"`) or of the libraries' (`"vc-style-lib-thumbs"`): a
-/// document's style and a library's may share a name.
+/// The panel's settings in the pop-up of the Control bar's Style link ([`popup_view`]): its view, search text and what
+/// the thumbnails show the styles on. The selection is the panel's, which the commands act on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    view: View,
+    state: PresetState<StyleKey>,
+    preview: Preview,
+}
+
+impl PopupView {
+    /// Exchanges the settings with the panel's, its `view` and those of `panel`.
+    pub(crate) fn exchange(&mut self, view: &mut View, panel: &mut GraphicStylesPanel) {
+        std::mem::swap(&mut self.view, view);
+        std::mem::swap(&mut self.state, &mut panel.state);
+        std::mem::swap(&mut self.preview, &mut panel.preview);
+    }
+}
+
+const STYLE_THUMBS: &str = "vc-style-thumbs";
+const POPUP_STYLE_THUMBS: &str = "vc-style-popup-thumbs";
+
+/// Thumbnail caches separate styles from libraries that use the same name, and the independently configured popup.
 fn thumbnails(ctx: &egui::Context, salt: &'static str) -> Thumbnails<StyleKey> {
     Thumbnails::in_context(ctx, salt, ThumbnailOptions::new())
 }
@@ -316,6 +336,7 @@ pub(crate) struct StyleThumbs<'a> {
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
     looks: &'a [u64],
     look: ThumbLook,
+    store: &'static str,
 }
 
 impl ThumbSource<StyleKey> for StyleThumbs<'_> {
@@ -432,15 +453,15 @@ fn style_source(thumbs: StyleThumbs<'_>) -> PresetSource<'_, StyleKey> {
     let fns = PresetFns::new(|t: &StyleThumbs, _| t.d.graphic_styles.iter().map(|g| PresetRow::item(g.name.clone(), g.name.clone(), 0)).collect())
         .can_delete(|t, key| key != DEFAULT_GRAPHIC_STYLE && t.d.graphic_style_index(key).is_some())
         .can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE)
-        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), "vc-style-thumbs"), t, info.key));
+        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), t.store), t, info.key));
     PresetSource::new(thumbs, fns)
 }
 
 /// The thumbnails of the active document's styles: its document `doc`, their [`look_hash`]es `looks`, shown on
 /// `preview`.
-fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview) -> StyleThumbs<'a> {
+fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview, store: &'static str) -> StyleThumbs<'a> {
     let (uid, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview) }
+    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview), store }
 }
 
 /// The styles selected in the panel (those still in the document), in panel order.
@@ -476,6 +497,10 @@ const AT_NEW: usize = 3;
 const AT_START: usize = 2;
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    show_with_thumbnails(app, ui, STYLE_THUMBS);
+}
+
+fn show_with_thumbnails(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str) {
     // The document is shared (an `Arc`): holding it while drawing copies nothing.
     let Some((uid, reverts, doc)) = app.session.active().map(|d| (d.uid, d.reverts, d.doc.clone())) else {
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
@@ -489,7 +514,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     panel.state.zoom = view.zoom();
     let before = panel.selection.clone();
     let (alt, linked) = (alt_held(ui), app.session.selection_graphic_style().is_some());
-    let thumbs = style_thumbs(app, &doc, &looks, panel.preview);
+    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, store);
     let source = style_source(thumbs);
     // The browser's own state (an open rename field, the scroll position) is kept per document contents: a style
     // dragged from contents File › Revert replaced is not this list's.
@@ -569,6 +594,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": lead}}));
     }
+}
+
+/// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
+pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
+    popup_view::menu_button(ui, popup_menu_rows);
+    popup_view::show(app, ui, |app, ui| show_with_thumbnails(app, ui, POPUP_STYLE_THUMBS));
 }
 
 /// Is the selection linked to style `name` with its look?
@@ -721,7 +752,7 @@ pub(crate) fn style_picker(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
     let mut linked: Option<StyleKey> = app.session.selection_graphic_style().filter(|(_, linked)| *linked).map(|(g, _)| g.name.clone());
-    let thumbs = style_thumbs(app, &doc, &looks, panel.preview);
+    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, STYLE_THUMBS);
     let face = linked_face(thumbs, &doc, &looks, linked.as_deref());
     let source = style_source(thumbs);
     let out = PresetPicker::new(tl!("Graphic Styles").to_string(), Bind::bound(&mut linked), &source, Bind::bound(&mut panel.picker_state))
@@ -738,14 +769,14 @@ pub(crate) fn style_picker(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// shared `doc` and `looks`), white while the selection is linked to no style, as production's Style chip showed it.
 fn linked_face(thumbs: StyleThumbs<'_>, doc: &Arc<Document>, looks: &Arc<Vec<u64>>, linked: Option<&str>) -> FacePaint {
     use std::hash::{Hash, Hasher};
-    let StyleThumbs { uid, revision, look, .. } = thumbs;
+    let StyleThumbs { uid, revision, look, store, .. } = thumbs;
     let linked = linked.unwrap_or_default().to_owned();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (uid, revision, &linked, look.preview, look.override_chars).hash(&mut hasher);
     let (doc, looks) = (Arc::clone(doc), Arc::clone(looks));
     FacePaint::new(hasher.finish(), move |cx, rect| {
-        let thumbs = StyleThumbs { uid, revision, d: &doc, looks: &looks, look };
-        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), "vc-style-thumbs"), &thumbs, &linked);
+        let thumbs = StyleThumbs { uid, revision, d: &doc, looks: &looks, look, store };
+        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), store), &thumbs, &linked);
     })
 }
 
@@ -856,8 +887,16 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     rows
 }
 
-/// The enabled and checked state of the menu's rows: Merge needs two or more selected styles, Delete a selected
-/// style other than the Default, Options and Duplicate exactly one.
+/// The rows of the pop-up's menu ([`popover`]): its view and what its thumbnails show the styles on.
+fn popup_menu_rows() -> Vec<PanelRow> {
+    let row = |command| PanelRow::Command(popup_view::command(command));
+    let mut rows: Vec<PanelRow> = View::ALL.iter().map(|(v, _)| row(view_ref(*v))).collect();
+    rows.extend([PanelRow::Separator, row(CommandRef::new(id("square"))), row(CommandRef::new(id("text")))]);
+    rows
+}
+
+/// The enabled and checked state of the menu's rows, and of [`popup_menu_rows`]: Merge needs two or more selected
+/// styles, Delete a selected style other than the Default, Options and Duplicate exactly one.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let sel = selected(app);
     let one = sel.len() == 1;
@@ -881,6 +920,15 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
+    let popup = &app.ui.popup_views.graphic_styles;
+    let mut popup_row = |command, label, on| {
+        states.set(popup_view::command(command), CommandState::new().title(crate::i18n::t(label)).checked(on));
+    };
+    for (v, label) in View::ALL {
+        popup_row(view_ref(v), label, popup.view == v);
+    }
+    popup_row(CommandRef::new(id("square")), "Use Square for Previews", popup.preview == Preview::Square);
+    popup_row(CommandRef::new(id("text")), "Use Text for Previews", popup.preview == Preview::Text);
     let names = [
         ("new", "New Graphic Style…"),
         ("duplicate", "Duplicate Graphic Style"),
@@ -896,8 +944,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     crate::panels::name_rows(states, rows.chain(views).chain([(override_ref(app), "Override Character Color")]));
 }
 
-/// Run the panel-menu row `id` (an id under `ui.graphicStyles`).
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Result<Value, String> {
+/// Run the panel-menu row `id` (an id under `ui.graphicStyles`), for the pop-up with the param `popup` true.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
+    popup_view::run(app, params, |app| run_row(app, id))?
+}
+
+/// [`run`] for the settings in place, the panel's or the pop-up's.
+fn run_row(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let sel = selected(app);
     match id.strip_prefix(ROW).and_then(|row| row.strip_prefix('.')) {
         Some("new") => new_style(app, true)?,
@@ -1269,7 +1322,7 @@ mod tests {
         let rev = |app: &VectorcraftApp, panel: &mut GraphicStylesPanel, i: usize, preview: Preview| {
             let d = doc(app);
             let looks = look_hashes(panel, app);
-            style_thumbs(app, &d, &looks, preview).revision(&d.graphic_styles[i].name, &request)
+            style_thumbs(app, &d, &looks, preview, STYLE_THUMBS).revision(&d.graphic_styles[i].name, &request)
         };
         app.session.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
