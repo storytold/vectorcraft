@@ -1010,6 +1010,14 @@ fn option_groups_print_what_their_settings_print() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // A paper width of 0 is not assigned: no error, and the job prints as it would without it.
+    let zero = dir.join("zero.ps");
+    let script = format!(
+        "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); o.paperOptions.width = 0; app.activeDocument.print(o);",
+        quoted(&zero)
+    );
+    logged(&mut s, &base, &script);
+    assert!(undated(&zero) == plain, "a width of 0 prints as no paper size");
     let page_count = |path: &Path| undated(path).lines().filter(|l| l.starts_with("%%Page:")).count();
     assert!(page_count(&dir.join("want3.ps")) > page_count(&dir.join("plain.ps")), "a page for each ink");
     // PostScript leaves the printer profile out, so the intent is compared in PDF, by the art the
