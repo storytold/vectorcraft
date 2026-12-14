@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use craft_geom::Point;
+use craft_geom::path::{Anchor, AnchorKind};
 use serde_json::Value;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 
@@ -275,6 +276,20 @@ fn snap_end(d: &mut Document, (id, si, first): End, to: Point) -> Result<()> {
     Ok(())
 }
 
+/// The anchor where a join met keeps both handles: it stays smooth only while they still line up,
+/// so its kind agrees with them.
+fn settle_kind(d: &mut Document, id: NodeId, (si, ai): (usize, usize)) -> Result<()> {
+    let path = path_mut(d, id)?;
+    if let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
+        && a.kind == AnchorKind::Smooth
+        && a.has_in()
+        && a.has_out()
+    {
+        a.kind = Anchor::with_handles(a.p, a.h_in, a.h_out).kind;
+    }
+    Ok(())
+}
+
 /// `new` after end `keep` was joined by end `other` (`keep`'s subpath taking the result, its far end
 /// first and `other`'s far end last): the joined subpath's ends are new when the far ends were, and
 /// the subpaths after one a join removed move down one.
@@ -327,7 +342,7 @@ pub(super) struct Welded {
 }
 
 /// Weld the new ends a trim left at the places `at` to other open ends lying on them, as Join does,
-/// with the anchor where they meet keeping both handles (a corner unless they line up). `fresh`
+/// with the anchor where they meet keeping both handles (smooth only while they line up). `fresh`
 /// holds the paths the trim left; the ends of their open subpaths are new, and stay new when a join
 /// carries them onto another path. A new end joins an end that was there before when there is one
 /// (that path keeps its look, layer and place), and otherwise another new end, the lower path in
@@ -432,6 +447,7 @@ pub(super) fn weld(
                     sp.and_then(|sp| if keep.2 { sp.anchors.first() } else { sp.anchors.last() }).map(|a| a.p).unwrap_or(p)
                 };
                 snap_end(d, other, at_keep)?;
+                let keep_len = d.node(keep.0).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(keep.1)).map_or(0, |sp| sp.anchors.len());
                 // Join takes the first subpath's end last and the second's first.
                 let r = (keep.2, !other.2);
                 if keep.0 == other.0 {
@@ -446,6 +462,14 @@ pub(super) fn weld(
                     }
                     out.merged.push((keep.0, other.0));
                 }
+                // Where the ends met: the first anchor of a subpath that closed, else the last anchor
+                // `keep`'s subpath had, in the subpath that took the result.
+                let junction = match (keep.0 == other.0, keep.1.cmp(&other.1)) {
+                    (true, std::cmp::Ordering::Equal) => (keep.1, 0),
+                    (true, std::cmp::Ordering::Greater) => (keep.1 - 1, keep_len.saturating_sub(1)),
+                    _ => (keep.1, keep_len.saturating_sub(1)),
+                };
+                settle_kind(d, keep.0, junction)?;
                 ends.remove(keep.0);
                 ends.remove(other.0);
                 for id in [keep.0, other.0] {

@@ -20416,10 +20416,10 @@ Commands:
 
   `joinEnds` (false by default; true, or `{sameLayer?, sameStyle?}`) welds each new end the trim leaves to another
   open end lying on it (within 0.001 pt; an end of an open subpath of two or more anchors, not a lone anchor), as Join
-  does, the anchor where they meet keeping both handles: to an end that was there before when there is one, that path
-  keeping its look, layer and place, otherwise to another new end, the lower path in paint order keeping its look;
-  every join to an end that was there before is made first, at every place, so a pair of new ends never takes an end
-  an old one could have joined. The two ends of one subpath close it.
+  does, the anchor where they meet keeping both handles (and staying smooth only while they line up): to an end that
+  was there before when there is one, that path keeping its look, layer and place, otherwise to another new end, the
+  lower path in paint order keeping its look; every join to an end that was there before is made first, at every
+  place, so a pair of new ends never takes an end an old one could have joined. The two ends of one subpath close it.
   `sameLayer` (default true) joins only paths on the same top-level layer, `sameStyle` (default false) only paths with
   the same appearance, opacity and blending mode (for a member of a compound path, the compound path's, which is what
   is drawn). Only editable paths in scope take part, as for the trim, and with a locked artboard in the document a

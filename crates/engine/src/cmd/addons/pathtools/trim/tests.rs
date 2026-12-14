@@ -1320,12 +1320,13 @@ fn the_ends_looked_at_count_against_a_limit() {
     let mut d: vectorcraft_doc::Document = (*s.doc().unwrap().doc).clone();
     let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
     let at = [craft_geom::Point::new(100.0, 100.0)];
-    let tight = super::join::Limits { scanned: 1, ..super::join::Limits::TRIM };
+    // Room for the two ends near the place the index finds, none for a lookup.
+    let tight = super::join::Limits { scanned: 2, ..super::join::Limits::TRIM };
     // Both ends of each piece the trim left, as new.
     let new: std::collections::HashSet<super::join::End> = fresh.iter().flat_map(|id| [(*id, 0, true), (*id, 0, false)]).collect();
     let w = super::join::weld(&mut d, None, &at, new.clone(), Default::default(), rule, tight).unwrap();
     assert!(w.limited && w.count == 0, "{w:?}");
-    assert!(w.scanned <= 1, "the lookup stops at the limit, not after it: {w:?}");
+    assert_eq!(w.scanned, 2, "the index is built, and the lookup stops at the limit without reading the cell: {w:?}");
     let w = super::join::weld(&mut d, None, &at, new, Default::default(), rule, super::join::Limits::TRIM).unwrap();
     assert!(!w.limited && w.count == 1, "{w:?}");
 }
@@ -1713,4 +1714,36 @@ fn ends_near_a_cut_place_join_only_when_near_each_other() {
     assert_eq!(r["removed"], json!(2), "{r}");
     assert_eq!(r["joined"], json!(0), "{r}");
     assert!(exists(&s, end) && exists(&s, blue));
+}
+
+/// Review #11545: the anchor where a join meets keeps both handles; it stays smooth only while they
+/// still line up, so its kind agrees with its handles.
+#[test]
+fn a_smooth_end_joined_to_a_handle_off_its_line_becomes_a_corner() {
+    let mut s = session();
+    // A smooth start at (100, 100), its handles along y = 100.
+    let a = NodeId(
+        s.execute(
+            "path.create",
+            &json!({"anchors": [{"x": 100, "y": 100, "in": [75, 100], "out": [125, 100]}, {"x": 300, "y": 100}], "closed": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    // An upright with a corner at (100, 100) whose handle below points down and to the right.
+    s.execute(
+        "path.create",
+        &json!({"anchors": [{"x": 100, "y": 0}, {"x": 100, "y": 100, "in": [100, 80], "out": [130, 120]}, {"x": 100, "y": 200}], "closed": false}),
+    )
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(path(&s, a).subpaths[0].anchors[0].kind, craft_geom::path::AnchorKind::Smooth);
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let pd = path(&s, a);
+    let at: Vec<_> = pd.subpaths.iter().flat_map(|sp| sp.anchors.iter()).filter(|q| near(q.p, 100.0, 100.0)).collect();
+    let [j] = at.as_slice() else { panic!("one anchor at the join: {pd:?}") };
+    assert!(j.has_in() && j.has_out(), "both handles kept: {j:?}");
+    assert_eq!(j.kind, craft_geom::path::AnchorKind::Corner, "handles off one line: {j:?}");
 }
