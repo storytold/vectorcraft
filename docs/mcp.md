@@ -12191,7 +12191,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
-- `selectNewlyDrawnShapes` (on by default): off, Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment
+- `selectNewlyDrawnObjects` (on by default): off, Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment
   drags and click-to-size dialogs keep the old selection rather than selecting the new shape.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star` and
   `shape.line` select their new object by default; pass `select: false` to keep the current selection.

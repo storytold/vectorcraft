@@ -91,6 +91,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
                     "zoomToSelection",

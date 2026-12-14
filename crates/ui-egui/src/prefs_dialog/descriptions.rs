@@ -64,7 +64,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
     (
-        "selectNewlyDrawnShapes",
+        "selectNewlyDrawnObjects",
         "Select new rectangles, rounded rectangles, ellipses, polygons, stars and line segments after drawing or confirming their size dialog. Turn this off to keep the previous selection instead.",
     ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),

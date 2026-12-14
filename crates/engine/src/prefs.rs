@@ -152,8 +152,9 @@ pub struct Prefs {
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
-    /// Select shapes made with the basic shape tools and their click-to-size dialogs (on by default).
-    pub select_newly_drawn_shapes: bool,
+    /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
+    /// default); off, the selection from before stays.
+    pub select_newly_drawn_objects: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
@@ -688,7 +689,7 @@ impl Default for Prefs {
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
-            select_newly_drawn_shapes: true,
+            select_newly_drawn_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,

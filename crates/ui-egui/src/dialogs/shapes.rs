@@ -599,7 +599,7 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     if let Some(options) = &options {
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create(kind).as_ref(), options)?;
     }
-    if !app.session.prefs.select_newly_drawn_shapes && vectorcraft_engine::DRAWS_SHAPE.contains(&id) {
+    if !app.session.prefs.select_newly_drawn_objects &&vectorcraft_engine::DRAWS_SHAPE.contains(&id) {
         params["select"] = json!(false);
     }
     // On the active plane while the perspective grid shows, sized in plane units from the click; else along
@@ -707,7 +707,7 @@ mod tests {
         let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
         assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "selected by default");
 
-        app.run("prefs.set", json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
         super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 180.0, "y": 60.0}));
         press_ok(&mut app, &mut fx, "rectangle");
         assert!(!is_open(&app, "rectangle"));

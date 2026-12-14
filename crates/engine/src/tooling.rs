@@ -2237,7 +2237,7 @@ impl Session {
     /// so the canvas can outline it. On release with auto-selection off, apply the same edit once
     /// more from the snapshot, with selection disabled. A deferred edit only needs one application at commit.
     pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
-        if !self.prefs.select_newly_drawn_shapes
+        if !self.prefs.select_newly_drawn_objects
             && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool)
             && let Some((cmd, mut params)) = it.preview.clone()
         {

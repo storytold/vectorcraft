@@ -62,7 +62,7 @@ fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_dis
                 let mut s = new_doc();
                 s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
                 if !auto_select {
-                    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+                    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
                 }
                 let seed = NodeId(s.execute("shape.rectangle", &json!({"x":20,"y":20,"width":30,"height":25})).unwrap()["id"].as_u64().unwrap());
                 assert_eq!(s.doc().unwrap().selection.objects, [seed], "programmatic creation always selects by default");
@@ -162,7 +162,7 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
             let mut s = init();
             let prior = s.doc().unwrap().selection.objects.clone();
             let steps = undo_steps(&s);
-            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
             trail(&mut s, 0.0, true);
             assert_eq!(sizes(&s), expected_order, "Draw Behind stacks the same shapes in the same order");
             assert_eq!(s.doc().unwrap().selection.objects, prior);
