@@ -729,3 +729,82 @@ fn pasted_plain_text_takes_the_normal_character_style_fill() {
     run(&mut s, "edit.paste", json!({"center": [200, 150]}));
     assert_eq!(text_of(&pasted(&s)[0]).runs[0].style.fill, blue);
 }
+
+/// A separated raster carries its spot ink through paste and swatch conflicts.
+#[test]
+fn separated_raster_pastes_its_spot_plate_and_renames_conflicts() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node};
+
+    let separated = Separated::new(
+        2,
+        1,
+        vec![
+            InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] },
+            InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128, 32] },
+        ],
+    )
+    .unwrap();
+    let blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    for conflict in ["blank", "add", "merge", "process"] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "SpotRed", "color": "#ff0000", "global": true, "spot": true}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = doc.alloc_id();
+        let layer = doc.default_layer().unwrap();
+        let key = "ink".to_owned();
+        doc.images.insert(key.clone(), blob.clone());
+        let node = Node::new(
+            id,
+            NodeKind::Image(Box::new(ImageObject {
+                key,
+                width: 2,
+                height: 1,
+                xf: craft_geom::Affine::scale_non_uniform(40.0, 10.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        doc.insert(Some(layer), 0, node).unwrap();
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        if conflict != "blank" {
+            run(&mut s, "swatch.new", json!({"name": "SpotRed", "color": "#0000ff", "global": true, "spot": conflict != "process"}));
+        }
+        let choice = match conflict {
+            "blank" => json!({}),
+            "process" => json!({"swatchConflict": "merge"}),
+            choice => json!({"swatchConflict": choice}),
+        };
+        let paste = run(&mut s, "edit.paste", choice);
+        if conflict == "process" {
+            assert!(paste["warnings"][0].as_str().unwrap().contains("process swatch"), "{paste}");
+        }
+        let d = &s.doc().unwrap().doc;
+        let mut names = Vec::new();
+        d.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let separated = d.images[&im.key].separated().expect("native separated raster survives paste");
+                assert_eq!(separated.plates[0].data, [64, 192]);
+                assert_eq!(separated.plates[1].data, [128, 32]);
+                let name = &separated.plates[1].name;
+                assert_eq!(d.swatch(name).unwrap().spot, conflict != "process", "{conflict}: {name}");
+                assert_eq!(vectorcraft_doc::inks::plates(d).iter().any(|p| p.spot && p.name == *name), conflict != "process");
+                assert_eq!(name == "SpotRed", conflict != "add", "{conflict}");
+                names.push(name.clone());
+            }
+        });
+        assert_eq!(names.len(), 1, "{conflict}");
+        if conflict == "process" {
+            continue;
+        }
+        // Copying the pasted image again follows the rewritten dependency too.
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "edit.paste", json!({}));
+        let d = &s.doc().unwrap().doc;
+        assert!(d.swatch(&names[0]).is_some_and(|s| s.spot));
+    }
+}

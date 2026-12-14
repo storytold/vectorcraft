@@ -671,16 +671,28 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
     if app.session.tool_id() != "dimension" || app.any_dialog_open() {
         return;
     }
+    let across = (area.width() - STRIP_OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
     Popover::new(tl!("Dimension Tool"), Bind::given(true))
         .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + STRIP_OFFSET))
+        .max_width(LeastWidth::Points(across))
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
         .show(ui, |ui, _| {
             Text::new(tl!("Dimension Tool")).show(ui);
-            Row::new().show(ui, |ui, _| {
+            let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+            let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
+            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
+            let mut controls = |ui: &mut Ui| {
                 mode_control(app, ui);
                 options_button(app, ui);
-            });
+            };
+            let controls_width = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| controls(ui)).x;
+            if controls_width > available {
+                Stack::new().show(ui, |ui, _| controls(ui));
+            } else {
+                Row::new().show(ui, |ui, _| controls(ui));
+            }
             let hint = match app.session.tool_options()["mode"].as_str().unwrap_or("linear") {
                 "angular" => HINTS[1],
                 "radial" | "radius" | "diameter" => HINTS[2],
@@ -688,11 +700,7 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
             };
             // The hint line is as wide as the widest of the three unwrapped hints, measured in an invisible room as large
             // as the window, and at most the room the canvas leaves, where a longer hint wraps.
-            let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
-            let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
             let widest = HINTS.iter().map(|h| hint_text(h).measure_in(&room, Proposal::Ideal).x).fold(0.0, f32::max);
-            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
-            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
             let width = LeastWidth::Points(widest.ceil().min(available.floor()).min(f32::from(u16::MAX)) as u16);
             Stack::new().width(width).show(ui, |ui, _| {
                 hint_text(hint).show(ui);
@@ -1067,6 +1075,44 @@ mod tests {
             frames.push((mode, panel.rect_role("Dimension Tool", Role::DIALOG), lines));
         }
         frames
+    }
+
+    #[test]
+    fn a_narrow_dimension_strip_wraps_the_options_button_and_keeps_it_usable() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use std::cell::Cell;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+        let wide = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let area = Rc::new(Cell::new(wide));
+        let seen = Rc::clone(&area);
+        let mut panel = Panel::showing(app, move |app, ui| floating(app, ui, seen.get()));
+        panel.frame();
+        let mode = |panel: &Panel| panel.rect("Linear").union(panel.rect("Radial"));
+        let modes = mode(&panel);
+        let options = panel.rect("Tool Options…");
+        assert!(modes.center().y == options.center().y, "the controls share the wide row");
+        let both = modes.union(options).width();
+        let one = modes.width().max(options.width());
+        let padding = (modes.left() - panel.rect_role("Dimension Tool", Role::DIALOG).left()) * 2.0;
+        let enough_for_one = STRIP_OFFSET.x + padding + one;
+        let enough_for_both = padding + both;
+        assert!(enough_for_one < enough_for_both, "the fixture has room to exercise wrapping");
+        let narrow = Rect::from_min_size(wide.min, egui::vec2(enough_for_one.midpoint(enough_for_both), wide.height()));
+        area.set(narrow);
+        panel.frame();
+        panel.frame();
+
+        let modes = mode(&panel);
+        let options = panel.rect("Tool Options…");
+        assert!(narrow.contains_rect(modes), "the chooser fits its canvas: {modes:?} in {narrow:?}");
+        assert!(narrow.contains_rect(options), "the options button fits its canvas: {options:?} in {narrow:?}");
+        assert!(options.top() >= modes.bottom(), "the options button wraps below the chooser: {options:?}, {modes:?}");
+        panel.click("Tool Options…");
+        assert!(panel.app().any_dialog_open(), "the wrapped button still opens the options");
     }
 
     /// The floating strip keeps its size when the kind of dimension changes its hint.

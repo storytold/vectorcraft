@@ -1360,3 +1360,93 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert_eq!(d.images.keys().cloned().collect::<Vec<_>>(), keys, "no image is added");
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
 }
+
+/// Both expansion and rasterizing a container must detect plug-in effects on drawable frames.
+#[test]
+fn type_path_review_safe_mode_preflight_checks_frame_effects() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    for on_row in [false, true] {
+        let mut n = d.node(id).unwrap().clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+        let mut ap =
+            vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let effect = vectorcraft_doc::Effect { id: "plugin.test.frame".into(), params: json!({}), visible: true };
+        if on_row {
+            ap.items[0].effects_mut().push(effect);
+        } else {
+            ap.effects.push(effect);
+        }
+        t.type_path_paint = Some(Box::new(ap));
+        assert!(super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(super::draws_plugin_effect(d, &n, &mut Default::default()));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+        let ap = t.type_path_paint.as_mut().unwrap();
+        if on_row {
+            ap.items[0].effects_mut()[0].visible = false;
+        } else {
+            ap.effects[0].visible = false;
+        }
+        assert!(!super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(!super::draws_plugin_effect(d, &n, &mut Default::default()));
+    }
+}
+
+/// A partial expansion must not change a random frame effect's seed when its image is over budget.
+#[test]
+fn type_path_review_expansion_budget_preserves_seeded_frame() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node_mut(id).unwrap();
+    let paint =
+        vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    n.appearance = paint.clone().into();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = paint;
+    frame.effects = vec![
+        vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 20, "random": true}), visible: true },
+    ];
+    t.type_path_paint = Some(Box::new(frame));
+    let before = d.clone();
+    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, left: 0 };
+    let mut out = vec![];
+    super::expand_node(&mut d, id, &[], &mut out, &mut raster);
+    assert!(raster.left > 0, "the frame image exceeds the budget");
+    assert!(out.is_empty(), "the partial expansion is rolled back");
+    assert_eq!(d.node(id), before.node(id), "the original IDs and effects stay intact");
+    assert_eq!(d.images, before.images);
+    assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
+}
+
+/// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.
+#[test]
+fn review6_seed_guard_reads_nested_frame_paint() {
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, Node, TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    assert!(super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = false;
+    assert!(!super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = true;
+    let group = Node::group(NodeId(2), vec![std::sync::Arc::new(n)]);
+    assert!(super::has_seeded_frame(&group));
+    let mut masked = Node::group(NodeId(4), vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+    assert!(super::has_seeded_frame(&masked), "mask artwork also retains seeded frame effects");
+    masked.extras_mut().mask.as_mut().unwrap().art = std::sync::Arc::new(Node::group(NodeId(5), vec![]));
+    assert!(!super::has_seeded_frame(&masked));
+    assert!(!super::has_seeded_frame(&Node::group(NodeId(3), vec![])));
+}
