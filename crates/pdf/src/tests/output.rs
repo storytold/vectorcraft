@@ -707,6 +707,76 @@ fn colours_are_in_the_profiles_assigned_to_the_document() {
     assert!(icc_streams(&r.bytes) == [cms::icc_bytes(&working).unwrap().to_vec()]);
 }
 
+#[test]
+fn an_unavailable_assigned_profile_keeps_the_other_models_pinned_source() {
+    struct RestoreFolders(Vec<std::path::PathBuf>);
+    impl Drop for RestoreFolders {
+        fn drop(&mut self) {
+            cms::installed::use_folders(std::mem::take(&mut self.0));
+        }
+    }
+    struct RemoveProfile(String);
+    impl Drop for RemoveProfile {
+        fn drop(&mut self) {
+            cms::unregister_icc(&self.0);
+        }
+    }
+    let active = Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    cms::with_active(active.clone(), || {
+        let _folders = RestoreFolders(cms::installed::folders());
+        let dir = vectorcraft_testkit::TempDir::new("pdf-assigned-profile-fallback");
+        let name = "PDF RGB";
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let original = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+        let mut bytes = original.to_vec();
+        let from = utf16(cms::DISPLAY_P3);
+        let to = utf16(&format!("{name:<width$}", width = cms::DISPLAY_P3.len()));
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        bytes[at..at + to.len()].copy_from_slice(&to);
+        let path = dir.join("rgb.icc");
+        std::fs::write(&path, &bytes).unwrap();
+        cms::installed::use_folders(vec![dir.to_path_buf()]);
+        assert_eq!(cms::profile(name).unwrap().kind, cms::ProfileKind::Rgb, "listed without pinning the source");
+        std::fs::remove_file(&path).unwrap();
+        assert!(cms::profile(name).is_some(), "the deleted file is still listed");
+
+        // This document is exported without becoming the active document.
+        let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(0.1, 0.2, 0.3, 0.4)]);
+        d.color_profiles.rgb = Some(name.into());
+        d.color_profiles.cmyk = Some(DEVICE_CMYK.into());
+        let warning = format!(
+            "the document's RGB profile “{name}” isn't available: its RGB colours are written in the working RGB space, {}",
+            active.settings().rgb
+        );
+        let (source, notes) = crate::output::document_cms(&d);
+        assert_eq!(source.settings().cmyk, DEVICE_CMYK);
+        assert_eq!(source.settings().rgb, active.settings().rgb);
+        assert_eq!(notes.as_slice(), std::slice::from_ref(&warning));
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        assert_eq!(icc_streams(&r.bytes), [cms::icc_bytes(DEVICE_CMYK).unwrap().to_vec()]);
+        assert_eq!(r.warnings, [warning]);
+
+        // A carried source with its own identity also survives the other model's failure.
+        std::fs::write(&path, &bytes).unwrap();
+        cms::installed::rescan();
+        let (carried, _owner) = cms::register_document_icc(&original, name).unwrap();
+        let _profile = RemoveProfile(carried.name.clone());
+        assert_eq!(cms::document_profile_name(&carried.name), Some(name));
+        d.color_profiles.rgb = Some(carried.name.clone());
+        d.color_profiles.cmyk = Some(format!("Missing Press (document ICC {})", "0".repeat(64)));
+        let (source, notes) = crate::output::document_cms(&d);
+        assert_eq!(source.settings().rgb, carried.name);
+        assert_eq!(source.settings().cmyk, active.settings().cmyk);
+        assert_eq!(
+            notes,
+            [format!(
+                "the document's CMYK profile “Missing Press” isn't available: its CMYK colours are written in the working CMYK space, {}",
+                active.settings().cmyk
+            )]
+        );
+    });
+}
+
 /// A 4 × 4 greyscale PNG of one level.
 fn grey_png(level: u8) -> Vec<u8> {
     let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![level; 16])
@@ -852,4 +922,164 @@ fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
         }
         assert!(!r.warnings.iter().any(|w| w.contains("written in RGB")), "{profiles}: {:?}", r.warnings);
     }
+}
+
+#[test]
+fn a_scoped_source_keeps_its_bytes_when_the_assignment_name_matches() {
+    let name = "Scoped PDF Source RGB";
+    let original = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    cms::register_icc(&original, Some(name.into())).unwrap();
+    let snapshot = Arc::new(Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap());
+    let sample = Color::rgb(0.2, 0.4, 0.7);
+    let before = snapshot.display_rgb(&sample);
+    cms::register_icc(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap(), Some(name.into())).unwrap();
+    let mut d = doc(ColorMode::Rgb, &[sample]);
+    d.color_profiles.rgb = Some(name.into());
+    cms::with_active(snapshot.clone(), || {
+        let (source, notes) = crate::output::document_cms(&d);
+        assert!(notes.is_empty());
+        assert_eq!(source.display_rgb(&sample), before, "same-name assignments retain scoped bytes");
+        let current = Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+        assert_ne!(source.display_rgb(&sample), current.display_rgb(&sample));
+        let converted = pdf(&d, json!({"output": {"conversion": "destination", "profiles": "all"}}));
+        let written = colours(&converted.bytes);
+        assert!(written.iter().any(|(_, rgb)| close(rgb, &q8(&before))), "the document destination keeps its captured transform: {written:?}");
+        d.color_profiles.rgb = Some(cms::WIDE_GAMUT_RGB.into());
+        let (changed, notes) = crate::output::document_cms(&d);
+        assert!(notes.is_empty());
+        let assigned = Cms::new(&ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() }).unwrap();
+        assert_eq!(changed.settings().rgb, assigned.settings().rgb);
+        assert!(changed.same_source_profile(&assigned, cms::ProfileKind::Rgb), "different assignments resolve independently");
+        d.color_profiles.rgb = Some("Missing Scoped PDF RGB".into());
+        d.color_profiles.cmyk = Some(DEVICE_CMYK.into());
+        let (partial, notes) = crate::output::document_cms(&d);
+        assert!(notes.iter().any(|note| note.contains("Missing Scoped PDF RGB")));
+        assert_eq!(partial.settings().cmyk, DEVICE_CMYK);
+    });
+    cms::unregister_icc(name);
+}
+
+#[test]
+fn cmyk_output_tags_colors_with_the_scoped_profile_bytes() {
+    let name = "Scoped PDF Press";
+    let original = cms::icc_bytes(GENERIC_CMYK).unwrap();
+    let replacement = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    assert_ne!(original, replacement);
+    cms::register_icc(&original, Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap());
+    cms::register_icc(&replacement, Some(name.into())).unwrap();
+    let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(0.1, 0.2, 0.3, 0.4)]);
+    d.color_profiles.cmyk = Some(name.into());
+    cms::with_active(scoped, || {
+        let pdf = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        let profiles = icc_streams(&pdf.bytes);
+        assert!(profiles.iter().any(|bytes| bytes.as_slice() == original.as_ref()), "output intent embeds the retained ICC");
+        assert!(!profiles.iter().any(|bytes| bytes.as_slice() == replacement.as_ref()));
+        let pdf = standard_pdf(&d, json!({"output": {"profiles": "all"}}));
+        let profiles = icc_streams(&pdf.bytes);
+        assert!(profiles.iter().any(|bytes| bytes.as_slice() == original.as_ref()), "tagged output embeds the retained ICC");
+        assert!(!profiles.iter().any(|bytes| bytes.as_slice() == replacement.as_ref()));
+        cms::unregister_icc(name);
+        let pdf = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        assert_eq!(intent_profile(&pdf.bytes).as_slice(), original.as_ref(), "an unregistered source still supplies its output intent");
+    });
+}
+
+#[test]
+fn pdfx_explicit_destination_resolves_a_replaced_rgb_name_as_cmyk() {
+    let name = "PDFX Reused Profile Name";
+    cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap());
+    let press = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    cms::register_icc(&press, Some(name.into())).unwrap();
+    let mut d = doc(ColorMode::Rgb, &[Color::rgb(0.1, 0.2, 0.7)]);
+    d.color_profiles.rgb = Some(name.into());
+    let exported =
+        cms::with_active(scoped, || standard_pdf(&d, json!({"standard": "pdfX1a", "output": {"conversion": "destination", "destination": name}})));
+    assert_eq!(colours(&exported.bytes)[0].0, "k");
+    assert_eq!(intent_profile(&exported.bytes).as_slice(), press.as_ref());
+    cms::unregister_icc(name);
+}
+
+#[test]
+fn explicit_cmyk_destination_uses_replacement_and_converts_same_model_numbers() {
+    let name = "PDF Replaced CMYK Destination";
+    let original = cms::icc_bytes(GENERIC_CMYK).unwrap();
+    let press = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    cms::register_icc(&original, Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap());
+    cms::register_icc(&press, Some(name.into())).unwrap();
+    let ink = [0.1, 0.2, 0.3, 0.4];
+    let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(ink[0], ink[1], ink[2], ink[3])]);
+    d.color_profiles.cmyk = Some(name.into());
+    cms::with_active(scoped, || {
+        for (conversion, keep) in [("destination", false), ("preserveNumbers", true)] {
+            let exported = standard_pdf(&d, json!({"standard": "pdfX4", "output": {"conversion": conversion, "destination": name}}));
+            assert_eq!(intent_profile(&exported.bytes).as_slice(), press.as_ref(), "{conversion}");
+            assert_eq!(close(&colours(&exported.bytes)[0].1, &ink), keep, "{conversion}");
+        }
+        for destination in ["", DOCUMENT_CMYK] {
+            let exported = standard_pdf(&d, json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": destination}}));
+            assert_eq!(intent_profile(&exported.bytes).as_slice(), original.as_ref(), "{destination}");
+            assert!(close(&colours(&exported.bytes)[0].1, &ink));
+        }
+        cms::register_icc(&original, Some("PDF CMYK Identical Bytes".into())).unwrap();
+        let exported =
+            standard_pdf(&d, json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": "PDF CMYK Identical Bytes"}}));
+        assert!(close(&colours(&exported.bytes)[0].1, &ink), "the same ICC keeps its numbers under another name");
+        cms::unregister_icc("PDF CMYK Identical Bytes");
+    });
+    cms::unregister_icc(name);
+}
+
+#[test]
+fn explicit_output_intent_uses_replacement_and_keeps_source_tag_separate() {
+    let name = "PDF Replaced Output Intent";
+    let original = cms::icc_bytes(GENERIC_CMYK).unwrap();
+    let press = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    cms::register_icc(&original, Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap());
+    cms::register_icc(&press, Some(name.into())).unwrap();
+    let ink = [0.1, 0.2, 0.3, 0.4];
+    let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(ink[0], ink[1], ink[2], ink[3])]);
+    d.color_profiles.cmyk = Some(name.into());
+    cms::with_active(scoped, || {
+        let exported = standard_pdf(&d, json!({"standard": "pdfX4", "output": {"outputIntent": name}}));
+        assert_eq!(intent_profile(&exported.bytes).as_slice(), press.as_ref());
+        assert!(icc_profiles(&exported.bytes).iter().any(|(n, bytes)| *n == 4 && bytes.as_slice() == original.as_ref()));
+        let exported = standard_pdf(&d, json!({"standard": "pdfX1a", "output": {"conversion": "destination", "outputIntent": name}}));
+        assert_eq!(intent_profile(&exported.bytes).as_slice(), press.as_ref());
+        assert!(!close(&colours(&exported.bytes)[0].1, &ink), "PDF/X-1a uses the named intent as its destination");
+    });
+    cms::unregister_icc(name);
+}
+
+#[test]
+fn pdfx_document_cmyk_destination_survives_a_catalog_color_model_change() {
+    let name = "PDFX Retained Document CMYK";
+    let press = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    cms::register_icc(&press, Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap());
+    cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name.into())).unwrap();
+    let mut d = doc(ColorMode::Rgb, &[Color::rgb(0.1, 0.2, 0.7)]);
+    d.color_profiles.cmyk = Some(name.into());
+    cms::with_active(scoped, || {
+        let exported = standard_pdf(&d, json!({"standard": "pdfX1a", "output": {"conversion": "destination", "destination": DOCUMENT_CMYK}}));
+        assert_eq!(intent_profile(&exported.bytes).as_slice(), press.as_ref());
+        assert_eq!(colours(&exported.bytes)[0].0, "k");
+    });
+    cms::unregister_icc(name);
+}
+
+#[test]
+fn pdf_default_rgb_destination_preflight_uses_the_retained_model() {
+    let name = "PDF Retained RGB";
+    cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name.into())).unwrap();
+    let scoped = Arc::new(Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap());
+    cms::unregister_icc(name);
+    cms::with_active(scoped, || {
+        let settings: PdfSettings = serde_json::from_value(json!({"output": {"conversion": "destination"}})).unwrap();
+        // The Save PDF dialog validates the implicit destination as well as named choices.
+        settings.check_destination(&ActiveProfiles::default(), craft::pdf::settings::ColorMode::Rgb).unwrap();
+    });
 }

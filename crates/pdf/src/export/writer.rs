@@ -278,7 +278,7 @@ impl Writer {
         })?;
         if self.cmyk {
             let device = self.out.device_cmyk();
-            let profile = (self.out.tagged && !device).then(|| vectorcraft_color::cms::icc_bytes(self.out.cmyk_profile()).ok()).flatten();
+            let profile = (self.out.tagged && !device).then(|| self.out.cmyk_icc_bytes().ok()).flatten();
             let without = match (&profile, self.out.standard != Standard::PdfA2b) {
                 _ if device => Without::AlwaysDeviceCmyk,
                 (None, _) => Without::FirstCmyk,

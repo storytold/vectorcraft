@@ -19,11 +19,9 @@
 //! standard forbids that is still there refuses the export, rather than a file claiming a
 //! standard it breaks.
 
-use vectorcraft_color::cms::{self, Cms, ProfileKind};
-
 use crate::lab_spot::find;
 use crate::patch::{Patch, Xref};
-use crate::{PdfError, PdfSettings, Standard};
+use crate::{PdfError, Standard};
 
 /// `/GTS_PDFXVersion` and `/GTS_PDFXConformance` (when the standard has one).
 fn pdfx_ids(standard: Standard) -> Option<(&'static str, Option<&'static str>)> {
@@ -32,15 +30,6 @@ fn pdfx_ids(standard: Standard) -> Option<(&'static str, Option<&'static str>)> 
         Standard::PdfX3 => Some(("PDF/X-3:2002", None)),
         Standard::PdfX4 => Some(("PDF/X-4", None)),
         Standard::None | Standard::PdfA2b => None,
-    }
-}
-
-/// The CMYK profile PDF/X-1a colours are converted to when no destination is named: the output
-/// intent's profile when it is a CMYK one, else the colour settings' CMYK profile.
-pub(crate) fn cmyk_destination(set: &PdfSettings, source: &Cms) -> String {
-    match cms::profile(set.output.output_intent.trim()) {
-        Some(p) if p.kind == ProfileKind::Cmyk => p.name,
-        _ => source.settings().cmyk.clone(),
     }
 }
 

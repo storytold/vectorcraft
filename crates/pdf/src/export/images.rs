@@ -231,7 +231,7 @@ impl Exporter<'_> {
         let doc = self.doc;
         let out = self.out.clone();
         let profiles = out.source_profiles();
-        let then = out.converts_tagged_pixels().then_some(&*out);
+        let then = out.tagged_rgb_output();
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
         let mut unconverted = false;
@@ -245,8 +245,7 @@ impl Exporter<'_> {
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
-                let icc = out.cmyk_image_icc(blob);
-                crate::images::recode_cmyk(blob, size, c, interpolate, out.cmyk_pixels(), None, out.cmyk_tag(icc.as_deref()))
+                out.recode_cmyk_image(blob, size, c, interpolate, None)
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -365,9 +364,7 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let icc = self.out.cmyk_image_icc(blob);
-            let tag = self.out.cmyk_tag(icc.as_deref());
-            let r = crate::images::recode_cmyk(blob, size, self.compression, interpolate, self.out.cmyk_pixels(), Some(alpha), tag);
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha));
             if let (Some(w), Some(_)) = (r.warning, &r.image) {
                 self.warn(w);
             }

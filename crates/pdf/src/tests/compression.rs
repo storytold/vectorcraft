@@ -420,7 +420,7 @@ fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
 }
 
 #[test]
-fn a_fitted_image_survives_a_profile_transform_failure() {
+fn images_follow_the_output_profile_policy_when_a_transform_fails() {
     use vectorcraft_color::cms::{DISPLAY_P3, IccProfile, Intent, SRGB, icc_bytes};
     let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([90])));
     let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
@@ -431,25 +431,27 @@ fn a_fitted_image_survives_a_profile_transform_failure() {
         let source = if pixels.color().has_color() { vec![60.0 / 255.0, 120.0 / 255.0, 200.0 / 255.0] } else { vec![90.0 / 255.0] };
         assert!(parsed.to_srgb_pixels(&source, &mut [0.0; 3], Intent::RelativeColorimetric).is_none());
         let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
-        for profiles in ["none", "all"] {
-            let settings = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": profiles}});
-            let written = export_with_image_limits(&d, settings.clone(), 16, 1 << 20);
-            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
-            let spaces = image_spaces(&written.bytes);
-            assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
-            if profiles == "none" {
-                assert!(spaces[0].icc.is_none(), "{spaces:?}");
-            }
-            let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
-            assert_eq!(image_samples(&written.bytes), [expected]);
-            assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
-            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-            assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
-            // At the pixel limit the existing fallback keeps the original pixels and profile policy.
-            let kept = export_with_image_limits(&d, settings.clone(), 64, 1 << 20);
-            assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
-            assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-            assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+        let keep_profiles = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": "all"}});
+        let remove_profiles = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": "none"}});
+        let written = export_with_image_limits(&d, keep_profiles.clone(), 16, 1 << 20);
+        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
+        let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
+        assert_eq!(image_samples(&written.bytes), [expected]);
+        assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+        assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
+        let kept = export_with_image_limits(&d, keep_profiles.clone(), 64, 1 << 20);
+        assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
+        assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+        assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+        for pixel_limit in [16, 64] {
+            let omitted = export_with_image_limits(&d, remove_profiles.clone(), pixel_limit, 1 << 20);
+            assert!(image_sizes(&omitted.bytes).is_empty(), "{:?}", omitted.warnings);
+            assert!(omitted.warnings.iter().any(|w| w.contains("missing from the picture")), "{:?}", omitted.warnings);
+        }
+        for settings in [keep_profiles, remove_profiles] {
             let refused = export_with_image_limits(&d, settings, 16, 600);
             assert!(image_sizes(&refused.bytes).is_empty());
             assert!(has_budget_warning(&refused, "8 × 8"));
@@ -1094,14 +1096,20 @@ fn discarded_profiles_are_not_extracted_unless_conversion_needs_them() {
             assert!(image_spaces(&report.bytes)[0].icc.is_none());
         }
         let fits = export_with_image_limits(&d, settings, 64, 16 << 20);
-        assert_eq!(image_sizes(&fits.bytes), [(8, 8)]);
+        if converts {
+            assert!(image_sizes(&fits.bytes).is_empty());
+            assert!(fits.warnings.iter().any(|w| w.contains("missing from the picture")));
+            assert!(!has_budget_warning(&fits, "16 × 16"));
+        } else {
+            assert_eq!(image_sizes(&fits.bytes), [(8, 8)], "{:?}", fits.warnings);
+        }
     }
 }
 
 #[test]
 fn destination_conversion_does_not_reserve_native_packing() {
     let pixels = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(512, 512, image::Rgb([16000, 32000, 50000])));
-    let d = image_doc(tagged(&pixels, &icc_profile(b"GRAY", 600), ImageFormat::Png), "image/png", (512, 512));
+    let d = image_doc(encoded(pixels, ImageFormat::Png), "image/png", (512, 512));
     let settings = |conversion: bool| json!({"compatibility": "1.7", "output": {"profiles": "none", "conversion": if conversion { "destination" } else { "none" }, "destination": vectorcraft_color::cms::WIDE_GAMUT_RGB}, "compression": {"color": {"compression": "zip", "downsample": "none"}}});
     let converted = export_with_image_limits(&d, settings(true), 512 * 512, 3_000_000);
     assert_eq!(image_sizes(&converted.bytes), [(512, 512)], "{:?}", converted.warnings);
@@ -1536,12 +1544,13 @@ fn a_fitted_unreadable_profile_does_not_claim_to_be_retained() {
     for profiles in ["none", "all"] {
         let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB, "profiles": profiles}});
         let written = export_with_image_limits(&d, settings, 16, 1 << 20);
-        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
-        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-        assert!(written.warnings.iter().all(|w| !w.contains("keeps it")));
         if profiles == "none" {
-            let spaces = image_spaces(&written.bytes);
-            assert!(spaces.len() == 1 && spaces[0].icc.is_none(), "{spaces:?}");
+            assert!(image_sizes(&written.bytes).is_empty());
+            assert!(written.warnings.iter().any(|w| w.contains("missing from the picture")));
+        } else {
+            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(written.warnings.iter().all(|w| !w.contains("keeps it")));
         }
     }
     // Profile storage shares the allowance, rather than imposing a fixed metadata cap.
@@ -1558,7 +1567,13 @@ fn a_fitted_unreadable_profile_does_not_claim_to_be_retained() {
         let packed_profile = export_with_image_limits(&d, settings.clone(), 16, 7 << 19);
         assert!(has_budget_warning(&packed_profile, "8 × 8"));
         assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
-        let written = export_with_image_limits(&d, settings.clone(), 16, 8 << 20);
+        let omitted = export_with_image_limits(&d, settings.clone(), 16, 8 << 20);
+        assert!(image_sizes(&omitted.bytes).is_empty());
+        assert!(omitted.warnings.iter().any(|w| w.contains("missing from the picture")));
+        assert!(!has_budget_warning(&omitted, "8 × 8"));
+        let mut allow_fallback = settings.clone();
+        allow_fallback["output"]["profiles"] = json!("all");
+        let written = export_with_image_limits(&d, allow_fallback, 16, 8 << 20);
         assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
         assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
     }
@@ -1576,7 +1591,7 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
     let settings: PdfSettings = serde_json::from_value(json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}})).unwrap();
     let out = crate::output::ColorOut::new(&d, &settings).unwrap();
     assert!(out.pixels().is_some());
-    let then = out.converts_tagged_pixels().then_some(&out);
+    let then = out.tagged_rgb_output();
     let grey = out.converts_grey_images();
     let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: false, then, grey });
     assert!(to_srgb.is_some());
@@ -2427,6 +2442,52 @@ fn convert_to_destination_converts_tagged_images_from_their_profile() {
     assert_eq!(image_spaces(&r.bytes), device("DeviceCMYK"), "unread profile");
     let as_srgb = converted_samples(&img, to_cmyk);
     assert!(image_samples(&r.bytes).first().is_some_and(|s| samples_close(s, &as_srgb, false, 1)), "unread profile: converted as sRGB");
+}
+
+#[test]
+fn destination_matching_document_uses_the_images_own_rgb_profile() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, DISPLAY_P3, WIDE_GAMUT_RGB, icc_bytes};
+    let source = "Compression Wide Gamut Source";
+    let alias = "Compression Wide Gamut Destination Alias";
+    let wide = icc_bytes(WIDE_GAMUT_RGB).unwrap();
+    cms::register_icc(&wide, Some(source.into())).unwrap();
+    cms::register_icc(&wide, Some(alias.into())).unwrap();
+    let own = std::sync::Arc::new(Cms::new(&ColorSettings { rgb: source.into(), ..Default::default() }).unwrap());
+    let img = colour();
+    let p3 = icc_bytes(DISPLAY_P3).unwrap();
+    let destination = cms::ProofLut::build(|rgb| own.srgb_to_rgb(rgb));
+    let options = json!({"output": {"conversion": "destination", "destination": alias, "profiles": "none"}});
+    let image_doc = |icc: &[u8]| {
+        let mut d = doc(tagged(&img, icc, ImageFormat::Png), "image/png");
+        d.color_profiles.rgb = Some(source.into());
+        d
+    };
+    let samples = |icc: &[u8]| {
+        let (spaces, pdf) = cms::with_active(own.clone(), || export_images(&image_doc(icc), options.clone()));
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].space, "DeviceRGB");
+        assert!(spaces[0].icc.is_none());
+        image_samples(&pdf).pop().unwrap()
+    };
+    let unchanged = img.to_rgb8().into_raw();
+    let srgb_doc = doc(tagged(&img, &wide, ImageFormat::Png), "image/png");
+    let (spaces, pdf) = cms::with_active(std::sync::Arc::new(Cms::default()), || export_images(&srgb_doc, options.clone()));
+    assert_eq!(spaces.len(), 1);
+    assert!(spaces[0].icc.is_none());
+    assert!(samples_close(&image_samples(&pdf)[0], &unchanged, false, 0), "the destination profile matches the image even in an sRGB document");
+    let converted = samples(&p3);
+    let srgb = srgb_samples(&img, &p3, own.settings().intent, false);
+    let expected = srgb.as_chunks::<3>().0.iter().flat_map(|rgb| destination.apply8(*rgb)).collect::<Vec<_>>();
+    assert!(samples_close(&converted, &expected, false, 1), "the differing image profile supplies the source transform");
+    assert!(converted != unchanged, "the differing profile requires conversion");
+    assert!(samples(&wide) == unchanged, "an image in the destination profile keeps its samples");
+    let options = PdfOptions { settings: serde_json::from_value(options).unwrap(), ..Default::default() };
+    let unreadable = image_doc(&icc_profile(b"RGB ", 600));
+    let r = cms::with_active(own, || export_with_report(&unreadable, &options)).unwrap();
+    assert!(image_spaces(&r.bytes).is_empty(), "an image whose required conversion fails is omitted");
+    assert!(r.warnings.iter().any(|w| w.contains("couldn't be converted to the Output destination")), "{:?}", r.warnings);
+    cms::unregister_icc(alias);
+    cms::unregister_icc(source);
 }
 
 /// With Preserve Numbers, an RGB image that carries an ICC profile is converted from that profile

@@ -258,6 +258,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        doc.retain_carried_profiles();
+        vectorcraft_color::cms::installed::refresh_failed();
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -307,7 +309,7 @@ impl Renderer {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         // A proof that preserves the colors' numbers proofs each colour as it is painted; the hold
         // keeps that proof registered until the frame is drawn.
-        let (screen, _proof) = match proof::preserving(opts) {
+        let (screen, proof_hold) = match proof::preserving(opts) {
             Some(p) => {
                 let (ink, hold) = ink::proofed_ink(p);
                 (ink, Some(hold))
@@ -317,7 +319,7 @@ impl Renderer {
         };
         let symbols = doc.symbol_boxes().quick();
         let display = matches!(output, FrameOutput::Display | FrameOutput::Sample(_));
-        let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
+        let plates = proof::plate_lut_with_proof(opts, doc, self.proof_plates.as_ref(), proof_hold.as_ref());
         self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
         let editor_marks = std::cell::Cell::new(false);
@@ -419,7 +421,7 @@ impl Renderer {
                     }
                     std::mem::take(&mut cmy)
                 } else {
-                    let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_with_proof(&cmy, &k, &rich, opts, threads, proof_hold.as_ref());
                     self.stats.ink_threads = composed;
                     pixels
                 }
@@ -778,6 +780,8 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
+        doc.retain_carried_profiles();
+        vectorcraft_color::cms::installed::refresh_failed();
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -1022,7 +1026,7 @@ fn raster_settings(opts: &RenderOptions) -> vello_cpu::RasterizerSettings {
 /// [`proof::under_art`] gives it; the ink planes paint it as it is, and [`ink::compose`] shows it
 /// through the proof.
 fn screen_under_art(f: &Frame, rgba: [u8; 4]) -> [u8; 4] {
-    if matches!(f.ink.base(), Ink::Cmy | Ink::K) { rgba } else { proof::under_art(f.opts, rgba) }
+    ink::under_art(f.ink, rgba)
 }
 
 /// The buffer a frame's premultiplied RGBA pixels are returned in ([`Rendered::pixels`]).
