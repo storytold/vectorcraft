@@ -1915,7 +1915,7 @@ fn the_depth_limit_draws_the_saved_preview_beside_full_bytes() {
         let mut outer = Document::new(100.0, 100.0);
         let xf = if level == 0 { Affine::translate((10.0, 10.0)) } else { Affine::IDENTITY };
         let node = placed_node(51 + level as u64, &key, 40.0, 20.0, xf);
-        let NodeKind::PlacedDocument(place) = &node.kind else { unreachable!() };
+        let NodeKind::PlacedDocument(place) = &node.kind else { panic!("the fixture creates a placed document") };
         let blob = ImageBlob::new("application/json", b"depth-test".to_vec());
         outer.keep_placed_read(place, blob.bytes.clone(), (inner, leaf, frame));
         outer.images.insert(key, blob);
