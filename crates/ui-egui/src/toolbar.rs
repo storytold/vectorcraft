@@ -156,7 +156,7 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
             &["width", "warp", "twirl", "pucker", "bloat", "scallop", "crystallize", "wrinkle"],
             &["rotate", "reflect", "scale", "shear", "reshape", "freeTransform", "puppetWarp"],
             &["shapeBuilder", "livePaintBucket", "fillArea", "livePaintSelection", "blend"],
-            &["dimension"],
+            &["dimension", "smartConnector"],
         ],
     ),
     ("Type", &[&["areaType", "typeOnPath", "verticalAreaType", "verticalTypeOnPath"], &["type", "verticalType", "touchType"]]),
@@ -700,6 +700,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::dialogs::dimension::controls(app, ui);
         return;
     }
+    if app.session.tool_id() == vectorcraft_tools::connector::ID {
+        return connector_options(app, ui);
+    }
     /// (value, label) of each choice.
     type Choices = &'static [(&'static str, &'static str)];
     const MIRROR: [(&str, &str, Choices); 2] = [
@@ -747,6 +750,21 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
     if let Some(value) = picked.filter(|value| *value != on) {
         app.run("tool.setOption", json!({ "key": "join", "value": value })).ok();
+    }
+}
+
+/// Connector routing and arrowhead options, set through `tool.setOption`.
+fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let opts = app.session.tool_options();
+    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow"))];
+    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+    let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
+    if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {
+        app.run("tool.setOption", json!({"key":"route","value":value})).ok();
+    }
+    let arrow = opts["arrow"].as_bool().unwrap_or(false);
+    if let Some(value) = Checkbox::new(Bind::given(arrow)).label(tl!("Arrowhead")).show(ui).value().copied() {
+        app.run("tool.setOption", json!({"key":"arrow","value":value})).ok();
     }
 }
 

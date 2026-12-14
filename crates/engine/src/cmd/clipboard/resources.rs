@@ -1792,7 +1792,7 @@ impl Clipboard {
     fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
         let mut destination_mappings = BTreeMap::<String, BTreeSet<BTreeMap<String, String>>>::new();
         if !used.mapped_images.is_empty() {
-            d.visit_images(|_, im| {
+            super::super::links::visit_plate_images(d, |im| {
                 if let Some(link) = &im.link {
                     destination_mappings.entry(im.key.clone()).or_default().insert(link.plate_names.clone());
                 }
@@ -1846,11 +1846,8 @@ impl Clipboard {
         let orphaned: BTreeSet<_> = if plate_names.is_empty() {
             BTreeSet::new()
         } else {
-            d.images
-                .values()
-                .flat_map(vectorcraft_doc::ImageBlob::spot_plates)
-                .filter_map(|(name, _)| d.swatch(&name).is_none().then_some(name))
-                .collect()
+            let (stored, linked) = super::super::links::document_plate_usage(d);
+            stored.into_iter().flatten().map(|(name, _)| name).chain(linked).filter(|name| d.swatch(name).is_none()).collect()
         };
         let mut occupied = plate_names.clone();
         occupied.extend(orphaned.iter().cloned());
@@ -2138,13 +2135,18 @@ fn has_swatch_source_tag(name: &str) -> bool {
     name.rsplit_once('~').is_some_and(|(_, tag)| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Old aliases reserved 21 bytes for numbering and could lose up to three more at a UTF-8 boundary.
+fn could_be_legacy_plate_prefix(name: &str) -> bool {
+    let limit = vectorcraft_doc::separated::MAX_NAME - 21;
+    (limit - 3..=limit).contains(&name.len())
+}
+
 /// A numbered swatch copy, shortening only raster plate names at a UTF-8 boundary.
-fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
+pub(in crate::cmd) fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
     let number = format!(" {i}");
     let source_tag = has_swatch_source_tag(base);
     let needs_shortening = base.len().saturating_add(number.len()) > vectorcraft_doc::separated::MAX_NAME;
-    // A cropped prefix cannot identify its source. Escape a literal tag-shaped source name too.
-    let suffix = if plate && (source_tag || needs_shortening) {
+    let suffix = if plate && (source_tag || needs_shortening || could_be_legacy_plate_prefix(base)) {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(base.as_bytes());
         format!("~{digest:x}{number}")
@@ -2162,14 +2164,14 @@ fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
 }
 
 /// Whether a name is a numbered copy produced for a raster plate swatch.
-fn numbered_swatch_copy(base: &str, name: &str) -> bool {
-    name.rsplit_once(' ').is_some_and(|(_, suffix)| suffix.parse::<usize>().is_ok_and(|i| numbered_swatch_name(base, i, true) == name))
+pub(in crate::cmd) fn numbered_swatch_copy(base: &str, name: &str) -> bool {
+    name.rsplit_once(' ').is_some_and(|(_, suffix)| suffix.parse::<usize>().is_ok_and(|i| i >= 2 && numbered_swatch_name(base, i, true) == name))
 }
 
-/// Tagged copies must belong to this full source name, even when another source looks like their prefix.
+/// A plate copy with ambiguous provenance must carry the full source name's tag.
 fn swatch_copy(base: &str, name: &str, plate: bool) -> bool {
     let tagged = name.rsplit_once(' ').is_some_and(|(head, _)| has_swatch_source_tag(head));
-    if plate && name != base && tagged { numbered_swatch_copy(base, name) } else { copy_of(base, name) }
+    if plate && name != base && (tagged || could_be_legacy_plate_prefix(base)) { numbered_swatch_copy(base, name) } else { copy_of(base, name) }
 }
 
 /// Swatch `w` in `d` ([`existing_matching`]), else added under a free name (swatches and colour groups
@@ -2271,6 +2273,24 @@ mod separated_tests {
         out
     }
 
+    #[test]
+    fn pasted_raster_swatches_distinguish_legacy_prefixes_from_numbered_aliases() {
+        for (len, reusable) in [(MAX_NAME - 25, true), (MAX_NAME - 24, false), (MAX_NAME - 21, false), (MAX_NAME - 20, true)] {
+            let name = "A".repeat(len);
+            let (clip, used) = ink_clipboard(std::slice::from_ref(&name));
+            let mut d = Document::new(10.0, 10.0);
+            let alias = format!("{name} 2");
+            d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+            d.swatches.push(Swatch { name: alias.clone(), ..clip.swatches[0].clone() });
+            let first = paste_inks(&clip, &used, &mut d);
+            let pasted_name = first.relink.renamed(Res::Swatch, &name);
+            assert_eq!(pasted_name == alias, reusable, "source name length {len}");
+            let repeated = paste_inks(&clip, &used, &mut d);
+            assert_eq!(repeated.relink.renamed(Res::Swatch, &name), pasted_name);
+            assert_eq!(repeated.relink.renamed(Res::Image, "ink"), first.relink.renamed(Res::Image, "ink"));
+        }
+    }
+
     /// Equal prefixes and equal colors still denote distinct inks after source swatches move.
     #[test]
     fn pasted_long_ink_names_keep_their_identity_when_swatches_are_reordered() {
@@ -2335,6 +2355,41 @@ mod separated_tests {
         assert!(d.swatch(&plate.name).is_some_and(|w| w.spot));
         assert!(d.swatch(&artwork).is_some_and(|w| w.spot));
         assert_eq!(plate.data, [64]);
+    }
+
+    #[test]
+    fn pasted_rasters_reserve_destination_link_mappings() {
+        let (clip, used) = ink_clipboard(&["SpotRed".to_string()]);
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+        let mut link = vectorcraft_doc::links::LinkInfo::new("/images/linked.tiff");
+        link.plate_names.insert("Stored".into(), "SpotRed 2".into());
+        let image = vectorcraft_doc::ImageObject {
+            key: "missing".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::IDENTITY,
+            link: Some(link),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = d.alloc_id();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+
+        let result = paste_inks(&clip, &used, &mut d);
+        let plate = &d.images[&result.relink.renamed(Res::Image, "ink")].spot_plates()[0];
+        assert!(d.swatch(&plate.0).is_some_and(|swatch| swatch.spot));
+        assert!(d.swatch("SpotRed 2").is_none());
+    }
+
+    #[test]
+    fn pasted_raster_swatches_ignore_unused_destination_blobs() {
+        let (clip, used) = ink_clipboard(&["SpotRed".to_string()]);
+        let mut d = Document::new(10.0, 10.0);
+        d.images.insert("unused".into(), clip.images["ink"].clone());
+        let result = paste_inks(&clip, &used, &mut d);
+        assert_eq!(result.relink.renamed(Res::Swatch, "SpotRed"), "SpotRed");
     }
 
     /// Add keeps names storable and avoids inks whose swatches were deleted.
