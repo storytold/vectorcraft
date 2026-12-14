@@ -428,7 +428,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
         let two = settled(&mut app, &ctx, 10.0, height);
         let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
-        // The last chip stops at whole points, so it can end up to a point a chip before the row does.
+        // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
         let slack = 3.0;
         for (what, first, last) in [("the pair", "Fill and Stroke", "Fill and Stroke"), ("the chips", "Color (, or Shift+,)", "None (/)")] {
             let (first, last) = (named_rect(&two, first), named_rect(&two, last));
