@@ -29,6 +29,8 @@ struct Mock {
     cancel_after_write: Option<std::sync::Arc<Control>>,
     /// Cancels this control after its first read.
     cancel_after_read: Option<std::sync::Arc<Control>>,
+    /// Cancels this control while the port drops unread input.
+    cancel_during_discard: Option<std::sync::Arc<Control>>,
     /// A reply that arrives after the first read that times out, and waits to be read.
     late: Option<&'static [u8]>,
     /// What has arrived and not been read.
@@ -79,6 +81,9 @@ impl Port for &mut Mock {
     }
     fn discard_input(&mut self) -> io::Result<()> {
         self.arrived = None;
+        if let Some(control) = &self.cancel_during_discard {
+            control.cancel();
+        }
         Ok(())
     }
     fn answers(&self) -> bool {
@@ -257,6 +262,28 @@ fn a_cancel_is_seen_between_the_pieces_of_a_status_reply() {
     let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
     assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
     assert_eq!(port.count(&Event::Read), 1, "no read after the cancel");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn a_cancel_during_status_input_discard_closes_without_querying() {
+    let program = marked(None);
+    let control = std::sync::Arc::new(Control::default());
+    let mut port = Mock { cancel_during_discard: Some(std::sync::Arc::clone(&control)), ..Mock::default() };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.writes(), [INIT], "a canceled send must leave the input drain without issuing a new query");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn a_cancel_during_status_read_takes_priority_over_a_complete_reply() {
+    let program = marked(None);
+    let control = std::sync::Arc::new(Control::default());
+    let mut port = Mock { cancel_after_read: Some(std::sync::Arc::clone(&control)), ..Mock::answering(&[b"2\x03"]) };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.writes(), [INIT, STATUS], "cancellation must prevent the program from being sent");
     assert_eq!(port.events.last(), Some(&Event::Closed));
 }
 

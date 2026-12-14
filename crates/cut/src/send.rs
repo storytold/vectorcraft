@@ -230,7 +230,11 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
         }
         if !asked {
             // Bytes that are not a reply to the query sent next.
-            port.discard_input().map_err(SendError::Read)?;
+            let discarded = port.discard_input();
+            if control.canceled() {
+                return Err(SendError::Canceled);
+            }
+            discarded.map_err(SendError::Read)?;
             port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
             asked = true;
             len = 0;
@@ -263,7 +267,11 @@ fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize, control: &C
         if control.canceled() {
             return Err(SendError::Canceled);
         }
-        let n = port.read(rest).map_err(SendError::Read)?;
+        let read = port.read(rest);
+        if control.canceled() {
+            return Err(SendError::Canceled);
+        }
+        let n = read.map_err(SendError::Read)?;
         if n == 0 {
             break;
         }
