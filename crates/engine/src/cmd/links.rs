@@ -2848,19 +2848,32 @@ pub(crate) fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeS
     out
 }
 
-/// Linked separated images whose external plate data differs, and the total size of their
-/// document's fingerprinted plate files.
-pub(crate) fn changed_plate_links(doc: &Document, base: LinkBase) -> (BTreeSet<NodeId>, u64) {
+/// A linked separated image with fingerprints for some of its external plates.
+#[derive(PartialEq)]
+pub(crate) struct PlateLink {
+    pub(crate) ids: Vec<NodeId>,
+    pub(crate) link: LinkInfo,
+    pub(crate) files: Vec<vectorcraft_doc::separated::PlateFile>,
+}
+
+/// The link fields that determine a content check. An unrelated document edit leaves these equal.
+pub(crate) fn plate_links(doc: &Document) -> Vec<PlateLink> {
+    groups(doc, None)
+        .into_iter()
+        .filter(|g| !g.ids.is_empty() && g.plate_files.iter().any(|file| file.hash.is_some()))
+        .map(|g| PlateLink { ids: g.ids, link: g.link, files: g.plate_files })
+        .collect()
+}
+
+/// Linked separated images whose external plate data differs, and the total size of the fingerprinted plates.
+pub(crate) fn changed_plate_links(links: &[PlateLink], base: LinkBase) -> (BTreeSet<NodeId>, u64) {
     let mut changed = BTreeSet::new();
     let mut bytes = 0u64;
-    for g in groups(doc, None).into_iter().filter(|g| !g.ids.is_empty()) {
-        let hashed = g.plate_files.iter().filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
-        if hashed == 0 {
-            continue;
-        }
+    for g in links {
+        let hashed = g.files.iter().filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
         bytes = bytes.saturating_add(hashed);
-        if locate(&g.link, base).is_some_and(|main| super::place::dcs::plate_files_changed(&g.plate_files, &main.path, true)) {
-            changed.extend(g.ids);
+        if locate(&g.link, base).is_some_and(|main| super::place::dcs::plate_files_changed(&g.files, &main.path, true)) {
+            changed.extend(g.ids.iter().copied());
         }
     }
     (changed, bytes)

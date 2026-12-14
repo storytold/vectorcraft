@@ -19,9 +19,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::cmd::links::{LinkBase, PlateLink};
 use crate::{Result, Session};
 
 /// A file's last observed metadata and content.
@@ -82,17 +84,62 @@ pub(crate) struct PlateScan {
     document: std::sync::Weak<vectorcraft_doc::Document>,
     path: Option<String>,
     links_from: Option<String>,
-    ids: BTreeSet<vectorcraft_doc::NodeId>,
-    at: std::time::Instant,
+    content: Arc<PlateContent>,
+}
+
+/// The fingerprint result can be reused across snapshots with identical external links.
+struct PlateContent {
+    links: Vec<PlateLink>,
+    changed: BTreeSet<vectorcraft_doc::NodeId>,
+    at: Instant,
     read_bytes: u64,
 }
 
 impl PlateScan {
+    fn same_origin(&self, state: &crate::DocState) -> bool {
+        self.uid == state.uid && self.path == state.path && self.links_from == state.links_from
+    }
+
     fn matches(&self, state: &crate::DocState) -> bool {
-        self.uid == state.uid
-            && std::ptr::eq(self.document.as_ptr(), Arc::as_ptr(&state.doc))
-            && self.path == state.path
-            && self.links_from == state.links_from
+        self.same_origin(state) && std::ptr::eq(self.document.as_ptr(), Arc::as_ptr(&state.doc))
+    }
+}
+
+impl PlateContent {
+    fn due(&self, now: Instant) -> bool {
+        !self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || now.saturating_duration_since(self.at) >= Duration::from_secs(30))
+    }
+
+    fn reusable(&self, links: &[PlateLink], now: Instant) -> bool {
+        !self.due(now) && self.links.as_slice() == links
+    }
+
+    fn read(links: Vec<PlateLink>, base: LinkBase) -> Arc<Self> {
+        let (changed, read_bytes) = crate::cmd::links::changed_plate_links(&links, base);
+        Arc::new(Self { links, changed, at: Instant::now(), read_bytes })
+    }
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use vectorcraft_doc::{NodeId, links::LinkInfo, separated::PlateFile};
+
+    #[test]
+    fn large_plate_scan_reuse_depends_on_links_and_scan_age() {
+        let at = Instant::now();
+        let links = |hash: &str| {
+            vec![PlateLink {
+                ids: vec![NodeId(1)],
+                link: LinkInfo::new("drawing.eps"),
+                files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
+            }]
+        };
+        let cached = PlateContent { links: links("img0000000000000001"), changed: BTreeSet::new(), at, read_bytes: 8 * 1024 * 1024 };
+        let during_cooldown = at + Duration::from_secs(29);
+        assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));
+        assert!(!cached.reusable(&links("img0000000000000001"), at + Duration::from_secs(30)));
     }
 }
 
@@ -253,11 +300,11 @@ impl Session {
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
         let plate_doc = (self.plate_scan_requested
-            && self.plate_scan.as_ref().is_none_or(|scan| {
-                // Report metadata changes on the next panel refresh, but avoid continuously streaming large plate sets.
-                !scan.matches(st) || scan.read_bytes < 8 * 1024 * 1024 || scan.at.elapsed() >= std::time::Duration::from_secs(30)
-            }))
-        .then(|| st.doc.clone());
+            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(Instant::now())))
+        .then(|| {
+            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| Arc::clone(&scan.content));
+            (Arc::clone(&st.doc), previous)
+        });
         self.plate_scan_requested = false;
         let previous = document_stamps(self, uid);
         if files.is_empty() {
@@ -282,18 +329,14 @@ impl Session {
                         let ids = crate::cmd::links::missing_markers(&doc, base);
                         (doc, ids)
                     });
-                    let plates = plate_doc.map(|document| {
-                        let base = crate::cmd::links::LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
-                        let (ids, read_bytes) = crate::cmd::links::changed_plate_links(&document, base);
-                        PlateScan {
-                            uid,
-                            document: Arc::downgrade(&document),
-                            path: doc_path.clone(),
-                            links_from: links_from.clone(),
-                            ids,
-                            at: std::time::Instant::now(),
-                            read_bytes,
-                        }
+                    let plates = plate_doc.map(|(document, previous)| {
+                        let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
+                        let links = crate::cmd::links::plate_links(&document);
+                        let content = match previous {
+                            Some(previous) if previous.reusable(&links, Instant::now()) => previous,
+                            _ => PlateContent::read(links, base),
+                        };
+                        PlateScan { uid, document: Arc::downgrade(&document), path: doc_path.clone(), links_from: links_from.clone(), content }
                     });
                     (stamps, markers, plates)
                 })
@@ -333,7 +376,7 @@ impl Session {
     /// A completed DCS check is reusable only for the document that supplied its link paths and plate hashes.
     pub(crate) fn scanned_plate_links(&self) -> Option<&BTreeSet<vectorcraft_doc::NodeId>> {
         let scan = self.plate_scan.as_ref()?;
-        self.active().filter(|st| scan.matches(st)).map(|_| &scan.ids)
+        self.active().filter(|st| scan.matches(st)).map(|_| &scan.content.changed)
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next
