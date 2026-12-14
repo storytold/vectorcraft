@@ -4,7 +4,7 @@
 //!
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
-//! empty for the selection itself).
+//! empty for the selection itself), `cutLayer` (optional destination) and `cutStroke` (an optional swatch).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -75,7 +75,20 @@ fn cut_options(app: &VectorcraftApp) -> Vec<(String, Label)> {
     out
 }
 
-fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>) -> Vec<Param> {
+fn stroke_options(app: &VectorcraftApp) -> Vec<(String, Label)> {
+    let mut out = vec![(String::new(), Label::from(tl!("Keep Stroke")))];
+    if let Some(st) = app.session.active() {
+        out.extend(
+            st.doc
+                .swatches_iter()
+                .filter(|swatch| swatch.paint.color().is_some())
+                .map(|swatch| (swatch.name.clone(), Label::from(swatch.name.clone()))),
+        );
+    }
+    out
+}
+
+fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, Label)>) -> Vec<Param> {
     let len = |key: &str, label: &'static str| Param::number(key, label, 0.0, 1.0, 2).length(lengths);
     vec![
         Param::new("rows", tl!("Rows"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false),
@@ -83,6 +96,8 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>) -> Vec<Param> {
         len("gapX", tl!("Horizontal Gap")),
         len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
+        Param::new("cutLayer", tl!("Cut Layer"), ParamKind::text("")),
+        Param::new("cutStroke", tl!("Cut Stroke Swatch"), ParamKind::choice(strokes, Some(String::new()))),
         Param::new("fill", tl!("Fill the Artboard"), ParamKind::bool(false)),
         len("margin", tl!("Margin")).enabled_when("fill", true),
         Param::new(
@@ -109,6 +124,8 @@ pub fn fields() -> DialogFields {
         ("margin", FieldValue::Number(0.0)),
         ("fill", FieldValue::Bool(false)),
         ("cutId", FieldValue::Text(String::new())),
+        ("cutLayer", FieldValue::Text(String::new())),
+        ("cutStroke", FieldValue::Text(String::new())),
         ("rotate", FieldValue::Text("none".into())),
     ])
 }
@@ -129,6 +146,12 @@ fn params(f: &DialogFields) -> Value {
     if let Some(id) = f.text("cutId").and_then(|t| t.parse::<u64>().ok()) {
         p.insert("cutId".into(), json!(id));
     }
+    if let Some(layer) = f.text("cutLayer").map(str::trim).filter(|text| !text.is_empty()) {
+        p.insert("cutLayer".into(), json!(layer));
+    }
+    if let Some(swatch) = f.text("cutStroke").filter(|text| !text.is_empty()) {
+        p.insert("cutStroke".into(), json!({"swatch": swatch}));
+    }
     Value::Object(p)
 }
 
@@ -144,9 +167,12 @@ fn try_open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let lengths = LengthUnits::new(UnitKind::Points, super::rearrange_artboards::length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
     let cuts = cut_options(app);
+    let strokes = stroke_options(app);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::command(&ctx, CMD, fields(), move |fields| {
-        let dialog = ParamDialog::command(CMD, tl!("Step and Repeat"), rows(lengths, cuts.clone())).previews(true).values(Bind::bound(fields));
+        let dialog = ParamDialog::command(CMD, tl!("Step and Repeat"), rows(lengths, cuts.clone(), strokes.clone()))
+            .previews(true)
+            .values(Bind::bound(fields));
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,

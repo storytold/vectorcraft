@@ -271,6 +271,35 @@ fn a_cut_contour_stays_grouped_with_its_artwork_in_every_copy() {
 }
 
 #[test]
+fn every_repeated_contour_moves_to_the_cut_layer_with_its_new_stroke() {
+    let (mut s, art) = setup();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [cut], "none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, cut]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+
+    let params = json!({"rows": 1, "columns": 3, "gap": 2, "cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}});
+    let result = s.execute(CMD, &params).unwrap();
+    let cut_layer = s.doc().unwrap().doc.layers.iter().find(|layer| layer.name.as_deref() == Some("Die Cut")).expect("the named cut layer exists");
+    let cuts = cut_layer.children().unwrap();
+    assert_eq!(cuts.len(), 3, "exactly one contour per cell");
+    assert_eq!(result["count"], 3);
+    assert_eq!(result["cutIds"], json!(cuts.iter().map(|cut| cut.id.0).collect::<Vec<_>>()));
+    assert_eq!(cuts[0].id, NodeId(cut), "the original cut retains its identity");
+    assert!(cuts.iter().all(|cut| cut.appearance.stroke_paint().color().is_some_and(|color| color.to_hex() == "#ff00ff")));
+    assert_eq!(bounds(&s, cut), (0.0, 0.0, 50.0, 30.0), "the new stroke keeps the cut registered with its artwork");
+    assert_eq!(bounds(&s, cuts[2].id.0), (104.0, 0.0, 154.0, 30.0));
+    let artwork = &s.doc().unwrap().doc.layers[0];
+    assert_eq!(artwork.children().unwrap().len(), 3, "the artwork also repeats on its own layer");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "undo removes the new cut layer");
+    assert!(s.doc().unwrap().doc.node(NodeId(cut)).is_some(), "undo returns the contour to its original group");
+}
+
+#[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();
     assert!(s.execute(CMD, &json!({"rows": 0})).is_err());
