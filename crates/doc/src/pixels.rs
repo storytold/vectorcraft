@@ -19,6 +19,16 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
 
+/// Coverage of the sampled area of an image object.
+pub enum ImageObjectSample {
+    /// A straight RGBA sample from pixels with nonzero coverage.
+    Color([u8; 4]),
+    /// A transparent area or a point outside the decoded image.
+    Empty,
+    /// The image could not be decoded.
+    Unavailable,
+}
+
 /// The pixels of encoded image `bytes` as RGBA; `None` when they can't be decoded, would take
 /// more than `max` bytes as RGBA, or need more than `max` bytes to decode. The size is read from
 /// the header first: the decoder's limit is on the file's samples, and a gray image is a quarter
@@ -279,9 +289,18 @@ impl ImageBlob {
     /// [`Self::sample`] at (`x`, `y`) in the pixel space of an image object of `object` (width,
     /// height) pixels, which the decoded pixels may not match (a linked image showing its preview).
     pub fn sample_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
-        let img = self.decoded()?;
+        match self.sample_object_coverage(x, y, object, size) {
+            ImageObjectSample::Color(rgba) => Some(rgba),
+            ImageObjectSample::Empty | ImageObjectSample::Unavailable => None,
+        }
+    }
+
+    /// Samples an image object while distinguishing an unpainted area from a decoding failure.
+    pub fn sample_object_coverage(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> ImageObjectSample {
+        let Some(img) = self.decoded() else { return ImageObjectSample::Unavailable };
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
         sample_pixels(&img, x * k(img.width(), object.0), y * k(img.height(), object.1), size)
+            .map_or(ImageObjectSample::Empty, ImageObjectSample::Color)
     }
 
     /// The colours of a `rows` × `cols` mesh laid over the image: `(rows + 1) * (cols + 1)` straight
