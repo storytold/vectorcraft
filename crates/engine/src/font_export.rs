@@ -499,7 +499,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kern_suggestions_keep_contours_of_masters_with_custom_metrics() -> crate::Result<()> {
+    fn custom_metric_masters_keep_contours_for_suggestions_and_full_export() -> crate::Result<()> {
         use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, Node};
         let mut doc = Document::new(600., 1000.);
@@ -527,6 +527,27 @@ mod tests {
                 &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
             )?;
             assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        let command = "document.exportFont";
+        for auto_space in [false, true] {
+            let result = session.execute(
+                command,
+                &json!({
+                    "format":"ttf", "family":"Master outlines", "autoSpace":auto_space, "margin":100,
+                    "features":{"weightMasters":"A=B", "glyphMetrics":{
+                        "A":{"advance":600,"leftBearing":30}, "B":{"advance":600,"leftBearing":30}
+                    }}
+                }),
+            )?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).is_some());
+            for ch in ['A', 'B', 'V'] {
+                let glyph = face.glyph_index(ch).ok_or_else(|| bad(command, format!("Missing {ch}.")))?;
+                let expected = if auto_space && ch == 'V' { 360 } else { 600 };
+                assert_eq!(face.glyph_hor_advance(glyph), Some(expected), "auto spacing {auto_space}, {ch}");
+            }
         }
         Ok(())
     }
