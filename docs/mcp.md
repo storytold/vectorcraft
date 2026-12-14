@@ -2147,12 +2147,17 @@ omit entries such as Decode, Interpolate or Intent; at most 4,194,304 pixels; a 
 and no isolated or knockout group; and an unencrypted file of up to 1,024 cross-reference entries and 8 MiB with a classic
 cross-reference table and no incremental updates, output intents, `DefaultCMYK` or `DefaultGray` spaces or transfer functions,
 and one definition of the spot ink. Definitions with the same two colorants, alternate space, and tint reference can
-differ in spacing. Editable placement copies the image's spot swatch and renames its plate when a
-different swatch already uses the name. Renaming the swatch of an embedded separated image also renames its plate.
+differ in spacing. Editable placement copies an embedded image's spot swatch and gives conflicting plate names a free
+name without assigning an existing or incoming linked image's plate name to a new swatch. An embedded plate without a source swatch
+keeps its stored process color. Placing the same raster again can reuse a renamed TIFF. For older shortened names,
+reuse requires a matching swatch and TIFF. Linked images keep their original plates.
+Renaming the swatch of an embedded separated image also renames its plate.
 The new name cannot be a process plate or another image plate. The image cannot share its pixels with a linked image.
 Placing the original TIFF file again uses the plate names from that file. When the importer identifies a mixed DeviceN
-image whose plates it cannot retain, it opens the image in RGB and reports a warning. For named mixed DeviceN images in tiling cells,
-a bounded scan checks cell and form resource scopes for plate-loss warnings before decoding image samples or masks.
+image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
+A bounded scan checks named image spaces in tiling cells, luminosity masks, and Type 3 glyph procedures.
+The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
+mask in the resources captured when the mask was set, once paint uses that mask.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile

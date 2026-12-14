@@ -383,7 +383,6 @@ fn read_opened(
             let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
             first_trim_transform = xf * into_trim.inverse();
         }
-        let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
         b.page = ab;
         // The first id of this page's art.
         let first_id = b.next;
@@ -405,6 +404,8 @@ fn read_opened(
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
             merge_order(&mut order, &mut known, &marked);
         }
+        scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
+        let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
         // The page's shadings take their evaluations while it is drawn: they count even when the

@@ -1833,7 +1833,9 @@ impl Clipboard {
             d.images
                 .values()
                 .flat_map(vectorcraft_doc::ImageBlob::spot_plates)
-                .filter_map(|(name, _)| d.swatch(&name).is_none().then_some(name))
+                .map(|(name, _)| name)
+                .chain(super::super::links::linked_plate_names(d))
+                .filter(|name| d.swatch(name).is_none())
                 .collect()
         };
         let mut occupied = plate_names.clone();
@@ -2123,7 +2125,7 @@ fn has_swatch_source_tag(name: &str) -> bool {
 }
 
 /// A numbered swatch copy, shortening only raster plate names at a UTF-8 boundary.
-fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
+pub(in crate::cmd) fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
     let number = format!(" {i}");
     let source_tag = has_swatch_source_tag(base);
     let needs_shortening = base.len().saturating_add(number.len()) > vectorcraft_doc::separated::MAX_NAME;
@@ -2319,6 +2321,32 @@ mod separated_tests {
         assert!(d.swatch(&plate.name).is_some_and(|w| w.spot));
         assert!(d.swatch(&artwork).is_some_and(|w| w.spot));
         assert_eq!(plate.data, [64]);
+    }
+
+    #[test]
+    fn pasted_rasters_reserve_destination_link_mappings() {
+        let (clip, used) = ink_clipboard(&["SpotRed".to_string()]);
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+        let mut link = vectorcraft_doc::links::LinkInfo::new("/images/linked.tiff");
+        link.plate_names.insert("Stored".into(), "SpotRed 2".into());
+        let image = vectorcraft_doc::ImageObject {
+            key: "missing".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::IDENTITY,
+            link: Some(link),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = d.alloc_id();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+
+        let result = paste_inks(&clip, &used, &mut d);
+        let plate = &d.images[&result.relink.renamed(Res::Image, "ink")].spot_plates()[0];
+        assert!(d.swatch(&plate.0).is_some_and(|swatch| swatch.spot));
+        assert!(d.swatch("SpotRed 2").is_none());
     }
 
     /// Add keeps names storable and avoids inks whose swatches were deleted.

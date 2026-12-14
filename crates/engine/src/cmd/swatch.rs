@@ -991,8 +991,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 if taken_plate {
                     return Err(bad(C, format!("an image plate already uses `{to}`")));
                 }
-                let renamed =
-                    blob.with_spot_plate_names(&names).ok_or_else(|| bad(C, format!("image plate `{name}` cannot be renamed to `{to}`")))?;
+                let Ok(Some(renamed)) = super::links::rename_image_plates(blob, &names) else {
+                    return Err(bad(C, format!("image plate `{name}` cannot be renamed to `{to}`")));
+                };
                 let content_key = renamed.content_key();
                 let conflicts = |other: &ImageBlob| !other.is_proxy() && other.bytes != renamed.bytes;
                 if d.images.get(&content_key).is_some_and(conflicts) || renamed_blobs.get(&content_key).is_some_and(conflicts) {

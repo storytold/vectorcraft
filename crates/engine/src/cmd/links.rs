@@ -316,6 +316,17 @@ pub(crate) fn with_brush_art(d: &Document) -> Cow<'_, Document> {
     Cow::Owned(d)
 }
 
+/// Plate names currently in use by linked images, including links without their original bytes.
+pub(super) fn linked_plate_names(d: &Document) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    with_brush_art(d).visit_images(|_, image| {
+        if let Some(link) = &image.link {
+            names.extend(link.plate_names.iter().filter(|(from, _)| !link.absent_plates.contains(*from)).map(|(_, to)| to.clone()));
+        }
+    });
+    names
+}
+
 /// `f` run on `d` with the art of its stored brushes set on it as [`with_brush_art`] sets it; the
 /// brushes whose art `f` changed are then written back into the library, the color masks of its
 /// images made for their pixels first. The ids it gives that art are the ones [`with_brush_art`]

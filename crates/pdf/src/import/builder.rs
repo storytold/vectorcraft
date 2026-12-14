@@ -115,7 +115,7 @@ impl<'p> Builder<'p> {
             unsure: false,
             marked: vec![],
             nested: 0,
-            pattern_scope: None,
+            image_scope: None,
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
@@ -959,7 +959,13 @@ impl<'p> Builder<'p> {
 
     /// Read a soft mask, pattern cell or type 3 glyph (`read`) on its own: its art, in the
     /// coordinates `page` has. `None` when nested too deeply.
-    pub(super) fn nested(&mut self, page: Rect, blend: BlendMode, read: impl FnOnce(&mut Self)) -> Option<Vec<Arc<Node>>> {
+    pub(super) fn nested(
+        &mut self,
+        page: Rect,
+        blend: BlendMode,
+        scope: Option<crate::import_scan::ImageScope>,
+        read: impl FnOnce(&mut Self),
+    ) -> Option<Vec<Arc<Node>>> {
         if self.nested >= MAX_NESTED {
             return None;
         }
@@ -973,10 +979,12 @@ impl<'p> Builder<'p> {
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
         };
+        let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
         read(self);
         let art = self.close_frames();
         self.nested -= 1;
+        self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run);
         Some(art)
@@ -990,7 +998,8 @@ impl<'p> Builder<'p> {
         }
         let page = self.page;
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
-        let art = self.nested(page, BlendMode::Normal, |b| m.interpret(b));
+        let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
+        let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
         let spec = match art {
             Some(art) => {
@@ -1054,12 +1063,11 @@ impl<'p> Builder<'p> {
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
-        let scope = self.pattern_scope.replace(t.cache_key());
-        let art = self.nested(Rect::ZERO, BlendMode::Normal, |b| {
+        let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
-        self.pattern_scope = scope;
         self.white_images = white;
         let art = art?;
         let sig = paints(&art);

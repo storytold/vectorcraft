@@ -339,13 +339,12 @@ impl<'p> Colors<'p> {
         let spot_cmyk = projection.map(|input| if input == Some(spot_input) { 1.0 } else { 0.0 });
         let [c, m, y, k] = spot_cmyk;
         let color = Color::cmyk(c, m, y, k);
-        if self.inks.iter().any(|ink| ink.source == *source && ink.color != color) {
-            return None;
-        }
-        // Reserve the mapping now so later solid paints and rasters reuse this exact name.
-        // The ink becomes a swatch only after a raster or solid paint actually uses it.
-        let ink = self.ink(source, color);
-        let name = self.inks[ink].name.clone();
+        // Propose a name without reserving it. Decoding and encoding can still fail.
+        let name = match self.inks.iter().find(|ink| ink.source == *source) {
+            Some(ink) if ink.color == color => ink.name.clone(),
+            Some(_) => return None,
+            None => self.swatch_name(source),
+        };
         let mut process_cmyk = [0.0; 4];
         process_cmyk[channel] = 1.0;
         let plates = std::array::from_fn(|i| {
