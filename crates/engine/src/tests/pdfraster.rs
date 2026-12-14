@@ -127,6 +127,50 @@ fn raster_pass_keeps_layers_and_a_previously_generated_image() {
     assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
 }
 
+fn shadow_passes(d: &Document) -> usize {
+    use crate::cmd::rasterfx::SHADOW_RENDER_PASSES;
+
+    SHADOW_RENDER_PASSES.with(|count| count.set(0));
+    let pdf = crate::cmd::rasterfx::export_pdf(d, &Default::default()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    SHADOW_RENDER_PASSES.with(std::cell::Cell::get)
+}
+
+#[test]
+fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
+    let mut d = Document::new(240.0, 100.0);
+    for x in [10.0, 60.0, 110.0, 160.0] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+        add(&mut d, with(n, shadow()));
+    }
+    assert_eq!(shadow_passes(&d), 1);
+    d.raster_effects_ppi = 300.0;
+    assert_eq!(shadow_passes(&d), 4);
+}
+
+#[test]
+fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
+    let mut d = Document::new(340.0, 100.0);
+    for (x, fill, blur) in [
+        (10.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (60.0, Color::rgb(0.75, 0.5, 0.25), 3.0),
+        (110.5, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (160.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (210.0, Color::rgb(0.25, 0.5, 0.75), 4.0),
+    ] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), fill);
+        let mut effect = shadow();
+        effect.params["blur"] = json!(blur);
+        add(&mut d, with(n, effect));
+    }
+    let n = rect(&mut d, Rect::new(260.0, 10.0, 284.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+    let mut effect = shadow();
+    effect.params["color"] = json!("#B23F1F");
+    effect.params["shade"] = json!("color");
+    add(&mut d, with(n, effect));
+    assert_eq!(shadow_passes(&d), 5);
+}
+
 #[test]
 fn groups_layers_type_images_and_symbols_keep_their_raster_effects() {
     // A group's shadow (one shadow of both members).
