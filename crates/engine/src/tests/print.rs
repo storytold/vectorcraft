@@ -532,6 +532,49 @@ fn type_in_a_missing_family_warns_as_pdf_export_does() {
     }
 }
 
+#[test]
+fn print_warnings_include_art_visible_in_a_later_copy_on_the_sheet() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let font = "Nonexistent Copy Sheet Probe";
+    s.execute("text.create", &json!({"x": 30, "y": 55, "text": "Ab", "font": font})).unwrap();
+    for (case, repeated, x, warns) in [
+        ("only a clipped repeat is visible", true, -105, true),
+        ("a clipped first copy precedes a complete repeat", true, -65, true),
+        ("a clipped repeat leaves the text off the sheet", true, -185, false),
+        ("all copies are off the sheet", true, -205, false),
+        ("a single copy is visible", false, 0, true),
+    ] {
+        let settings = json!({
+            "media": "custom", "width": 220, "height": 120, "autoRotate": false,
+            "copiesPerSheet": repeated, "placement": {"origin": "topLeft", "x": x}
+        });
+        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        if x == -105 {
+            let copies = preview["sheets"][0]["copies"].as_array().unwrap();
+            assert_eq!(copies.len(), 2);
+            assert!(copies[0][2].as_f64().unwrap() < 0.0);
+            assert!(copies[1][2].as_f64().unwrap() > 30.0);
+        }
+        for (path, reply) in [
+            ("preview", preview),
+            ("PDF", print(&mut s, json!({"settings": settings})).1),
+            ("PostScript", print(&mut s, json!({"settings": settings, "format": "postscript"})).1),
+        ] {
+            assert_eq!(reply["warnings"].to_string().contains(font), warns, "{case}, {path}: {}", reply["warnings"]);
+        }
+
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let missing = preflight["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "missingFont" && item["name"].as_str().is_some_and(|name| name.contains(font)));
+        assert_eq!(missing, warns, "{case}, preflight: {}", preflight["findings"]);
+    }
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]
