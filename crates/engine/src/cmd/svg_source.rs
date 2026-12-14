@@ -300,6 +300,87 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_single_fill_or_stroke_has_one_editable_geometry() {
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+        for stroke_only in [false, true] {
+            let mut session = editing_session();
+            let id = add_named_path(&mut session, "Grouped", None);
+            session
+                .edit("Set blended appearance", |doc, _| {
+                    let paint = Paint::solid(Color::rgb8(200, 20, 30));
+                    let item = if stroke_only {
+                        let mut stroke = StrokeLayer::new(paint, 2.0);
+                        stroke.blend = BlendMode::Multiply;
+                        AppearanceItem::Stroke(stroke)
+                    } else {
+                        let mut fill = FillLayer::new(paint);
+                        fill.blend = BlendMode::Multiply;
+                        AppearanceItem::Fill(fill)
+                    };
+                    doc.node_mut(id).unwrap().appearance.items = vec![item];
+                    Ok(())
+                })
+                .unwrap();
+            let original = session.execute(QUERY, &json!({})).unwrap();
+            let source = original["source"].as_str().unwrap();
+            assert!(marked_element(source, id).starts_with("<g "));
+            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}");
+            let draft = source.replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
+            assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+            let current = session.execute(QUERY, &json!({})).unwrap();
+            assert!(current["source"].as_str().unwrap().contains("C20 10 30 70 50 10"));
+            session.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], original["source"]);
+        }
+    }
+
+    #[test]
+    fn first_svg_id_edit_cannot_steal_the_id_of_a_hidden_object() {
+        let mut session = editing_session();
+        let visible = add_named_path(&mut session, "Visible", None);
+        let hidden = add_named_path(&mut session, "Hidden", None);
+        session.edit("Hide path", |doc, _| {
+            doc.node_mut(hidden).unwrap().visible = false;
+            Ok(())
+        }).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        assert!(marked_element(source, visible).contains("id=\"Visible\""));
+        assert!(!source.contains("id=\"Hidden\""));
+        let draft = source.replace("id=\"Visible\"", "id=\"Hidden\"");
+        let request = json!({"uid": original["uid"], "revision": original["revision"], "source": draft});
+        let result = session.execute(EDIT, &request);
+        assert!(result.is_err_and(|error| error.to_string().contains("outside SVG Source")));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
+    }
+
+    #[test]
+    fn recorded_svg_edit_does_not_follow_a_reused_node_id() {
+        let mut session = editing_session();
+        let path = json!({"d": "M10 10 C20 10 30 50 50 10"});
+        let made = session.execute("path.create", &path).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let element = marked_element(source, id);
+        let draft = source.replace(element, &element.replacen("<path ", "<path class=\"edited\" ", 1));
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(start);
+        let (command, params) = &action[0];
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+        let replacement = session.execute("path.create", &path).unwrap();
+        assert_eq!(replacement["id"], made["id"], "the replacement deliberately reuses the same numeric ID");
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let result = session.execute(command, params);
+        assert!(result.is_err_and(|error| error.to_string().contains("A recorded SVG Source object is missing")));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+    }
+
+    #[test]
     fn renaming_a_projected_id_preserves_the_other_objects_id_through_undo() {
         let mut session = editing_session();
         let renamed = add_named_path(&mut session, "C", None);

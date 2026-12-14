@@ -211,4 +211,22 @@ mod tests {
         let source = panel.app().run("document.svgSource", json!({})).unwrap();
         assert_eq!(source["source"].as_str().unwrap(), other);
     }
+
+    #[test]
+    fn replacing_a_closed_document_prunes_its_draft_even_with_the_same_count() {
+        let mut session = Session::new();
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        let first = session.documents()[0].uid;
+        let second = session.documents()[1].uid;
+        let mut editor = Editor::default();
+        editor.show_document(first, session.documents());
+        editor.current = Draft { key: Some((first, 1)), source: "source".into(), draft: "partial".into(), ..Default::default() };
+        editor.show_document(second, session.documents());
+        assert_eq!(editor.parked.get(&first).map(|d| d.draft.as_str()), Some("partial"));
+        assert!(session.close_document(0));
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        editor.show_document(second, session.documents());
+        assert!(!editor.parked.contains_key(&first));
+    }
 }
