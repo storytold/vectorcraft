@@ -617,6 +617,12 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
             let advance = letters[ch].1;
             if let (Some(master), Some(heavy)) = (plan.masters.get(ch), compiled.first()) {
                 let delta = weight_deltas(&regular, heavy, advance, letters[master].1)?;
+                let base = if plan.width_axis || plan.slant_axis {
+                    let points = regular.contours.iter().flat_map(|c| c.iter()).map(|p| GlyphDelta::required(p.x, p.y));
+                    axis_deltas(points, advance as i16)
+                } else {
+                    Vec::new()
+                };
                 if let Some(middle) = plan.intermediate_masters.get(ch) {
                     let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
                     let normalized = |weight: u16| f32::from(weight - 400) / 500.;
@@ -625,7 +631,7 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
                         let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
                         let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
                         let mut correction = Vec::with_capacity(delta.len());
-                        for (heavy, middle) in delta.iter().zip(middle_delta) {
+                        for (heavy, middle) in delta.iter().zip(&middle_delta) {
                             let limit = "The intermediate weight change exceeds the font coordinate limit.";
                             let x = i32::from(middle.x) - (f32::from(heavy.x) * peak).round() as i32;
                             let y = i32::from(middle.y) - (f32::from(heavy.y) * peak).round() as i32;
@@ -633,10 +639,13 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
                         }
                         let mut region = tents(0, peak);
                         region[0] = Tent::new(F2Dot14::from_f32(peak), Some((F2Dot14::from_f32(start), F2Dot14::from_f32(end))));
-                        tuples.extend(combined_axes(region, correction, plan));
+                        tuples.extend(combined_axes(&region, &base, &middle_delta, Some((&delta, peak)), plan));
+                        tuples.push(GlyphDeltas::new(region, correction));
                     }
                 }
-                tuples.extend(combined_axes(tents(0, 1.), delta, plan));
+                let region = tents(0, 1.);
+                tuples.extend(combined_axes(&region, &base, &delta, None, plan));
+                tuples.push(GlyphDeltas::new(region, delta));
             }
             if plan.width_axis || plan.slant_axis {
                 let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
@@ -667,22 +676,38 @@ fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<Gl
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }
 
-fn combined_axes(region: Vec<Tent>, weight_deltas: Vec<GlyphDelta>, plan: &Plan) -> Vec<GlyphDeltas> {
+fn combined_axes(region: &[Tent], base: &[GlyphDelta], master: &[GlyphDelta], heavy: Option<(&[GlyphDelta], f32)>, plan: &Plan) -> Vec<GlyphDeltas> {
+    let cross_deltas = |coordinate: fn(&GlyphDelta) -> i16, factor: f64| {
+        let cross = |point: &GlyphDelta, delta: &GlyphDelta| {
+            let base = f64::from(coordinate(point));
+            ((base + f64::from(coordinate(delta))) * factor).round() - (base * factor).round()
+        };
+        base.iter()
+            .zip(master)
+            .enumerate()
+            .map(|(i, (point, delta))| {
+                let mut x = cross(point, delta);
+                if let Some((heavy, peak)) = heavy {
+                    let heavy = &heavy[i];
+                    let weight = f32::from(heavy.x);
+                    let combined = weight + cross(point, heavy) as f32;
+                    x -= f64::from((combined * peak + 0.5).floor() - (weight * peak).round());
+                }
+                GlyphDelta::required(x as i16, 0)
+            })
+            .collect()
+    };
     let mut result = Vec::new();
     if plan.width_axis {
-        let mut support = region.clone();
+        let mut support = region.to_vec();
         support[1] = Tent::new(F2Dot14::from_f32(-1.), None);
-        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.x) * -0.25).round() as i16, 0)).collect();
-        result.push(GlyphDeltas::new(support, deltas));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.x, -0.25)));
     }
     if plan.slant_axis {
-        let mut support = region.clone();
+        let mut support = region.to_vec();
         support[1 + usize::from(plan.width_axis)] = Tent::new(F2Dot14::from_f32(-1.), None);
-        let shear = 12_f64.to_radians().tan();
-        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.y) * shear).round() as i16, 0)).collect();
-        result.push(GlyphDeltas::new(support, deltas));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.y, 12_f64.to_radians().tan())));
     }
-    result.push(GlyphDeltas::new(region, weight_deltas));
     result
 }
 
@@ -735,6 +760,34 @@ mod tests {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
     }
+
+    #[test]
+    fn combined_axes_preserve_rounded_weight_master_values() -> Result<(), String> {
+        let rect = |w, h, advance| (Rect::new(20., 0., w, h).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('A', rect(302., 650., 602)), ('B', rect(304., 652., 604)), ('C', rect(305., 653., 605))]);
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        for (weight, advance, right) in [(650., 454, 229), (900., 453, 228)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            assert_eq!(face.glyph_hor_advance(id), Some(advance));
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(right));
+        }
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 100.).ok_or("Missing width axis")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(443));
+        Ok(())
+    }
+
     #[test]
     fn advanced_tables_preserve_shapes_and_weight_endpoints() -> Result<(), String> {
         let mut glyphs = sample();

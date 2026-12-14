@@ -47,7 +47,11 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
         variations.push((*b"slnt", f32::from(features.preview_slant)));
     }
     for (tag, value) in &variations {
-        face.set_variation(ttf_parser::Tag::from_bytes(tag), *value).ok_or("A variation axis is missing.")?;
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        if !face.variation_axes().into_iter().any(|axis| axis.tag == tag) {
+            return Err("A variation axis is missing.".into());
+        }
+        face.set_variation(tag, *value).ok_or("A variation axis is missing.")?;
     }
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
@@ -572,6 +576,18 @@ mod tests {
         let before = session.journal.len();
         assert!(session.execute("document.setFontSettings", &settings).is_err());
         assert_eq!(session.journal.len(), before);
+    }
+
+    #[test]
+    fn proof_rejects_a_missing_axis_in_a_variable_font() -> Result<(), String> {
+        let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block(300.)), ('B', block(400.))]);
+        let mut features = Features { weight_masters: "A=B".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        features.width_axis = true;
+        assert!(proof(&bytes, "A", &letters, &features).is_err_and(|e| e == "A variation axis is missing."));
+        Ok(())
     }
 
     #[test]

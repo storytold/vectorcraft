@@ -350,6 +350,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 s.features.style = style;
                 if matches!(style, Style::Regular | Style::Bold) {
                     s.features.italic_angle = 0;
+                } else {
+                    s.features.slant_axis = false;
                 }
                 changed = true;
             }
