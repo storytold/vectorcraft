@@ -1135,7 +1135,8 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         let e = n.extras();
         let what = format!("{:?}", n.kind);
         assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
-        assert_eq!((e.embedded_profile, e.image_quad.as_ref() == Some(&quad)), (image_marks, image_marks), "{what}");
+        assert_eq!(e.embedded_profile, image_marks, "{what}");
+        assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
         // A file reads back the same marks, except an image's corners, which it also checks
         // against the image's pixels.
         let read: Node = serde_json::from_value(saved).unwrap();
@@ -1145,6 +1146,11 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
             assert!(r.image_quad.is_none(), "{what}: read");
         }
     }
+    // Corners alone on a path are cleared too.
+    let mut cornered = path.clone();
+    cornered.extras_mut().image_quad = Some(quad);
+    cornered.drop_marks_of_other_kinds();
+    assert_eq!(cornered, path, "a path holds no image corners");
     // A node with no marks stays as it is.
     let mut plain = path.clone();
     plain.drop_marks_of_other_kinds();

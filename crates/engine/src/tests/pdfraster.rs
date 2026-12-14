@@ -423,10 +423,10 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
-/// The group a shadow's image and an image go into holds none of the image's marks; the image
-/// inside keeps them.
+/// The group a shadow's image and an image go into does not take the image's embedded-profile
+/// flag; the image inside keeps it.
 #[test]
-fn the_group_under_an_images_shadow_takes_none_of_the_images_marks() {
+fn the_group_under_an_images_shadow_does_not_take_its_embedded_profile() {
     let mut d = Document::new(200.0, 200.0);
     d.images.insert("pic".into(), ImageBlob::new("image/png", png(40, 30)));
     let image = ImageObject {
@@ -448,7 +448,10 @@ fn the_group_under_an_images_shadow_takes_none_of_the_images_marks() {
     assert!(!outer.extras().embedded_profile, "a group has no embedded profile");
     let inner: Vec<_> = outer.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Image(_))).collect();
     assert_eq!(inner.len(), 2, "the shadow's image and the image");
-    assert!(inner.iter().any(|c| c.extras().embedded_profile), "the image keeps its embedded profile");
+    let (pic, shadow): (Vec<&&Arc<Node>>, Vec<_>) = inner.iter().partition(|c| matches!(&c.kind, NodeKind::Image(im) if im.key == "pic"));
+    assert_eq!((pic.len(), shadow.len()), (1, 1), "the image and the shadow's image");
+    assert!(pic[0].extras().embedded_profile, "the image keeps its embedded profile");
+    assert!(!shadow[0].extras().embedded_profile, "the shadow's image has none");
 }
 
 /// Checks that PDF export preserves the shadow on a group fill below its members.
