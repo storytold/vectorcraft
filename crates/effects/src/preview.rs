@@ -106,7 +106,7 @@ pub struct BoundsWorkLimit;
 /// Measure page-aligned bounds for an exact size request. A fallback geometry box would give
 /// the wrong scale, so report a work limit separately from an empty selection.
 pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
-    let symbols = doc.symbol_boxes();
+    let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = bounds_using_symbols(&symbols, ids, m);
     if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
 }
@@ -132,7 +132,7 @@ pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Optio
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
 /// had to fall back to conservative geometry.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
-    let symbols = doc.symbol_boxes();
+    let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = oriented_using_symbols(&symbols, ids, m);
     if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
 }

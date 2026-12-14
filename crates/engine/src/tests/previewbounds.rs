@@ -1002,6 +1002,39 @@ fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
 }
 
 #[test]
+fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
+    let mut d = Document::new(400.0, 400.0);
+    let vertices = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&vertices, true));
+    let triangle = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Triangle".into(), art: Arc::new(triangle) });
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let rotated = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: turn });
+    d.symbols.push(Symbol { dynamic: false, name: "Turned".into(), art: Arc::new(rotated) });
+    let next = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Turned".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Wrapped".into(), art: Arc::new(next) });
+    let outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrapped".into(), xf: Affine::IDENTITY });
+    let id = outer.id;
+    d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+
+    for basis in ["page", "box"] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        preview(&mut s, false);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let readout = s.transform_bounds(&[id]).unwrap();
+        assert!((readout.height() - 100.0 * 2.0_f64.sqrt()).abs() < 1e-6, "{readout:?}");
+        let target = 100.0;
+        run(&mut s, "object.setBounds", json!({"basis": basis, "height": target}));
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::SymbolInstance { xf, .. } = &doc.node(id).unwrap().kind else { panic!("expected the outer symbol instance") };
+        let [a, b, c] = vertices.map(|p| *xf * turn * p);
+        let actual = Rect::from_points(a, b).union_pt(c);
+        assert!((actual.height() - target).abs() < 1e-6, "{basis}: {actual:?}");
+    }
+}
+
+#[test]
 fn default_box_sizing_refuses_a_conservative_symbol_box() {
     let mut d = Document::new(400.0, 400.0);
     let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));

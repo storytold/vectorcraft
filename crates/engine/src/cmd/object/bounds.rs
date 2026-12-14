@@ -181,7 +181,7 @@ fn snapped_box(
     // transform leaves at their symbol's natural size go to whole points.
     refresh_pixel_aligned(d, &mut after);
     crate::cmd::symboledit::sync(d, &mut after).ok()?;
-    let symbols = after.symbol_boxes();
+    let symbols = after.symbol_boxes().with_exact_geometry();
     let bounds = at
         .iter()
         .filter_map(|q| after.node_at(q))
@@ -245,7 +245,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     if (w, h) == (v.width(), v.height()) {
         return Ok(Bounds::Objects(ids, Affine::translate(target - at)));
     }
-    let symbols = d.symbol_boxes();
+    let symbols = d.symbol_boxes().with_exact_geometry();
     let roots = || ids.iter().filter_map(|id| d.node(*id));
     let by_glyphs = how.glyphs && roots().any(|n| effects::preview::by_glyphs(&symbols, n, how));
     // With Use Preview Bounds the values measure the visual box as drawn, whose margins around the
@@ -818,7 +818,7 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// symbol instances measured without the strokes in their art
 /// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
 fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Option<Rect>> {
-    let symbols = d.symbol_boxes().without_art_strokes();
+    let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
     let to_local = frame.to_doc().inverse();
     let bounds = ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };

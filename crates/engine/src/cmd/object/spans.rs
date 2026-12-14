@@ -41,7 +41,9 @@ impl Spans {
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
     /// margin stays. The fit cannot use these spans if transformed symbol geometry ran out of work.
     pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
-        let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
+        let art = d.symbol_boxes().quick();
         let to_local = frame.to_doc().inverse();
         let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
             (true, false) => n.geometric_bounds_with(s),

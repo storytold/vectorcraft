@@ -38,6 +38,8 @@ pub(crate) type SymbolNames = HashMap<String, usize>;
 pub(crate) struct ArtBox {
     /// The art's geometric bounds.
     pub(crate) geometric: Rect,
+    /// The art contains a symbol placement oblique to its containing symbol's axes.
+    has_oblique_placements: bool,
     /// The art's visual bounds (its strokes included), never smaller than `geometric`.
     pub(crate) visual: Rect,
     /// The farthest any stroke in the art can paint from its path ([`crate::Appearance::outset`]).
@@ -77,6 +79,9 @@ pub struct SymbolBoxes<'a> {
     /// [`Self::quick`]: instances are then measured by their art boxes alone
     /// ([`Self::placed_visual`] returns `None`).
     quick: Cell<bool>,
+    /// Checked sizing also measures through axis-aligned instances whose cached art box
+    /// contains conservative bounds for a rotated or slanted nested placement.
+    exact_geometry: bool,
     /// Set in boxes made by [`Self::with_brush_art`], and cleared while symbol art is measured
     /// ([`Self::brush_pad`]).
     brush_art: Cell<bool>,
@@ -251,6 +256,7 @@ impl Document {
             measured: RefCell::default(),
             depths: RefCell::default(),
             quick: Cell::new(false),
+            exact_geometry: false,
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
             reaches: RefCell::default(),
@@ -401,6 +407,13 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Measure transformed symbol geometry through nested placements for exact sizing.
+    /// Callers must check [`Self::geometric_work_limit_hit`] before using the result.
+    pub fn with_exact_geometry(mut self) -> Self {
+        self.exact_geometry = true;
+        self
+    }
+
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
     /// strokes by as far as their brush art can paint past it ([`Self::brush_pad`]). The visual
     /// boxes of the groups, layers and live objects that hold such an instance grow with it.
@@ -477,12 +490,16 @@ impl<'a> SymbolBoxes<'a> {
         self.art(name).map(|a| a.geometric)
     }
 
-    /// Measure the symbol's transformed artwork when its axes are oblique to the measuring axes.
+    /// Measure the symbol's transformed artwork when its axes are oblique to the measuring axes
+    /// or an exact query cannot use its cached box because of nested placements.
     /// Reuse measurements for nested placements. A full cache leaves later measurements
     /// uncached. The separate work limit can fall back to art boxes on very complex drawings.
     pub(crate) fn placed_geometric(&self, name: &str, xf: Affine) -> Option<Rect> {
+        if self.quick.get() {
+            return None;
+        }
         let [a, b, c, d, e, f] = xf.as_coeffs();
-        if self.quick.get() || (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0) {
+        if keeps_axes([a, b, c, d]) && (!self.exact_geometry || self.art(name).is_none_or(|art| !art.has_oblique_placements)) {
             return None;
         }
         let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
@@ -789,6 +806,11 @@ impl<'a> SymbolBoxes<'a> {
     }
 }
 
+/// Whether the linear part of a placement maps each coordinate axis to a coordinate axis.
+fn keeps_axes([a, b, c, d]: [f64; 4]) -> bool {
+    (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0)
+}
+
 /// Records every symbol on `path` in `learned` as one whose instances are measured by
 /// [`SYMBOL_SQUARE`]. Returns `None`.
 fn give_up(path: &[(String, Vec<String>, usize)], learned: &mut HashMap<String, Option<usize>>) -> Option<usize> {
@@ -807,6 +829,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut effects = false;
     let mut brush: Option<f64> = None;
     let mut sliced = false;
+    let mut has_oblique_placements = false;
     art.walk(&mut |n| {
         // The object's own fills, strokes and effects, and those of the type path that type
         // outside perspective draws behind its characters.
@@ -822,12 +845,17 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
                 brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
             }
         }
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-            effects |= symbols.has_effects(symbol);
-            if let Some(w) = symbols.brush_width(symbol) {
-                brush = Some(brush.map_or(w, |b| b.max(w)));
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
+            if let Some(nested) = symbols.art(symbol) {
+                effects |= nested.effects;
+                if let Some(w) = nested.brush {
+                    brush = Some(brush.map_or(w, |b| b.max(w)));
+                }
+                sliced |= nested.sliced;
+                let [a, b, c, d, ..] = xf.as_coeffs();
+                has_oblique_placements |= !keeps_axes([a, b, c, d]) || nested.has_oblique_placements;
             }
-            sliced |= symbols.doc.symbol_nine_slice(symbol).is_some() || symbols.art(symbol).is_some_and(|a| a.sliced);
         }
     });
     let mut reshaped = None;
@@ -841,7 +869,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
             reshaped = craft_geom::union_opt(reshaped, b.filter(finite));
         });
     }
-    Some(ArtBox { geometric, visual, reach, effects, brush, sliced, reshaped })
+    Some(ArtBox { geometric, has_oblique_placements, visual, reach, effects, brush, sliced, reshaped })
 }
 
 #[cfg(test)]
