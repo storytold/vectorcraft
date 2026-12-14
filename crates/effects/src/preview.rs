@@ -107,15 +107,32 @@ pub fn by_glyphs(symbols: &SymbolBoxes, n: &Node, m: Measure) -> bool {
 
 /// [`bounds_of`] measured by `m`.
 pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect> {
-    if !m.glyphs {
-        return bounds_of(doc, ids, m.preview);
-    }
+    bounds_using_symbols(&doc.symbol_boxes(), ids, m)
+}
+
+/// Exact transformed symbol geometry exceeded the bounds measurement work limit.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundsWorkLimit;
+
+/// Measure page-aligned bounds for an exact size request. A fallback geometry box would give
+/// the wrong scale, so report a work limit separately from an empty selection.
+pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
     let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return bounds_of(doc, ids, m.preview);
+    let bounds = bounds_using_symbols(&symbols, ids, m);
+    if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
+}
+
+fn bounds_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<Rect> {
+    let doc = symbols.document();
+    let drawn = Drawn::new(symbols);
+    let nodes = || ids.iter().filter_map(|id| doc.node(*id));
+    if m.glyphs && nodes().any(|n| m.by_glyphs(&drawn, n)) {
+        return nodes().fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, Affine::IDENTITY, m)));
     }
-    ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, Affine::IDENTITY, m)))
+    if m.preview {
+        return nodes().fold(None, |acc, n| union_opt(acc, drawn.next().visual_bounds(n)));
+    }
+    doc.bounds_of_with(ids, false, symbols)
 }
 
 /// [`oriented_bounds`] measured by `m`.

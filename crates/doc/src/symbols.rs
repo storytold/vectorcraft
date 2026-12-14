@@ -24,7 +24,7 @@ const MAX_DEPTH: usize = 32;
 /// holding instances: past it, an estimate stands in ([`SymbolBoxes::effects_reach`]).
 const MAX_REACHES: usize = 4096;
 
-/// Distinct transformed symbol measurements within one query.
+/// Most transformed symbol measurements retained within one query.
 const MAX_GEOMETRIC_PLACEMENTS: usize = 4096;
 
 /// A symbol's name and the bits of the linear part of a transform that places its art.
@@ -97,6 +97,8 @@ pub struct SymbolBoxes<'a> {
     runs: Cell<usize>,
     /// Geometric bounds of symbol art placed by the linear part of its transform.
     geometric_placements: RefCell<HashMap<Placing, Option<Rect>>>,
+    /// Remaining authored nodes to measure, including repeated measurements after cache misses.
+    geometric_work: Cell<Option<u64>>,
     /// The boxes [`Self::sliced_visual`] has measured, by symbol name and the bits of the linear
     /// part of the transform that placed the art.
     sliced: RefCell<HashMap<Placing, Option<Rect>>>,
@@ -257,6 +259,7 @@ impl Document {
             unplaced: RefCell::default(),
             runs: Cell::new(0),
             geometric_placements: RefCell::default(),
+            geometric_work: Cell::new(Some(MAX_SYMBOL_NODES)),
             sliced: RefCell::default(),
             sliced_placed: Cell::new(0),
             sliced_most: MAX_SYMBOL_NODES,
@@ -475,7 +478,8 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Measure the symbol's transformed artwork when its axes are oblique to the measuring axes.
-    /// Reuse measurements for nested placements, with art boxes as the fallback past the limit.
+    /// Reuse measurements for nested placements. A full cache leaves later measurements
+    /// uncached. The separate work limit can fall back to art boxes on very complex drawings.
     pub(crate) fn placed_geometric(&self, name: &str, xf: Affine) -> Option<Rect> {
         let [a, b, c, d, e, f] = xf.as_coeffs();
         if self.quick.get() || (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0) {
@@ -486,20 +490,31 @@ impl<'a> SymbolBoxes<'a> {
         let bounds = match cached {
             Some(bounds) => bounds,
             None => {
-                {
-                    let mut placements = self.geometric_placements.borrow_mut();
-                    if placements.len() >= MAX_GEOMETRIC_PLACEMENTS {
-                        return None;
-                    }
-                    placements.insert(key.clone(), None);
+                let remaining = self.geometric_work.get()?;
+                let cache = self.geometric_placements.borrow().len() < MAX_GEOMETRIC_PLACEMENTS;
+                if cache {
+                    self.geometric_placements.borrow_mut().insert(key.clone(), None);
                 }
                 let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
-                let bounds = self.measure_art(name, |art| art.bounds_in(self, linear, false)).flatten();
-                self.geometric_placements.borrow_mut().insert(key, bounds);
+                let bounds = self
+                    .measure_art(name, |art| {
+                        let remaining = remaining.checked_sub(art.count_with_masks() as u64);
+                        self.geometric_work.set(remaining);
+                        remaining.and_then(|_| art.bounds_in(self, linear, false))
+                    })
+                    .flatten();
+                if cache && !self.geometric_work_limit_hit() {
+                    self.geometric_placements.borrow_mut().insert(key, bounds);
+                }
                 bounds
             }
         };
         bounds.map(|rect| Affine::translate((e, f)).transform_rect_bbox(rect))
+    }
+
+    /// Whether this query ran out of work for exact transformed symbol geometry.
+    pub fn geometric_work_limit_hit(&self) -> bool {
+        self.geometric_work.get().is_none()
     }
 
     /// Whether the art of the symbol named `name`, or of a symbol an instance in it shows, has a
@@ -851,6 +866,34 @@ mod tests {
     fn symbol(d: &mut Document, name: &str, art: Vec<Node>) {
         let group = Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect());
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(group) });
+    }
+
+    #[test]
+    fn geometric_measurement_is_independent_of_cache_capacity_and_order() {
+        let mut d = Document::new(200.0, 200.0);
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
+        let triangle = Node::path(d.alloc_id(), path, Appearance::default_art());
+        symbol(&mut d, "Triangle", vec![triangle]);
+        let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let large = Arc::new(instance(&mut d, "Triangle", turn));
+        let mut group: Vec<_> = (0..MAX_GEOMETRIC_PLACEMENTS)
+            .map(|i| Arc::new(instance(&mut d, "Triangle", turn * Affine::scale(0.01 + i as f64 / 100_000.0))))
+            .collect();
+        group.push(large.clone());
+        for children in [group.clone(), group.into_iter().rev().collect()] {
+            let symbols = d.symbol_boxes();
+            let node = Node::group(NodeId(9000), children);
+            let actual = node.geometric_bounds_with(&symbols).unwrap();
+            let expected = 100.0 / 2.0_f64.sqrt();
+            assert!((actual.height() - expected).abs() < 1e-9, "{actual:?}");
+            assert!(!symbols.geometric_work_limit_hit());
+            assert_eq!(symbols.geometric_placements.borrow().len(), MAX_GEOMETRIC_PLACEMENTS);
+        }
+
+        let symbols = d.symbol_boxes();
+        symbols.geometric_work.set(Some(1));
+        assert!(large.geometric_bounds_with(&symbols).is_some(), "callers can still use a conservative box");
+        assert!(symbols.geometric_work_limit_hit(), "exact sizing can detect the fallback");
     }
 
     /// An effect on the type path of area type in a symbol's art counts as the art's effect, and

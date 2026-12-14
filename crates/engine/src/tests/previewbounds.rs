@@ -962,13 +962,13 @@ fn a_fixed_linked_stroke_axis_cannot_resize_the_other_axis() {
 }
 
 #[test]
-fn page_preview_clamps_mirrored_width_unless_numeric_sizing_opts_out() {
+fn mirrored_preview_clamps_only_in_page_basis_unless_numeric_sizing_opts_out() {
     for proportional in [false, true] {
         let mut s = session();
         let id = rect(&mut s, 0.0, 100.0, 0.0);
         preview(&mut s, false);
-        for (clamp, expected) in [(true, 0.01), (false, 0.001)] {
-            let params = json!({"basis": "page", "width": -0.001, "proportional": proportional, "clampPreview": clamp});
+        for (basis, clamp, expected) in [("page", true, 0.01), ("page", false, 0.001), ("box", true, 0.001), ("box", false, 0.001)] {
+            let params = json!({"basis": basis, "width": -0.001, "proportional": proportional, "clampPreview": clamp});
             s.begin_interaction("Set Bounds").unwrap();
             s.preview("object.setBounds", &params).unwrap();
             let fitted = s.transform_bounds(&[id]).unwrap();

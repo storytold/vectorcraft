@@ -11496,6 +11496,8 @@ turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turn
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
 Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
+With preview clamping enabled, page basis applies the minimum to the absolute size of a mirrored axis.
+Box basis applies it only to nonnegative scales.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
 When an object edit moves directly selected anchors without copying, it uses the page-aligned bounds of those anchors
 and any whole objects regardless of the requested basis.

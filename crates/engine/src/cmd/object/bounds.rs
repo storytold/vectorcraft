@@ -32,7 +32,8 @@ enum Bounds {
 /// Again repeats it, and the journal holds it). A bounding-box handle drag with Use Preview Bounds
 /// previews `object.setBounds`. The objects are those `object.transform` transforms (a path of a
 /// compound path selected on its own is one). Unless `clampPreview` is false, the art keeps at least
-/// 1e-4 of its width and height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. `None` with anchors selected with
+/// 1e-4 of its width and height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. The box basis
+/// applies that minimum only to nonnegative scales. `None` with anchors selected with
 /// Direct Selection and when the values are not valid. The optional warning belongs to the
 /// preview reply, since the rewritten command has no bounds reference.
 pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(String, Value, bool)> {
@@ -90,7 +91,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     if !transforms_objects(p) || !has_pixel_aligned_art(d, &paths) {
         return Ok(first);
     }
-    let Some(frame) = basis_box(d, ids, s.bounds_measure(), page_basis(p)?) else { return Ok(first) };
+    let Some(frame) = basis_box(d, ids, s.bounds_measure(), page_basis(p)?)? else { return Ok(first) };
     let (w, h) = wanted_size(p, frame.rect);
     let snapped = |xf: Affine| snapped_box(s, p, d, ids, &paths, xf, &frame);
     let Some(b) = snapped(*xf) else { return Ok(first) };
@@ -181,9 +182,11 @@ fn snapped_box(
     refresh_pixel_aligned(d, &mut after);
     crate::cmd::symboledit::sync(d, &mut after).ok()?;
     let symbols = after.symbol_boxes();
-    at.iter()
+    let bounds = at
+        .iter()
         .filter_map(|q| after.node_at(q))
-        .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
+        .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())));
+    if symbols.geometric_work_limit_hit() { None } else { bounds }
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
@@ -230,9 +233,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     // Glyph Bounds, point type is measured by its glyphs' ink, which a transform of the type moves and
     // scales with it.
     let geometric = effects::preview::Measure { preview: false, ..how };
-    let frame = basis_box(d, &ids, geometric, page).ok_or_else(|| EngineError::Other("no bounds".into()))?;
+    let frame = basis_box(d, &ids, geometric, page)?.ok_or_else(|| EngineError::Other("no bounds".into()))?;
     let g = frame.rect;
-    let v = if s.prefs.use_preview_bounds { basis_box(d, &ids, how, page).map_or(g, |b| b.rect) } else { g };
+    let v = if s.prefs.use_preview_bounds { basis_box(d, &ids, how, page)?.map_or(g, |b| b.rect) } else { g };
     let rp = craft_geom::reference_point(v, refi);
     let (w, h) = size.map_or_else(|| wanted_size(p, v), |[w, h]| (w, h));
     // x, y place the reference point on the page. With no size change, translating that point
@@ -255,7 +258,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     } else if by_glyphs {
         v
     } else {
-        scaling_box(d, &ids, &frame).unwrap_or(g)
+        scaling_box(d, &ids, &frame, page)?.unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -465,6 +468,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         };
         (measure_art || page).then(measured).flatten().unwrap_or_else(|| closed_fit(kx, ky).2)
     };
+    if page && symbols.geometric_work_limit_hit() {
+        return Err(symbol_geometry_limit());
+    }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
     // `origin` stays where it is instead of the reference point.
     let xf = keep_origin(xf);
@@ -713,8 +719,16 @@ fn page_basis(p: &Value) -> Result<bool> {
 
 /// The box of objects `ids` in `d` measured by `how`: square to the page with `page`, else square to
 /// the objects' own shared angle.
-fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page: bool) -> Option<OrientedBox> {
-    if page { effects::preview::bounds_of_with(d, ids, how).map(OrientedBox::aligned) } else { effects::preview::oriented_bounds_with(d, ids, how) }
+fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page: bool) -> Result<Option<OrientedBox>> {
+    if page {
+        effects::preview::checked_bounds_of_with(d, ids, how).map(|b| b.map(OrientedBox::aligned)).map_err(|_| symbol_geometry_limit())
+    } else {
+        Ok(effects::preview::oriented_bounds_with(d, ids, how))
+    }
+}
+
+fn symbol_geometry_limit() -> EngineError {
+    bad("object.setBounds", "the exact page bounds exceed the work limit for transformed symbol art")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -795,13 +809,14 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
 /// symbol instances measured without the strokes in their art
 /// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
-fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Option<Rect> {
+fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, page: bool) -> Result<Option<Rect>> {
     let symbols = d.symbol_boxes().without_art_strokes();
     let to_local = frame.to_doc().inverse();
-    ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
+    let bounds = ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
         craft_geom::union_opt(acc, b)
-    })
+    });
+    if page && symbols.geometric_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }
 }
 
 #[cfg(test)]
