@@ -98,7 +98,7 @@ impl Spans {
     }
 
     /// The visual box after a scale by `sx`, `sy` about `c`.
-    fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
+    pub(super) fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
         let k = if self.strokes { (sx * sy).abs().sqrt() } else { 1.0 };
         let boxes = self.x.iter().zip(&self.y).map(|(x, y)| {
             let ((x0, x1), (y0, y1)) = (x.scaled(c.x, sx, k), y.scaled(c.y, sy, k));

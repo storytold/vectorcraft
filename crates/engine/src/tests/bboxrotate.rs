@@ -470,6 +470,47 @@ fn the_page_basis_in_proportion_turns_art_over_for_a_negative_size() {
     }
 }
 
+#[test]
+fn a_negative_page_size_keeps_the_requested_bound_reference() {
+    for proportional in [false, true] {
+        let mut s = session();
+        turned_rect(&mut s);
+        let before = page_bounds(&s);
+        s.execute("object.setBounds", &json!({"width": -1.6 * before.width(), "reference": 0, "proportional": proportional, "basis": "page"}))
+            .unwrap();
+        let after = page_bounds(&s);
+        assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+        assert!(near(after.width(), 1.6 * before.width()));
+    }
+}
+
+#[test]
+fn shrinking_preview_effects_do_not_collapse_negative_page_sizes() {
+    let mut s = session();
+    let id = turned_rect(&mut s);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}, "item": null})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    let points = anchors(&s, id);
+    let edge = points[1] - points[0];
+    for proportional in [true, false] {
+        for (key, target) in [("width", before.width() / 4.0), ("height", before.height())] {
+            s.execute("object.setBounds", &json!({key: -target, "reference": 0, "proportional": proportional, "strokes": false, "basis": "page"}))
+                .unwrap();
+            let after = page_bounds(&s);
+            let size = if key == "width" { after.width() } else { after.height() };
+            assert!(near(size, target), "{key}, proportional {proportional}: {before:?} to {after:?}, expected {target}");
+            assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+            let points = anchors(&s, id);
+            let flipped = points[1] - points[0];
+            let component = if key == "width" { edge.x * flipped.x } else { edge.y * flipped.y };
+            assert!(component < 0.0, "{edge:?} to {flipped:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
 /// A preview of the page basis commits the transform it showed, and a wrong `basis` changes nothing.
 #[test]
 fn the_page_basis_previews_as_it_applies_and_a_wrong_basis_is_refused() {
@@ -511,17 +552,324 @@ fn the_page_basis_in_proportion_fits_art_drawn_with_an_effect_that_scales() {
     assert!(near(angle(&s, a), 45.0), "the box turned to {}", angle(&s, a));
 }
 
+#[test]
+fn linked_page_sizes_with_type_areas_fit_fixed_strokes_on_paths() {
+    let mut s = session();
+    let outer = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let inner = rect(&mut s, 130.0, 130.0, 40.0, 40.0);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+    sel(&mut s, &[outer, inner]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    for key in ["width", "height"] {
+        let target = before.width() / 4.0;
+        let params = json!({key: target, "basis": "page", "reference": 0, "proportional": true, "strokes": false, "typeAreas": true});
+        for preview in [false, true] {
+            if preview {
+                s.begin_interaction("Transform").unwrap();
+                s.preview("object.setBounds", &params).unwrap();
+                s.commit_interaction().unwrap();
+            } else {
+                s.execute("object.setBounds", &params).unwrap();
+            }
+            let after = page_bounds(&s);
+            assert!(near(after.width(), target) && near(after.height(), target), "{key}, preview {preview}: {after:?}, expected {target}");
+            assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn page_sizes_fit_fixed_strokes_beside_reflowing_area_text() {
+    let mut s = session();
+    let area = json!({"x": 100, "y": 100, "size": 12, "area": {"width": 100, "height": 100}, "text": "Text that can reflow"});
+    let outer = id_of(&s.execute("text.create", &area).unwrap());
+    let inner = rect(&mut s, 130.0, 130.0, 40.0, 40.0);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+    sel(&mut s, &[outer, inner]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    let target = before.width() / 4.0;
+    for proportional in [true, false] {
+        for preview in [false, true] {
+            let params = json!({"width": target, "basis": "page", "reference": 0, "proportional": proportional, "strokes": false, "typeAreas": true});
+            if preview {
+                s.begin_interaction("Transform").unwrap();
+                s.preview("object.setBounds", &params).unwrap();
+                s.commit_interaction().unwrap();
+            } else {
+                s.execute("object.setBounds", &params).unwrap();
+            }
+            let after = page_bounds(&s);
+            let height = if proportional { target } else { before.height() };
+            assert!(near(after.width(), target) && near(after.height(), height), "{before:?} to {after:?}, expected {target} by {height}");
+            assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+            let vectorcraft_doc::NodeKind::Text(text) = &s.doc().unwrap().doc.node(outer).unwrap().kind else { panic!("expected area text") };
+            assert_eq!(text.xf.as_coeffs()[..4], [1.0, 0.0, 0.0, 1.0], "the type keeps its size");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn page_sizes_follow_the_drawn_path_when_a_lone_anchor_extends_the_geometry() {
+    let mut s = session();
+    let id = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 60 L0 60 Z M230 20"})).unwrap());
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    let geometric = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(geometric.x1 > before.x1, "{geometric:?} and {before:?}");
+    let width = before.width() * 0.6;
+    for proportional in [true, false] {
+        s.execute("object.setBounds", &json!({"width": width, "reference": 8, "basis": "page", "proportional": proportional, "strokes": false}))
+            .unwrap();
+        let after = page_bounds(&s);
+        let height = before.height() * if proportional { 0.6 } else { 1.0 };
+        assert!(near(after.width(), width) && near(after.height(), height), "{before:?} to {after:?}, expected {width} by {height}");
+        assert!(near(after.x1, before.x1) && near(after.y1, before.y1), "{before:?} to {after:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn linked_page_sizes_fit_legacy_rounded_rectangles_with_scaling_corners() {
+    let mut s = session();
+    let id = turned_rounded_rectangle(&mut s, 30.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.edit("Legacy rectangle", |doc, _| {
+        let node = doc.node_mut(id).unwrap();
+        let vectorcraft_doc::NodeKind::Path { path, live: Some(live), .. } = &mut node.kind else { panic!("expected a live path") };
+        let vectorcraft_doc::LiveShape::Rectangle { xf, .. } = live.as_mut() else { panic!("expected a live rectangle") };
+        // Older documents store the unequal scale in the transform, leaving elliptical corners.
+        *xf *= Affine::scale_non_uniform(1.5, 0.7);
+        *path = live.to_path();
+        Ok(())
+    })
+    .unwrap();
+    for preview in [true, false] {
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let before = page_bounds(&s);
+        let height = before.height() * 1.7;
+        s.execute("object.setBounds", &json!({"height": height, "reference": 0, "basis": "page", "proportional": true, "corners": true})).unwrap();
+        let after = page_bounds(&s);
+        assert!(near(after.height(), height), "{before:?} to {after:?}, expected height {height}");
+        assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn page_sizes_fit_fixed_strokes_when_a_different_segment_sets_the_bounds() {
+    let mut s = session();
+    s.execute("path.create", &json!({"d": "M0 0 L90 0 L90 100 L100 100"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 20, "cap": "butt"})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    let width = before.width() / 4.0;
+    for proportional in [true, false] {
+        s.execute("object.setBounds", &json!({"width": width, "reference": 8, "basis": "page", "proportional": proportional, "strokes": false}))
+            .unwrap();
+        let after = page_bounds(&s);
+        assert!(near(after.width(), width), "proportional {proportional}: {before:?} to {after:?}, expected width {width}");
+        if !proportional {
+            assert!(near(after.height(), before.height()), "{before:?} to {after:?}");
+        }
+        assert!(Point::new(after.x1, after.y1).distance(Point::new(before.x1, before.y1)) < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+fn fixed_stroke_plateau(width: f64) -> (Session, NodeId, NodeId) {
+    let mut s = session();
+    let outer = rect(&mut s, 100.0, 100.0, width, 80.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let x = 100.0 + width / 2.0;
+    let line = id_of(&s.execute("shape.line", &json!({"x1": x, "y1": 120, "x2": x, "y2": 160})).unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 200, "cap": "butt"})).unwrap();
+    sel(&mut s, &[outer, line]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    (s, outer, line)
+}
+
+#[test]
+fn page_sizes_grow_past_a_fixed_stroke_plateau() {
+    let (mut s, _, _) = fixed_stroke_plateau(100.0);
+    let before = page_bounds(&s);
+    let width = before.width() * 1.25;
+    let results = [true, false].map(|proportional| {
+        let params = json!({"width": width, "reference": 0, "basis": "page", "proportional": proportional, "strokes": false});
+        s.execute("object.setBounds", &params).unwrap();
+        let after = page_bounds(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        after
+    });
+    assert!(results.iter().all(|b| near(b.width(), width)), "{before:?} to linked and unlinked {results:?}, expected width {width}");
+    assert!(results.iter().all(|b| b.origin().distance(before.origin()) < 1e-6), "{before:?} to {results:?}");
+    assert!(near(results[1].height(), before.height()), "{before:?} to {results:?}");
+}
+
+#[test]
+fn unlinked_page_sizes_reach_the_minimum_below_a_fixed_stroke_floor() {
+    let params = json!({"width": 80, "reference": 0, "basis": "page", "strokes": false});
+    for width in [100.0, 300.0] {
+        let (mut s, outer, line) = fixed_stroke_plateau(width);
+        let before = page_bounds(&s);
+        let floor = s.transform_bounds(&[line]).unwrap().width();
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.setBounds", &params).unwrap();
+        let drag_width = s.doc().unwrap().doc.bounds_of(&[outer], false).unwrap().width();
+        assert!(drag_width > 0.0 && drag_width < 1.0, "the drag kept width {drag_width} of {width}");
+        assert!(page_bounds(&s).origin().distance(before.origin()) < 1e-6);
+        s.cancel_interaction().unwrap();
+
+        s.execute("object.setBounds", &params).unwrap();
+        let after = page_bounds(&s);
+        let geometry = s.doc().unwrap().doc.bounds_of(&[outer], false).unwrap();
+        assert!(near(geometry.width(), 0.0), "the rectangle kept width: {geometry:?}");
+        assert!(near(after.width(), floor) && near(after.height(), before.height()), "{before:?} to {after:?}");
+        assert!(after.origin().distance(before.origin()) < 1e-6, "{before:?} to {after:?}");
+    }
+}
+
+#[test]
+fn auto_height_width_edits_reach_the_minimum_below_a_fixed_stroke_floor() {
+    let (mut s, outer, line) = fixed_stroke_plateau(100.0);
+    let frame = id_of(
+        &s.execute("text.create", &json!({"x": 100, "y": 100, "area": {"width": 100, "height": 80, "fit": "autoHeight"}, "text": "a"})).unwrap(),
+    );
+    sel(&mut s, &[outer, line, frame]);
+    let before = page_bounds(&s);
+    let params = json!({"width": 80, "reference": 0, "basis": "page", "strokes": false, "typeAreas": true});
+    s.execute("object.setBounds", &params).unwrap();
+    let width = s.doc().unwrap().doc.bounds_of(&[outer], false).unwrap().width();
+    assert!(near(width, 0.0), "the rectangle kept width {width}");
+    let after = page_bounds(&s);
+    assert!(near(after.width(), before.width()) && after.origin().distance(before.origin()) < 1e-6, "{before:?} to {after:?}");
+}
+
+#[test]
+fn width_only_bounds_resizes_keep_auto_height() {
+    let mut s = session();
+    let area = json!({"width": 80, "height": 200, "fit": "autoHeight"});
+    let story = "The quick brown fox jumps over the lazy dog. A second sentence follows.";
+    let id = id_of(&s.execute("text.create", &json!({"x": 100, "y": 100, "size": 12, "area": area, "text": story})).unwrap());
+    sel(&mut s, &[id]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let fit = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(text) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected area text") };
+        text.area.fit
+    };
+    let before = page_bounds(&s);
+    let width = before.width() * 3.0;
+    s.execute("object.setBounds", &json!({"width": width, "basis": "page", "reference": 3, "typeAreas": true})).unwrap();
+    let commanded = (page_bounds(&s), fit(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let view = ViewInfo::default();
+    s.select_tool("selection", view).unwrap();
+    let start = Handle::Right.pos(before);
+    let end = Point::new(before.x0 + width, start.y);
+    for (kind, p) in [(PointerKind::Down, start), (PointerKind::Drag, end), (PointerKind::Up, end)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), view).unwrap();
+    }
+    let results = [commanded, (page_bounds(&s), fit(&s))];
+    assert!(
+        results.iter().all(|(b, fit)| near(b.width(), width) && b.height() < before.height() && *fit == vectorcraft_doc::AreaFit::AutoHeight),
+        "{before:?} to command and drag {results:?}"
+    );
+    assert!(results.iter().all(|(b, _)| near(b.x0, before.x0)), "{before:?} to {results:?}");
+
+    let height = page_bounds(&s).height() * 2.0;
+    s.execute("object.setBounds", &json!({"height": height, "reference": 0, "typeAreas": true})).unwrap();
+    assert_eq!(fit(&s), vectorcraft_doc::AreaFit::None);
+    assert!(near(page_bounds(&s).height(), height));
+}
+
+#[test]
+fn page_sizes_follow_quarter_turned_auto_height_frames() {
+    let mut s = session();
+    let area = json!({"width": 80, "height": 200, "fit": "autoHeight"});
+    let story = "The quick brown fox jumps over the lazy dog. A second sentence follows.";
+    let id = id_of(&s.execute("text.create", &json!({"x": 100, "y": 100, "size": 12, "area": area, "text": story})).unwrap());
+    sel(&mut s, &[id]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let fit = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(text) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected area text") };
+        text.area.fit
+    };
+    let before = page_bounds(&s);
+    let height = before.height() * 3.0;
+    let mut params = json!({"height": height, "basis": "page", "reference": 0, "typeAreas": true});
+    for preview in [false, true] {
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        if preview {
+            // A resize interaction can supply the original size on the other axis.
+            params["width"] = json!(page_bounds(&s).width());
+        }
+        let start = page_bounds(&s);
+        s.execute("object.setBounds", &params).unwrap();
+        let after = page_bounds(&s);
+        assert_eq!(fit(&s), vectorcraft_doc::AreaFit::AutoHeight, "{start:?} to {after:?}");
+        assert!(near(after.height(), height) && after.width() < start.width(), "{start:?} to {after:?}, expected height {height}");
+        assert!(after.origin().distance(start.origin()) < 1e-6, "{start:?} to {after:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    let width = page_bounds(&s).width() * 2.0;
+    s.execute("object.setBounds", &json!({"width": width, "basis": "page", "typeAreas": true})).unwrap();
+    assert_eq!(fit(&s), vectorcraft_doc::AreaFit::None);
+    assert!(near(page_bounds(&s).width(), width));
+}
+
+#[test]
+fn linked_pattern_only_page_sizes_fit_the_preview_bounds() {
+    let mut s = session();
+    let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Tile", "edit": false})).unwrap();
+    let outer = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"swatch": "Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let inner = rect(&mut s, 130.0, 130.0, 40.0, 40.0);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+    sel(&mut s, &[outer, inner]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = page_bounds(&s);
+    let params = json!({"width": before.width() / 4.0, "basis": "page", "proportional": true, "strokes": false, "typeAreas": true});
+    let before_anchors = [anchors(&s, outer), anchors(&s, inner)];
+    s.execute("object.setBounds", &params).unwrap();
+    let expected = page_bounds(&s).width();
+    assert!(near(expected, before.width() / 4.0), "{before:?} to width {expected}");
+    let scale = (expected - 20.0) / 40.0;
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let mut params = params;
+    params["objects"] = json!(false);
+    params["patterns"] = json!(true);
+    s.execute("object.setBounds", &params).unwrap();
+    assert_eq!([anchors(&s, outer), anchors(&s, inner)], before_anchors);
+    let node = s.doc().unwrap().doc.node(outer).unwrap();
+    let vectorcraft_color::Paint::Pattern { xf, .. } = node.appearance.fill_paint() else { panic!("expected a pattern fill") };
+    let [sx, _, _, sy, ..] = xf.as_coeffs();
+    assert!(near(sx, scale) && near(sy, scale), "{xf:?}, expected tile scale {scale}");
+}
+
 /// Without Use Preview Bounds, a turned rectangle whose live corners keep their radius still takes the size asked for
 /// in proportion: the corners' arcs, which do not scale, reach the box square to the page.
 #[test]
 fn the_page_basis_in_proportion_fits_live_corners_that_keep_their_radius() {
     let mut s = session();
-    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 150, "y": 175, "width": 100, "height": 50, "radius": 20})).unwrap());
-    sel(&mut s, &[a]);
-    s.execute("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
-    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let a = turned_rounded_rectangle(&mut s, 45.0);
     let b = page_bounds(&s);
-    let radius = |s: &Session| LiveCorners::of(s.doc().unwrap().doc.node(a).unwrap()).unwrap().drawn_radius(0);
+    let radius = |s: &Session| rounded_radius(s, a);
     let before = radius(&s);
     assert!(before > 0.0);
     for (key, target) in [("width", b.width() * 2.0), ("height", b.height() * 2.0)] {
@@ -534,6 +882,108 @@ fn the_page_basis_in_proportion_fits_live_corners_that_keep_their_radius() {
         assert!(near(angle(&s, a), 45.0), "the box turned to {}", angle(&s, a));
         s.execute("edit.undo", &json!({})).unwrap();
     }
+}
+
+#[test]
+fn linked_page_sizes_keep_turned_art_in_proportion_after_resetting_the_box() {
+    let mut s = session();
+    let id = turned_rounded_rectangle(&mut s, 30.0);
+    assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
+    let points = anchors(&s, id);
+    let edge = (points[1] - points[0]).normalize();
+    let radius = rounded_radius(&s, id);
+    for use_preview in [true, false] {
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": use_preview})).unwrap();
+        let before = page_bounds(&s);
+        for (key, target) in [("width", before.width() * 1.7), ("height", before.height() * 1.7)] {
+            s.execute("object.setBounds", &json!({key: target, "reference": 8, "proportional": true, "corners": false, "basis": "page"})).unwrap();
+            let after = page_bounds(&s);
+            let size = if key == "width" { after.width() } else { after.height() };
+            assert!(near(size, target), "{key}: {before:?} to {after:?}, expected {target}");
+            assert!(near(after.x1, before.x1) && near(after.y1, before.y1), "{before:?} to {after:?}");
+            assert!(near(rounded_radius(&s, id), radius));
+            let points = anchors(&s, id);
+            let resized = (points[1] - points[0]).normalize();
+            assert!((resized - edge).hypot() < 1e-6, "{key}, preview {use_preview}: {edge:?} to {resized:?}");
+            assert!(near(angle(&s, id), 0.0));
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_page_basis_fits_negative_proportional_sizes_with_fixed_corners() {
+    let mut s = session();
+    let id = turned_rounded_rectangle(&mut s, 45.0);
+    let before = page_bounds(&s);
+    let anchor = anchors(&s, id)[0];
+    let radius = rounded_radius(&s, id);
+    let width = 2.0 * before.width();
+    s.execute("object.setBounds", &json!({"width": -width, "proportional": true, "corners": false, "basis": "page"})).unwrap();
+    let after = page_bounds(&s);
+    assert!(near(after.width(), width), "{before:?} to {after:?}, expected width {width}");
+    assert!(after.center().distance(before.center()) < 1e-6);
+    assert!(near(rounded_radius(&s, id), radius));
+    assert!((anchor - before.center()).dot(anchors(&s, id)[0] - after.center()) < 0.0);
+}
+
+#[test]
+fn the_page_basis_fits_unlinked_sizes_with_fixed_corners() {
+    let mut s = session();
+    turned_rounded_rectangle(&mut s, 45.0);
+    let before = page_bounds(&s);
+    for flip in [1.0, -1.0] {
+        let width = 2.0 * before.width();
+        s.execute("object.setBounds", &json!({"width": flip * width, "reference": 0, "corners": false, "basis": "page", "typeAreas": true})).unwrap();
+        let after = page_bounds(&s);
+        assert!(near(after.width(), width) && near(after.height(), before.height()), "{before:?} to {after:?}, expected width {width}");
+        assert!(Point::new(after.x0, after.y0).distance(Point::new(before.x0, before.y0)) < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn the_page_basis_fits_a_group_with_rescaled_polygon_corners() {
+    let mut s = session();
+    let polygon = id_of(&s.execute("shape.polygon", &json!({"cx": 150, "cy": 150, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[polygon]);
+    s.execute("object.setLiveShape", &json!({"radius": 20})).unwrap();
+    let inner = rect(&mut s, 144.0, 144.0, 10.0, 10.0);
+    sel(&mut s, &[polygon, inner]);
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 25})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let before = page_bounds(&s);
+    let width = 1.6 * before.width();
+    s.execute("object.setBounds", &json!({"width": width, "reference": 8, "corners": true, "basis": "page"})).unwrap();
+    let after = page_bounds(&s);
+    assert!(near(after.width(), width) && near(after.height(), before.height()), "{before:?} to {after:?}, expected width {width}");
+    assert!(near(after.x1, before.x1) && near(after.y1, before.y1));
+}
+
+#[test]
+fn a_clamped_page_size_preview_keeps_the_rebuilt_reference() {
+    let mut s = session();
+    turned_rounded_rectangle(&mut s, 45.0);
+    let before = page_bounds(&s);
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.setBounds", &json!({"width": 0, "reference": 0, "proportional": true, "corners": false, "basis": "page"})).unwrap();
+    s.commit_interaction().unwrap();
+    let after = page_bounds(&s);
+    assert!(after.width() > 0.0 && after.width() < before.width() / 100.0, "{before:?} to {after:?}");
+    assert!(near(after.x0, before.x0) && near(after.y0, before.y0), "{before:?} to {after:?}");
+}
+
+fn turned_rounded_rectangle(s: &mut Session, angle: f64) -> NodeId {
+    let id = id_of(&s.execute("shape.rectangle", &json!({"x": 150, "y": 175, "width": 100, "height": 50, "radius": 20})).unwrap());
+    sel(s, &[id]);
+    s.execute("object.rotate", &json!({"angle": angle, "absolute": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    id
+}
+
+fn rounded_radius(s: &Session, id: NodeId) -> f64 {
+    LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().drawn_radius(0)
 }
 
 /// `origin` keeps a page point in place while the selection is sized, in place of the reference point; it is an

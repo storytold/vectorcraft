@@ -127,7 +127,7 @@ struct Shown<'a> {
     origin: Point,
     /// The document point under the pointer.
     pointer: Point,
-    /// The sides and the center of the selection's bounding box.
+    /// The dimensions and center of the selection's page-aligned bounds.
     size: Option<(f64, f64, Point)>,
     readout: Option<&'a Readout>,
     /// Show Options is on.

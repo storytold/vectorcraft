@@ -6291,8 +6291,8 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 `info.readout` takes no params and returns what Window › Info shows for the selection and the tool in use:
 `{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
 on the page in points, square to the page also when its bounding box is rotated (of the box around the anchors
-selected with Direct Selection when there are some), measured as the `usePreviewBounds` preference says, and are left out with nothing selected. `readout` is left
-out unless the tool has something of its own to show:
+selected with Direct Selection when there are some). The measurements follow `usePreviewBounds` and are omitted
+when nothing is selected. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
   selection, or the Gradient tool draws a gradient vector on the art.
@@ -11338,12 +11338,12 @@ and Shift steps follow the box the same way; a Reflect axis drawn with the tool 
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
 turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
-while a handle scales the selection gives the box's own sides, swapped when the box is turned a quarter turn. A W or H typed there goes to `object.setBounds` with `basis: "page"`, which sets the size the
-selection takes on the page and keeps the reference point of the box square to the page in place. `basis?:
-"box"|"page"` defaults to `"box"`, the bounding box rotated with rotated objects; any other value is an error and
-changes nothing. With `"page"`, a size given for only one side scales along the page's axes, which slants art turned by
-an angle that is not a multiple of 90° unless `proportional` is on; in proportion, the side given gets its size and the
-other follows. `object.setBounds` also takes `origin: [x, y]`, a page point that stays in place instead of the
+during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
+bar goes to `object.setBounds` with `basis: "page"`, which sets the selection's page size and keeps the reference
+point of the box square to the page in place. The command's default `basis` is `"box"`, which uses the bounding
+box's stored angle. Values other than `"box"` and `"page"` are rejected. With `"page"`, a size given for only one side scales along the page's axes, which slants art turned by
+an angle that is not a multiple of 90° unless `proportional` is on. The proportional edit fits the requested side
+(see Constrain proportions). `object.setBounds` also takes `origin: [x, y]`, a page point that stays in place instead of the
 reference point: with Use Registration Point for Symbol, a W or H typed for a symbol instance sends its registration
 point. Omitted or `null`, the reference point stays. `origin` with `x` or `y`, with anchor points selected and only
 they move (no `copy`, objects transformed), or other than two finite numbers is an error.
@@ -18486,8 +18486,11 @@ outside 0 to 100,000 pt opens at the nearer end.
 
 The link between W and H in the Transform panel, the Properties panel and the Control bar is the
 `constrainProportions` preference (`prefs.get` / `prefs.set`). With it on, those fields send `proportional: true`
-to `object.setBounds` with `basis: "page"`, which scales the other dimension by the same factor; agents pass
-`proportional` and `basis` themselves.
+to `object.setBounds` with `basis: "page"` to fit the requested dimension with a single scale on both axes.
+This also applies after Reset Bounding Box.
+Fixed corner radii or fixed preview margins can change the resulting ratio of page width to height.
+For example, a rotated rounded rectangle keeps its corner radius with Scale Corners off, so its page height
+can change by a different factor than its page width. When calling the command, pass `proportional` and `basis` explicitly.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"constrainProportions","value":true}}}
@@ -20444,10 +20447,10 @@ Commands:
   whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. → `{id, shape}`.
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
   defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
-  bounding box as `object.setBounds` measures it, rotated with rotated objects) and no `center`, that point of the box
-  keeps its place, as with `object.setBounds`; with `center`, the shape's center moves to it; otherwise the shape's center stays. Snapping to the pixel
-  grid and an attachment to a path apply after that, as they do for `object.setBounds`, and can move the
-  point. A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
+  bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
+  that point of the box keeps its place. With `center`, the shape moves to that center. With both omitted, its center
+  stays in place. Snapping to the pixel grid and an attachment to a path apply afterward and can move the point.
+  A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
   a transform does: a linked opacity mask and placed gradients go with it, pattern tiles go with it when `patterns` (or
   General › Transform Pattern Tiles) is on, and strokes and effects scale when `strokes` (or Scale Strokes & Effects)
   is on. With no change it makes no step. → `{id, shape}` (its numbers now, so `{id}` alone reads them;
@@ -21817,8 +21820,8 @@ text with it, rounded as the number fields round them (3 decimals in pt, px, pic
 are points.
 
 `addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
-square to the page, also when it is rotated, the visual bounds with Use Preview Bounds, or the box around the selected anchor
-points with Direct Selection. It fails with nothing selected. Result: `{width, height}`, each as
+square to the page, using visual bounds with Use Preview Bounds and measuring the selected anchors with
+Direct Selection. It fails with nothing selected. Result: `{width, height}`, each as
 `addon.units.convert` gives a length.
 
 The panel has one field per unit. A value typed in any field updates the others as it is typed, and text that does not

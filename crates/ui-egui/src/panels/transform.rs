@@ -86,8 +86,8 @@ pub struct TransformUi {
     closed_by_press: bool,
     /// The point a field's running gesture turns or shears about ([`gesture_origin`]).
     gesture_origin: Value,
-    /// The document's uid, and the reference a W or H field's running gesture sizes from ([`gesture_reference`]).
-    gesture_reference: Option<(u64, PanelReference)>,
+    /// The reference a W or H gesture sizes from, keyed by the interaction and its baseline revision.
+    gesture_reference: Option<((u64, u64), PanelReference)>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
     /// The document uid and revision after the Rotate field's last preview.
@@ -421,18 +421,23 @@ pub(crate) fn size_params(reference: &PanelReference, key: &str, value: f64, pro
     params
 }
 
-/// The reference the selection's fields measure from, as it was when a W or H gesture began: the gesture's previews
-/// move it.
-fn gesture_reference(app: &mut VectorcraftApp, reference: PanelReference) -> PanelReference {
-    let uid = app.session.active().map(|st| st.uid);
-    let panel = &mut app.ui.transform_panel;
-    match panel.gesture_reference {
-        Some((of, reference)) if app.session.in_interaction() && Some(of) == uid => reference,
-        _ => {
-            panel.gesture_reference = uid.map(|uid| (uid, reference));
-            reference
-        }
-    }
+fn size_preview_key(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    let interaction = app.session.active()?.interaction.as_ref()?;
+    Some((interaction.id, interaction.revision))
+}
+
+/// Continue a size gesture from its original reference. A new or rebased interaction uses the
+/// current reference.
+fn set_size_live(app: &mut VectorcraftApp, reference: PanelReference, key: &str, value: f64, intent: Intent, live: Live) {
+    let preview = size_preview_key(app);
+    let reference = match app.ui.transform_panel.gesture_reference {
+        Some((of, saved)) if Some(of) == preview => saved,
+        _ => reference,
+    };
+    let mut params = size_params(&reference, key, value, intent.proportional);
+    params["copy"] = json!(intent.copy);
+    live_transform(app, "object.setBounds", params, live);
+    app.ui.transform_panel.gesture_reference = size_preview_key(app).filter(|_| live == Live::Dragging).map(|of| (of, reference));
 }
 
 /// `object.setBounds` for an edit of X, Y, W or H of the selection's fields, in its phase `live`.
@@ -453,13 +458,12 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
         TransformSource::Field(TransformField::H) => ("height", h, true),
         _ => return,
     };
-    let mut params = if sized {
-        size_params(&gesture_reference(app, reference), key, value, intent.proportional)
+    if sized {
+        set_size_live(app, reference, key, value, intent, live);
     } else {
-        json!({"basis": "page", "reference": reference.index, key: value})
-    };
-    params["copy"] = json!(intent.copy);
-    live_transform(app, "object.setBounds", params, live);
+        let params = json!({"basis": "page", "reference": reference.index, "copy": intent.copy, key: value});
+        live_transform(app, "object.setBounds", params, live);
+    }
 }
 
 /// The panel's fields of the selection's box square to the page, also when its bounding box is rotated: W/H are the

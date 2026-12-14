@@ -1201,6 +1201,47 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
 }
 
 #[test]
+fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    let original = app.selection_page_box().unwrap();
+    let reference = |index| PanelReference { index, point: original.reference_point(index), shift: Vec2::ZERO };
+    let intent = Intent { proportional: false, copy: false };
+
+    set_size_live(&mut app, reference(0), "width", 110.0, intent, Live::Dragging);
+    set_size_live(&mut app, reference(8), "width", 120.0, intent, Live::Dragging);
+    let in_progress = app.selection_page_box().unwrap();
+    assert!(in_progress.reference_point(0).distance(original.reference_point(0)) < 1e-6);
+    app.session.cancel_interaction().unwrap();
+
+    app.session.begin_interaction("Another edit").unwrap();
+    set_size_live(&mut app, reference(8), "width", 130.0, intent, Live::Released);
+    let after = app.selection_page_box().unwrap();
+    assert!(after.reference_point(8).distance(original.reference_point(8)) < 1e-6);
+    assert!((after.rect.width() - 130.0).abs() < 1e-6);
+}
+
+#[test]
+fn page_bounds_cache_follows_measurement_and_selection_changes() {
+    let mut app = new_app();
+    let id = app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap()["id"].clone();
+    app.run("stroke.set", json!({"weight": 10})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    let geometric = app.selection_page_box().unwrap();
+    assert_eq!(app.selection_page_box(), Some(geometric));
+    set_pref(&mut app, "usePreviewBounds", true);
+    let visual = app.selection_page_box().unwrap();
+    assert!(visual.rect.width() > geometric.rect.width());
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.selection_page_box(), None);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    assert_eq!(app.selection_page_box(), Some(visual));
+    set_pref(&mut app, "usePreviewBounds", false);
+    assert_eq!(app.selection_page_box(), Some(geometric));
+}
+
+#[test]
 fn artboard_fields_keep_the_reference_point() {
     let r = Rect::new(0.0, 0.0, 300.0, 200.0);
     // Centre: a new X centres it there, a new W grows it both ways.

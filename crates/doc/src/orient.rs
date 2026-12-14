@@ -45,11 +45,18 @@ impl OrientedBox {
     pub fn reference_point(&self, index: usize) -> Point {
         self.to_doc() * craft_geom::reference_point(self.rect, index)
     }
-    /// The width and height to show beside the pointer for `r`, a rectangle of the turned frame: along the
-    /// frame's own axes, except that a frame turned a quarter, which is square to the page, gives them
-    /// as they lie on the page.
+    /// The page-axis extents of `r` in the turned frame, for the pointer size hint.
     pub fn shown_size(&self, r: Rect) -> (f64, f64) {
-        if (self.angle.abs() - 90.0).abs() <= EPS_DEG { (r.height(), r.width()) } else { (r.width(), r.height()) }
+        let (w, h) = (r.width(), r.height());
+        let angle = self.angle.abs();
+        if (angle - 90.0).abs() <= EPS_DEG {
+            return (h, w);
+        }
+        if angle == 0.0 || angle == 180.0 {
+            return (w, h);
+        }
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (cos.abs() * w + sin.abs() * h, sin.abs() * w + cos.abs() * h)
     }
     /// The corners on the page: top-left, top-right, bottom-right, bottom-left of the box itself.
     pub fn corners(&self) -> [Point; 4] {
@@ -223,23 +230,17 @@ mod tests {
         assert_eq!(transformed_angle(45.0, rot(-45.0)), 0.0);
     }
 
-    /// The size beside the pointer swaps the box's sides at a quarter turn either way, and keeps them otherwise.
     #[test]
-    fn the_shown_size_swaps_the_sides_at_a_quarter_turn() {
-        let r = Rect::new(0.0, 0.0, 100.0, 40.0);
-        let (near, past) = (90.0 + EPS_DEG / 2.0, 90.0 + EPS_DEG * 2.0);
-        for (angle, size) in [
-            (90.0, (40.0, 100.0)),
-            (-90.0, (40.0, 100.0)),
-            (near, (40.0, 100.0)),
-            (-near, (40.0, 100.0)),
-            (past, (100.0, 40.0)),
-            (-past, (100.0, 40.0)),
-            (0.0, (100.0, 40.0)),
-            (30.0, (100.0, 40.0)),
-            (180.0, (100.0, 40.0)),
-        ] {
+    fn the_shown_size_projects_the_scaled_box_onto_the_page() {
+        let r = Rect::new(120.0, 80.0, 320.0, 200.0);
+        let near_quarter = 90.0 + EPS_DEG / 2.0;
+        for (angle, size) in [(0.0, (200.0, 120.0)), (near_quarter, (120.0, 200.0)), (-90.0, (120.0, 200.0)), (180.0, (200.0, 120.0))] {
             assert_eq!(OrientedBox { angle, rect: Rect::ZERO }.shown_size(r), size, "{angle}°");
+        }
+        for angle in [30.0, -30.0] {
+            let (w, h) = OrientedBox { angle, rect: Rect::ZERO }.shown_size(r);
+            let cos_30 = 3.0_f64.sqrt() / 2.0;
+            assert!(close(w, 200.0 * cos_30 + 60.0) && close(h, 100.0 + 120.0 * cos_30), "{angle}°: {w} by {h}");
         }
     }
 

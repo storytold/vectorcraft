@@ -1137,12 +1137,20 @@ fn set_bounds_measures_clip_groups_and_groups_with_effects_as_one_object() {
     // A group with a drop shadow of its own is measured as one object, as before. Its 2 pt margin on
     // the left is measured from the group's left edge, though the stroke of the thick rectangle at
     // x 3 paints it, so the visual box is 223 wide and its left edge moves to -1.
-    let (mut s, ids) = grouped(false, true);
-    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [ids[0].0]}));
-    run(&mut s, "select.set", json!({"ids": [ids[0].0, ids[1].0]}));
-    run(&mut s, "object.setBounds", json!({"width": 224, "reference": 0, "strokes": false}));
-    let v = s.transform_bounds(&ids).unwrap();
-    assert!(close(v, Rect::new(-1.0, 95.0, 222.0, 155.0)), "the group with a shadow: {v:?}");
+    for expand in [false, true] {
+        let (mut s, ids) = grouped(false, true);
+        if expand {
+            let group = s.doc().unwrap().doc.node(ids[0]).unwrap();
+            let children: Vec<_> = group.children().unwrap().iter().map(|child| child.id.0).collect();
+            run(&mut s, "select.set", json!({"ids": children}));
+            run(&mut s, "object.expandShape", json!({}));
+        }
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [ids[0].0]}));
+        run(&mut s, "select.set", json!({"ids": [ids[0].0, ids[1].0]}));
+        run(&mut s, "object.setBounds", json!({"width": 224, "reference": 0, "strokes": false}));
+        let v = s.transform_bounds(&ids).unwrap();
+        assert!(close(v, Rect::new(-1.0, 95.0, 222.0, 155.0)), "the group with a shadow, expanded paths {expand}: {v:?}");
+    }
 }
 
 #[test]

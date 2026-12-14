@@ -494,10 +494,9 @@ fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
         let id = id_of(&r);
         if turn != 0.0 {
             s.execute("object.rotate", &json!({"angle": turn, "origin": [200, 150]})).unwrap();
-            assert!(s.transform_box(&[id]).unwrap().angle != 0.0, "the box turns with the object");
         }
-        // Each of the 9 points of the bounding box, rotated with the object, stays where it was while the
-        // width and then the height change, as `object.setBounds` keeps it.
+        assert!((s.transform_box(&[id]).unwrap().angle - turn).abs() < 1e-9, "the box follows its stored angle");
+        // Each of the box's nine references stays fixed while its width and height change.
         for refi in 0..9 {
             for key in ["width", "height"] {
                 let (before, was) = (shape_of(&s, id).unwrap(), corner(&s, id, refi));
