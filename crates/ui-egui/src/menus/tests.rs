@@ -2232,6 +2232,51 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
 }
 
 #[test]
+fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut app = app_with_a_rectangle();
+    let ctx = crate::testing::ui_context();
+    let hold = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let cmd = Mods { cmd: true, ..Default::default() };
+    let frame = |app: &mut VectorcraftApp, modifiers, events| {
+        crate::testing::app_frame(app, &ctx, egui::RawInput { modifiers, events, ..Default::default() });
+    };
+    let toggle = |app: &mut VectorcraftApp| app.run("tool.switchSelectionTools", json!({})).unwrap();
+
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "a saved preference missing the key keeps the ordinary permanent switch");
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    app.run("prefs.set", json!({"key": "keepDrawingToolDuringSelectionHold", "value": true})).unwrap();
+
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let before = app.session.active().unwrap().history.undo.len();
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"));
+    let view = app.view_info();
+    let pointer = |kind| PointerEvent { mods: cmd, ..PointerEvent::new(kind, 20.0, 20.0) };
+    app.session.pointer(&pointer(PointerKind::Down), view).unwrap();
+    assert_eq!(app.session.tool_id(), "directSelection");
+    let _ = toggle(&mut app);
+    assert_eq!(app.session.tool_id(), "directSelection", "the held pointer keeps its tool");
+    app.session.pointer(&pointer(PointerKind::Up), view).unwrap();
+    assert_eq!(app.session.tool_id(), "rectangle");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "a pointer release is still the same modifier hold");
+
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a new hold has the usual borrowed tool");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "the command still switches tools when the key is up");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
+}
+
+#[test]
 fn join_menu_follows_the_paths_the_action_can_join() {
     let mut app = app_with_a_rectangle();
     let context_has_join = |app: &VectorcraftApp| context_entries(app).iter().any(|entry| entry.command.as_deref() == Some("path.join"));
