@@ -651,18 +651,22 @@ impl PreferencesModel for Live<'_> {
             if let PrefValue::Bool(on) = value
                 && on != self.threads_automatic()
             {
-                let restore_untouched = on && self.w.restore_untouched_render_threads;
-                let threads = if on {
-                    controls::AUTO_THREADS
-                } else {
+                if !on {
                     self.w.automatic_threads = controls::automatic_threads();
-                    self.w.restore_untouched_render_threads = !self.w.touched.contains("renderThreads");
-                    self.w.automatic_threads.min(controls::MAX_THREADS)
-                };
-                let _ = self.w.put("renderThreads", &json!(threads));
-                // Back at the value the window read, a row nothing else had changed is unchanged again.
-                if restore_untouched && self.w.source.get::<i64>("renderThreads") == Some(threads) {
-                    self.w.touched.remove("renderThreads");
+                    let threads = self.w.automatic_threads.min(controls::MAX_THREADS);
+                    let before = (!self.w.edited("renderThreads")).then(|| self.w.draft.get::<i64>("renderThreads")).flatten();
+                    let _ = self.w.put("renderThreads", &json!(threads));
+                    // Kept after the write, which clears it.
+                    self.w.render_threads_before_toggle = before;
+                } else if self.w.render_threads_before_toggle == Some(controls::AUTO_THREADS)
+                    && let Some(value) = self.w.source.get::<Value>("renderThreads")
+                {
+                    // Back at the value the window read before the toggle, the row shows the value it last read, which
+                    // a command may have changed since, and is unedited.
+                    self.w.read("renderThreads", &value);
+                    self.w.opened.set("renderThreads", &value);
+                } else {
+                    let _ = self.w.put("renderThreads", &json!(controls::AUTO_THREADS));
                 }
             }
             return;
@@ -911,7 +915,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
-        self.w.restore_untouched_render_threads = false;
+        self.w.render_threads_before_toggle = None;
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())

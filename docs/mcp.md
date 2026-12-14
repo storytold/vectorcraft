@@ -13032,6 +13032,7 @@ the dialog opens and again when you clear the box to set a manual count. Clearin
 OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
 already changed the row in the dialog, for example with Reset Section. The box is not a dialog field of its own:
 `ui.dialog.set` sets `renderThreads` to -1 or a count.
+The web version always renders without worker threads, whatever `renderThreads` holds.
 `edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords

@@ -478,6 +478,35 @@ fn automatic_render_threads_round_trip_preserves_a_command_change() {
     assert_eq!(a.session.prefs.render_threads, i32::from(threads));
 }
 
+/// Turning Automatic Render Threads off and on again leaves a count a command set after it was turned off.
+#[test]
+fn automatic_render_threads_round_trip_keeps_a_command_change_made_after_turning_it_off() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    // `command.batch` runs with a document open.
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    open(&mut a, Some("Performance"));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+
+    // One batch: the window reads the reset after the count is set, so it reads 8.
+    let batch = a.run(
+        "command.batch",
+        json!({"commands": [
+            {"command": "prefs.reset", "params": {"category": "Performance"}},
+            {"command": "prefs.set", "params": {"key": "renderThreads", "value": 8}},
+        ]}),
+    );
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let edited = a.prefs.as_ref().map(|w| w.edited("renderThreads"));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    batch.unwrap();
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, 8);
+    assert_eq!(edited, Some(false));
+}
+
 /// Turning Automatic Render Threads off and on again after Reset Section still writes the reset on Apply.
 #[test]
 fn automatic_render_threads_round_trip_preserves_a_section_reset() {
@@ -558,8 +587,9 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
         .iter()
         .copied()
         .filter(|label| {
-            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it.
-            label.replace("Plug-ins", "Plugins").split([' ', '-']).enumerate().any(|(i, word)| {
+            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it, and "Regular-width" as the Document
+            // Tabs row and its documentation name it.
+            label.replace("Plug-ins", "Plugins").replace("Regular-width", "Regularwidth").split([' ', '-']).enumerate().any(|(i, word)| {
                 let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
                 word.starts_with(char::is_lowercase) && (i == 0 || !SMALL.contains(&word))
             })
