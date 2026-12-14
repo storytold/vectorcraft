@@ -780,6 +780,9 @@ impl<'a> Scene<'a> {
         };
         self.warn(CLIPPING);
         let paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         if let Some(f) = &paint.fill {
             self.node(f, false);
         }
@@ -1316,6 +1319,9 @@ impl<'a> Scene<'a> {
                 self.node(&o, true);
             }
             return;
+        }
+        if let Some(frame) = n.type_path_shape() {
+            self.node(&frame, true);
         }
         if !n.appearance.items.is_empty() {
             self.warn(TYPE_ITEMS);

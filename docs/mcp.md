@@ -1135,6 +1135,80 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 {"name":"pointer_gesture","arguments":{"tool":"selection","mods":{"shift":true},"events":[{"kind":"down","x":180,"y":80},{"kind":"drag","x":300,"y":200},{"kind":"up","x":380,"y":200}]}}
 ```
 
+A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
+Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
+"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). With Direct Selection,
+a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
+perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
+leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
+object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
+`paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
+`stroke.set`, `stroke.setAdvanced`, `stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown` without
+`ids` or `id` paint the type path's own fill and stroke and leave the characters as they are; `item` names a
+fill or stroke of the type path for commands that resolve a row, and `paint.proxies` and the Stroke panel show its
+paint and stroke. Row resolution applies to `paint.setFill`, `paint.setStroke`, `paint.none`, `paint.invert`,
+`paint.complement`, `paint.editGradient`, `paint.setGradientGeom`, `stroke.set`, `stroke.setAdvanced`,
+`stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown`: without `item`, they use the active row only
+when every target has the edited kind at that index; otherwise they use the topmost row of that kind. `paint.none`
+always omits `item`. `paint.swap` swaps the top fill and stroke, and `paint.default` replaces the type path's
+appearance; neither resolves `item` or the active row. Type paths receive the default art appearance, a white fill and
+1 pt black stroke, or the redefined Default Graphic Style; their characters keep their appearance. When type objects
+are selected instead, their characters receive a black fill and no stroke. Paint opacity proxies and mixed values in
+the Stroke panel use the same row resolution. New commands reject null `ids`, `id`, `opacity`, and `weight` optional
+values without editing. Saved steps replay those null values as omitted, including when gradient commands infer the
+edited kind from the active type path row. Repainting a type path stroke cleared with `paint.none` restores its 1 pt
+weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
+`paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
+click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
+edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
+Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
+frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
+frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
+selected point's displayed frame and row; it refuses a mark on a different paint kind. Frame points remain while dragged
+inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
+and recoloring edits resolve the same paint kind and rank in each frame. Frames without that row
+are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
+commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
+controls address the masked object. Defaults-only appearance sampling leaves selected frames unchanged.
+An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
+`objects`; paths without that row are skipped, and a request with no such path is refused.
+For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
+bounds: geometric bounds for fills, stroke paint bounds for strokes. The
+default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type
+path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
+which `appearance.setItem` edits. Its `index` names
+the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
+type path without that row is skipped. A missing first row is an error. For every target, `appearance.setItem`
+refuses invalid blend mode names and non-string blends before editing, and a null `blend` counts as omitted.
+`transparency.set` without `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the
+Appearance panel's active row and the same row matching, and the proxies and the Transparency panel read the type path's
+row. Invalid blend mode names, non-string blends, and requests with neither non-null `opacity` nor non-null `blend` are
+refused before editing. A null `opacity` counts as omitted only in saved-step replay; a null `blend` leaves the
+row's blend unchanged. Object transparency (no row or `item: null`),
+object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give the type
+object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and sets their
+active fill or stroke row. Inserting a fill keeps an active stroke selected; replacing the stack with `paint.default`
+clears the active row. Undo and Redo restore these row changes with the paint. `transparency.info` without
+an object ID reports the matched active frame rows, with null for mixed values. Masked-object transparency takes
+precedence during mask editing.
+The panel exposes item opacity, but no object opacity, effect editing, or thumbnail appearance drag
+for a type path. The Transparency panel and Control bar require an active paint row for frame opacity edits;
+without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
+frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
+selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. It refuses
+type in perspective with stored frame paint; detach the type from perspective before converting it. The type path draws behind
+the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
+stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
+of other `.ai` files leaves them out, with a warning. Selecting ordinary objects ends the type path selection. Removing
+selected type paths, including removal through `select.toggle`, keeps the remaining type paths in this mode. Selection
+restoration filters hidden, locked, and isolated-out type paths before recording the selection for replay.
+Copy and paste carry the frame's paint resources, renaming conflicts.
+Geometry and raster export preparation process the frame separately from the characters; EPS reports omitted raster
+effects for callers that bypass preparation.
+([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))
+
 `press_key {key: "e"}` while a Selection or Group Selection marquee is being dragged makes the marquee select only the
 objects that lie entirely inside it, measured by their geometric bounds, and `e` pressed again switches it back to the default mode. The
 Selection tool selects a group only when the whole group lies inside; Group Selection selects the objects inside
@@ -9671,8 +9745,11 @@ and `layerRows`, the rows highlighted in the panel.
   inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. With `copy`,
   the target may be one of the rows copied: the copies go above or below it, as an Alt-drag onto a row's own row (or a
   bottom layer's into the empty space under the list) places them, unless objects are copied with a top-level layer
-  that is the target, which would put them inside it (#8237). Dragging the
-  selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
+  that is the target, which would put them inside it (#8237). An object
+  row dropped in the panel on a top-level layer's row goes into that layer (#10580): it runs with `place: inside` on the
+  layer, or, over the lower edge of an open layer whose first row is an object or sublayer row, with a place above that row.
+  If the first row is a ruler guide, the drop runs with `place: inside` on the layer instead. A locked layer takes no drop.
+  Dragging the selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
   form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
   a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
   a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes). A row that
@@ -21001,7 +21078,8 @@ object as vector halftone dots sized by the object's tone, the dots `object.vect
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
 Object › Vector Halftone without Keep Original and with Dot Color from Art, and the Appearance panel reopens it. A new
 effect's dialog opens with the values of its last OK that applied, hidden rows' values included, until the app quits;
-editing an applied effect shows that effect's values.
+editing an applied effect shows that effect's values. In both dialogs each Style and Shape choice shows a strip of its
+dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|

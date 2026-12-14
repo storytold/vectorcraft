@@ -348,6 +348,9 @@ impl Reads {
                 self.three_d = true;
             }
             NodeKind::Text(t) => {
+                if let Some(frame) = n.type_path_shape() {
+                    self.add(&frame, drawn, blend_step);
+                }
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));

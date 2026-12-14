@@ -5,8 +5,11 @@ use super::{
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, measures_three_d};
+use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
+
+/// Cached frame background, character fills and character strokes of a clipping path.
+type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
 /// bounds depend on besides `a`. For an object other than a path that is the mode it is measured in
@@ -24,10 +27,13 @@ fn geom_key(a: &Node) -> usize {
 
 const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three bits below a node's address");
 
+/// Whether `node`'s cull bounds come from 3D art: its own 3D effect, the 3D effect of the type
+/// path that type draws, or such art in a symbol an instance shows.
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
+        || matches!(node.kind, NodeKind::Text(_)) && holds_type_path_three_d(node)
         || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.symbol(symbol).is_some_and(
-            |s| holds_measured_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
+            |s| holds_measured_three_d(&s.art) || holds_type_path_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
         ))
 }
 
@@ -136,6 +142,9 @@ impl Renderer {
             }
             _ => self.kept_bounds(symbols, a).unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
+        if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
+            self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+        }
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
     }
@@ -251,7 +260,7 @@ impl Renderer {
         if let Some(was) = self.brush_library
             && self.brushes.library_key_now(doc, self.stamp) != was
         {
-            self.geom.retain(|_, e| !holds_measured_three_d(&e.node));
+            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_instance(&e.node));
             self.brush_library = None;
         }
     }
@@ -324,20 +333,21 @@ impl Renderer {
         region
     }
 
-    /// Cached fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
+    /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
     /// allocations between frames, so their own geometry stays cached.
-    fn clip_paint_of(&mut self, a: &Arc<Node>) -> (Option<Arc<Node>>, Option<Arc<Node>>) {
+    fn clip_paint_of(&mut self, a: &Arc<Node>) -> ClipPaintParts {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
+        if let Some((node, background, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
-            return (fill.clone(), stroke.clone());
+            return (background.clone(), fill.clone(), stroke.clone());
         }
         let paint = a.clip_paint();
-        let (fill, stroke) = (paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
-        let bytes = size_of::<ClipPaintEntry>() + [&fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
-        self.clip_paints.insert(key, (a.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
-        (fill, stroke)
+        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let bytes =
+            size_of::<ClipPaintEntry>() + [&background, &fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
+        self.clip_paints.insert(key, (a.clone(), background.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
+        (background, fill, stroke)
     }
 
     /// Cached BezPath of a path or compound path node (its bounds cached with it, see
@@ -566,8 +576,10 @@ impl Renderer {
         if let NodeKind::Text(t) = &a.kind
             && self.opacity_of(a) >= 1.0
             && a.blend == vectorcraft_color::BlendMode::Normal
+            && !a.isolate
             && !fx::has_fx(a)
         {
+            self.draw_type_path(ctx, f, a);
             let t = &*f.doc.inline_resolved(t);
             let (g, kept) = match f.text_snap(t) {
                 Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),
@@ -763,13 +775,20 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                if let Some(clip) = children.first() {
+                    let (background, _, _) = self.clip_paint_of(clip);
+                    if let Some(background) = &background {
+                        self.draw_arc(ctx, f, background);
+                    }
+                }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
                 // path's fill paints behind the clipped art and its stroke over it, unclipped.
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (fill, stroke) = self.clip_paint_of(clip);
+                    let (_, fill, stroke) = self.clip_paint_of(clip);
+
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
