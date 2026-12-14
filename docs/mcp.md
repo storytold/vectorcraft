@@ -20906,7 +20906,9 @@ while a draft is open leaves the artwork as it was. Refresh reloads the canvas v
 
 `document.svgSource` returns `{uid, revision, source}`. `document.editSvgSource` accepts the same keys with edited
 source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
-editor can identify the original objects. The editor accepts up to 1 MiB of SVG source.
+editor can identify the original objects. For a path with multiple fills, edit the `d` attribute on the path marked
+`data-vc-source-path="true"`. The geometry of all its fills updates together. The editor accepts up to 1 MiB of SVG source.
+Actions record the object edits and replay them on their original open drawing.
 
 ### Selection Tools
 
