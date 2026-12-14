@@ -1115,6 +1115,106 @@ fn grouped_swatches_edit_and_convert_modes() {
     assert_eq!(run(&mut s, "swatch.edit", json!({"name": "Sunset", "newName": "Dusk"}))["name"], "Dusk");
 }
 
+fn separated_test_image(s: &mut Session, name: &str) -> (NodeId, String) {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let plate = InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![128] };
+    let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    let placed = run(s, "file.place", json!({"name": "plate.tiff", "dataBase64": vectorcraft_format::base64_encode(&blob.bytes), "link": false}));
+    (NodeId(placed["ids"][0].as_u64().unwrap()), blob.content_key())
+}
+
+#[test]
+fn embedded_plate_rename_ignores_an_unreferenced_tiff() {
+    let mut s = session();
+    let (dead, key) = separated_test_image(&mut s, "Print Ink");
+    let (live, _) = separated_test_image(&mut s, "Ink");
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    let rename = json!({"name": "Ink", "newName": "Print Ink"});
+    let err = s.execute("swatch.edit", &rename).unwrap_err();
+    assert!(err.to_string().contains("an image plate already uses"), "{err}");
+    assert!(doc(&s).swatch("Ink").is_some());
+
+    run(&mut s, "edit.clear", json!({"ids": [dead.0]}));
+    assert!(doc(&s).node(dead).is_none());
+    assert!(doc(&s).images.contains_key(&key));
+    assert_eq!(run(&mut s, "swatch.edit", rename)["name"], "Print Ink");
+    let NodeKind::Image(image) = &doc(&s).node(live).unwrap().kind else { panic!("embedded image") };
+    assert_eq!(doc(&s).images[&image.key].spot_plates()[0].0, "Print Ink");
+}
+
+#[test]
+fn embedded_plate_rename_respects_link_mappings_without_a_tiff() {
+    for (saved_original, absent) in [(false, false), (true, false), (false, true)] {
+        let mut s = session();
+        separated_test_image(&mut s, "Ink");
+        let linked = separated_test_image(&mut s, "Raw").0;
+        s.edit("Set up a missing linked image", |d, _| {
+            let mut proxy = d.node(linked).unwrap().clone();
+            let NodeKind::Image(image) = &mut proxy.kind else { panic!("linked image") };
+            let placeholder = vectorcraft_doc::links::missing_placeholder().unwrap();
+            let mut preview = vectorcraft_doc::ImageBlob::new("image/png", placeholder);
+            preview.proxy = Some(preview.bytes.clone());
+            d.images.insert(image.key.clone(), preview);
+            let mut link = vectorcraft_doc::links::LinkInfo::new("/missing/plate.tiff");
+            link.plate_names.insert("Raw".into(), "Print Ink".into());
+            if absent {
+                link.absent_plates.insert("Raw".into());
+            }
+            image.link = Some(link);
+            if saved_original {
+                d.remove(linked).unwrap();
+                let original = vectorcraft_doc::PatternDef::new("Editing", vec![std::sync::Arc::new(proxy)]);
+                d.pattern_edit =
+                    Some(vectorcraft_doc::pattern::PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+            } else {
+                let NodeKind::Image(proxy) = proxy.kind else { panic!("linked image") };
+                d.update_images(|image| image.key == proxy.key, |image| image.link.clone_from(&proxy.link));
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+        let rename = json!({"name": "Ink", "newName": "Print Ink"});
+        if absent {
+            assert_eq!(run(&mut s, "swatch.edit", rename)["name"], "Print Ink");
+        } else {
+            let err = s.execute("swatch.edit", &rename).unwrap_err();
+            assert!(err.to_string().contains("an image plate already uses"), "{err}");
+            assert!(doc(&s).swatch("Ink").is_some());
+            assert!(doc(&s).swatch("Print Ink").is_none());
+        }
+    }
+}
+
+#[test]
+fn embedded_plate_rename_reaches_the_pattern_original_and_stored_brush() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_doc::{PatternDef, PatternEdit};
+
+    let mut s = session();
+    let ink = separated_test_image(&mut s, "Ink").0;
+    let print = separated_test_image(&mut s, "Print Ink").0;
+    s.edit("Store raster artwork", |d, _| {
+        let art = d.remove(print).unwrap().as_ref().clone();
+        let brush = Brush { name: "Test Brush".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        vectorcraft_brush::store(d, &[brush]);
+        let original = PatternDef::new("Editing", vec![d.remove(ink).unwrap()]);
+        d.pattern_edit = Some(PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    let result = s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Print Ink"}));
+    assert!(result.unwrap_err().to_string().contains("an image plate already uses"));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Other Ink"}));
+    let d = doc(&s);
+    let original = d.pattern_edit.as_ref().unwrap().original.as_ref().unwrap();
+    let NodeKind::Image(image) = &original.art[0].kind else { panic!("pattern image") };
+    assert_eq!(d.images[&image.key].spot_plates()[0].0, "Other Ink");
+}
+
 #[test]
 fn placing_an_original_tiff_again_keeps_its_original_ink() {
     use vectorcraft_doc::ImageBlob;

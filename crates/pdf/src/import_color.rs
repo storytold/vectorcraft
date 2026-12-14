@@ -33,7 +33,13 @@ const MAX_RASTER_PDF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RASTER_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RASTER_SCAN_ITEMS: usize = 16 * 1024;
 const MAX_RASTER_SPACE_BYTES: usize = 16 * 1024;
-type RasterInkSources<'p> = HashMap<String, Option<Array<'p>>>;
+type RasterInkSources<'p> = HashMap<String, Option<RasterInkSpace<'p>>>;
+type RasterInkSignature<'p> = ([Name<'p>; 2], ObjectIdentifier);
+
+struct RasterInkSpace<'p> {
+    array: Array<'p>,
+    signature: Option<RasterInkSignature<'p>>,
+}
 
 /// DeviceN (and Separation) colorants that are process plates, in CMYK channel order.
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
@@ -310,7 +316,16 @@ impl<'p> Colors<'p> {
         let source = &names[spot_input];
         self.scan_raster_ink_sources();
         let sources = self.raster_ink_sources.as_ref()?.as_ref()?;
-        if !same_raster_ink_space(sources.get(source)?.as_ref()?, a) || items(a).count() != 4 {
+        let definition = sources.get(source)?.as_ref()?;
+        let agrees = definition.array == *a
+            || definition.signature.as_ref().is_some_and(|signature| {
+                let actual = raster_ink_signature(a, |value| match value {
+                    MaybeRef::NotRef(object) => Some(object.clone()),
+                    MaybeRef::Ref(id) => self.pdf.xref().get::<Object<'_>>((*id).into()),
+                });
+                actual.as_ref() == Some(signature)
+            });
+        if !agrees || items(a).count() != 4 {
             return None;
         }
         let mut it = a.flex_iter();
@@ -840,8 +855,10 @@ impl<'p> RasterSourceScan<'_, 'p> {
         }
         if !PROCESS.contains(&name) && !matches!(name, "None" | "All") {
             self.bytes_left = self.bytes_left.checked_sub(array.data().len())?;
-            let entry = self.sources.entry(name.to_string()).or_insert_with(|| Some(array.clone()));
-            if entry.as_ref().is_some_and(|first| !same_raster_ink_space(first, array)) {
+            let signature = raster_ink_signature(array, |value| self.resolve(value).cloned());
+            let entry =
+                self.sources.entry(name.to_string()).or_insert_with(|| Some(RasterInkSpace { array: array.clone(), signature: signature.clone() }));
+            if entry.as_ref().is_some_and(|first| first.array != *array && (signature.is_none() || first.signature != signature)) {
                 *entry = None;
             }
             if self.sources.len() > MAX_SPACES {
@@ -852,33 +869,24 @@ impl<'p> RasterSourceScan<'_, 'p> {
     }
 }
 
-/// Compare two-colorant DeviceN definitions with the same alternate space and tint reference.
-fn same_raster_ink_space(left: &Array<'_>, right: &Array<'_>) -> bool {
-    fn signature<'a>(space: &Array<'a>) -> Option<([Name<'a>; 2], ObjectIdentifier)> {
-        if space.data().len() > MAX_RASTER_SPACE_BYTES {
-            return None;
-        }
-        let fields: Vec<_> = items(space).take(5).collect();
-        let [MaybeRef::NotRef(Object::Name(family)), _, MaybeRef::NotRef(Object::Name(alternate)), MaybeRef::Ref(tint)] = fields.as_slice() else {
-            return None;
-        };
-        if family.as_ref() != b"DeviceN" || alternate.as_ref() != b"DeviceCMYK" {
-            return None;
-        }
-        let mut reader = space.flex_iter();
-        reader.next::<Name<'_>>()?;
-        let names = reader.next::<Array<'_>>()?;
-        if names.data().len() > MAX_RASTER_SPACE_BYTES {
-            return None;
-        }
-        let colors: Vec<_> = items(&names).take(3).collect();
-        let [MaybeRef::NotRef(Object::Name(first)), MaybeRef::NotRef(Object::Name(second))] = colors.as_slice() else {
-            return None;
-        };
-        Some(([first.clone(), second.clone()], (*tint).into()))
+/// The ordered colorants and tint function of a two-colorant DeviceN definition with
+/// a DeviceCMYK alternate. The proof scanner resolves references through its bounded snapshot.
+fn raster_ink_signature<'a>(space: &Array<'a>, resolve: impl Fn(&MaybeRef<Object<'a>>) -> Option<Object<'a>>) -> Option<RasterInkSignature<'a>> {
+    if space.data().len() > MAX_RASTER_SPACE_BYTES {
+        return None;
     }
-
-    left == right || signature(left).zip(signature(right)).is_some_and(|(left, right)| left == right)
+    let fields: Vec<_> = items(space).take(5).collect();
+    let [MaybeRef::NotRef(Object::Name(family)), names, alternate, MaybeRef::Ref(tint)] = fields.as_slice() else { return None };
+    if family.as_ref() != b"DeviceN" || !matches!(resolve(alternate)?, Object::Name(name) if name.as_ref() == b"DeviceCMYK") {
+        return None;
+    }
+    let Object::Array(names) = resolve(names)? else { return None };
+    if names.data().len() > MAX_RASTER_SPACE_BYTES {
+        return None;
+    }
+    let colors: Vec<_> = items(&names).take(3).collect();
+    let [MaybeRef::NotRef(Object::Name(first)), MaybeRef::NotRef(Object::Name(second))] = colors.as_slice() else { return None };
+    Some(([first.clone(), second.clone()], (*tint).into()))
 }
 
 /// The colorant names of a `[/Separation name …]` or `[/DeviceN [names] …]` color space, read from

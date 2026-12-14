@@ -126,6 +126,403 @@ fn a_form_hidden_by_its_own_group_stays_hidden() {
 }
 
 #[test]
+fn view_usage_keeps_xobject_images_hidden_with_layers_enabled() {
+    let group = first_extra(1);
+    let (image, form, pattern) = (group + 1, group + 2, group + 3);
+    let catalog =
+        format!("/OCProperties << /OCGs [{group} 0 R] /D << /ON [{group} 0 R] /AS [<< /Event /View /Category [/View] /OCGs [{group} 0 R] >>] >> >>");
+    let picture = stream(&format!("/Subtype /Image /OC {group} 0 R /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8"), "rgb");
+    let wrapper = stream("/Subtype /Form /BBox [0 0 1 1]", "/Im Do");
+    let tile = stream(
+        &format!(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Im {image} 0 R >> >>"
+        ),
+        "/Im Do",
+    );
+    let mut results = Vec::new();
+    for draw in ["/Im Do", "/Form Do", "/Pattern cs /Tile scn 5 5 10 10 re f"] {
+        let page = PdfPage {
+            resources: format!("/XObject << /Im {image} 0 R /Form {form} 0 R >> /Pattern << /Tile {pattern} 0 R >>"),
+            ..PdfPage::new(20.0, 20.0, &format!("1 0 0 rg 0 0 2 2 re f {draw}"))
+        };
+        for (view, hidden) in [("OFF", true), ("ON", false)] {
+            let ocg = format!("<< /Type /OCG /Name (Image layer) /Usage << /View << /ViewState /{view} >> >> >>");
+            let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[&ocg, &picture, &wrapper, &tile], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            assert_eq!(colors(&report.document.layers[0]).first(), Some(&Color::rgb(1.0, 0.0, 0.0)));
+            results.push((draw, hidden, report.document.images.is_empty(), report.warnings.iter().any(|w| w.contains("hidden layers"))));
+        }
+    }
+    assert!(results.iter().all(|(_, hidden, empty, warned)| empty == hidden && warned == hidden), "{results:?}");
+}
+
+/// An explicit View override turns off a group whose default state is on.
+fn view_off_group(group: usize) -> (String, String) {
+    (
+        "<< /Type /OCG /Name (Hidden) /Usage << /View << /ViewState /OFF >> >> >>".into(),
+        format!("/OCProperties << /OCGs [{group} 0 R] /D << /ON [{group} 0 R] /AS [<< /Event /View /Category [/View] /OCGs [{group} 0 R] >>] >> >>"),
+    )
+}
+
+#[test]
+fn layer_reopen_preserves_marked_content_memberships() {
+    let a = first_extra(1);
+    let (b, member, form) = (a + 1, a + 2, a + 3);
+    let (hidden, _) = view_off_group(b);
+    let catalog = format!("/OCProperties << /OCGs [{a} 0 R {b} 0 R] /D << /AS [<< /Event /View /Category [/View] /OCGs [{b} 0 R] >>] >> >>");
+    let shown = "<< /Type /OCG /Name (Shown) >>";
+    let resources = format!("/Properties << /M {member} 0 R /B {b} 0 R >> /XObject << /Form {form} 0 R >>");
+    let mut results = Vec::new();
+    for (first, second, policy, enclosed, visible, blocked) in [
+        (a, b, "AllOn", false, false, true),
+        (a, b, "AnyOff", false, true, true),
+        (b, a, "AnyOn", false, true, true),
+        (a, b, "AnyOn", false, true, false),
+        (a, b, "AnyOn", true, false, true),
+    ] {
+        let membership = format!("<< /Type /OCMD /OCGs [{first} 0 R {second} 0 R] /P /{policy} >>");
+        for inside_form in [false, true] {
+            let marked = "/OC /M BDC 1 0 0 rg 5 5 4 4 re f EMC";
+            let marked = if enclosed { format!("/OC /B BDC {marked} EMC") } else { marked.to_owned() };
+            let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", &marked);
+            let draw = if inside_form { "/Form Do" } else { &marked };
+            let page =
+                PdfPage { resources: resources.clone(), ..PdfPage::new(20.0, 20.0, &format!("{draw} /OC /B BDC 0 0 1 rg 10 10 4 4 re f EMC")) };
+            let bytes = pdf_with_catalog(&[page], &[shown, &hidden, &membership, &wrapper], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let red = report.document.layers.iter().any(|layer| layer.visible && colors(layer).contains(&Color::rgb(1.0, 0.0, 0.0)));
+            let blue = report.document.layers.iter().any(|layer| !layer.visible && colors(layer).contains(&Color::rgb(0.0, 0.0, 1.0)));
+            let warned = report.warnings.iter().any(|w| w.contains("hidden layers"));
+            results.push((policy, inside_form, enclosed, red == visible, blue != blocked, warned == blocked));
+        }
+    }
+    assert!(results.iter().all(|(_, _, _, visible, recovered, warned)| *visible && *recovered && *warned), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_preserves_visible_xobject_memberships() {
+    let group = first_extra(1);
+    let (membership, image, form) = (group + 1, group + 2, group + 3);
+    let (ocg, catalog) = view_off_group(group);
+    let mut results = Vec::new();
+    // With the catalog removed, /VE has no known groups and the policy decides.
+    for (policy, blocked) in [("/P /AnyOff", true), ("/P /AllOff", true), ("/P /AnyOn /VE [/Not GROUP]", false)] {
+        let policy = policy.replace("GROUP", &format!("{group} 0 R"));
+        let member = format!("<< /Type /OCMD /OCGs [{group} 0 R] {policy} >>");
+        for form_owns_membership in [false, true] {
+            let attach = |owns| if owns { format!("/OC {membership} 0 R") } else { String::new() };
+            let picture = stream(
+                &format!("/Subtype /Image {} /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", attach(!form_owns_membership)),
+                "rgb",
+            );
+            let wrapper = stream(&format!("/Subtype /Form /BBox [0 0 1 1] {}", attach(form_owns_membership)), "/Im Do");
+            let page = PdfPage {
+                resources: format!("/Properties << /G {group} 0 R >> /XObject << /Im {image} 0 R /Fm {form} 0 R >>"),
+                ..PdfPage::new(20.0, 20.0, "/Fm Do /OC /G BDC 0 0 1 rg 5 5 10 10 re f EMC")
+            };
+            let bytes = pdf_with_catalog(&[page], &[&ocg, &member, &picture, &wrapper], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let recovered = report.document.layers.iter().any(|layer| !layer.visible && colors(layer) == [Color::rgb(0.0, 0.0, 1.0)]);
+            results.push((
+                policy.clone(),
+                form_owns_membership,
+                blocked,
+                !report.document.images.is_empty(),
+                recovered,
+                report.warnings.iter().any(|w| w.contains("hidden layers")),
+            ));
+        }
+    }
+    assert!(results.iter().all(|(_, _, blocked, visible, recovered, warned)| *visible && *recovered != *blocked && warned == blocked), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_preserves_visible_inline_image_membership() {
+    let group = first_extra(1);
+    let (ocg, catalog) = view_off_group(group);
+    let page = PdfPage {
+        resources: format!("/Properties << /G {group} 0 R >>"),
+        ..PdfPage::new(
+            20.0,
+            20.0,
+            &format!(
+                "/OC /G BDC 0 0 1 rg 5 5 10 10 re f EMC BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx /OC << /Type /OCMD /OCGs [{group} 0 R] /P /AnyOff >> ID FF0000> EI"
+            ),
+        )
+    };
+    let bytes = pdf_with_catalog(&[page], &[&ocg], &catalog, None);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert!(!report.document.images.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("hidden layers")), "{:?}", report.warnings);
+}
+
+#[test]
+fn layer_reopen_preserves_visibility_inside_painted_patterns() {
+    let group = first_extra(1);
+    let (pattern, form) = (group + 1, group + 2);
+    let (ocg, catalog) = view_off_group(group);
+    let marked = "/OC /G BDC /Span BMC 0 0 1 rg 0 0 1 1 re f EMC EMC";
+    let props = format!("/Properties << /G {group} 0 R >>");
+    let wrapper = stream(&format!("/Subtype /Form /BBox [0 0 1 1] /Resources << {props} >>"), marked);
+    let mut results = Vec::new();
+    for (content, in_form) in [(marked, false), ("/Fm Do", true)] {
+        let tile = stream(
+            &format!(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << {props} /XObject << /Fm {form} 0 R >> >>"
+            ),
+            &format!("1 0 0 rg 1 1 1 1 re f {content}"),
+        );
+        for draw in [
+            "/Pattern cs /P scn q 1 g Q 2 2 10 10 re f",
+            "/Pattern CS /P SCN 2 2 10 10 re S",
+            "/Pattern CS /P SCN 2 2 10 10 re B",
+            "/Pattern cs /P scn BT /F 10 Tf (A) Tj ET",
+        ] {
+            let page = PdfPage {
+                resources: format!("{props} /Pattern << /P {pattern} 0 R >> /Font << /F << /Subtype /Type1 /BaseFont /Helvetica >> >>"),
+                ..PdfPage::new(20.0, 20.0, draw)
+            };
+            let bytes = pdf_with_catalog(&[page], &[&ocg, &tile, &wrapper], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let art = &report.document.patterns[0].art;
+            let has_hidden = art.iter().any(|node| node.appearance.fill().and_then(|f| f.paint.color()) == Some(Color::rgb(0.0, 0.0, 1.0)));
+            results.push((in_form, draw, has_hidden, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+        }
+    }
+    assert!(results.iter().all(|(_, _, has_hidden, warned)| !has_hidden && *warned), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_ignores_unpainted_pattern_selections() {
+    let group = first_extra(1);
+    let (image, pattern, outer) = (group + 1, group + 2, group + 3);
+    let (ocg, catalog) = view_off_group(group);
+    let picture = stream(&format!("/Subtype /Image /OC {group} 0 R /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8"), "rgb");
+    let pattern_dict = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1";
+    let tile = stream(&format!("{pattern_dict} /Resources << /XObject << /Im {image} 0 R >> >>"), "/Im Do");
+    let wrapper = stream(&format!("{pattern_dict} /Resources << /Pattern << /P {pattern} 0 R >> >>"), "q /Pattern cs /P scn Q 1 0 0 rg 0 0 1 1 re f");
+    let mut results = Vec::new();
+    for draw in [
+        "q /Pattern cs /P scn Q 0 0 2 2 re f",
+        "/Pattern cs /P scn 1 g 0 0 2 2 re f",
+        "/Pattern cs /P scn /DeviceRGB cs 0 0 2 2 re f",
+        "/Pattern cs /P scn 0 sc 0 0 2 2 re f",
+        "/Pattern cs /P scn 0 scn 0 0 2 2 re f",
+        "/Pattern cs /P scn q 0 0 2 2 re W n f Q",
+        "/Pattern CS /P SCN 0 0 2 2 re f",
+        "/Pattern cs /Outer scn 0 0 2 2 re f",
+    ] {
+        let page = PdfPage {
+            resources: format!("/Properties << /G {group} 0 R >> /Pattern << /P {pattern} 0 R /Outer {outer} 0 R >>"),
+            ..PdfPage::new(20.0, 20.0, &format!("{draw} /OC /G BDC 0 0 1 rg 5 5 10 10 re f EMC"))
+        };
+        let bytes = pdf_with_catalog(&[page], &[&ocg, &picture, &tile, &wrapper], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let recovered = report.document.layers.iter().any(|layer| !layer.visible && colors(layer) == [Color::rgb(0.0, 0.0, 1.0)]);
+        results.push((draw, recovered, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+    }
+    assert!(results.iter().all(|(_, recovered, warned)| *recovered && !warned), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_preserves_visibility_in_masks_and_type3_glyphs() {
+    let group = first_extra(1);
+    let (image, mask, glyph, font, hidden_mask) = (group + 1, group + 2, group + 3, group + 4, group + 5);
+    let (ocg, catalog) = view_off_group(group);
+    let resources = format!("/Properties << /G {group} 0 R >> /XObject << /Im {image} 0 R >>");
+    let picture = stream("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", "rgb");
+    let artwork = "1 g 0 0 5 5 re f /OC /G BDC 10 0 0 10 0 0 cm /Im Do EMC";
+    let mask_stream =
+        stream(&format!("/Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {resources} >>"), artwork);
+    let hidden_mask_stream = stream(
+        &format!("/Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency /CS /DeviceRGB >> /OC {group} 0 R /Resources << {resources} >>"),
+        "10 0 0 10 0 0 cm /Im Do",
+    );
+    let glyph_stream = stream("", &format!("1000 0 d0 {artwork}"));
+    let font_dict = format!(
+        "<< /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /Resources << {resources} >> /CharProcs << /A {glyph} 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] >>"
+    );
+    for (mask, draw) in [(mask, "/GS gs 1 0 0 rg 0 0 10 10 re f"), (hidden_mask, "/GS gs 1 0 0 rg 0 0 10 10 re f"), (mask, "BT /F 10 Tf (A) Tj ET")] {
+        let page = PdfPage {
+            resources: format!("/Font << /F {font} 0 R >> /ExtGState << /GS << /SMask << /S /Luminosity /G {mask} 0 R >> >> >>"),
+            ..PdfPage::new(20.0, 20.0, draw)
+        };
+        let bytes = pdf_with_catalog(&[page], &[&ocg, &picture, &mask_stream, &glyph_stream, &font_dict, &hidden_mask_stream], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert!(report.document.images.is_empty(), "{mask}: {draw}");
+        assert!(report.warnings.iter().any(|w| w.contains("hidden layers")), "{mask}: {draw}: {:?}", report.warnings);
+    }
+}
+
+#[test]
+fn layer_reopen_checks_the_mask_at_transparency_form_entry() {
+    let group = first_extra(1);
+    let (mask, form, outer, outer_mask) = (group + 1, group + 2, group + 3, group + 4);
+    let (ocg, catalog) = view_off_group(group);
+    let mask_stream =
+        stream("/Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency /CS /DeviceRGB >>", "1 g 0 0 5 5 re f /OC /G BDC 5 5 10 10 re f EMC");
+    let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", "/Form Do");
+    let mask_wrapper = stream("/Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency >>", "/GS gs /Form Do");
+    let mut results = Vec::new();
+    for (group_dict, masked) in [("", false), ("/Group << /S /Transparency /I true >>", true), ("/Group << /S /Transparency >>", true)] {
+        let inner = stream(&format!("/Subtype /Form /BBox [0 0 20 20] {group_dict}"), "/Clear gs 1 0 0 rg 0 0 20 20 re f");
+        for draw in ["/GS gs /Form Do", "/GS gs /Outer Do", "/UseOuter gs 1 0 0 rg 0 0 20 20 re f"] {
+            let page = PdfPage {
+                resources: format!(
+                    "/Properties << /G {group} 0 R >> /XObject << /Form {form} 0 R /Outer {outer} 0 R >> /ExtGState << /GS << /SMask << /S /Luminosity /G {mask} 0 R >> >> /Clear << /SMask /None >> /UseOuter << /SMask << /S /Alpha /G {outer_mask} 0 R >> >> >>"
+                ),
+                ..PdfPage::new(20.0, 20.0, &format!("q {draw} Q /OC /G BDC 0 0 1 rg 10 10 4 4 re f EMC"))
+            };
+            let bytes = pdf_with_catalog(&[page], &[&ocg, &mask_stream, &inner, &wrapper, &mask_wrapper], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let recovered = report.document.layers.iter().any(|layer| !layer.visible && colors(layer).contains(&Color::rgb(0.0, 0.0, 1.0)));
+            results.push((group_dict, draw, masked, recovered, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+        }
+    }
+    assert!(results.iter().all(|(_, _, masked, recovered, warned)| recovered != masked && warned == masked), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_requires_complete_mask_and_type3_visibility_reads() {
+    use crate::import_scan::TEST_MAX_NESTED_CONTENT;
+
+    let group = first_extra(1);
+    let (nested, font, image) = (group + 1, group + 2, group + 3);
+    let (ocg, catalog) = view_off_group(group);
+    let font_dict = format!(
+        "<< /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /A {nested} 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] >>"
+    );
+    let mut results = Vec::new();
+    let mask_attrs = "/Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency >>";
+    let picture = stream("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask [0 0 0 0 0 0]", "rgb");
+    for (attrs, prefix, draw, paints) in [
+        ("", "1000 0 d0 ", "BT /F 10 Tf (A) Tj ET", true),
+        (mask_attrs, "", "q /GS gs 1 0 0 rg 0 0 20 20 re f Q", true),
+        (mask_attrs, "", "q /GS gs f Q", false),
+        (mask_attrs, "", "q /GS gs /Im Do Q", false),
+    ] {
+        let page = PdfPage {
+            resources: format!(
+                "/Properties << /G {group} 0 R >> /Font << /F {font} 0 R >> /XObject << /Im {image} 0 R >> /ExtGState << /GS << /SMask << /S /Alpha /G {nested} 0 R >> >> >>"
+            ),
+            ..PdfPage::new(20.0, 20.0, &format!("{draw} /OC /G BDC 0 0 1 rg 10 10 4 4 re f EMC"))
+        };
+        for (tail, changes) in [("5 5 10 10 re f", false), ("/OC /G BDC 5 5 10 10 re f EMC", true)] {
+            let artwork = format!("{prefix}1 g 0 0 5 5 re f {tail}");
+            let nested_stream = stream(attrs, &artwork);
+            let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[&ocg, &nested_stream, &font_dict, &picture], &catalog, None);
+            for (budget, blocked) in [(0, true), (artwork.len() - 1, true), (artwork.len(), changes)] {
+                let blocked = paints && blocked;
+                let old = TEST_MAX_NESTED_CONTENT.replace(budget);
+                let report = crate::import::read(&bytes, &ImportOptions::default());
+                TEST_MAX_NESTED_CONTENT.set(old);
+                let report = report.unwrap();
+                let recovered = report.document.layers.iter().any(|layer| !layer.visible && colors(layer).contains(&Color::rgb(0.0, 0.0, 1.0)));
+                results.push((draw, tail, budget, blocked, recovered, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+            }
+        }
+    }
+    assert!(results.iter().all(|(_, _, _, blocked, recovered, warned)| recovered != blocked && warned == blocked), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_checks_shared_masks_and_glyphs_in_each_property_scope() {
+    let a = first_extra(1);
+    let (b, mask, gs, glyph, font, first, second) = (a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7);
+    let (hidden, _) = view_off_group(b);
+    let catalog = format!("/OCProperties << /OCGs [{a} 0 R {b} 0 R] /D << /AS [<< /Event /View /Category [/View] /OCGs [{b} 0 R] >>] >> >>");
+    let marked = "1 g 0 0 5 5 re f /OC /Mark BDC 5 5 10 10 re f EMC";
+    let mask_stream = stream("/Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency >>", marked);
+    let gs_dict = format!("<< /SMask << /S /Alpha /G {mask} 0 R >> >>");
+    let glyph_stream = stream("", &format!("1000 0 d0 {marked}"));
+    let font_dict = format!(
+        "<< /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /A {glyph} 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] >>"
+    );
+    let page = PdfPage {
+        resources: format!("/Properties << /B {b} 0 R >> /XObject << /First {first} 0 R /Second {second} 0 R >>"),
+        ..PdfPage::new(20.0, 20.0, "/First Do /Second Do /OC /B BDC 0 0 1 rg 10 10 4 4 re f EMC")
+    };
+    let mut results = Vec::new();
+    for draw in ["/GS gs 1 0 0 rg 0 0 20 20 re f", "BT /F 10 Tf (A) Tj ET"] {
+        let wrapper = |group| {
+            stream(
+                &format!(
+                    "/Subtype /Form /BBox [0 0 20 20] /Resources << /Properties << /Mark {group} 0 R >> /ExtGState << /GS {gs} 0 R >> /Font << /F {font} 0 R >> >>"
+                ),
+                draw,
+            )
+        };
+        for (second_group, blocked) in [(a, false), (b, true)] {
+            let bytes = pdf_with_catalog(
+                std::slice::from_ref(&page),
+                &["<< /Type /OCG /Name (Shown) >>", &hidden, &mask_stream, &gs_dict, &glyph_stream, &font_dict, &wrapper(a), &wrapper(second_group)],
+                &catalog,
+                None,
+            );
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            results.push((draw, blocked, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+        }
+    }
+    assert!(results.iter().all(|(_, blocked, warned)| blocked == warned), "{results:?}");
+}
+
+#[test]
+fn layer_reopen_requires_a_complete_encoding_for_painted_type3_procedures() {
+    let group = first_extra(1);
+    let (glyph, font) = (group + 1, group + 2);
+    let (ocg, catalog) = view_off_group(group);
+    let glyph_stream = stream("", "1000 0 d0 1 g 0 0 5 5 re f /OC /G BDC 5 5 10 10 re f EMC");
+    let resources = format!("/Properties << /G {group} 0 R >> /Font << /F {font} 0 R >>");
+    let mut results = Vec::new();
+    for (prefix, paint, blocked) in [(0, true, true), (1024, true, true), (1024, false, false)] {
+        let differences = "65 ".repeat(prefix);
+        let font_dict = format!(
+            "<< /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /A {glyph} 0 R >> /Encoding << /Differences [{differences}65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] >>"
+        );
+        let text = if paint { "BT /F 10 Tf (A) Tj ET" } else { "BT /F 10 Tf ET" };
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(20.0, 20.0, &format!("{text} /OC /G BDC 0 0 1 rg 10 10 4 4 re f EMC")) };
+        let bytes = pdf_with_catalog(&[page], &[&ocg, &glyph_stream, &font_dict], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        results.push((prefix, paint, blocked, report.warnings.iter().any(|w| w.contains("hidden layers"))));
+    }
+    assert!(results.iter().all(|(_, _, blocked, warned)| blocked == warned), "{results:?}");
+}
+
+#[test]
+fn view_usage_scan_reads_only_the_bounded_array_prefixes() {
+    use std::sync::Arc;
+
+    use craft::pdf::syntax::Pdf;
+
+    let group = first_extra(1);
+    let ocg = "<< /Type /OCG /Name (Hidden) /Usage << /View << /ViewState /OFF >> >> >>";
+    let page = PdfPage::new(10.0, 10.0, "");
+    let group_ref = format!("{group} 0 R");
+    let application = format!("<< /Event /View /Category [/View] /OCGs [{group_ref}] >>");
+    // The structural reader can skip this external stream, but it cannot read it as an item.
+    // Exercise the bounded evaluator directly. The public importer still validates the whole file.
+    let unreadable = "<< /F (x) >> stream";
+    let applications = [
+        format!("{} {application} {unreadable}", "null ".repeat(255)),
+        format!("<< /Event /View /Category [{} /View {unreadable}] /OCGs [{group_ref}] >>", "/Print ".repeat(15)),
+        format!("<< /Event /View /Category [/View] /OCGs [{} {group_ref} {unreadable}] >>", "null ".repeat(4095)),
+    ];
+    let mut observed = Vec::new();
+    for (applications, hides) in applications.into_iter().map(|apps| (apps, true)).chain([
+        (format!("{} {application}", "null ".repeat(256)), false),
+        (format!("<< /Event /View /Category [{} /View] /OCGs [{group_ref}] >>", "/Print ".repeat(16)), false),
+        (format!("<< /Event /View /Category [/View] /OCGs [{} {group_ref}] >>", "null ".repeat(4096)), false),
+    ]) {
+        let catalog = format!("/OCProperties << /OCGs [{group_ref}] /D << /ON [{group_ref}] /AS [{applications}] >> >>");
+        let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[ocg], &catalog, None);
+        let pdf = Pdf::new(Arc::new(bytes)).unwrap();
+        let ocgs = crate::import_scan::Ocgs::read(&pdf);
+        observed.push((ocgs.skips_any(), hides));
+    }
+    assert!(observed.iter().all(|(actual, expected)| actual == expected), "{observed:?}");
+}
+
+#[test]
 fn an_encrypted_file_keeps_its_hidden_layers() {
     let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
     let bytes = pdf_with_catalog(&[page(ids)], &[&objs[0], &objs[1]], &catalog, Some("pw"));

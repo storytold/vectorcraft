@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Renaming an embedded image plate requires a name unused by process or other image plates, and a raster that is not shared with a linked image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -898,6 +898,56 @@ fn art_paint_colors(nodes: Vec<&vectorcraft_doc::Node>) -> Vec<Color> {
     out
 }
 
+#[derive(Default)]
+struct RasterPlateRename {
+    keys: BTreeMap<String, String>,
+    blobs: BTreeMap<String, ImageBlob>,
+}
+
+fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Result<RasterPlateRename> {
+    let mut plan = RasterPlateRename::default();
+    if to == name {
+        return Ok(plan);
+    }
+    let mut keys = HashSet::new();
+    let mut linked = HashSet::new();
+    let mut mapped_target = false;
+    super::links::visit_plate_images(d, |image| {
+        if let Some(link) = &image.link {
+            linked.insert(image.key.clone());
+            mapped_target |= super::links::mapped_plate_names(link).any(|target| target == to);
+        } else {
+            keys.insert(image.key.clone());
+        }
+    });
+    let taken = keys.iter().chain(&linked).filter_map(|key| d.images.get(key)).any(|blob| blob.spot_plates().iter().any(|(plate, _)| plate == to));
+    if mapped_target || taken {
+        return Err(bad(cmd, format!("an image plate already uses `{to}`")));
+    }
+    let names = BTreeMap::from([(name.to_owned(), to.to_owned())]);
+    for key in keys {
+        if let Some(blob) = d.images.get(&key).filter(|blob| blob.spot_plates().iter().any(|(plate, _)| plate == name)) {
+            if linked.contains(&key) {
+                return Err(bad(cmd, format!("image plate `{name}` is also used by a linked image")));
+            }
+            if vectorcraft_color::cms::PROCESS_PLATES.contains(&to) {
+                return Err(bad(cmd, format!("`{to}` is a process plate name")));
+            }
+            let Ok(Some(renamed)) = super::links::rename_image_plates(blob, &names) else {
+                return Err(bad(cmd, format!("image plate `{name}` cannot be renamed to `{to}`")));
+            };
+            let content_key = renamed.content_key();
+            let conflicts = |other: &ImageBlob| !other.is_proxy() && other.bytes != renamed.bytes;
+            if d.images.get(&content_key).is_some_and(conflicts) || plan.blobs.get(&content_key).is_some_and(conflicts) {
+                return Err(bad(cmd, format!("image plate `{name}` cannot be stored after renaming it to `{to}`")));
+            }
+            plan.keys.insert(key, content_key.clone());
+            plan.blobs.insert(content_key, renamed);
+        }
+    }
+    Ok(plan)
+}
+
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
@@ -956,54 +1006,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
     let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
-    let mut renamed_keys = BTreeMap::new();
-    let mut renamed_blobs = BTreeMap::new();
-    if to != name {
-        let taken_plate = d.images.values().any(|blob| blob.spot_plates().iter().any(|(plate, _)| *plate == to));
-        let mut keys = HashSet::new();
-        let mut linked = HashSet::new();
-        let mut resources = d.as_ref().clone();
-        vectorcraft_brush::stored_art::StoredArt::read(d).mount_as_stored(&mut resources);
-        let mut note = |im: &vectorcraft_doc::ImageObject| {
-            if im.link.is_none() {
-                keys.insert(im.key.clone());
-            } else {
-                linked.insert(im.key.clone());
-            }
-        };
-        resources.visit_images(|_, im| note(im));
-        for art in resources.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()).flat_map(|pattern| &pattern.art) {
-            vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
-                if let vectorcraft_doc::NodeKind::Image(im) = &node.kind {
-                    note(im);
-                }
-            });
-        }
-        let names = BTreeMap::from([(name.clone(), to.clone())]);
-        for key in keys {
-            if let Some(blob) = d.images.get(&key).filter(|blob| blob.spot_plates().iter().any(|(plate, _)| *plate == name)) {
-                if linked.contains(&key) {
-                    return Err(bad(C, format!("image plate `{name}` is also used by a linked image")));
-                }
-                if vectorcraft_color::cms::PROCESS_PLATES.contains(&to.as_str()) {
-                    return Err(bad(C, format!("`{to}` is a process plate name")));
-                }
-                if taken_plate {
-                    return Err(bad(C, format!("an image plate already uses `{to}`")));
-                }
-                let Ok(Some(renamed)) = super::links::rename_image_plates(blob, &names) else {
-                    return Err(bad(C, format!("image plate `{name}` cannot be renamed to `{to}`")));
-                };
-                let content_key = renamed.content_key();
-                let conflicts = |other: &ImageBlob| !other.is_proxy() && other.bytes != renamed.bytes;
-                if d.images.get(&content_key).is_some_and(conflicts) || renamed_blobs.get(&content_key).is_some_and(conflicts) {
-                    return Err(bad(C, format!("image plate `{name}` cannot be stored after renaming it to `{to}`")));
-                }
-                renamed_keys.insert(key, content_key.clone());
-                renamed_blobs.insert(content_key, renamed);
-            }
-        }
-    }
+    let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {

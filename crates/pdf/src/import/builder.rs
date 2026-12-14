@@ -174,6 +174,9 @@ impl<'p> Builder<'p> {
         if self.scan.incomplete_indexed_images {
             self.warn(crate::import_image::INCOMPLETE_INDEXED);
         }
+        if self.scan.unbound_type3_mixed_images {
+            self.warn("mixed DeviceN plates in Type 3 glyph images could not be preserved");
+        }
         if self.scan.overprints && self.scan.zero_mode {
             self.warn(OVERPRINT_ZERO_MODE);
         }

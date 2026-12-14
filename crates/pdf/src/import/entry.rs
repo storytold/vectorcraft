@@ -3,7 +3,7 @@ use super::state::Builder;
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
-    PdfError, Rect, Shape, Swatch, all_on, contains, hides_forms, scan_page, white_cover,
+    PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
 };
 use crate::import_text::keep_file_fonts;
 
@@ -334,7 +334,8 @@ fn read_opened(
 
     let sink: Arc<Mutex<Vec<String>>> = Arc::default();
     let incomplete = Arc::new(AtomicBool::new(false));
-    let settings = interpreter_settings(sink.clone(), incomplete.clone());
+    let mut settings = interpreter_settings(sink.clone(), incomplete.clone());
+    ocgs.set_interpreter_visibility(&mut settings, all_on);
 
     let mut doc = Document::new(1.0, 1.0);
     doc.title = "Imported PDF".into();
@@ -654,26 +655,31 @@ fn reopen_with_groups_on(
     ocgs: &mut Ocgs,
     route: bool,
 ) -> Result<(Option<craft::pdf::syntax::Pdf>, bool, Vec<String>), PdfError> {
-    // Content that is off imports as hidden layers: an update of the file turns every group on
-    // (unless a form is hidden by its own group: its art couldn't be told apart).
+    // An update can recover hidden layers when every visibility change can be routed to
+    // a document layer. Keep the original configuration when reopening would change other art.
     let hide = route && ocgs.skips_any();
-    let mut hidden_form = false;
+    let mut visibility_changes = false;
     if hide {
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
-            hidden_form |= hides_forms(page, ocgs, original.decode_limits().max_decoded_stream())?;
-            if hidden_form {
+            visibility_changes |= reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream())?;
+            if visibility_changes {
                 break;
             }
         }
     }
-    let turned_on = (hide && !hidden_form)
+    let turned_on = (hide && !visibility_changes)
         .then(|| all_on(bytes, original))
         .flatten()
         .and_then(|b| crate::pages::open_with_options(&b, opts.password.as_deref(), reader).ok())
         .filter(|p| Ocgs::read(p).list.is_empty());
     let mut notes = vec![];
     if hide && turned_on.is_none() {
-        notes.push("the art of hidden layers couldn't be read and was left out".to_string());
+        let note = if visibility_changes {
+            "the original PDF layer visibility was kept and the art of hidden layers was left out"
+        } else {
+            "the art of hidden layers couldn't be read and was left out"
+        };
+        notes.push(note.to_string());
     }
     let all_on = turned_on.is_some();
     Ok((turned_on, all_on, notes))

@@ -1185,7 +1185,7 @@ fn a_duotone_with_unfiltered_samples_keeps_its_plates() {
 }
 
 #[test]
-fn duplicate_duotone_spaces_with_different_pdf_spacing_keep_the_same_spot() {
+fn duplicate_duotone_spaces_with_equivalent_alternates_keep_the_same_spot() {
     let base = first_extra(1);
     let projection = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
     let image = |space| {
@@ -1194,15 +1194,17 @@ fn duplicate_duotone_spaces_with_different_pdf_spacing_keep_the_same_spot() {
         )
     };
     let first = image(format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 2));
-    let second = image(format!("[/DeviceN [/Black  /SpotRed] /DeviceCMYK {} 0 R]", base + 2));
     let resources = format!("/XObject << /Im1 {base} 0 R /Im2 {} 0 R >>", base + 1);
     let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Im2 Do Q";
-    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
-    let report = import_with_report(&pdf_with(&[page], &[&first, &second, &projection], None), &ImportOptions::default()).unwrap();
-    let images = image_blobs(&report.document);
-    assert_eq!(images.len(), 2);
-    assert!(images.iter().all(|(image, _)| image.is_separated()), "{:?}", report.warnings);
-    assert_eq!(report.document.swatches_iter().filter(|swatch| swatch.spot && swatch.name == "SpotRed").count(), 1);
+    for alternate in ["/DeviceCMYK".to_owned(), format!("{} 0 R", base + 3)] {
+        let second = image(format!("[/DeviceN [/Black  /SpotRed] {alternate} {} 0 R]", base + 2));
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let report = import_with_report(&pdf_with(&[page], &[&first, &second, &projection, "/DeviceCMYK"], None), &ImportOptions::default()).unwrap();
+        let images = image_blobs(&report.document);
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().all(|(image, _)| image.is_separated()), "{alternate}: {:?}", report.warnings);
+        assert_eq!(report.document.swatches_iter().filter(|swatch| swatch.spot && swatch.name == "SpotRed").count(), 1);
+    }
 }
 
 /// The same duotone drawn plainly and inside an isolated transparency group: the plain drawing
@@ -2103,6 +2105,234 @@ fn named_pattern_images_report_plate_loss_before_decoding_masks() {
 }
 
 #[test]
+fn hidden_page_images_do_not_contribute_image_color_spaces() {
+    let base = first_extra(1);
+    let group_id = base + 1;
+    let image = format!(
+        "<< /Subtype /Image /OC {group_id} 0 R /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Length 3 >>
+stream
+xyz
+endstream"
+    );
+    let group = "<< /Type /OCG /Name (Image visibility) >>";
+    for (listed, count) in [("OFF", 0), ("ON", 2)] {
+        let catalog = format!("/OCProperties << /OCGs [{group_id} 0 R] /D << /{listed} [{group_id} 0 R] >> >>");
+        let page = PdfPage {
+            resources: format!("/ColorSpace << /Ink /DeviceRGB >> /Properties << /Hide {group_id} 0 R >> /XObject << /I {base} 0 R >>"),
+            ..PdfPage::new(10.0, 10.0, "/I Do /OC /Hide BDC BI /W 1 /H 1 /CS /Ink /BPC 8 /F /AHx ID FF0000> EI EMC")
+        };
+        let bytes = vectorcraft_testkit::pdf::pdf_with_catalog(&[page], &[&image, group], &catalog, None);
+        let pdf = Pdf::new(Arc::new(bytes)).unwrap();
+        let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+        let mut fonts = crate::import_scan::FontNames::new();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+        assert_eq!(scan.image_spaces.len(), count, "optional content {listed}");
+    }
+}
+
+#[test]
+fn view_usage_controls_named_devicen_image_warnings_with_layers_disabled() {
+    use vectorcraft_testkit::pdf::pdf_with_catalog;
+
+    let base = first_extra(1);
+    let group = base + 2;
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    for (listed, view, event, category, visible) in [
+        ("OFF", "ON", "View", "View", true),
+        ("ON", "OFF", "View", "View", false),
+        ("OFF", "ON", "Print", "View", false),
+        ("ON", "OFF", "View", "Zoom", true),
+    ] {
+        let ocg = format!("<< /Type /OCG /Name (Image) /Usage << /View << /ViewState /{view} >> >> >>");
+        let application = format!("<< /Event /{event} /Category [/{category}] /OCGs [{group} 0 R] >>");
+        let catalog = format!("/OCProperties << /OCGs [{group} 0 R] /D << /{listed} [{group} 0 R] /AS [{} 0 R] >> >>", base + 3);
+        for (attachment, content) in [
+            ("image", "q 10 0 0 10 0 0 cm /Im Do Q"),
+            ("marked content", "q 10 0 0 10 0 0 cm /OC /Layer BDC /Im Do EMC Q"),
+            ("form", "q 10 0 0 10 0 0 cm /Form Do Q"),
+        ] {
+            let oc = format!("/OC {group} 0 R");
+            let image_oc = if attachment == "image" { &oc } else { "" };
+            let image = format!(
+                "<< /Subtype /Image {image_oc} /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\n4080>\nendstream"
+            );
+            let form = format!("<< /Subtype /Form /BBox [0 0 1 1] {oc} /Length 6 >>\nstream\n/Im Do\nendstream");
+            let page = PdfPage {
+                resources: format!(
+                    "/ColorSpace << /Ink [/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R] >> /Properties << /Layer {group} 0 R >> /XObject << /Im {base} 0 R /Form {} 0 R >>",
+                    base + 1,
+                    base + 4,
+                ),
+                ..PdfPage::new(10.0, 10.0, content)
+            };
+            let bytes = pdf_with_catalog(&[page], &[&image, &tint, &ocg, &application, &form], &catalog, None);
+            let report = import_with_report(&bytes, &ImportOptions { layers: false, ..ImportOptions::default() }).unwrap();
+            let images = image_blobs(&report.document);
+            assert_eq!(images.len(), usize::from(visible), "{attachment} /{listed} /{view} /{event} /{category}");
+            // The pinned interpreter does not resolve named color spaces on image XObjects
+            // for ink decoding. The scan can still identify and report the loss of those plates.
+            assert_eq!(
+                report.warnings.iter().filter(|warning| warning.contains("mixed DeviceN")).count(),
+                usize::from(visible),
+                "{attachment} /{listed} /{view} /{event} /{category}: {:?}",
+                report.warnings,
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_pattern_forms_do_not_report_mixed_ink_for_a_visible_rgb_image() {
+    let base = first_extra(1);
+    let image = "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 7 >>
+stream
+FF0000>
+endstream";
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let mixed = format!("[/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R]", base + 1);
+    let rgb = "/DeviceRGB";
+    let group_id = base + 5;
+    let form = |space: &str, optional: &str| {
+        format!(
+            "<< /Subtype /Form /BBox [0 0 1 1] {optional} /Resources << /ColorSpace << /Ink {space} >> /XObject << /Im {base} 0 R >> >> /Length 6 >>
+stream
+/Im Do
+endstream"
+        )
+    };
+    for (attachment, on, auto) in [
+        ("marked", false, false),
+        ("form", false, false),
+        ("image", false, false),
+        ("membership", false, false),
+        ("invalid membership", false, false),
+        ("marked", true, false),
+        ("form", true, false),
+        ("image", true, false),
+        ("membership", true, false),
+        ("membership", true, true),
+        ("marked", false, true),
+    ] {
+        let attach_to_form = matches!(attachment, "form" | "membership" | "invalid membership");
+        let group_key = if matches!(attachment, "membership" | "invalid membership") { group_id + 1 } else { group_id };
+        let optional = if attach_to_form { format!("/OC {group_key} 0 R") } else { String::new() };
+        let membership = if attachment == "invalid membership" {
+            format!("<< /Type /OCMD /OCGs [{group_id} 0 R] /P /AnyOn /VE [/Not {group_id} 0 R 999 0 R] >>")
+        } else {
+            format!("<< /Type /OCMD /OCGs [{group_id} 0 R] /P /AllOff /VE [/And {group_id} 0 R [/Or {group_id} 0 R]] >>")
+        };
+        let mixed_form = form(&mixed, &optional);
+        let rgb_form = form(rgb, "");
+        let drawing = if attachment == "marked" { "q /OC /Hidden BDC /Span BMC /Mixed Do EMC EMC Q /Rgb Do" } else { "/Mixed Do /Rgb Do" };
+        let cell = format!(
+            "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /Properties << /Hidden {group_id} 0 R >> /XObject << /Mixed {} 0 R /Rgb {} 0 R >> >> /Length {} >>
+stream
+{drawing}
+endstream",
+            base + 2, base + 3, drawing.len(),
+        );
+        let listed = if on != auto { "ON" } else { "OFF" };
+        let view = if on { "ON" } else { "OFF" };
+        let group = format!("<< /Type /OCG /Name (Mixed ink) /Usage << /View << /ViewState /{view} >> >> >>");
+        let application = if auto { format!("/AS [<< /Event /View /Category [/View] /OCGs [{group_id} 0 R] >>]") } else { String::new() };
+        let catalog = format!("/OCProperties << /OCGs [{group_id} 0 R] /D << /{listed} [{group_id} 0 R] {application} >> >>");
+        let page =
+            PdfPage { resources: format!("/Pattern << /P {} 0 R >>", base + 4), ..PdfPage::new(10.0, 10.0, "/Pattern cs /P scn 0 0 5 5 re f") };
+        let tagged_image = image.replacen("<< ", &format!("<< /OC {group_id} 0 R "), 1);
+        let image = if attachment == "image" { tagged_image.as_str() } else { image };
+        let bytes =
+            vectorcraft_testkit::pdf::pdf_with_catalog(&[page], &[image, &tint, &mixed_form, &rgb_form, &cell, &group, &membership], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions { layers: false, ..ImportOptions::default() }).unwrap();
+        if attachment != "image" || on {
+            assert_eq!(report.document.patterns.len(), 1);
+        }
+        assert_eq!(
+            report.warnings.iter().any(|warning| warning.contains("mixed DeviceN")),
+            on,
+            "attachment {attachment}, visible {on}, automatic View override {auto}: {:?}",
+            report.warnings,
+        );
+    }
+}
+
+#[test]
+fn type3_probe_budget_does_not_hide_masked_image_plate_loss() {
+    use crate::import_scan::TEST_MAX_NESTED_CONTENT;
+
+    let base = first_extra(1);
+    let image = format!(
+        "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Filter /ASCIIHexDecode /SMask {} 0 R /Length 5 >>\nstream\n4080>\nendstream",
+        base + 2,
+    );
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let alpha = "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n80>\nendstream";
+    let font = format!(
+        "<< /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R >> /Encoding << /Differences [97 /a] >> >>",
+        base + 4,
+    );
+    let drawing = "1000 0 d0 1000 0 0 1000 0 0 cm /Im Do";
+    let glyph = format!(
+        "<< /Resources << /ColorSpace << /Ink [/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R] >> /XObject << /Im {base} 0 R >> >> /Length {} >>\nstream\n{drawing}\nendstream",
+        base + 1,
+        drawing.len(),
+    );
+    let page = PdfPage { resources: format!("/Font << /F {} 0 R >>", base + 3), ..PdfPage::new(50.0, 50.0, "BT /F 20 Tf 5 5 Td (a) Tj ET") };
+    let bytes = pdf_with(&[page], &[&image, &tint, alpha, &font, &glyph], None);
+    for (budget, expected) in [(drawing.len() - 1, None), (drawing.len(), Some("Type 3 glyph images")), (2 * drawing.len(), Some("graphics state"))] {
+        let old = TEST_MAX_NESTED_CONTENT.replace(budget);
+        let report = crate::import::read(&bytes, &ImportOptions::default());
+        TEST_MAX_NESTED_CONTENT.set(old);
+        let report = report.unwrap();
+        let warnings: Vec<_> = report.warnings.iter().filter(|warning| warning.contains("mixed DeviceN")).collect();
+        assert_eq!(warnings.len(), usize::from(expected.is_some()), "{budget}: {:?}", report.warnings);
+        if let Some(expected) = expected {
+            assert!(warnings[0].contains(expected), "{budget}: {:?}", report.warnings);
+        }
+    }
+}
+
+#[test]
+fn type3_binding_only_probes_displayed_procedures_with_ink_diagnostics() {
+    use craft::pdf::interpret::{InterpreterCache, InterpreterSettings};
+
+    let base = first_extra(1);
+    let image = "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Length 0 >>
+stream
+
+endstream";
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let glyph = |mixed| {
+        let drawing = "1000 0 d0 /Im Do";
+        let space = if mixed { format!("[/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R]", base + 1) } else { "/DeviceRGB".into() };
+        format!(
+            "<< /Resources << /ColorSpace << /Ink {space} >> /XObject << /Im {base} 0 R >> >> /Length {} >>
+stream
+{drawing}
+endstream",
+            drawing.len()
+        )
+    };
+    for widths in ["", "/FirstChar 65 /LastChar 68 /Widths [1000 1000 1000 1000]"] {
+        let font = format!(
+            "<< /Subtype /Type3 /FontBBox [0 0 1000 1000] /CharProcs << /A {} 0 R /B {} 0 R /C {} 0 R >> /Encoding << /Differences [65 /A /B /C /A] >> {widths} >>",
+            base + 2,
+            base + 3,
+            base + 4,
+        );
+        let page = PdfPage { resources: format!("/Font << /F {} 0 R >>", base + 5), ..PdfPage::new(10.0, 10.0, "BT /F 1 Tf (ABD) Tj ET") };
+        let bytes = pdf_with(&[page], &[image, &tint, &glyph(true), &glyph(false), &glyph(true), &font], None);
+        let pdf = Pdf::new(Arc::new(bytes)).unwrap();
+        for (budget, bound) in [(1, 0), (1024, 1)] {
+            let mut fonts = crate::import_scan::FontNames::new();
+            let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+            let mut scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+            scan.bind_type3_image_glyphs(pdf.xref(), &InterpreterCache::new(), &InterpreterSettings::default());
+            assert_eq!(scan.bound_type3_glyph_count(), bound, "width table {widths:?}, stream limit {budget}");
+        }
+    }
+}
+
+#[test]
 fn pattern_ink_diagnostics_cache_cells_and_bound_failed_reads() {
     let base = first_extra(1);
     let image = "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
@@ -2138,7 +2368,7 @@ fn pattern_ink_diagnostics_bound_the_number_of_cached_cells() {
     let mut objects = Vec::new();
     for i in 0..count {
         resources.push_str(&format!("/P{i} {} 0 R ", base + i));
-        content.push_str(&format!("/P{i} scn "));
+        content.push_str(&format!("/P{i} scn 0 0 1 1 re f "));
         objects.push(format!(
             "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {} 1] /XStep 1 /YStep 1 /Resources << >> /Length 0 >>\nstream\n\nendstream",
             i + 1
@@ -2153,7 +2383,7 @@ fn pattern_ink_diagnostics_bound_the_number_of_cached_cells() {
     let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
     assert!(!scan.pattern_mixed_images.is_empty());
     assert!(scan.pattern_mixed_images.len() < count);
-    assert!(scan.paints.is_empty());
+    assert_eq!(scan.paints.len(), count);
 }
 
 #[test]
@@ -2203,7 +2433,7 @@ fn a_declined_raster_does_not_reserve_a_spot_name() {
 }
 
 #[test]
-fn a_pattern_first_selected_at_the_depth_limit_is_scanned_when_painted_directly() {
+fn a_pattern_first_encountered_at_the_depth_limit_is_scanned_when_painted_directly() {
     let base = first_extra(1);
     let image = format!(
         "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /SMask {} 0 R /Filter /ASCIIHexDecode /Length 5 >>\nstream\n4080>\nendstream",
@@ -2225,14 +2455,15 @@ fn a_pattern_first_selected_at_the_depth_limit_is_scanned_when_painted_directly(
         // The limit can be reached while entering the cell or while following its image into a form.
         let depth = usize::try_from(crate::import_scan::MAX_DEPTH).unwrap() - usize::from(in_form);
         let cell = if in_form { pattern(&format!("/XObject << /Fm {} 0 R >>", first + depth + 1), "/Fm Do") } else { pattern(&resources, drawing) };
-        let chain: Vec<_> = (0..depth).map(|i| pattern(&format!("/Pattern << /Next {} 0 R >>", first + i + 1), "/Pattern cs /Next scn")).collect();
+        let chain: Vec<_> =
+            (0..depth).map(|i| pattern(&format!("/Pattern << /Next {} 0 R >>", first + i + 1), "/Pattern cs /Next scn 0 0 10 10 re f")).collect();
         let mut objects = vec![image.as_str(), mask, &tint];
         objects.extend(chain.iter().map(String::as_str));
         objects.extend([cell.as_str(), &form]);
         for (paint, warn) in [("", false), ("/P scn 0 0 20 20 re f", true)] {
             let page = PdfPage {
                 resources: format!("/Pattern << /Chain {first} 0 R /P {} 0 R >>", first + depth),
-                ..PdfPage::new(100.0, 100.0, &format!("/Pattern cs /Chain scn {paint}"))
+                ..PdfPage::new(100.0, 100.0, &format!("/Pattern cs /Chain scn 0 0 20 20 re f {paint}"))
             };
             let report = import_with_report(&pdf_with(&[page], &objects, None), &ImportOptions::default()).unwrap();
             assert_eq!(report.warnings.iter().any(|warning| warning.contains("mixed DeviceN")), warn, "in_form={in_form}: {:?}", report.warnings);

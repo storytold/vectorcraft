@@ -9,11 +9,11 @@
 //! is the k-th one painted here (the page's count checks that). To import content that is off as
 //! hidden layers, [`all_on`] gives the file an update that turns every group on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use siphasher::sip128::{Hasher128, SipHasher13};
 
-use crate::import_color::items;
 use craft::pdf::interpret::font::Glyph;
 use craft::pdf::interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
@@ -81,10 +81,11 @@ pub(crate) struct Ocg {
 pub(crate) struct Ocgs {
     pub list: Vec<Ocg>,
     index: HashMap<ObjectIdentifier, usize>,
+    catalog_ids: HashSet<ObjectIdentifier>,
     /// The groups that are off (as the interpreter decides it).
     off: HashSet<ObjectIdentifier>,
     /// The groups whose view state applies when the file opens (an `/AS` entry for viewing).
-    view_auto: HashSet<ObjectIdentifier>,
+    view_overrides: HashMap<ObjectIdentifier, bool>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
 }
@@ -98,12 +99,14 @@ impl Ocgs {
             return o;
         };
         let config = props.get::<Dict<'_>>(b"D").unwrap_or_default();
+        // The PDF has already passed the structural and object validation in pages.
         let refs = |d: &Dict<'_>, key: &[u8]| -> Vec<ObjectIdentifier> {
             d.get::<Array<'_>>(key)
-                .map(|a| items(&a).filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).take(MAX_GROUPS).collect())
+                .map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).take(MAX_GROUPS).collect())
                 .unwrap_or_default()
         };
         let all = refs(&props, b"OCGs");
+        o.catalog_ids.extend(all.iter().copied());
         if config.get::<Name<'_>>(b"BaseState").is_some_and(|n| n.as_ref() == b"OFF") {
             o.off.extend(all.iter().copied());
         }
@@ -111,9 +114,13 @@ impl Ocgs {
             o.off.remove(&id);
         }
         o.off.extend(refs(&config, b"OFF"));
-        let auto = config.get::<Array<'_>>(b"AS").map(|a| a.iter::<Dict<'_>>().take(MAX_GROUPS).collect::<Vec<_>>()).unwrap_or_default();
-        for d in auto.iter().filter(|d| d.get::<Name<'_>>(b"Event").is_some_and(|e| e.as_ref() == b"View")) {
-            o.view_auto.extend(refs(d, b"OCGs"));
+        o.view_overrides = view_overrides(&config, xref);
+        for (&id, &on) in &o.view_overrides {
+            if on {
+                o.off.remove(&id);
+            } else {
+                o.off.insert(id);
+            }
         }
         let locked: HashSet<_> = refs(&config, b"Locked").into_iter().collect();
         for id in all {
@@ -133,11 +140,10 @@ impl Ocgs {
     /// stays where it is first listed. `seen`: the entries read so far.
     fn nest(&mut self, order: &Array<'_>, parent: Option<usize>, depth: usize, xref: &craft::pdf::syntax::xref::XRef, seen: &mut usize) {
         let mut prev = None;
-        for item in items(order) {
+        let mut entries = order.raw_iter();
+        while *seen < 4 * MAX_GROUPS {
+            let Some(item) = entries.next() else { break };
             *seen += 1;
-            if *seen > 4 * MAX_GROUPS {
-                return;
-            }
             let sub = match item {
                 MaybeRef::Ref(r) => {
                     let id = ObjectIdentifier::from(r);
@@ -152,7 +158,7 @@ impl Ocgs {
             if let Some(sub) = sub
                 && depth < MAX_NESTING
             {
-                let label = matches!(items(&sub).next(), Some(MaybeRef::NotRef(Object::String(_))));
+                let label = matches!(sub.raw_iter().next(), Some(MaybeRef::NotRef(Object::String(_))));
                 let under = prev.take().filter(|_| !label).or(parent);
                 self.nest(&sub, under, depth + 1, xref, seen);
             }
@@ -178,12 +184,7 @@ impl Ocgs {
         let print = usage(d, b"Print", b"PrintState") != Some(false);
         // A view state applies when the configuration says so on opening; an off one hides the
         // group all the same (it says how the group is meant to be seen).
-        let view = usage(d, b"View", b"ViewState");
-        let on = match view {
-            Some(v) if self.view_auto.contains(&id) => v,
-            Some(false) => false,
-            _ => !self.off.contains(&id),
-        };
+        let on = usage(d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id);
         let name = if name.is_empty() { format!("Layer {}", self.list.len() + 1) } else { name };
         self.list.push(Ocg { name, on, print, locked, parent: None });
         self.index.insert(id, self.list.len() - 1);
@@ -195,11 +196,20 @@ impl Ocgs {
         self.index.keys().any(|id| self.off.contains(id))
     }
 
+    pub(super) fn set_interpreter_visibility(&self, settings: &mut InterpreterSettings, all_on: bool) {
+        // Use the same View overrides in the scan and the interpreter. An all-on copy has
+        // no optional content configuration, including any View overrides from the original.
+        settings.view_auto_state = false;
+        if !all_on {
+            settings.ocg_overrides = std::sync::Arc::new(self.view_overrides.iter().map(|(id, &on)| (id.obj_number, id.gen_number, on)).collect());
+        }
+    }
+
     /// The group content marked with `/OC` (`d`: the group or membership dictionary, `id` its
     /// object) belongs to: a membership dictionary's first group.
     fn group_of(&mut self, d: &Dict<'_>, id: ObjectIdentifier, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
         if d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD") {
-            let first = d.get::<Array<'_>>(b"OCGs").and_then(|a| items(&a).find_map(|i| i.as_obj_ref())).or_else(|| d.get_ref(b"OCGs"))?;
+            let first = d.get::<Array<'_>>(b"OCGs").and_then(|a| a.raw_iter().find_map(|i| i.as_obj_ref())).or_else(|| d.get_ref(b"OCGs"))?;
             let id = ObjectIdentifier::from(first);
             return self.note(id, &xref.get::<Dict<'_>>(id)?);
         }
@@ -213,6 +223,52 @@ impl Ocgs {
             None => (self.list.len() < MAX_GROUPS).then(|| self.add(id, d, false)),
         }
     }
+
+    fn layer_visible(&self, mut group: Option<usize>) -> bool {
+        for _ in 0..=MAX_NESTING {
+            let Some(layer) = group.and_then(|index| self.list.get(index)) else { return true };
+            if !layer.on {
+                return false;
+            }
+            group = layer.parent;
+        }
+        true
+    }
+}
+
+/// Read recommendations for the View event and View category. Keep the pinned interpreter's
+/// bounds on applications, categories per application, and total group entries.
+fn view_overrides(config: &Dict<'_>, xref: &craft::pdf::syntax::xref::XRef) -> HashMap<ObjectIdentifier, bool> {
+    let mut overrides = HashMap::new();
+    let Some(applications) = config.get::<Array<'_>>(b"AS") else { return overrides };
+    let mut groups_left = 4096;
+    for application in applications.raw_iter().take(256) {
+        let application = match application {
+            MaybeRef::Ref(reference) => xref.get::<Dict<'_>>(reference.into()),
+            MaybeRef::NotRef(Object::Dict(dict)) => Some(dict),
+            _ => None,
+        };
+        let Some(application) = application else { continue };
+        if application.get::<Name<'_>>(b"Event").as_deref() != Some(b"View")
+            || !application.get::<Array<'_>>(b"Category").is_some_and(|categories| {
+                categories.raw_iter().take(16).any(|item| matches!(item, MaybeRef::NotRef(Object::Name(name)) if name.as_ref() == b"View"))
+            })
+        {
+            continue;
+        }
+        let Some(groups) = application.get::<Array<'_>>(b"OCGs") else { continue };
+        for item in groups.raw_iter().take(groups_left) {
+            groups_left -= 1;
+            let Some(id) = item.as_obj_ref().map(ObjectIdentifier::from) else { continue };
+            if let Some(on) = xref.get::<Dict<'_>>(id).and_then(|group| usage(&group, b"View", b"ViewState")) {
+                *overrides.entry(id).or_insert(true) &= on;
+            }
+        }
+        if groups_left == 0 {
+            break;
+        }
+    }
+    overrides
 }
 
 /// The state (`ON` → true, `OFF` → false) group `d`'s usage `category` gives in `key`.
@@ -311,11 +367,24 @@ struct MaskReading<'p> {
     resources: Resources<'p>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ImageState {
+#[derive(Clone)]
+struct TilingPaint<'p> {
+    stream: Rc<Stream<'p>>,
+    depth: u32,
+}
+
+#[derive(Clone, Default)]
+struct ImageState<'p> {
     font: Option<u128>,
-    mask: Option<(usize, u32)>,
+    mask: Option<MaskSelection>,
     text_mode: i64,
+    tiling: [Option<TilingPaint<'p>>; 2],
+}
+
+#[derive(Clone, Copy)]
+enum MaskSelection {
+    Tracked { index: usize, depth: u32 },
+    Untracked,
 }
 
 #[derive(Default)]
@@ -346,6 +415,7 @@ struct Type3ImageFont<'p> {
     resources: Resources<'p>,
     encoding: HashMap<u8, Name<'p>>,
     procedures: HashMap<u128, NestedImageWarnings>,
+    probe_codes: BTreeMap<u8, u128>,
 }
 
 /// One page as the interpreter walks it.
@@ -385,6 +455,8 @@ pub(crate) struct Scan<'p> {
     type3_image_spaces: HashMap<u128, Type3ImageFont<'p>>,
     /// Interpreter glyph key to font and glyph procedure.
     type3_image_glyphs: HashMap<u128, (u128, u128)>,
+    /// A displayed Type 3 procedure supplied a mixed-ink diagnostic without a usable glyph key.
+    pub(crate) unbound_type3_mixed_images: bool,
     /// An Indexed color space is incomplete, possibly preventing any image callback.
     pub incomplete_indexed_images: bool,
     /// Images require transfer-aware decoding on this page.
@@ -418,9 +490,14 @@ impl Scan<'_> {
 }
 
 impl<'p> Scan<'p> {
+    #[cfg(test)]
+    pub(crate) fn bound_type3_glyph_count(&self) -> usize {
+        self.type3_image_glyphs.len()
+    }
+
     /// Type 3 glyph IDs are assigned by the interpreter as names are encountered. Ask the
-    /// same font cache for the keys of encoded procedures before drawing the page. The probe
-    /// receives glyph callbacks without interpreting any glyph artwork.
+    /// same font cache for keys of procedures that supplied diagnostics. One displayed code
+    /// per procedure suffices, since codes for the same procedure share a glyph ID.
     pub(crate) fn bind_type3_image_glyphs(
         &mut self,
         xref: &'p craft::pdf::syntax::xref::XRef,
@@ -434,17 +511,19 @@ impl<'p> Scan<'p> {
             InterpreterSettings { warning_sink: std::sync::Arc::new(|_| {}), extended_warning_sink: std::sync::Arc::new(|_| {}), ..settings.clone() };
         let mut ctx = Context::new(Affine::IDENTITY, Rect::new(0.0, 0.0, 1.0, 1.0), cache, xref, settings);
         for (&font, reading) in &self.type3_image_spaces {
-            if reading.procedures.is_empty() || reading.select.is_empty() {
-                continue;
-            }
-            let mut codes: Vec<_> = reading.encoding.iter().collect();
-            codes.sort_unstable_by_key(|&(&code, _)| code);
-            let Some(keys) = probe_glyph_keys(&reading.select, codes.iter().map(|&(&code, _)| code), &reading.resources, &mut ctx) else { continue };
-            for ((_, name), key) in codes.into_iter().zip(keys) {
-                if let Some(key) = key {
-                    self.type3_image_glyphs.insert(key, (font, hash128(name.as_str())));
+            let mut bound = 0;
+            if !reading.probe_codes.is_empty()
+                && !reading.select.is_empty()
+                && let Some(keys) = probe_glyph_keys(&reading.select, reading.probe_codes.keys().copied(), &reading.resources, &mut ctx)
+            {
+                for (&procedure, key) in reading.probe_codes.values().zip(keys) {
+                    if let Some(key) = key {
+                        self.type3_image_glyphs.insert(key, (font, procedure));
+                        bound += 1;
+                    }
                 }
             }
+            self.unbound_type3_mixed_images |= bound < reading.procedures.len();
         }
     }
 }
@@ -644,8 +723,8 @@ pub(crate) enum TextOverprint {
 
 /// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
 /// fill and stroke inks, and transfer functions for images.
-#[derive(Clone, Copy, Default)]
-struct State {
+#[derive(Clone, Default)]
+struct State<'p> {
     stroke: bool,
     fill: bool,
     /// Overprint mode 1 (nonzero overprint).
@@ -654,7 +733,7 @@ struct State {
     inks: [Inks; 2],
     transfer: bool,
     variable_storage: bool,
-    images: ImageState,
+    images: ImageState<'p>,
 }
 
 /// A marked-content tag as [`Scan::tags`] keeps it: its FNV-1a hash (the tags are only compared,
@@ -677,6 +756,11 @@ thread_local! {
 #[cfg(test)]
 fn max_ops() -> usize {
     TEST_MAX_OPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MAX_NESTED_CONTENT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FORM_CONTENT) };
 }
 
 #[cfg(not(test))]
@@ -719,31 +803,37 @@ fn resource_key(res: &Resources<'_>) -> u128 {
         res.fonts.cache_key(),
         res.patterns.cache_key(),
         res.ext_g_states.cache_key(),
+        res.properties.cache_key(),
         res.parent().map(resource_key),
     ))
 }
 
-fn paints_under_mask(op: &TypedInstruction<'_, '_>) -> bool {
-    matches!(
-        op,
-        TypedInstruction::InlineImage(_)
-            | TypedInstruction::FillPathEvenOdd(_)
-            | TypedInstruction::FillPathNonZero(_)
-            | TypedInstruction::FillPathNonZeroCompatibility(_)
-            | TypedInstruction::StrokePath(_)
-            | TypedInstruction::CloseAndStrokePath(_)
-            | TypedInstruction::FillAndStrokeEvenOdd(_)
-            | TypedInstruction::FillAndStrokeNonZero(_)
-            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
-            | TypedInstruction::CloseFillAndStrokeNonZero(_)
-            | TypedInstruction::Shading(_)
-    )
+/// The sides painted by a path operator. An empty path never uses its selected paint.
+fn path_paint(op: &TypedInstruction<'_, '_>, has_path: &mut bool) -> [bool; 2] {
+    let sides = match op {
+        TypedInstruction::RectPath(_) | TypedInstruction::MoveTo(_) => {
+            *has_path = true;
+            return [false; 2];
+        }
+        TypedInstruction::EndPath(_) => [false; 2],
+        TypedInstruction::FillPathEvenOdd(_) | TypedInstruction::FillPathNonZero(_) | TypedInstruction::FillPathNonZeroCompatibility(_) => {
+            [true, false]
+        }
+        TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_) => [false, true],
+        TypedInstruction::FillAndStrokeEvenOdd(_)
+        | TypedInstruction::FillAndStrokeNonZero(_)
+        | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+        | TypedInstruction::CloseFillAndStrokeNonZero(_) => [true, true],
+        _ => return [false; 2],
+    };
+    if std::mem::take(has_path) { sides } else { [false; 2] }
 }
 
 pub(crate) struct Walker<'w, 'p> {
     ocgs: &'w mut Ocgs,
     /// The groups that are off for the interpreter (none once [`all_on`] turned them on).
     off: HashSet<ObjectIdentifier>,
+    all_on: bool,
     xref: &'p craft::pdf::syntax::xref::XRef,
     pub(crate) fonts: &'w mut FontNames,
     /// The font dictionaries ([`Dict::cache_key`]) whose fonts were noted: a form drawn again with
@@ -756,6 +846,7 @@ pub(crate) struct Walker<'w, 'p> {
     /// The bytes of form content walked so far ([`MAX_FORM_CONTENT`]).
     form_content: usize,
     /// Separate budgets keep nested-image diagnostics out of the page alignment walk.
+    max_nested_content: usize,
     nested_content: usize,
     nested_ops: usize,
     nested_image_notes: usize,
@@ -766,11 +857,11 @@ pub(crate) struct Walker<'w, 'p> {
     mask_indices: HashMap<(ObjectIdentifier, bool, u128), usize>,
     masks: Vec<MaskReading<'p>>,
     out: Scan<'p>,
-    /// A form XObject hidden by its own optional content was met.
-    hidden_form: bool,
+    /// Artwork whose visibility cannot be preserved when reopening without the catalog groups.
+    reopen_unsafe: bool,
     /// The saved graphics states' overprint parameters and inks, the current one last, pushed and
     /// popped as the interpreter does its states.
-    states: Vec<State>,
+    states: Vec<State<'p>>,
     /// The `q`s past [`MAX_STATES`] whose `Q` has not come.
     unkept: usize,
     transfer_seen: bool,
@@ -785,6 +876,32 @@ pub(crate) struct Walker<'w, 'p> {
     inks_cut: bool,
 }
 
+fn marked_content_oc<'p>(property: &Object<'p>, res: &Resources<'p>) -> Option<(Dict<'p>, ObjectIdentifier)> {
+    fn property_oc<'p>(dict: &Dict<'p>, key: &[u8]) -> Option<(Dict<'p>, ObjectIdentifier)> {
+        Some((dict.get::<Dict<'_>>(key).unwrap_or_default(), dict.get_ref(key)?.into()))
+    }
+    match property {
+        Object::Name(name) => property_oc(&res.properties, name.as_ref()),
+        other => property_oc(dict_or_stream(other)?.0, b"OC"),
+    }
+}
+
+fn is_pattern_space(name: &Name<'_>, res: &Resources<'_>) -> bool {
+    match name.as_ref() {
+        b"Pattern" => return true,
+        b"DeviceRGB" | b"RGB" | b"DeviceGray" | b"G" | b"DeviceCMYK" | b"CMYK" | b"CalCMYK" => return false,
+        _ => {}
+    }
+    let pattern = |name: &Name<'_>| name.as_ref() == b"Pattern";
+    match res.get_color_space(name) {
+        Some(Object::Name(name)) => pattern(&name),
+        Some(Object::Array(space)) => {
+            space.raw_iter().next().is_some_and(|entry| matches!(entry, MaybeRef::NotRef(Object::Name(name)) if pattern(&name)))
+        }
+        _ => false,
+    }
+}
+
 impl<'p> Walker<'_, 'p> {
     fn is_visible(&self) -> bool {
         self.visible.last().copied().unwrap_or(true)
@@ -795,18 +912,24 @@ impl<'p> Walker<'_, 'p> {
         self.visible.push(v);
     }
 
-    /// Enter optional content `d` (object `id`): a group, or a membership dictionary whose policy
-    /// decides from its groups.
-    fn begin_oc(&mut self, d: &Dict<'_>, id: Option<ObjectIdentifier>) {
+    /// Evaluate a group or membership dictionary before applying inherited visibility.
+    fn optional_content_visible(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>) -> bool {
+        self.content_visible(d, id, self.all_on)
+    }
+
+    fn content_visible(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, all_on: bool) -> bool {
         let membership = id.is_none() || d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD");
-        let on = match id {
-            Some(id) if !membership => !self.off.contains(&id),
+        match id {
+            Some(id) if !membership => all_on || !self.off.contains(&id),
             _ => {
+                if !all_on && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, 0)) {
+                    return on;
+                }
                 let ids: Vec<ObjectIdentifier> = match d.get::<Array<'_>>(b"OCGs") {
-                    Some(a) => items(&a).filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
+                    Some(a) => a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
                     None => d.get_ref(b"OCGs").map(ObjectIdentifier::from).into_iter().collect(),
                 };
-                let on = |i: &ObjectIdentifier| !self.off.contains(i);
+                let on = |i: &ObjectIdentifier| all_on || !self.off.contains(i);
                 ids.is_empty()
                     || match d.get::<Name<'_>>(b"P").as_deref() {
                         Some(b"AllOn") => ids.iter().all(on),
@@ -815,12 +938,68 @@ impl<'p> Walker<'_, 'p> {
                         _ => ids.iter().any(on),
                     }
             }
-        };
-        self.begin(on);
+        }
     }
 
-    fn state(&self) -> State {
-        self.states.last().copied().unwrap_or_default()
+    fn begin_tagged_content(&mut self, dict: &Dict<'_>, id: ObjectIdentifier) -> Option<usize> {
+        let on = self.optional_content_visible(dict, Some(id));
+        self.begin(on);
+        let group = self.ocgs.group_of(dict, id, self.xref);
+        if !self.all_on && dict.get::<Name<'_>>(b"Type").as_deref() == Some(b"OCMD") {
+            let routed_on = self.ocgs.layer_visible(group);
+            let reopened_on = self.content_visible(dict, Some(id), true);
+            // The builder can route to only one layer at a time. A changed policy cannot
+            // be recovered reliably by its first group, especially across nested tags.
+            self.reopen_unsafe |= on != reopened_on || (reopened_on && self.is_visible() != routed_on);
+            if self.is_visible() && !routed_on {
+                // Visible membership artwork inherits its enclosing route when the first
+                // member's layer would hide it in the original configuration.
+                return None;
+            }
+        }
+        group
+    }
+
+    /// Record artwork that would lose its own visibility state in an all-on reopen.
+    fn note_xobject_visibility(&mut self, dict: &Dict<'_>, inherited: (bool, bool)) -> bool {
+        let (mut visible, mut reopened) = inherited;
+        if let Some(oc) = dict.get::<Dict<'_>>(b"OC") {
+            let id = dict.get_ref(b"OC").map(ObjectIdentifier::from);
+            visible = visible && self.optional_content_visible(&oc, id);
+            reopened = reopened && self.content_visible(&oc, id, true);
+        }
+        self.reopen_unsafe |= !self.all_on && visible != reopened;
+        visible
+    }
+
+    /// A membership dictionary uses its visibility expression before its policy.
+    /// Return no decision for an invalid expression so the ordinary policy still applies.
+    fn visibility_expression(&self, expr: &Array<'_>, depth: usize) -> Option<bool> {
+        const MAX_VISIBILITY_DEPTH: usize = 32;
+        if depth > MAX_VISIBILITY_DEPTH {
+            return None;
+        }
+        let mut entries = expr.raw_iter();
+        let MaybeRef::NotRef(Object::Name(operator)) = entries.next()? else { return None };
+        let mut values = entries.map(|entry| match entry {
+            MaybeRef::Ref(reference) => {
+                let id = reference.into();
+                self.ocgs.catalog_ids.contains(&id).then(|| !self.off.contains(&id))
+            }
+            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, depth + 1),
+            _ => None,
+        });
+        let first = values.next()??;
+        match operator.as_ref() {
+            b"And" => values.try_fold(first, |all, value| Some(all & value?)),
+            b"Or" => values.try_fold(first, |any, value| Some(any | value?)),
+            b"Not" if values.next().is_none() => Some(!first),
+            _ => None,
+        }
+    }
+
+    fn state(&self) -> State<'p> {
+        self.states.last().cloned().unwrap_or_default()
     }
 
     fn save(&mut self) {
@@ -854,7 +1033,6 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         let s = self.state();
-        self.paint_mask(s.images);
         let on = if stroke { s.stroke } else { s.fill };
         self.overprinting(on);
         let k = self.out.paints.len();
@@ -870,7 +1048,7 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         let s = self.state();
-        self.text_images(s.images, op, res, depth);
+        self.text_images(&s.images, op, res, depth);
         self.overprinting(s.fill || s.stroke);
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
         self.text = if self.text == TextOverprint::None || self.text == now { now } else { TextOverprint::Mixed };
@@ -903,24 +1081,50 @@ impl<'p> Walker<'_, 'p> {
         self.ink_of(&res.get_color_space(name)?)
     }
 
-    /// The ink pattern `name` paints in (`scn`, `SCN`): a shading pattern's (a dictionary, where a
-    /// tiling pattern is a stream) is its shading's. Tiling cells are inspected only for image
-    /// diagnostics, without adding their paint operations to the page sequence.
-    fn pattern_ink(&mut self, name: &Name<'_>, res: &Resources<'p>) -> Option<u32> {
-        match res.get_pattern(name)? {
-            Object::Dict(p) => self.shading_ink(&p.get::<Object<'_>>(b"Shading")?),
-            Object::Stream(p) => {
-                self.pattern_images(&p, res, 0);
+    /// A paint selection changes one side of the graphics state. Shading dictionaries
+    /// are returned for the page ink scan, and tiling streams are kept until paint.
+    fn pattern_selection(op: &TypedInstruction<'_, '_>, res: &Resources<'p>) -> Option<(bool, Option<Object<'p>>)> {
+        Some(match op {
+            TypedInstruction::NonStrokeColorNamed(c) => (false, c.1.and_then(|name| res.get_pattern(name))),
+            TypedInstruction::StrokeColorNamed(c) => (true, c.1.and_then(|name| res.get_pattern(name))),
+            TypedInstruction::ColorSpaceNonStroke(cs) if !is_pattern_space(cs.0, res) => (false, None),
+            TypedInstruction::ColorSpaceStroke(cs) if !is_pattern_space(cs.0, res) => (true, None),
+            TypedInstruction::NonStrokeColor(_)
+            | TypedInstruction::NonStrokeColorDeviceGray(_)
+            | TypedInstruction::NonStrokeColorDeviceRgb(_)
+            | TypedInstruction::NonStrokeColorCmyk(_) => (false, None),
+            TypedInstruction::StrokeColor(_)
+            | TypedInstruction::StrokeColorDeviceGray(_)
+            | TypedInstruction::StrokeColorDeviceRgb(_)
+            | TypedInstruction::StrokeColorCmyk(_) => (true, None),
+            _ => return None,
+        })
+    }
+
+    fn set_tiling(slot: &mut Option<TilingPaint<'p>>, pattern: Option<Object<'p>>, depth: u32) -> Option<Dict<'p>> {
+        *slot = None;
+        match pattern {
+            Some(Object::Stream(stream)) => {
+                *slot = Some(TilingPaint { stream: Rc::new(stream), depth });
                 None
             }
+            Some(Object::Dict(shading)) => Some(shading),
             _ => None,
         }
     }
 
-    /// Inspect only image declarations in a tiling cell. Do not decode image samples or masks,
-    /// and do not add the cell's paint operations to the page's alignment sequence.
+    /// Inspect a tiling cell when it paints. Its operations never affect page alignment.
+    fn paint_patterns(&mut self, state: &ImageState<'p>, sides: [bool; 2], parent: &Resources<'p>) {
+        for (used, selection) in sides.into_iter().zip(&state.tiling) {
+            if let (true, Some(tile)) = (used, selection) {
+                self.pattern_images(&tile.stream, parent, tile.depth);
+            }
+        }
+    }
+
     fn pattern_images(&mut self, pattern: &Stream<'p>, parent: &Resources<'p>, depth: u32) {
         if depth >= MAX_DEPTH {
+            self.reopen_unsafe = true;
             return;
         }
         let key = pattern.cache_key();
@@ -929,6 +1133,7 @@ impl<'p> Walker<'_, 'p> {
                 return;
             }
         } else if self.out.pattern_mixed_images.len() >= MAX_INKS {
+            self.reopen_unsafe = true;
             return;
         }
         // Enter before descending to break cycles. A shallower visit can read forms that
@@ -936,40 +1141,92 @@ impl<'p> Walker<'_, 'p> {
         let previous = self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: HashSet::new() });
         let resources = Resources::from_scope(Some(pattern.dict().get::<Dict<'_>>(b"Resources").unwrap_or_default()), parent.clone());
         let mut spaces = ScopedImageSpaces { mixed: previous.map_or_else(HashSet::new, |read| read.images), ..ScopedImageSpaces::default() };
-        self.nested_stream_images(pattern, &resources, depth, &mut spaces, ImageState::default());
+        self.scan_nested_stream(pattern, &resources, depth, &mut spaces, ImageState::default());
         self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: spaces.mixed });
     }
 
-    fn nested_stream_images(&mut self, stream: &Stream<'p>, res: &Resources<'p>, depth: u32, images: &mut ScopedImageSpaces, mut state: ImageState) {
-        if depth >= MAX_DEPTH || self.nested_ops >= self.max_ops || self.nested_content >= MAX_FORM_CONTENT {
-            return;
+    /// A partial read can still supply ink diagnostics, but cannot certify an all-on reopen.
+    fn scan_nested_stream(
+        &mut self,
+        stream: &Stream<'p>,
+        res: &Resources<'p>,
+        depth: u32,
+        images: &mut ScopedImageSpaces,
+        state: ImageState<'p>,
+    ) -> Option<usize> {
+        let decoded = self.nested_stream_images(stream, res, depth, images, state);
+        self.reopen_unsafe |= decoded.is_none();
+        decoded
+    }
+
+    fn nested_stream_images(
+        &mut self,
+        stream: &Stream<'p>,
+        res: &Resources<'p>,
+        depth: u32,
+        images: &mut ScopedImageSpaces,
+        mut state: ImageState<'p>,
+    ) -> Option<usize> {
+        if depth >= MAX_DEPTH || self.nested_ops >= self.max_ops || self.nested_content >= self.max_nested_content {
+            return None;
         }
-        let remaining = MAX_FORM_CONTENT.saturating_sub(self.nested_content).min(self.max_form_bytes);
-        let Ok(data) = stream.decoded_within(remaining) else {
-            return;
-        };
+        let remaining = self.max_nested_content.saturating_sub(self.nested_content).min(self.max_form_bytes);
+        let data = stream.decoded_within(remaining).ok()?;
         // Unfiltered streams can borrow their full bytes even when the decode limit is smaller.
         if data.len() > remaining {
-            return;
+            return None;
         }
         self.nested_content = self.nested_content.saturating_add(data.len());
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
+        let mut visibility = Vec::new();
+        let mut has_path = false;
         let mut iter = TypedIter::new(&data);
         while let Some(op) = iter.next() {
             self.nested_ops += 1;
             if self.nested_ops > self.max_ops {
-                return;
+                return None;
             }
-            if paints_under_mask(&op) {
-                self.paint_mask(state);
+            let (visible, reopened) = visibility.last().copied().unwrap_or((true, true));
+            let sides = path_paint(&op, &mut has_path);
+            let paint = sides != [false; 2] || matches!(op, TypedInstruction::Shading(_));
+            if visible && paint {
+                self.paint_mask(state.mask);
+                self.paint_patterns(&state, sides, res);
+            }
+            // The builder does not route marked content in pattern cells, masks or glyphs
+            // to document layers. Keep its original visibility in the nested artwork.
+            self.reopen_unsafe |= visible != reopened
+                && (paint
+                    || matches!(
+                        op,
+                        TypedInstruction::ShowText(_)
+                            | TypedInstruction::ShowTexts(_)
+                            | TypedInstruction::NextLineAndShowText(_)
+                            | TypedInstruction::ShowTextWithParameters(_)
+                    ));
+            if let Some((stroke, selection)) = Self::pattern_selection(&op, res) {
+                Self::set_tiling(&mut state.tiling[usize::from(stroke)], selection, depth + 1);
             }
             match op {
-                TypedInstruction::InlineImage(i) => self.nested_image_inks(i.0, res, images),
-                TypedInstruction::XObject(x) => self.nested_xobject_images(x.0, res, depth, images, state),
-                TypedInstruction::NonStrokeColorNamed(c) => self.nested_pattern_images(c.1, res, depth),
-                TypedInstruction::StrokeColorNamed(c) => self.nested_pattern_images(c.1, res, depth),
-                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push(state),
+                TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                    let pair = marked_content_oc(bdc.1, res).map_or((visible, reopened), |(dict, id)| {
+                        (visible && self.optional_content_visible(&dict, Some(id)), reopened && self.content_visible(&dict, Some(id), true))
+                    });
+                    visibility.push(pair);
+                }
+                TypedInstruction::BeginMarkedContent(_) => visibility.push((visible, reopened)),
+                TypedInstruction::EndMarkedContent(_) => {
+                    visibility.pop();
+                }
+                TypedInstruction::InlineImage(i) if self.note_xobject_visibility(i.0.dict(), (visible, reopened)) => {
+                    self.paint_image_mask(i.0.dict(), state.mask);
+                    self.nested_image_inks(i.0, res, images);
+                }
+                TypedInstruction::XObject(x) if visible || reopened => {
+                    self.nested_xobject_images(x.0, res, depth, images, &state, (visible, reopened));
+                }
+                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push(state.clone()),
                 TypedInstruction::SaveState(_) => skipped_saves += 1,
                 TypedInstruction::RestoreState(_) if skipped_saves > 0 => skipped_saves -= 1,
                 TypedInstruction::RestoreState(_) => state = saved.pop().unwrap_or(state),
@@ -983,32 +1240,43 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::ShowText(_)
                 | TypedInstruction::ShowTexts(_)
                 | TypedInstruction::NextLineAndShowText(_)
-                | TypedInstruction::ShowTextWithParameters(_) => self.text_images(state, &op, res, depth + 1),
+                | TypedInstruction::ShowTextWithParameters(_)
+                    if visible =>
+                {
+                    self.text_images(&state, &op, res, depth + 1)
+                }
                 _ => {}
             }
         }
+        // A bounded filtered decode may return a prefix at the limit.
+        ((data.len() < remaining || stream.filters().is_empty()) && blank_tail(data.get(iter.committed()..).unwrap_or_default()))
+            .then_some(data.len())
     }
 
-    fn nested_xobject_images(&mut self, name: &Name<'_>, res: &Resources<'p>, depth: u32, images: &mut ScopedImageSpaces, state: ImageState) {
+    fn nested_xobject_images(
+        &mut self,
+        name: &Name<'_>,
+        res: &Resources<'p>,
+        depth: u32,
+        images: &mut ScopedImageSpaces,
+        state: &ImageState<'p>,
+        visible: (bool, bool),
+    ) {
         let Some(st) = res.get_x_object(name) else { return };
         let dict = st.dict();
         match dict.get::<Name<'_>>(b"Subtype").as_deref() {
-            Some(b"Image") => {
-                self.paint_mask(state);
+            Some(b"Image") if self.note_xobject_visibility(dict, visible) => {
+                self.paint_image_mask(dict, state.mask);
                 self.nested_image_inks(&st, res, images);
             }
-            Some(b"Form") if dict.get::<[f32; 4]>(b"BBox").is_some() => {
+            Some(b"Form") if dict.get::<[f32; 4]>(b"BBox").is_some() && self.note_xobject_visibility(dict, visible) => {
                 let resources = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
                 let inner = Resources::from_scope(resources, res.clone());
-                self.nested_stream_images(&st, &inner, depth + 1, images, state);
+                let mut state = state.clone();
+                self.enter_form_mask(dict, &mut state.mask);
+                self.scan_nested_stream(&st, &inner, depth + 1, images, state);
             }
             _ => {}
-        }
-    }
-
-    fn nested_pattern_images(&mut self, name: Option<&Name<'_>>, res: &Resources<'p>, depth: u32) {
-        if let Some(Object::Stream(pattern)) = name.and_then(|name| res.get_pattern(name)) {
-            self.pattern_images(&pattern, res, depth + 1);
         }
     }
 
@@ -1024,16 +1292,17 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn begin_nested_image_read(&mut self, scope: NestedImageRead, resources: u128, depth: u32) -> bool {
-        if depth >= MAX_DEPTH {
-            return false;
-        }
         let at_capacity = self.nested_image_reads.len() >= MAX_INKS;
         match self.nested_image_reads.entry((scope, resources)) {
             std::collections::hash_map::Entry::Occupied(mut read) if *read.get() > depth => *read.get_mut() = depth,
             std::collections::hash_map::Entry::Vacant(read) if !at_capacity => {
                 read.insert(depth);
             }
-            _ => return false,
+            std::collections::hash_map::Entry::Vacant(_) => {
+                self.reopen_unsafe = true;
+                return false;
+            }
+            std::collections::hash_map::Entry::Occupied(_) => return false,
         }
         true
     }
@@ -1044,12 +1313,12 @@ impl<'p> Walker<'_, 'p> {
         if self.selected_fonts.len() < MAX_INKS {
             self.selected_fonts.entry(key).or_insert_with(|| SelectedType3 { font, select: font_selection(name, operator), resources: res.clone() });
         }
-        self.selected_fonts.contains_key(&key).then_some(key)
+        Some(key)
     }
 
-    fn graphics_state_images(&mut self, selection: &mut ImageState, name: &Name<'_>, state: &Dict<'p>, res: &Resources<'p>, depth: u32) {
+    fn graphics_state_images(&mut self, selection: &mut ImageState<'p>, name: &Name<'_>, state: &Dict<'p>, res: &Resources<'p>, depth: u32) {
         if state.contains_key(b"SMask") && state.get::<Name<'_>>(b"SMask").is_none_or(|name| name.as_ref() == b"None") {
-            selection.mask = self.select_mask(state, res).map(|index| (index, depth));
+            selection.mask = self.select_mask(state, res, depth);
         }
         let font = state.get::<Array<'_>>(b"Font").and_then(|font| {
             let mut entries = font.iter::<Object<'_>>();
@@ -1062,10 +1331,12 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    fn text_images(&mut self, state: ImageState, op: &TypedInstruction<'_, '_>, parent: &Resources<'p>, depth: u32) {
+    fn text_images(&mut self, state: &ImageState<'p>, op: &TypedInstruction<'_, '_>, parent: &Resources<'p>, depth: u32) {
         // Type 3 glyphs ignore clipping-only mode and still draw. Invisible text
         // draws neither the glyph procedure nor its current mask.
-        if state.text_mode == 3 || (state.font.is_none() && (state.mask.is_none() || state.text_mode == 7)) {
+        if state.text_mode == 3
+            || (state.font.is_none() && (state.text_mode == 7 || (state.mask.is_none() && state.tiling.iter().all(Option::is_none))))
+        {
             return;
         }
         let mut codes = [false; 256];
@@ -1095,7 +1366,13 @@ impl<'p> Walker<'_, 'p> {
             _ => return,
         }
         if has_text {
-            self.paint_mask(state);
+            self.paint_mask(state.mask);
+            let sides = match (state.font, state.text_mode) {
+                (None, 1 | 5) => [false, true],
+                (None, 2 | 6) => [true, true],
+                _ => [true, false],
+            };
+            self.paint_patterns(state, sides, parent);
             if let Some(font) = state.font {
                 self.shown_type3(font, &unique, parent, depth);
             }
@@ -1103,16 +1380,23 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn shown_type3(&mut self, key: u128, codes: &[u8], parent: &Resources<'p>, depth: u32) {
-        if depth >= MAX_DEPTH || self.nested_ops >= self.max_ops || self.nested_content >= MAX_FORM_CONTENT {
+        let Some(selected) = self.selected_fonts.get(&key).cloned() else {
+            self.reopen_unsafe = true;
             return;
-        }
-        let Some(selected) = self.selected_fonts.get(&key).cloned() else { return };
+        };
         let Some(procedures) = selected.font.get::<Dict<'_>>(b"CharProcs") else { return };
         if !self.out.type3_image_spaces.contains_key(&key) {
             let encoding = self.type3_encoding(&selected.font, &procedures, &selected.resources);
-            self.out
-                .type3_image_spaces
-                .insert(key, Type3ImageFont { select: selected.select, resources: selected.resources, encoding, procedures: HashMap::new() });
+            self.out.type3_image_spaces.insert(
+                key,
+                Type3ImageFont {
+                    select: selected.select,
+                    resources: selected.resources,
+                    encoding,
+                    procedures: HashMap::new(),
+                    probe_codes: BTreeMap::new(),
+                },
+            );
         }
         let font_resources = selected.font.get::<Dict<'_>>(b"Resources");
         for &code in codes {
@@ -1125,21 +1409,62 @@ impl<'p> Walker<'_, 'p> {
                 continue;
             }
             let mut spaces = ScopedImageSpaces::default();
-            self.nested_stream_images(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
-            if !spaces.mixed.is_empty()
-                && let Some(font) = self.out.type3_image_spaces.get_mut(&key)
-            {
-                font.procedures.entry(procedure).or_default().record(spaces);
+            let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
+            if !spaces.mixed.is_empty() {
+                self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
             }
         }
     }
 
+    fn note_type3_procedure(
+        &mut self,
+        key: u128,
+        (code, procedure): (u8, u128),
+        spaces: ScopedImageSpaces,
+        dict: &Dict<'_>,
+        stream: &Stream<'_>,
+        decoded: Option<usize>,
+    ) {
+        let Some(font) = self.out.type3_image_spaces.get_mut(&key) else { return };
+        font.procedures.entry(procedure).or_default().record(spaces);
+        if font.probe_codes.values().any(|bound| *bound == procedure) {
+            return;
+        }
+        // Type 3 fonts with a width table advance without reading any procedure artwork.
+        let explicit_widths =
+            dict.get::<usize>(b"FirstChar").is_some() && dict.get::<usize>(b"LastChar").is_some() && dict.get::<Array<'_>>(b"Widths").is_some();
+        // Otherwise binding can decode this procedure once more. Charge its decoded length
+        // and the maximum size of intermediate filter results to the nested scan budget.
+        let cost = if explicit_widths {
+            Some(0)
+        } else {
+            decoded.map(|bytes| bytes.saturating_add(stream.filters().len().saturating_sub(1).saturating_mul(self.max_form_bytes)))
+        };
+        if let Some(cost) = cost.filter(|cost| *cost <= self.max_nested_content.saturating_sub(self.nested_content)) {
+            self.nested_content += cost;
+            font.probe_codes.insert(code, procedure);
+        }
+    }
+
     fn type3_encoding(&mut self, font: &Dict<'p>, procedures: &Dict<'p>, res: &Resources<'p>) -> HashMap<u8, Name<'p>> {
-        let Some(differences) = type3_differences(font) else { return HashMap::new() };
+        let Some(differences) = type3_differences(font) else {
+            self.reopen_unsafe = true;
+            return HashMap::new();
+        };
         let mut encoding = if let Some(base) = type3_base_encoding(font) {
             let limit = MAX_INKS.saturating_sub(self.type3_base_names).min(1024);
-            let names: Vec<_> = procedures.keys().take(limit).filter(|name| name.as_ref().len() <= MAX_NAME_BYTES).collect();
-            self.type3_base_names += names.len();
+            let mut keys = procedures.keys();
+            let names: Vec<_> = keys
+                .by_ref()
+                .take(limit)
+                .filter(|name| {
+                    self.type3_base_names += 1;
+                    let fits = name.as_ref().len() <= MAX_NAME_BYTES;
+                    self.reopen_unsafe |= !fits;
+                    fits
+                })
+                .collect();
+            self.reopen_unsafe |= keys.next().is_some();
             base_procedures(&base, &names, self.xref, res)
         } else {
             let mut encoding = HashMap::new();
@@ -1153,7 +1478,7 @@ impl<'p> Walker<'_, 'p> {
         encoding
     }
 
-    fn select_mask(&mut self, state: &Dict<'p>, res: &Resources<'p>) -> Option<usize> {
+    fn select_mask(&mut self, state: &Dict<'p>, res: &Resources<'p>, depth: u32) -> Option<MaskSelection> {
         let mask = state.get::<Dict<'_>>(b"SMask")?;
         let luminosity = match mask.get::<Name<'_>>(b"S").as_deref() {
             Some(b"Luminosity") => true,
@@ -1166,24 +1491,50 @@ impl<'p> Walker<'_, 'p> {
         let resources = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let resources = Resources::from_scope(resources, res.clone());
         let key = (id, luminosity, resource_key(&resources));
-        if self.masks.len() >= MAX_INKS {
-            return self.mask_indices.get(&key).copied();
+        if let Some(&index) = self.mask_indices.get(&key) {
+            return Some(MaskSelection::Tracked { index, depth });
         }
-        Some(*self.mask_indices.entry(key).or_insert_with(|| {
-            let index = self.masks.len();
-            self.masks.push(MaskReading { id, luminosity, stream, resources });
-            index
-        }))
+        if self.masks.len() >= MAX_INKS {
+            return Some(MaskSelection::Untracked);
+        }
+        let index = self.masks.len();
+        self.masks.push(MaskReading { id, luminosity, stream, resources });
+        self.mask_indices.insert(key, index);
+        Some(MaskSelection::Tracked { index, depth })
     }
 
-    fn paint_mask(&mut self, state: ImageState) {
-        let Some((index, depth)) = state.mask else { return };
+    /// A transparency form composites through the inherited mask and clears it for its children.
+    fn enter_form_mask(&mut self, dict: &Dict<'_>, mask: &mut Option<MaskSelection>) {
+        if mask.is_some() && dict.get::<Dict<'_>>(b"Group").is_some() {
+            self.paint_mask(mask.take());
+        }
+    }
+
+    fn paint_image_mask(&mut self, dict: &Dict<'_>, mask: Option<MaskSelection>) {
+        // The interpreter discards the graphics-state mask for images with their own transparency.
+        if mask.is_some() && ![b"SMask".as_slice(), b"Mask", b"SMaskInData"].into_iter().any(|key| dict.contains_key(key)) {
+            self.paint_mask(mask);
+        }
+    }
+
+    fn paint_mask(&mut self, selection: Option<MaskSelection>) {
+        let (index, depth) = match selection {
+            Some(MaskSelection::Tracked { index, depth }) => (index, depth),
+            Some(MaskSelection::Untracked) => {
+                self.reopen_unsafe = true;
+                return;
+            }
+            None => return,
+        };
         // As with the resources, the interpreter starts the mask from where it
         // was selected, even if a deeper form paints through it.
         if self.begin_nested_image_read(NestedImageRead::Mask(index), 0, depth) {
             let Some(reading) = self.masks.get(index).cloned() else { return };
+            if !self.note_xobject_visibility(reading.stream.dict(), (true, true)) {
+                return;
+            }
             let mut spaces = ScopedImageSpaces::default();
-            self.nested_stream_images(&reading.stream, &reading.resources, depth, &mut spaces, ImageState::default());
+            self.scan_nested_stream(&reading.stream, &reading.resources, depth, &mut spaces, ImageState::default());
             // Still discover nested masks and fonts in alpha artwork. Only a luminosity
             // mask uses the colors of its own images.
             if reading.luminosity {
@@ -1281,14 +1632,22 @@ impl<'p> Walker<'_, 'p> {
         *self.out.cmyk_defaults.entry(id).or_default() |= default;
     }
 
-    fn walk(&mut self, data: &[u8], res: &Resources<'p>, depth: u32) {
+    fn walk_form(&mut self, data: &[u8], res: &Resources<'p>, dict: &Dict<'_>, depth: u32) {
         let mut iter = TypedIter::new(data);
         self.note_fonts(res);
         // The interpreter saves the state for each content stream, and restores what the stream
         // left saved when it ends.
         let saved = self.states.len();
         self.save();
-        self.walk_ops(&mut iter, res, depth);
+        let mut mask = self.state().images.mask;
+        self.enter_form_mask(dict, &mut mask);
+        if self.states.len() > saved
+            && let Some(state) = self.states.last_mut()
+        {
+            state.images.mask = mask;
+        }
+        let mut has_path = false;
+        self.walk_ops(&mut iter, res, depth, &mut has_path);
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
         self.states.truncate(saved);
     }
@@ -1304,10 +1663,11 @@ impl<'p> Walker<'_, 'p> {
         let mut window = Vec::new();
         let limit = max_window();
         let mut exhausted = false;
+        let mut has_path = false;
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0);
+                self.walk_ops(&mut ops, resources, 0, &mut has_path);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -1341,32 +1701,33 @@ impl<'p> Walker<'_, 'p> {
         self.states.truncate(saved);
     }
 
-    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32) {
+    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, has_path: &mut bool) {
         while let Some(op) = iter.next() {
             self.ops += 1;
             if self.ops > self.max_ops || self.out.tags.len() >= MAX_TAGS {
                 self.out.cut = true;
                 return;
             }
+            let sides = path_paint(&op, has_path);
+            if self.is_visible() && sides != [false; 2] {
+                let images = self.state().images;
+                self.paint_mask(images.mask);
+                self.paint_patterns(&images, sides, res);
+            }
+            if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
+                && let Some(state) = self.states.last_mut()
+            {
+                let shading = Self::set_tiling(&mut state.images.tiling[usize::from(stroke)], selection, depth);
+                let ink = shading.and_then(|dict| self.shading_ink(&dict.get::<Object<'_>>(b"Shading")?));
+                self.set_pattern(stroke, ink);
+            }
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
-                    let oc = match bdc.1 {
-                        Object::Name(n) => {
-                            res.properties.get_ref(n.as_ref()).map(|r| (res.properties.get::<Dict<'_>>(n.as_ref()).unwrap_or_default(), r))
-                        }
-                        o => dict_or_stream(o)
-                            .and_then(|(props, _)| props.get_ref(b"OC").map(|r| (props.get::<Dict<'_>>(b"OC").unwrap_or_default(), r))),
-                    };
-                    let group = match oc {
-                        Some((d, r)) => {
-                            let id = ObjectIdentifier::from(r);
-                            self.begin_oc(&d, Some(id));
-                            self.ocgs.group_of(&d, id, self.xref)
-                        }
-                        None => {
-                            self.begin(true);
-                            None
-                        }
+                    let group = if let Some((dict, id)) = marked_content_oc(bdc.1, res) {
+                        self.begin_tagged_content(&dict, id)
+                    } else {
+                        self.begin(true);
+                        None
                     };
                     self.out.tags.push((tag_key(bdc.0.as_ref()), group));
                 }
@@ -1433,6 +1794,9 @@ impl<'p> Walker<'_, 'p> {
                 // fill in a state of its own, in the shading's ink.
                 TypedInstruction::Shading(s) => {
                     if let Some(sh) = res.get_shading(s.0) {
+                        if self.is_visible() {
+                            self.paint_mask(self.state().images.mask);
+                        }
                         let ink = self.shading_ink(&sh);
                         self.save();
                         self.set_pattern(false, ink);
@@ -1448,19 +1812,6 @@ impl<'p> Walker<'_, 'p> {
                     let ink = self.space_ink(cs.0, res);
                     self.set_space(true, ink);
                 }
-                // A pattern by name; without one, `scn` sets a color in the space set before.
-                TypedInstruction::NonStrokeColorNamed(c) => {
-                    if let Some(name) = c.1 {
-                        let ink = self.pattern_ink(name, res);
-                        self.set_pattern(false, ink);
-                    }
-                }
-                TypedInstruction::StrokeColorNamed(c) => {
-                    if let Some(name) = c.1 {
-                        let ink = self.pattern_ink(name, res);
-                        self.set_pattern(true, ink);
-                    }
-                }
                 TypedInstruction::NonStrokeColorDeviceGray(_)
                 | TypedInstruction::NonStrokeColorDeviceRgb(_)
                 | TypedInstruction::NonStrokeColorCmyk(_) => {
@@ -1473,10 +1824,8 @@ impl<'p> Walker<'_, 'p> {
                 | TypedInstruction::ShowTexts(_)
                 | TypedInstruction::NextLineAndShowText(_)
                 | TypedInstruction::ShowTextWithParameters(_) => self.shown(&op, res, depth),
-                TypedInstruction::InlineImage(i) => {
-                    if self.is_visible() {
-                        self.paint_mask(self.state().images);
-                    }
+                TypedInstruction::InlineImage(i) if self.is_visible() && self.note_xobject_visibility(i.0.dict(), (true, true)) => {
+                    self.paint_image_mask(i.0.dict(), self.state().images.mask);
                     self.drawn_image(i.0, res);
                 }
                 TypedInstruction::XObject(x) => {
@@ -1486,11 +1835,16 @@ impl<'p> Walker<'_, 'p> {
                     let Some(s) = res.get_x_object(x.0) else { continue };
                     let d = s.dict();
                     if d.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Image") {
-                        self.paint_mask(self.state().images);
-                        self.drawn_image(&s, res);
+                        if self.note_xobject_visibility(d, (true, true)) {
+                            self.paint_image_mask(d, self.state().images.mask);
+                            self.drawn_image(&s, res);
+                        }
                         continue;
                     }
                     if d.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Form") || d.get::<[f32; 4]>(b"BBox").is_none() {
+                        continue;
+                    }
+                    if !self.note_xobject_visibility(d, (true, true)) {
                         continue;
                     }
                     if depth >= MAX_DEPTH {
@@ -1512,24 +1866,21 @@ impl<'p> Walker<'_, 'p> {
                         self.out.cut = true;
                         return;
                     }
-                    let oc = d.get::<Dict<'_>>(b"OC");
-                    if let Some(oc) = &oc {
-                        self.begin_oc(oc, d.get_ref(b"OC").map(ObjectIdentifier::from));
-                        self.hidden_form |= !self.is_visible();
+                    // A form with no resources uses the resources of the enclosing scope.
+                    let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
+                    let inner = Resources::from_scope(own, res.clone());
+                    let mark = d.get::<Dict<'_>>(b"OC").is_some();
+                    if mark {
+                        self.begin(true);
                     }
-                    if self.is_visible() {
-                        // (Its own resources, or without any those of what draws it: as the interpreter reads them.)
-                        let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
-                        let inner = Resources::from_scope(own, res.clone());
-                        self.save();
-                        self.walk(data.as_ref(), &inner, depth + 1);
-                        self.restore();
-                        if self.out.cut {
-                            return;
-                        }
-                    }
-                    if oc.is_some() {
+                    self.save();
+                    self.walk_form(data.as_ref(), &inner, d, depth + 1);
+                    self.restore();
+                    if mark {
                         self.visible.pop();
+                    }
+                    if self.out.cut {
+                        return;
                     }
                 }
                 _ => {}
@@ -1886,6 +2237,7 @@ pub(crate) fn walk_page<'w, 'p>(
     let mut w = Walker {
         ocgs,
         off,
+        all_on,
         xref: page.xref(),
         fonts,
         font_dicts: HashSet::new(),
@@ -1894,6 +2246,10 @@ pub(crate) fn walk_page<'w, 'p>(
         max_ops: max_ops(),
         max_form_bytes,
         form_content: 0,
+        #[cfg(not(test))]
+        max_nested_content: MAX_FORM_CONTENT,
+        #[cfg(test)]
+        max_nested_content: TEST_MAX_NESTED_CONTENT.get(),
         nested_content: 0,
         nested_ops: 0,
         nested_image_notes: 0,
@@ -1903,7 +2259,7 @@ pub(crate) fn walk_page<'w, 'p>(
         mask_indices: HashMap::new(),
         masks: Vec::new(),
         out: Scan::default(),
-        hidden_form: false,
+        reopen_unsafe: false,
         states: vec![State::default()],
         unkept: 0,
         transfer_seen: false,
@@ -1923,12 +2279,11 @@ pub(crate) fn walk_page<'w, 'p>(
     w
 }
 
-/// Does `page` draw a form XObject that is off by its own optional content (not a marked-content
-/// sequence)? Its art couldn't be told apart by group once every group is on.
-pub(crate) fn hides_forms(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize) -> Result<bool, PdfError> {
+/// Would reopening change visibility that the builder cannot retain through layer routing?
+pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
     let walk = walk_page(page, ocgs, false, &mut fonts, max_form_bytes);
-    if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.hidden_form) }
+    if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.reopen_unsafe) }
 }
 
 /// `bytes` with an update appended that drops the catalog's `/OCProperties`, so every group
