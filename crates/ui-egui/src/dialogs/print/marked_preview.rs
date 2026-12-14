@@ -18,7 +18,6 @@ pub(super) struct MarkedTexture {
     marks_doc: Document,
     ink: DRect,
     raster: Option<(DRect, TextureHandle)>,
-    drag: Vec2,
 }
 
 impl MarkedTexture {
@@ -52,24 +51,6 @@ impl MarkedTexture {
         let texture = ctx.load_texture("print-preview-marks", marks, TextureOptions::LINEAR);
         self.raster = Some((region, texture));
         Ok(self.raster.clone())
-    }
-
-    fn drag_offset(&mut self, moves: &EditEvents<Pos2>) -> Vec2 {
-        match moves.last() {
-            Some(EditEvent::Update { value, .. }) => {
-                self.drag = *value - self.art.0.min;
-                self.drag
-            }
-            Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
-                self.drag = Vec2::ZERO;
-                *after - self.art.0.min
-            }
-            Some(EditEvent::Cancel { .. }) => {
-                self.drag = Vec2::ZERO;
-                self.drag
-            }
-            _ => self.drag,
-        }
     }
 }
 
@@ -180,9 +161,26 @@ impl egui::Plugin for SheetPaint {
 }
 
 pub(super) fn prepare_frame(ctx: &Context, open: &mut Open, moves: &EditEvents<Pos2>) {
+    // The widget paints before the dialog pump applies a commit, so paint this frame at its final proposal.
+    let position = match moves.last() {
+        Some(EditEvent::Update { value, .. }) => {
+            let position = Some(*value);
+            open.drag_position = position;
+            position
+        }
+        Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
+            open.drag_position = None;
+            Some(*after)
+        }
+        Some(EditEvent::Begin { .. } | EditEvent::Cancel { .. }) => {
+            open.drag_position = None;
+            None
+        }
+        _ => open.drag_position,
+    };
     let Some(cached) = open.marked.as_mut() else { return };
     let Ok(Some(picture)) = &mut cached.result else { return };
-    let offset = picture.drag_offset(moves);
+    let offset = position.map_or(Vec2::ZERO, |position| position - picture.art.0.min);
     let raster = match picture.raster_for(ctx, offset) {
         Ok(Some(raster)) => raster,
         Ok(None) => return,
@@ -277,7 +275,6 @@ fn compose(
         marks_doc,
         ink,
         raster: None,
-        drag: Vec2::ZERO,
     };
     picture.raster_for(ctx, Vec2::ZERO)?;
     // egui takes its pass-end hooks before drawing. Install before the next pass,
@@ -537,9 +534,14 @@ mod tests {
     fn marked_preview_drag_starts_on_artwork_and_can_reveal_marks_past_the_artwork_edge() {
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
+        let dir = vectorcraft_testkit::TempDir::new("marks-drag-ppd");
+        let path = dir.join("paper.ppd");
+        let ppd = "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[400 500]\"\n";
+        std::fs::write(&path, ppd).unwrap();
         app.session.execute("file.info", &json!({"title": "Long print title ".repeat(256)})).unwrap();
         app.dialogs().unwrap().with(|host| {
             let print = host.get_mut::<HostedPrint>().unwrap();
+            print.set_field("ppd.path", path.to_string_lossy().into_owned().into());
             print.set_field("marks.pageInfo", true.into());
             print.set_field("marks.trim", true.into());
         });
@@ -574,10 +576,19 @@ mod tests {
         frame(&mut app, vec![pointer_button(start, true)]);
         let dragged = frame(&mut app, vec![egui::Event::PointerMoved(moved)]);
         let picture = current_picture(&app);
-        let mark_texture = &picture.raster.as_ref().unwrap().1;
-        let marks = painted_marks(&dragged, mark_texture.id()).expect("the trim marks remain visible when the artwork leaves the paper");
+        let mark_texture = picture.raster.as_ref().unwrap().1.id();
+        let art_texture = picture.art.1.id();
+        let marks = painted_marks(&dragged, mark_texture).expect("the trim marks remain visible when the artwork leaves the paper");
         let bounds = marks.calc_bounds();
         assert!(bounds.is_positive() && bounds.right() <= paper_right + 0.5, "visible dragged marks stay within the paper edge");
+        // Change the watched file without changing its layout or moving the pointer.
+        std::fs::write(&path, format!("{ppd}\n")).unwrap();
+        frame(&mut app, vec![]);
+        let refreshed = frame(&mut app, vec![]);
+        let picture = current_picture(&app);
+        assert_ne!(picture.art.1.id(), art_texture, "the PPD refresh replaced the artwork texture");
+        let marks = painted_marks(&refreshed, picture.raster.as_ref().unwrap().1.id()).expect("the replacement keeps the stationary drag");
+        assert_eq!(marks.calc_bounds(), bounds, "marks stay aligned across the refresh");
         frame(&mut app, vec![pointer_button(moved, false)]);
         assert_ne!(placement(&app), before, "dragging from the artwork still commits placement");
     }
@@ -599,6 +610,39 @@ mod tests {
         delays.lock().unwrap().clear();
         assert!(picture(&app, &mut open, &bad_layout, 0, area, || start + PPD_RETRY / 2, art).is_none());
         assert!(delays.lock().unwrap().contains(&(PPD_RETRY / 2)), "an intervening frame keeps the original retry deadline armed");
+    }
+
+    #[test]
+    fn marked_preview_drag_recovers_after_a_mark_render_failure_and_can_cancel() {
+        use craft::behavior::{CancelReason, GestureId, Mixed};
+
+        let (mut app, mut open) = app();
+        let ctx = app.ui_ctx.as_ref().unwrap();
+        let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"trim": true}}})).unwrap();
+        let area = rect_of_art().translate(egui::vec2(50.0, 50.0));
+        let start = PpdInstant::now();
+        let mut bad_layout = pv["layout"].clone();
+        bad_layout["settings"] = Value::Null;
+        assert!(picture(&app, &mut open, &bad_layout, 0, area, || start, art).is_none());
+        assert!(failed(&open));
+
+        let gesture = GestureId::new(1);
+        let proposed = area.min + egui::vec2(20.0, 10.0);
+        let update = [EditEvent::update(gesture, proposed)].into_iter().collect();
+        prepare_frame(ctx, &mut open, &update);
+        let rebuilt_area = area.translate(egui::vec2(5.0, 0.0));
+        assert!(picture(&app, &mut open, &pv["layout"], 0, rebuilt_area, || start, art).is_some());
+
+        let painter = ctx.plugin_opt::<SheetPaint>().unwrap();
+        let painted_position = || painter.lock().pending.take().unwrap().1.art_box.min;
+        prepare_frame(ctx, &mut open, &EditEvents::new());
+        assert_eq!(painted_position(), proposed, "recovered marks use the proposal relative to the rebuilt artwork box");
+
+        let cancel = [EditEvent::cancel(gesture, CancelReason::Escape, Some(Mixed::Same(area.min)))].into_iter().collect();
+        prepare_frame(ctx, &mut open, &cancel);
+        assert_eq!(painted_position(), rebuilt_area.min);
+        prepare_frame(ctx, &mut open, &EditEvents::new());
+        assert_eq!(painted_position(), rebuilt_area.min, "cancel clears the proposal for subsequent frames");
     }
 
     fn rect_of_art() -> Rect {

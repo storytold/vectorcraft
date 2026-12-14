@@ -125,6 +125,8 @@ struct Open {
     /// The picture of the art, with what it was made for.
     art: Option<(ArtKey, egui::TextureHandle)>,
     marked: Option<marked_preview::Picture>,
+    /// The live top-left of the artwork in paper points, independent of the picture cache.
+    drag_position: Option<egui::Pos2>,
     marks_warning: bool,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
@@ -480,6 +482,7 @@ fn start(
         editing,
         art: None,
         marked: None,
+        drag_position: None,
         marks_warning: false,
         preview: None,
         preview_failed: None,
@@ -842,6 +845,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
     }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
+        open.drag_position = None;
         open.marks_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
@@ -903,6 +907,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let has_doc = app.session.active().is_some();
     let sheet = pv.as_ref().ok().and_then(|v| print_sheet(app, open, v, d.sheet, &d.settings));
+    if sheet.is_none() {
+        open.drag_position = None;
+    }
     announce_marks_warning(ctx, open, sheet.is_some());
     let message = match pv {
         _ if sheet.is_some() => None,
