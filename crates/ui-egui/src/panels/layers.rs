@@ -458,4 +458,6 @@ fn listed_when_opened(tree: &DocLayers<'_>, filter: &LayerFilter, id: NodeId) ->
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_drop;
+#[cfg(test)]
 mod tests_reveal;

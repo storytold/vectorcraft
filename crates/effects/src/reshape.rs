@@ -733,19 +733,16 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 /// The glyph outlines of type `t` in text space with its underline and strikethrough bars: one
 /// path per run, and all of them as one.
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath) {
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    let (runs, all, ..) = laid_out(t, &layout);
+    let (runs, all, ..) = laid_out(t);
     (runs, all)
 }
 
-/// [`glyph_outlines`], the bounds of `t`'s layout in text space, and its colour glyphs, which have
+/// [`glyph_outlines`], the layout of `t` in text space, and its colour glyphs, which have
 /// no outlines, placed in the document with their runs: bitmap glyphs (emoji) as images holding
 /// their pixels, then COLR and SVG glyphs as their art, as the renderer paints them.
-fn laid_out(
-    t: &vectorcraft_doc::TextObject,
-    layout: &vectorcraft_text::TextLayout,
-) -> (Vec<kurbo::BezPath>, kurbo::BezPath, Rect, Vec<(usize, Node)>) {
+fn laid_out(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath, vectorcraft_text::TextLayout, Vec<(usize, Node)>) {
     let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, t);
     let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
     let mut all = kurbo::BezPath::new();
     // Ruby (furigana) glyphs are painted with their base text's run, as the renderer paints them.
@@ -756,7 +753,7 @@ fn laid_out(
         all.extend(g.outline.iter());
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
         if let Some(r) = runs.get_mut(run) {
             r.extend(bar.iter());
         }
@@ -764,7 +761,7 @@ fn laid_out(
     }
     let images = layout.glyphs.iter().filter_map(|g| Some((g.run, g.placed_image_node(t.xf)?)));
     let colours = images.chain(layout.glyphs.iter().filter_map(|g| Some((g.run, g.placed_colour(t.xf)?)))).collect();
-    (runs, all, layout.bounds, colours)
+    (runs, all, layout, colours)
 }
 
 /// Paint `piece`, a piece of type's outline in text space (glyphs, ruby glyphs or an underline or
@@ -835,29 +832,35 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
 /// bounding box of those bounds in the document. The group is marked as type's outlines
 /// ([`vectorcraft_doc::NodeExtras::type_outlines`]).
 pub fn outline_text(n: &Node) -> Option<Node> {
-    outline_text_art(None, n, |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
+    outline_text_with_frame(n, true)
 }
 
-/// Outline glyphs and give each inline graphic to `place_inline`, with the text renderer's transform.
+/// Glyph artwork for clipping excludes the frame, even when the type has geometry effects.
+pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<Node> {
+    outline_text_art(None, n, include_frame, |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
+}
+
+/// Outline type with its painted frame and give each inline graphic to `place_inline`,
+/// with the text renderer's transform.
 /// Stop outlining if the placement callback returns an error.
 pub fn outline_text_with_inlines<E>(
     doc: &Document,
     n: &Node,
     place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
-    outline_text_art(Some(doc), n, place_inline)
+    outline_text_art(Some(doc), n, true, place_inline)
 }
 
 fn outline_text_art<E>(
     doc: Option<&Document>,
     n: &Node,
+    include_frame: bool,
     mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
     let resolved = doc.map(|doc| doc.inline_resolved(t));
     let t = resolved.as_deref().unwrap_or(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    let (runs, all, bounds, colours) = laid_out(t, &layout);
+    let (runs, all, vectorcraft_text::TextLayout { bounds, inlines, .. }, colours) = laid_out(t);
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
@@ -881,10 +884,10 @@ fn outline_text_art<E>(
         children.insert(0, glyphs(below));
     }
     if let Some(doc) = doc
-        && !layout.inlines.is_empty()
+        && !inlines.is_empty()
     {
         let symbols = doc.symbol_boxes();
-        for inline in &layout.inlines {
+        for inline in &inlines {
             let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
             let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
             let xf = t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol);
@@ -893,6 +896,10 @@ fn outline_text_art<E>(
     }
     if !all.elements().is_empty() && !above.is_empty() {
         children.push(glyphs(above));
+    }
+    // Shared outline consumers include 3D profiles: nondrawing frames supply no geometry.
+    if include_frame && let Some(frame) = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints)) {
+        children.insert(0, Arc::new(frame));
     }
     let mut g = Node::group(n.id, children);
     g.extras_mut().type_outlines = true;
@@ -957,6 +964,10 @@ fn outline_art_with(
         _ => return None,
     };
     outline_nested_text(paint_doc, &mut art, false);
+    if matches!(n.kind, NodeKind::Text(_)) && !geometry_effects(n).is_empty() {
+        // The frame's and runs' effects shape their own art before the whole type's effects.
+        crate::group::members_as_drawn(paint_doc, &mut art);
+    }
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         // The instance's own geometry effects reshape what the symbol's members draw.
         if !geometry_effects(n).is_empty() {
@@ -1074,7 +1085,7 @@ pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }
-    let o = outline_text(t)?;
+    let o = outline_text_with_frame(t, false)?;
     Some(Node { visible: t.visible, ..o })
 }
 
@@ -1093,6 +1104,42 @@ pub(crate) fn clip_region_path(clip: &Node) -> Option<Node> {
     Some(p)
 }
 
+/// Separate a group's or layer's clipping type into its glyph region and painted artwork.
+/// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
+/// above it. Effects
+/// remain live for the caller to evaluate. Source ids are retained until evaluation finishes.
+pub fn separate_type_clip(n: &Node) -> Option<Node> {
+    let (first, rest) = n.children()?.split_first()?;
+    if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    let paint = first.clip_paint();
+    let Some(clip) = clip_region_path(first) else {
+        let mut m = n.clone();
+        let guides = &rest[Node::guide_run_start(rest)..];
+        *m.children_mut()? = paint.background.map(Arc::new).into_iter().chain(guides.iter().cloned()).collect();
+        m.set_clips(false);
+        return Some(m);
+    };
+    let mut m = n.clone();
+    let members = std::iter::once(Arc::new(clip)).chain(paint.fill.map(Arc::new)).chain(rest.iter().cloned()).collect();
+    let stroke = paint.stroke;
+    if stroke.is_none() && paint.background.is_none() {
+        *m.children_mut()? = members;
+        return Some(m);
+    }
+    let mut members = members;
+    let guides = members.split_off(Node::guide_run_start(&members));
+    let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
+    knockout_inside(&mut m, &mut inner);
+    if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
+        *children =
+            paint.background.map(Arc::new).into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke.map(Arc::new)).chain(guides).collect();
+        *clip = false;
+    }
+    Some(m)
+}
+
 /// Knockout Group for clip group `m` turned into a group around `inner`, a clip group of its
 /// members, and its clipping path's strokes: `inner` takes `m`'s setting, so the clipped art knocks
 /// out as before, and `m` is set Off so the strokes paint over it, as the renderer draws them. A
@@ -1104,19 +1151,18 @@ pub(crate) fn knockout_inside(m: &mut Node, inner: &mut Node) {
     }
 }
 
-/// The clip group in `n` when `n` is a group or layer that [`paint_type_clip`] made of a clip
-/// group and its clipping type's strokes: a group that does not clip whose first member is a clip
-/// group with `n`'s id and whose second member has the id of that clip group's clipping path. The
-/// clip group's region is what `n` stands for, as the clip group it was made from: the strokes
-/// paint outside it and add nothing to its outline ([`crate::member_shapes`]) or its bounds
-/// ([`clip_bounds`]).
+/// The inner glyph clip in a wrapper made by [`paint_type_clip`]: it keeps the container's id,
+/// while background frame artwork and character strokes keep the clipping text's id outside it.
+/// The inner region determines clipping geometry; the surrounding paint does not enlarge it.
 pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
     }
-    let [inner, stroke, ..] = n.children()?.as_slice() else { return None };
-    let clip = inner.children()?.first()?;
-    (inner.clips() && inner.id == n.id && stroke.id == clip.id && !stroke.clips()).then_some(&**inner)
+    let children = n.children()?;
+    children.iter().find_map(|inner| {
+        let clip = inner.children()?.first()?;
+        (inner.clips() && inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips())).then_some(&**inner)
+    })
 }
 
 /// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group or layer in it that
@@ -1176,9 +1222,11 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// ([`Node::clip_paint`]), make it the art the canvas draws for it: a path of the region the type
 /// clips to clips ([`clip_region_path`]), its fills as art ([`as_art`]) paint behind the clipped
 /// art inside the clip, and its strokes as art paint over it, outside the clip. Each part is the
-/// type's art with only those fills or strokes, their own geometry effects applied. With strokes,
-/// `n` becomes a group (keeping its id, name, visibility and transparency) that holds a clip group
-/// of the clipping path, the fills and the other members, with `n`'s id, then the strokes; a
+/// type's art with only those fills or strokes, their own geometry effects applied. With frame
+/// artwork or character strokes, `n` becomes a group (keeping its id, name, visibility and
+/// transparency) that holds a clip group
+/// of the clipping path, the character fills and the other members, with `n`'s id, then the strokes.
+/// Frame artwork paints before that clip group; a
 /// clipping layer keeps its ruler guides last. [`knockout_inside`] sets the Knockout Group of both,
 /// and [`painted_clip_inner`] finds that clip group. The other members stay as they are. Hidden
 /// type paints nothing.
@@ -1188,10 +1236,18 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         return;
     }
     let paint = first.clip_paint();
-    if paint.fill.is_none() && paint.stroke.is_none() {
+    if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return;
     }
-    let Some(clip) = clip_region_path(first) else { return };
+    let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
+    let Some(clip) = clip_region_path(first) else {
+        if let Some(children) = n.children_mut() {
+            let guides = children.split_off(Node::guide_run_start(children));
+            *children = background.into_iter().chain(guides).collect();
+        }
+        n.set_clips(false);
+        return;
+    };
     let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
     let (fill, stroke) = (art(paint.fill), art(paint.stroke));
     let id = n.id;
@@ -1201,12 +1257,14 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if let Some(fill) = fill {
         ch.insert(1, fill);
     }
-    let Some(stroke) = stroke else { return };
+    if background.is_none() && stroke.is_none() {
+        return;
+    }
     let guides = ch.split_off(Node::guide_run_start(ch));
     let mut inner = Node::new(id, NodeKind::Group { children: std::mem::take(ch), clip: true });
     knockout_inside(n, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind {
-        *children = [Arc::new(inner), stroke].into_iter().chain(guides).collect();
+        *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
 }
@@ -3678,7 +3736,8 @@ fn group_marks(
             let layer = matches!(n.kind, NodeKind::Layer { .. });
             // A clip group whose clipping type's strokes paint around it is measured as that clip
             // group: the strokes outside the clip do not widen it ([`clip_bounds`]).
-            let clip = *clip || painted_clip_inner(n).is_some();
+            let inner = painted_clip_inner(n);
+            let clip_index = inner.and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner))).or((*clip).then_some(0));
             let skip = children.len().saturating_sub(n.editing_children().len());
             let (mut bounds, mut held) = (None, false);
             for (i, c) in children.iter().enumerate() {
@@ -3689,7 +3748,7 @@ fn group_marks(
                 }
                 at.pop();
                 // Only members measured in the bounds hold the group's gradients in place.
-                let counts = if clip { i == 0 } else { i >= skip && (c.visible || !layer) };
+                let counts = if let Some(index) = clip_index { i == index } else { i >= skip && (c.visible || !layer) };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
                     held |= h;
@@ -4197,4 +4256,26 @@ fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
     } else {
         NodeKind::Path { path, rule, live: None, clipping, guide: false }
     };
+}
+
+#[cfg(test)]
+mod review11_marks {
+    use super::*;
+
+    /// Wrapper and ancestor gradients measure the inner clip even when the frame comes first.
+    #[test]
+    fn review11_wrapper_gradient_bounds() {
+        let shape = |id, r| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let frame = shape(1, Rect::new(0.0, 0.0, 200.0, 100.0));
+        let glyphs = shape(1, Rect::new(20.0, 20.0, 40.0, 60.0));
+        let mut inner = Node::group(NodeId(2), vec![glyphs]);
+        inner.set_clips(true);
+        let wrapper = Node::group(NodeId(2), vec![frame, Arc::new(inner)]);
+        let ancestor = Node::group(NodeId(3), vec![Arc::new(wrapper)]);
+        let actual = group_marks(&ancestor, &mut vec![], &HashSet::new(), None, &mut vec![]).0;
+        assert_eq!(actual, clip_bounds(&ancestor));
+        assert!(actual.unwrap().width() < 200.0);
+        let empty = Node::group(NodeId(4), vec![]);
+        assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+    }
 }

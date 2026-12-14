@@ -8,6 +8,21 @@ use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
 use crate::*;
 
 #[test]
+fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
+    let key = "keepDrawingToolDuringSelectionHold";
+    let legacy: Prefs = serde_json::from_value(json!({"ctrlClickSelectsBehind": false})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.to_json()[key], json!(true));
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+#[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 64, "height": 64})).unwrap();

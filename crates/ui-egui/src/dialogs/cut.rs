@@ -100,6 +100,7 @@ const PANEL: &str = "__panel";
 /// The panel setting rows, which are not remembered.
 const PANEL_KEYS: [&str; 5] = ["panelBladeOffset", "panelForce", "panelQuality", "panelSmoothing", "panelAutoUnroll"];
 /// The `panelBladeOffset` value that leaves the panel's blade offset as it is.
+#[cfg(not(target_arch = "wasm32"))]
 const KEEP: &str = "keep";
 /// Why a panel button pressed by automation reads or writes nothing.
 const PANEL_BY_PERSON: &str = "Only the person at the keyboard can read or write a cutter's panel settings";
@@ -340,9 +341,12 @@ pub(crate) struct Open {
     panel_target: [Option<FieldValue>; 7],
 }
 
-/// What a panel request that ended well brought back.
+/// What a panel request that ended well brought back. The web build starts no panel request, so
+/// there the enum has no variants.
 enum PanelDone {
+    #[cfg(not(target_arch = "wasm32"))]
     Read(vectorcraft_cut::panel::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Wrote,
 }
 
@@ -381,6 +385,24 @@ impl Drop for Sending {
     /// A send stops when its dialog closes.
     fn drop(&mut self) {
         self.control.cancel();
+    }
+}
+
+fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), String> {
+    if app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        return Err(tl!("Wait for the canceled cutter operation to finish.").into());
+    }
+    app.canceled_cut_worker = None;
+    Ok(())
+}
+
+fn close_open(app: &mut VectorcraftApp, mut open: Open) {
+    // Dropping the job requests cancellation. Keep the handle until the worker releases its connection.
+    if let Some(sending) = &mut open.sending {
+        app.status(closed_while_sending(sending));
+        app.canceled_cut_worker = sending.thread.take();
+    } else if let Some(panel) = &mut open.panel {
+        app.canceled_cut_worker = panel.thread.take();
     }
 }
 
@@ -714,8 +736,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("no document".into());
     }
     // Keep an open dialog's progress and result while a send or panel request is running.
-    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
-        return Ok(Value::Null);
+    if is_open(app) {
+        if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
+            return Ok(Value::Null);
+        }
+    } else if let Some(closed) = app.cut_dialog.take() {
+        close_open(app, closed);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
@@ -780,6 +806,7 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    require_canceled_worker_finished(app)?;
     // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
@@ -901,6 +928,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// a value is missing, or the job is refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err("a job is being sent already".into());
@@ -1068,6 +1096,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     use vectorcraft_cut::panel;
 
     sync_panel_target(app);
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(PANEL_WHILE_SENDING.into());
@@ -1165,7 +1194,9 @@ fn show_panel(app: &mut VectorcraftApp) {
         }
     }
     let state = match result {
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Read(report)) => {
             let c = report.conditions;
             let mut unread = report.unread;
@@ -1275,8 +1306,10 @@ fn sync_panel_target(app: &mut VectorcraftApp) {
         return;
     }
     open.panel_target = target;
-    // Dropping the request cancels it and prevents a late reply after switching back.
-    open.panel = None;
+    // Dropping the request prevents a late reply after switching back, but its worker may still be active.
+    if let Some(mut panel) = open.panel.take() {
+        app.canceled_cut_worker = panel.thread.take();
+    }
     for key in PANEL_KEYS.into_iter().chain([PANEL]) {
         set_field(app, key, None);
     }
@@ -1296,17 +1329,17 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.take() else { return };
-    let Some(dialogs) = app.dialogs() else { return };
-    let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
-        // The dialog closed: a send still running is canceled as `open` drops, and the status
-        // line says how far it got.
-        if let Some(sending) = &open.sending {
-            app.status(closed_while_sending(sending));
-        }
+    let Some(action) =
+        app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
+    else {
+        close_open(app, open);
         return;
     };
     let catalog = Arc::clone(&open.catalog);
-    let Some(fields) = fields_of(app) else { return };
+    let Some(fields) = fields_of(app) else {
+        close_open(app, open);
+        return;
+    };
     app.cut_dialog = Some(open);
     let fields = sync_machine(app, fields);
     // A Dry Run refusal stays shown when the preview below is made again in the same frame.

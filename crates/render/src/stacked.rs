@@ -272,7 +272,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some((clip, rest)) = children.split_first() else { return };
             let paint = clip.clip_paint();
-            if paint.fill.is_some() || paint.stroke.is_some() {
+            if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 return;
             }
             clips.push(clip.clone());

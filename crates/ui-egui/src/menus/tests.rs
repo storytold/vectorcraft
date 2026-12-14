@@ -2232,6 +2232,105 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
 }
 
 #[test]
+fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
+    for os in [egui::os::OperatingSystem::Windows, egui::os::OperatingSystem::Mac] {
+        check_selection_tools_toggle_during_hold(os);
+    }
+}
+
+fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut app = app_with_a_rectangle();
+    let ctx = crate::testing::ui_context();
+    ctx.set_os(os);
+    let mac_cmd = os == egui::os::OperatingSystem::Mac;
+    let hold = egui::Modifiers { ctrl: !mac_cmd, mac_cmd, command: true, ..Default::default() };
+    let cmd = Mods { cmd: true, ..Default::default() };
+    let frame = |app: &mut VectorcraftApp, modifiers, mut events: Vec<egui::Event>| {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() });
+    };
+    let toggle = |app: &mut VectorcraftApp| app.run("tool.switchSelectionTools", json!({})).unwrap();
+
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "a saved preference missing the key keeps the ordinary permanent switch");
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    app.run("prefs.set", json!({"key": "keepDrawingToolDuringSelectionHold", "value": true})).unwrap();
+
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let before = app.session.active().unwrap().history.undo.len();
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"));
+    let view = app.view_info();
+    let pointer = |kind| PointerEvent { mods: cmd, ..PointerEvent::new(kind, 20.0, 20.0) };
+    app.session.pointer(&pointer(PointerKind::Down), view).unwrap();
+    assert_eq!(app.session.tool_id(), "directSelection");
+    let _ = toggle(&mut app);
+    assert_eq!(app.session.tool_id(), "directSelection", "the held pointer keeps its tool");
+    app.session.pointer(&pointer(PointerKind::Up), view).unwrap();
+    assert_eq!(app.session.tool_id(), "rectangle");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "a pointer release is still the same modifier hold");
+
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a new hold has the usual borrowed tool");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    crate::testing::app_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() },
+    );
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "focus loss clears a choice whose release may be missed");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "{os:?}: the command still switches tools when the key is up");
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "directSelection"}), "{os:?}: explicit Selection still switches permanently");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
+
+    let shortcut = if mac_cmd { "Cmd+Shift+F7" } else { "Ctrl+Shift+F7" };
+    app.run("shortcuts.set", json!({"id": "tool.switchSelectionTools", "shortcut": shortcut})).unwrap();
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
+    assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
+    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    frame(
+        &mut app,
+        hold,
+        vec![
+            egui::Event::ModifiersChanged(shift_hold),
+            key(true),
+            key(false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::ModifiersChanged(hold),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
+    assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+
+    app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"));
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "Group Selection has the same switch direction as an explicit choice");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
+}
+
+#[test]
 fn join_menu_follows_the_paths_the_action_can_join() {
     let mut app = app_with_a_rectangle();
     let context_has_join = |app: &VectorcraftApp| context_entries(app).iter().any(|entry| entry.command.as_deref() == Some("path.join"));
