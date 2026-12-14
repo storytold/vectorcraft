@@ -84,6 +84,7 @@ impl RepeaterShapes {
 
 /// Return the original guide and successive parallel contours. Positive spacing grows
 /// the contour and negative spacing shrinks it, regardless of its winding direction.
+/// A single original ring does not require a winding sign; offsets do.
 /// An invalid guide or excessive work returns `None`.
 pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<BezPath>> {
     if !(spacing.is_finite() && spacing != 0.0 && guide.is_finite())
@@ -95,7 +96,13 @@ pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<B
     let area = guide.area();
     let bounds = guide.bounding_box();
     let radius = 0.5 * bounds.width().min(bounds.height());
-    if !(area.is_finite() && area != 0.0 && radius > 0.0) || count.saturating_mul(guide.elements().len()) > MAX_REPEATER_CELLS {
+    // Inward rings at or beyond the collapse radius cannot generate a contour.
+    let count = if spacing < 0.0 { count.min((radius / -spacing).ceil() as usize) } else { count };
+    if !(area.is_finite() && radius.is_finite() && radius > 0.0)
+        || (area == 0.0 && count > 1)
+        || guide.elements().len() > MAX_REPEATER_CELLS
+        || (spacing > 0.0 && count.saturating_mul(guide.elements().len()) > MAX_REPEATER_CELLS)
+    {
         return None;
     }
     let mut result = Vec::new();
@@ -105,12 +112,25 @@ pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<B
         if distance <= -radius {
             break;
         }
-        let contour = if index == 0 { guide.clone() } else { offset_guide(guide, -area.signum() * distance) };
-        used = used.saturating_add(contour.elements().len());
-        if contour.elements().is_empty() || used > MAX_REPEATER_CELLS {
+        let contour = if index == 0 {
+            guide.clone()
+        } else if distance < 0.0 {
+            // Offset the filled region so inverted parts and collapsed lobes disappear.
+            craft_pathops::try_offset_path(&craft_geom::PathData::from_bezpath(guide), distance, craft_pathops::Join::Miter, 4.0).ok()?.to_bezpath()
+        } else {
+            offset_guide(guide, -area.signum() * distance)
+        };
+        if contour.elements().is_empty() {
+            if distance < 0.0 {
+                break;
+            }
             return None;
         }
-        if contour.area() * area.signum() <= 0.0 {
+        used = used.saturating_add(contour.elements().len());
+        if used > MAX_REPEATER_CELLS {
+            return None;
+        }
+        if index > 0 && contour.area().abs() <= 0.0 {
             break;
         }
         result.push(contour);
@@ -122,6 +142,75 @@ pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<B
 mod tests {
     use super::shape_guides;
     use craft_geom::{BezPath, Rect, Shape};
+
+    #[test]
+    fn single_ring_accepts_canceling_lobes() {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        for point in [(20.0, 20.0), (0.0, 20.0), (20.0, 0.0)] {
+            guide.line_to(point);
+        }
+        guide.close_path();
+        assert_eq!(shape_guides(&guide, 3.0, 1).unwrap(), vec![guide.clone()]);
+        assert!(shape_guides(&guide, 3.0, 2).is_none(), "ambiguous winding cannot choose offset direction");
+        let mut open = BezPath::new();
+        open.move_to((0.0, 0.0));
+        open.line_to((20.0, 20.0));
+        assert!(shape_guides(&open, 3.0, 1).is_none());
+    }
+
+    #[test]
+    fn collapsed_rings_do_not_consume_the_contour_budget() {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        for i in 1..100 {
+            let angle = i as f64 * std::f64::consts::TAU / 100.0;
+            guide.line_to((10.0 + 10.0 * angle.cos(), 10.0 + 10.0 * angle.sin()));
+        }
+        guide.close_path();
+        assert_eq!(shape_guides(&guide, -20.0, 1024).unwrap(), vec![guide.clone()]);
+        assert!(shape_guides(&guide, 1.0, super::MAX_REPEATER_CELLS).is_none());
+    }
+
+    #[test]
+    fn inward_guides_keep_both_windings_and_stop_after_erosion() {
+        let mut reversed = BezPath::new();
+        reversed.move_to((0.0, 0.0));
+        for point in [(0.0, 20.0), (40.0, 20.0), (40.0, 0.0)] {
+            reversed.line_to(point);
+        }
+        reversed.close_path();
+        let forward = Rect::new(0.0, 0.0, 40.0, 20.0).to_path(0.01);
+        for guide in [&forward, &reversed] {
+            let rings = shape_guides(guide, -3.0, 2).unwrap();
+            assert_eq!(rings.len(), 2);
+            assert!(guide.bounding_box().contains_rect(rings[1].bounding_box()));
+            assert!(rings[1].area().abs() < guide.area().abs());
+        }
+        let mut diagonal = BezPath::new();
+        diagonal.move_to((0.0, 0.0));
+        for point in [(40.0, 40.0), (38.0, 42.0), (-2.0, 2.0)] {
+            diagonal.line_to(point);
+        }
+        diagonal.close_path();
+        assert_eq!(shape_guides(&diagonal, -3.0, 2).unwrap().len(), 1, "thin diagonal erodes before its bounds collapse");
+    }
+
+    #[test]
+    fn inward_guides_remove_collapsed_spurs() {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        for point in [(20.0, 0.0), (20.0, 8.0), (30.0, 8.0), (30.0, 12.0), (20.0, 12.0), (20.0, 20.0), (0.0, 20.0)] {
+            guide.line_to(point);
+        }
+        guide.close_path();
+        let contours = shape_guides(&guide, -3.0, 2).unwrap();
+        assert_eq!(contours.len(), 2);
+        let inner = contours[1].bounding_box();
+        assert!(inner.width() > 0.0 && inner.height() > 0.0);
+        assert!(inner.x1 <= 20.0, "collapsed spur must be removed: {inner:?}");
+        assert!(shape_guides(&guide, f64::NAN, 2).is_none());
+    }
 
     #[test]
     fn outward_offsets_grow_for_either_winding_direction() {

@@ -922,7 +922,7 @@ fn template_instances(
     let mut remaining = MAX_REPEATER_WORK;
     let mut result = Vec::new();
     let source_frame = grid.source_frame();
-    for placement in template.placements(candidates, sources)? {
+    for placement in template.placements(candidates, sources, grid.reverse_rows)? {
         remaining = remaining.checked_sub(1)?;
         let area = placement.area_transform.transform_rect_bbox(template.areas().get(placement.area)?.bounds);
         if !grid.clipped && !index.inside_limited(index.rule, area.center(), &mut remaining)? {
@@ -1052,8 +1052,7 @@ pub(crate) fn checked_repeater_instances_with_sources(
     rule: FillRule,
     sources: &[NamedTile<'_>],
 ) -> Option<Vec<RepeatInstance>> {
-    let size = source.size();
-    if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {
+    if !grid.valid() {
         return None;
     }
     use craft_geom::kurbo::Shape;
@@ -1067,6 +1066,10 @@ pub(crate) fn checked_repeater_instances_with_sources(
     let region = Rect::from_center_size(Point::ZERO, bounds.size());
     if grid.geometry == RepeaterGeometry::Template {
         return template_instances(grid, region, frame, &index, sources);
+    }
+    let size = source.size();
+    if !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {
+        return None;
     }
     if grid.geometry == RepeaterGeometry::Recursion {
         return recursion_instances(grid, source, region, frame, &index);

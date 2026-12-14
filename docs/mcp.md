@@ -9497,7 +9497,8 @@ Shapes (`geometry: "shapes"`) places copies along concentric outlines. `shapeOpt
 or a single closed `boundary` guide. `radius` sets the first outline's radius or half-size in points, with zero selecting
 it automatically. `ringSpacing` sets the signed distance between outlines. Use a positive distance to grow the outlines,
 or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
-`pathOptions` controls copy spacing, placement and scale along the outlines.
+`pathOptions` controls copy spacing, placement and scale along the outlines. Inward outlines omit collapsed parts.
+A Boundary guide whose lobes cancel in signed area can use its original outline, but additional offsets require a winding direction.
 
 Template (`geometry: "template"`) repeats named areas from a group. Pass the group's `templateId` to
 `object.repeater.make` with the source artwork and a boundary. Each area fits the first source object with the same

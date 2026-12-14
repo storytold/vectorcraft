@@ -53,9 +53,9 @@ impl RepeaterTemplate {
             && self.areas.iter().all(|area| !area.name.is_empty() && positive(area.bounds) && self.tile.contains_rect(area.bounds))
     }
 
-    pub(crate) fn placements(&self, region: Rect, sources: &[NamedTile<'_>]) -> Option<Vec<TemplatePlacement>> {
+    pub(crate) fn placements(&self, region: Rect, sources: &[NamedTile<'_>], reverse_rows: bool) -> Option<Vec<TemplatePlacement>> {
         let areas: Vec<_> = self.areas.iter().map(|area| NamedTile { name: &area.name, bounds: area.bounds }).collect();
-        template_placements(self.tile, region, &areas, sources)
+        ordered_template_placements(self.tile, region, &areas, sources, reverse_rows)
     }
 
     pub(crate) fn scale(&mut self, sx: f64, sy: f64) {
@@ -84,8 +84,18 @@ pub struct TemplatePlacement {
 /// Fill the region with the template. Each named area takes the first source with that name.
 /// Artwork is centered and proportionally fitted to its area. The caller can use
 /// `area_transform` to move the area's original outline with the artwork.
-/// An invalid extent or placement beyond the work budget returns `None`.
+/// An invalid extent, non-finite fit, or placement beyond the work budget returns `None`.
 pub fn template_placements(tile: Rect, region: Rect, areas: &[NamedTile<'_>], sources: &[NamedTile<'_>]) -> Option<Vec<TemplatePlacement>> {
+    ordered_template_placements(tile, region, areas, sources, false)
+}
+
+fn ordered_template_placements(
+    tile: Rect,
+    region: Rect,
+    areas: &[NamedTile<'_>],
+    sources: &[NamedTile<'_>],
+    reverse_rows: bool,
+) -> Option<Vec<TemplatePlacement>> {
     if !(positive(tile) && positive(region)) {
         return None;
     }
@@ -100,16 +110,15 @@ pub fn template_placements(tile: Rect, region: Rect, areas: &[NamedTile<'_>], so
         .enumerate()
         .filter_map(|(area, entry)| {
             let &(source, source_bounds) = named.get(entry.name)?;
-            let bounds = entry.bounds;
-            if !positive(bounds) {
-                return None;
-            }
+            positive(entry.bounds).then_some((area, source, entry.bounds, source_bounds))
+        })
+        .map(|(area, source, bounds, source_bounds)| {
             let scale = (bounds.width() / source_bounds.width()).min(bounds.height() / source_bounds.height());
             let transform =
                 Affine::translate(bounds.center().to_vec2()) * Affine::scale(scale) * Affine::translate(-source_bounds.center().to_vec2());
             (scale > 0.0 && transform.is_finite()).then_some((area, source, bounds, transform))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     if matched.is_empty() {
         return Some(Vec::new());
     }
@@ -121,8 +130,9 @@ pub fn template_placements(tile: Rect, region: Rect, areas: &[NamedTile<'_>], so
         return None;
     }
     let mut placements = Vec::new();
-    // Match pattern paint order, with the top and left tiles drawn last.
-    for row in rows.rev() {
+    // Match pattern paint order, reversing rows after a reflection.
+    for index in rows.clone() {
+        let row = if reverse_rows { index } else { rows.end - 1 - (index - rows.start) };
         for column in columns.clone().rev() {
             let offset = Vec2::new(column as f64 * tile.width(), row as f64 * tile.height());
             let translation = Affine::translate(offset);
@@ -156,6 +166,23 @@ fn positive(bounds: Rect) -> bool {
 mod tests {
     use super::{NamedTile, template_placements};
     use craft_geom::Rect;
+
+    #[test]
+    fn template_individual_fits_reject_zero_and_nonfinite_transforms() {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let area = NamedTile { name: "tile", bounds: tile };
+        for bounds in [Rect::ZERO, Rect::new(0.0, 0.0, f64::INFINITY, 1.0)] {
+            let source = NamedTile { name: "tile", bounds };
+            assert!(template_placements(tile, tile, &[area], &[source]).unwrap().is_empty());
+        }
+        let overflow = NamedTile { name: "tile", bounds: Rect::new(0.0, 0.0, 1e-320, 1e-320) };
+        assert!(template_placements(tile, tile, &[area], &[overflow]).is_none());
+        let source = NamedTile { name: "tile", bounds: Rect::new(0.0, 0.0, 1e-10, 1e-10) };
+        let copies = template_placements(tile, tile, &[area], &[source]).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].art_transform.is_finite());
+        assert!(template_placements(tile, Rect::ZERO, &[area], &[source]).is_none());
+    }
 
     #[test]
     fn each_named_area_uses_its_source_in_the_original_template_and_adjacent_tiles() {
