@@ -187,6 +187,18 @@ For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
 first additional palette. Set `previewPalette` to 0 for the original
 palette or to the 1-based position of an additional palette.
 
+Open **Small caps, fractions and contextual alternates** to author mapped
+glyph replacements. Map `smallCaps` as `a=ᴀ` and set a numbered entry in
+`stylisticSets` to rules such as `A=B`. Set `fractions` to rules such
+as `1/2=½`. Set `contextual` to rules such as `ABA=C` to replace B
+with C when A appears on both sides. Each rule uses mapped artboards.
+Fraction boundaries recognize ASCII digits mapped in the font. Map all ten
+digits when you need fraction rules to recognize every decimal digit.
+Contextual rules support Latin, Greek, Cyrillic, and composed
+Hangul. Keep each rule in one script and one text direction.
+The preview accepts `previewFeatures` with tags such as `smcp`, `frac`
+or `ss01`. Contextual alternates are enabled by default in the proof.
+
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
 original glyph. Applications that use the exported font control these
@@ -9612,6 +9624,25 @@ at the back in Minus Front, or a line in front in Minus Back), the error says so
 the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
+When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by
+gaps along the canvas axes or across a shared slant if their refitted outlines stay separate. A separated
+region can use its own slant. Within a region, Unite can combine overlapping shapes in runs of up to
+64 neighbors, as it does for thousands of stacked
+blend steps. It refits intermediate runs to 0.000001 pt and applies the selected precision to the final
+result. If a region still exceeds the budget, Unite reports an error and leaves the art unchanged.
+The other Shape Modes, and Divide, Trim, Merge, Crop, and Outline on closed paths, leave the art unchanged and
+report an error ending in "select fewer objects" when the final planar map exceeds its sweep's work budget.
+For Shape Modes, a group with multiple leaves selected alongside other objects is united first. Unite uses
+0.000001 pt for clipping and for the group's union so thin pieces can join before final refitting.
+Unite can skip art behind isolated nested masks when their combined bounds limit every contour's mean width
+to less than the selected precision and the masks disappear at that precision. A sole prepared source supplies the
+result's style and name directly. When there are multiple sources, Unite checks whether clipped leaves share area
+with the final outline. Thin clipped pieces can supply the style or name when they join into surviving artwork,
+including across selected objects.
+A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
+clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
+that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -18194,7 +18225,12 @@ ligature substitutions of the font's `GSUB` features, each glyph once, in this o
 `hlig`), `swashes` (`swsh`, `cswh`), `stylisticAlternates` (`salt`), `ss01` to `ss20`, `smallCaps` (`smcp`, `c2sc`),
 `ornaments` (`ornm`), `fractions` (`frac`, `afrc`, `numr`, `dnom`) and `figures` (`lnum`, `onum`, `pnum`, `tnum`). A
 category without glyphs is left out, a stylistic set carries the font's name for it as `name` when the font gives one
-(the menu shows that name, else Set N), and contextual lookups are not followed. Without `style` the family's first
+(the menu shows that name, else Set N). For fractions, a chained context in Format 3 adds the glyph its ligature lookup
+gives for the glyphs at the start of the context's sequence when the context has 2 to 32 input positions that each cover
+one glyph and its first lookup record calls a ligature lookup at the first position. Chained contexts in Formats 1 and 2
+are not read, so the fraction glyphs a font substitutes only through them are not listed, and `fractions` is left out
+when no other lookup gives a glyph.
+Without `style` the family's first
 style is used. The command refuses a family or style that is not available and a `family` or `style` that is not a
 string. The categories, their features, their names and their order are VectorCraft's own; the panel restricting its
 glyphs to a category chosen from the Show menu is described in [Glyphs panel
