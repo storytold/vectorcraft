@@ -2156,11 +2156,12 @@ impl Tool for SelectionTool {
         if selected_source_hit(cx, p).is_some() {
             return Cursor::SelectionMove;
         }
-        if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
-            if selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt {
-                return Cursor::SelectionMove;
-            }
-            return Cursor::Arrow;
+        // A plain arrow is the same over art and empty space when nothing is selected.
+        if (m.alt || !cx.selection.objects.is_empty())
+            && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
+            && (selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt)
+        {
+            return Cursor::SelectionMove;
         }
         Cursor::Arrow
     }
