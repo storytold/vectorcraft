@@ -41,13 +41,13 @@ pub(crate) struct Studio {
     #[serde(skip)]
     mapped: String,
     #[serde(skip)]
-    instance_weight: Option<u16>,
-    #[serde(skip)]
-    instance_name: String,
-    #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
     palette_focus: Option<(char, usize, bool)>,
+    #[serde(skip)]
+    instance_weight: Option<u16>,
+    #[serde(skip)]
+    instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
 }
@@ -370,7 +370,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     let weight_label = ui.label(tr("Weight"));
                     ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
                     let name_label = ui.label(tr("Style name"));
-                    ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
+                    ui.push_id((s.uid, "instance-name"), |ui| {
+                        ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
+                    });
                     if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
                         s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
                         changed = true;

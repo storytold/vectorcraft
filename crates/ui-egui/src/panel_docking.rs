@@ -1469,9 +1469,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
         raise(app, &ctx, &panel);
     }
     refresh_specs(app, ui);
-    // The area shares the workspace's `Arc`, so panel bodies that read the layout in the pass
+    // The area is given the workspace's `Arc`, so panel bodies that read the layout in the pass
     // (`visible`, `showing`) see it; their changes go through `apply`.
-    let mut workspace = Arc::clone(&app.ui.dock_workspace);
+    let workspace = Arc::clone(&app.ui.dock_workspace);
     let revision = workspace.revision();
     let flyout_before = app.ui.open_panel.clone();
     let presenting = app.ui.screen_mode >= 3;
@@ -1495,7 +1495,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
         let mut panels = Panels { app: &mut *app };
         let mut area = DockArea::new(
             "Dock",
-            Bind::bound(&mut workspace),
+            Bind::given(workspace),
             &specs,
             &mut panels,
             DockConfig::default()
@@ -1517,9 +1517,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
     app.dock_rt.rails = rails;
     app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
-    // pass's edits were to the one it replaced.
+    // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
+    // native placement reports, so a pass whose edits are dropped leaves its reports for the next
+    // pass to apply instead of moving the windows back.
     if app.ui.dock_workspace.revision() == revision {
-        app.ui.dock_workspace = workspace;
+        output.install_edit(&mut app.ui.dock_workspace);
     }
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {

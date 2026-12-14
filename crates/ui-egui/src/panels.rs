@@ -1104,7 +1104,7 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// draw the pair while borrowing the app, then apply its actions with [`run_proxy`].
 pub(crate) fn draw_proxy(app: &VectorcraftApp, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let mut picks = Vec::new();
-    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, false);
+    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, false, false);
     draw_proxy_inputs(&props, ui)
 }
 
@@ -1119,10 +1119,11 @@ pub(crate) fn run_proxy(app: &mut VectorcraftApp, out: &SwatchPairOutput<PanelDr
 
 /// The Fill/Stroke proxy of [`proxy`], replayed while what it shows ([`ProxyInputs`]) holds still and nothing reaches
 /// it (`MemoView`): the Tools panel shows it under the tools in every frame. `id` is the view's id among the memoized
-/// views of its scroll area. Scrolled out of view, it still runs or replays, so its accessibility nodes stay.
-pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str) {
+/// views of its scroll area. Scrolled out of view, it still runs or replays, so its accessibility nodes stay. With
+/// `fill_width` (a Tools rail of two or more columns) its wells grow to take the width `ui` offers.
+pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, fill_width: bool) {
     let mut picks = Vec::new();
-    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, true);
+    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, true, fill_width);
     let _ = craft::ui::contract::MemoView::new(id, props, show_proxy).shown_out_of_view().show(ui);
     proxy_picks(app, picks);
 }
@@ -1150,14 +1151,16 @@ struct ProxyInputs<'a> {
     current: Option<[u64; 2]>,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
+    /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns).
+    fill_width: bool,
     /// What the proxy reported in the pass.
     picked: craft::ui::contract::Outbox<'a, ProxyPick>,
 }
 
 impl<'a> ProxyInputs<'a> {
     /// The proxy's inputs as `app` has them, reporting into `picks`; `keyed` fills the inputs only a memoized proxy
-    /// reads (`paints` and `color`).
-    fn of(app: &VectorcraftApp, ctx: &egui::Context, picks: &'a mut Vec<ProxyPick>, keyed: bool) -> ProxyInputs<'a> {
+    /// reads (`paints` and `color`); `fill_width` grows the wells to the width the proxy is offered.
+    fn of(app: &VectorcraftApp, ctx: &egui::Context, picks: &'a mut Vec<ProxyPick>, keyed: bool, fill_width: bool) -> ProxyInputs<'a> {
         let (fill, stroke) = current_paints(app);
         let (fill_mixed, stroke_mixed) = mixed_paints(app, ctx);
         let (paints, color) = if keyed { (format!("{fill:?}\n{stroke:?}"), color_key()) } else { (String::new(), 0) };
@@ -1171,6 +1174,7 @@ impl<'a> ProxyInputs<'a> {
             fill_active: app.session.fill_active,
             current: app.session.active().map(|st| [st.uid, st.reverts]),
             lang: crate::i18n::current(),
+            fill_width,
             picked: craft::ui::contract::Outbox::new(picks),
         }
     }
@@ -1208,6 +1212,7 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
+        .fill_width(p.fill_width)
         .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui)

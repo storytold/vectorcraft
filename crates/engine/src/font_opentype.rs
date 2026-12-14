@@ -19,6 +19,16 @@ pub struct Features {
     pub preview_palette: usize,
     #[serde(skip_serializing_if = "FontMetadata::is_empty", deserialize_with = "FontMetadata::deserialize_object")]
     pub metadata: FontMetadata,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub small_caps: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stylistic_sets: BTreeMap<u8, String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fractions: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub contextual: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_features: Vec<String>,
     #[serde(skip_serializing_if = "Style::is_regular")]
     pub style: Style,
     #[serde(skip_serializing_if = "is_default_slant")]
@@ -35,16 +45,6 @@ pub struct Features {
     pub preview_width: u8,
     #[serde(skip_serializing_if = "is_default_slant")]
     pub preview_slant: i8,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub small_caps: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub stylistic_sets: BTreeMap<u8, String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub fractions: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub contextual: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub preview_features: Vec<String>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -116,6 +116,11 @@ impl Default for Features {
             palettes: Vec::new(),
             preview_palette: 0,
             metadata: FontMetadata::default(),
+            small_caps: String::new(),
+            stylistic_sets: BTreeMap::new(),
+            fractions: String::new(),
+            contextual: String::new(),
+            preview_features: Vec::new(),
             style: Style::Regular,
             italic_angle: 0,
             weight_instances: BTreeMap::new(),
@@ -124,11 +129,6 @@ impl Default for Features {
             slant_axis: false,
             preview_width: 100,
             preview_slant: 0,
-            small_caps: String::new(),
-            stylistic_sets: BTreeMap::new(),
-            fractions: String::new(),
-            contextual: String::new(),
-            preview_features: Vec::new(),
         }
     }
 }
@@ -141,15 +141,15 @@ pub(crate) struct Plan {
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
     pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+    replacements: BTreeMap<Tag, BTreeMap<char, char>>,
+    fractions: BTreeMap<Vec<char>, char>,
+    contextual: BTreeMap<(char, char, char), char>,
     pub style: Style,
     pub italic_angle: i8,
     pub weight_instances: BTreeMap<u16, String>,
     intermediate_masters: BTreeMap<char, BTreeMap<u16, char>>,
     width_axis: bool,
     slant_axis: bool,
-    replacements: BTreeMap<Tag, BTreeMap<char, char>>,
-    fractions: BTreeMap<Vec<char>, char>,
-    contextual: BTreeMap<(char, char, char), char>,
 }
 
 use write_fonts::{
@@ -331,6 +331,20 @@ impl Features {
                 return Err("Map each regular glyph to one different heavy glyph.".into());
             }
         }
+        if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
+            return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
+        }
+        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        for palette in &self.palettes {
+            let mut replacements = BTreeMap::new();
+            for (key, &rgb) in palette {
+                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                if replacements.insert(source, rgb).is_some() {
+                    return Err("Enter each source color once per palette.".into());
+                }
+            }
+            plan.palettes.push(replacements);
+        }
         if self.style.bold() && !plan.masters.is_empty() {
             return Err("Use a regular or italic base for variable weights.".into());
         }
@@ -384,20 +398,6 @@ impl Features {
         }
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
-        if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
-            return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
-        }
-        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
-        for palette in &self.palettes {
-            let mut replacements = BTreeMap::new();
-            for (key, &rgb) in palette {
-                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
-                if replacements.insert(source, rgb).is_some() {
-                    return Err("Enter each source color once per palette.".into());
-                }
-            }
-            plan.palettes.push(replacements);
-        }
         let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
         let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
         if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
@@ -567,11 +567,8 @@ fn script_tag(ch: char) -> Tag {
     Tag::new(&bytes)
 }
 
-pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>) -> Result<(), String> {
     let plan = &letters.plan;
-    if plan.is_empty() {
-        return Ok(());
-    }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     let mut features = Vec::new();
     let mut lookups = Vec::new();
@@ -660,6 +657,16 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         let scripts = ScriptList::new(records.collect());
         font.add_table(&Gsub::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+    let plan = &letters.plan;
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let id = |ch: &char| GlyphId16::new(ids[ch]);
+    add_gsub(font, letters, ids)?;
     if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
