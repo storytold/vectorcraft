@@ -497,7 +497,7 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     if let Choice::Pen(name) = &choice {
         log::info!("pen found ({name}): opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
     } else {
-        log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
+        log::info!("opening the window through XWayland (Preferences › User Interface › Linux Display Server)");
     }
     true
 }
@@ -850,7 +850,7 @@ fn main() -> std::process::ExitCode {
     };
     #[cfg(feature = "wgpu")]
     let crash = left_out.crash.clone();
-    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › Performance › Linux
+    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › User Interface › Linux
     // Display Server › X11 opens the window through XWayland instead, where file drops work (#1151),
     // and the other choices do so when a pen is attached, where the pen draws (#2028, #4967).
     #[cfg(target_os = "linux")]

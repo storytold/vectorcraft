@@ -40,6 +40,7 @@ pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
+pub mod repeater;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -456,6 +457,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| cropimage::create(other))
             .or_else(|| cut::create(other))
             .or_else(|| intertwine::create(other))
+            .or_else(|| repeater::create(other))
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
