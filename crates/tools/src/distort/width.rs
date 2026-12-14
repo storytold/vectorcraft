@@ -517,18 +517,20 @@ impl WidthTool {
     /// The visible starting-point handle under `p`, if within reach of its triangle and not
     /// directly over an existing width point or handle end (which keeps priority).
     fn start_handle_at(&self, cx: &ToolContext, p: Point) -> Option<StartHandle> {
+        let tol = cx.tol(6.5);
+        let handle = self
+            .visible_start_handles(cx)
+            .into_iter()
+            .map(|h| (h.center(cx).distance(p), h))
+            .filter(|(d, _)| *d <= tol)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, h)| h)?;
         if let Ok(spot) = self.edit_spot_at(cx, p)
             && Self::hit(cx, &spot, p).is_some()
         {
             return None;
         }
-        let tol = cx.tol(6.5);
-        self.visible_start_handles(cx)
-            .into_iter()
-            .map(|h| (h.center(cx).distance(p), h))
-            .filter(|(d, _)| *d <= tol)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, h)| h)
+        Some(handle)
     }
 
     /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
@@ -919,9 +921,11 @@ impl Tool for WidthTool {
                             (next_t, nq, nn) = (o.t, o.p, o.n);
                         }
                         if sp.closed {
-                            let mut step = (next_t - d.t).rem_euclid(1.0);
+                            let mut step = next_t - d.t;
                             if step > 0.5 {
                                 step -= 1.0;
+                            } else if step < -0.5 {
+                                step += 1.0;
                             }
                             d.move_dt += step;
                         } else {
@@ -2103,6 +2107,31 @@ mod tests {
         assert_eq!(gcmd, "stroke.widthProfile.set");
         let pts: Vec<Vec<f64>> = serde_json::from_value(gval["points"].clone()).unwrap();
         assert!(pts.iter().any(|pt| (pt[0] - 0.475).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "second point moves to 0.475: {pts:?}");
+
+        // Exact half-circuit reversal (0.25 -> 0.75 -> 0.25) returns move_dt back to 0.0 instead of +1.0.
+        let mut t_half = WidthTool { selected: Some((gid, vec![0.25, 0.375])), ..Default::default() };
+        let mut d_half = Document::new(500.0, 500.0);
+        let lh = d_half.layers[0].id;
+        let hid = d_half.alloc_id();
+        let mut hap = Appearance::default_art();
+        {
+            let st = hap.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.375, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq3 = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_half.insert(Some(lh), 0, Node::path(hid, sq3, hap)).unwrap();
+        let ch = cx(&d_half, &sg, &p);
+        t_half.selected = Some((hid, vec![0.25, 0.375]));
+        assert!(!t_half.pointer(&ch, &ev(PointerKind::Down, 300.0, 100.0, Mods::default())).is_empty());
+        assert!(!t_half.pointer(&ch, &ev(PointerKind::Drag, 100.0, 300.0, Mods::default())).is_empty());
+        let back = t_half.pointer(&ch, &ev(PointerKind::Drag, 300.0, 100.0, Mods::default()));
+        let [Action::Preview(_, bval)] = back.as_slice() else { panic!("expected group preview: {back:?}") };
+        let bpts: Vec<Vec<f64>> = serde_json::from_value(bval["points"].clone()).unwrap();
+        assert!(bpts.iter().any(|pt| (pt[0] - 0.375).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "returns to 0.375: {bpts:?}");
 
         // Open profiled path shows no starting-point triangle.
         let (mut d_open, oid) = doc_line();

@@ -446,7 +446,7 @@ impl StrokeClosure {
         let mut all = true;
         let mut inspect = |pd: &PathData| {
             for sp in &pd.subpaths {
-                any = true;
+                any |= sp.closed;
                 all &= sp.closed;
             }
         };
@@ -4764,6 +4764,21 @@ mod tests {
         let rot = |t: f64, f: f64| stroke(&blend.at(t)).rotation.as_ref().map_or(0.0, |p| p.unwrapped_at(f));
         assert!((craft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
         assert!((rot(0.5, 0.499) - rot(0.5, 0.501)).abs() < 1.0, "no jump where the key started: {:?}", stroke(&blend.at(0.5)).rotation);
+    }
+
+    #[test]
+    fn shifted_width_profile_start_blends_and_reverses() {
+        let keyed = |path: PathData, edit: &dyn Fn(&mut StrokeLayer)| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                edit(s);
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let stroke = |n: &Node| n.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let plain = keyed(square(0.0), &|_| {});
 
         // A closed key with non-zero profile_start preserves its shifted profile when blended or reversed.
         let mut shifted = keyed(square(100.0), &|s| {
@@ -4856,6 +4871,23 @@ mod tests {
         );
         reverse_stroke_records(&mut mixed_seam0, &[true, true]);
         assert!((stroke(&mixed_seam0).profile_start - 0.75).abs() < 1e-9);
+
+        // Open line blended with a closed square holding profile_start keeps Open closure (doesn't classify as Mixed).
+        let open_uniform = keyed(PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false)), &|_| {});
+        assert_eq!(StrokeClosure::of(&open_uniform), StrokeClosure::Open);
+        let sq_shifted = keyed(
+            PathData::single(SubPath::polyline(
+                &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+                true,
+            )),
+            &|s| {
+                s.profile = Some(WidthProfile::taper_start());
+                s.profile_start = 0.25;
+            },
+        );
+        let open_to_sq = stroke(&Lerp::new(&open_uniform, &sq_shifted, (Some(0), Some(0))).at(0.5));
+        assert_eq!(open_to_sq.profile_start, 0.0);
+        assert!((open_to_sq.profile.as_ref().unwrap().at(0.1875).0 - 0.96875).abs() < 2e-3);
     }
 
     #[test]
