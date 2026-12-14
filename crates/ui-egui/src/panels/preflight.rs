@@ -74,7 +74,7 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
         if let Some(i) = board {
             params["artboards"] = json!([i]);
         }
-        let (report, error) = match app.session.execute("document.preflight", &params) {
+        let (report, error) = match app.session.preflight_panel_report(&params) {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         };

@@ -2834,10 +2834,10 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 /// Per linked image or placed document of `st`, wherever it is stored: its file's status, where it was found when away from
 /// its path, and whether the image shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
-    statuses_with_plates(st, None)
+    statuses_with_plates(st, Some(&BTreeSet::new()))
 }
 
-fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
+pub(crate) fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups(&st.doc, None).iter().filter(|g| !g.ids.is_empty()) {
         let (status, found) = probe_with_plates(g, LinkBase::of(st), scanned);

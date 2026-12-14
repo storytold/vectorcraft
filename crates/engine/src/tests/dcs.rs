@@ -331,10 +331,15 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(before.len(), after.len());
     assert_eq!(before.modified().unwrap(), after.modified().unwrap());
     assert_eq!(s.links_panel_list(&json!({})).unwrap()["links"][0]["status"], "ok", "the panel does not hash the plate on the caller thread");
+    let modified_links = |report: Value| {
+        report["findings"].as_array().unwrap().iter().filter(|finding| finding["code"] == "modifiedLink").count()
+    };
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 0);
     s.start_link_scan();
     s.wait_link_scan();
     s.poll_link_scan().expect("the background scan completed").unwrap();
     assert_eq!(s.links_panel_list(&json!({})).unwrap()["links"][0]["status"], "modified", "the panel uses the completed scan");
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1);
     assert_eq!(s.links_panel_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
     let u = s.execute("links.update", &json!({})).unwrap();
