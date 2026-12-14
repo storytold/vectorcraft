@@ -758,7 +758,8 @@ impl Document {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
             let mut inputs = vec![None; ids.len()];
             for (parent, kids) in &places {
-                let children = self.node_at(parent).and_then(Node::children).ok_or(DocError::NoNode(ids[0]))?;
+                let children = if parent.is_empty() { Some(&self.layers) } else { self.node_at(parent).and_then(Node::children) };
+                let children = children.ok_or(DocError::NoNode(ids[0]))?;
                 for &(i, k) in kids {
                     inputs[k] = children.get(i).cloned();
                 }

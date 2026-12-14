@@ -556,34 +556,22 @@ fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>
     Ok(out)
 }
 
-/// Bake sampled symbol paints into editable art when a Repeat becomes ordinary copies.
-/// Nested symbols receive the sampled paint lazily too, so resolve those in turn. Refuse
-/// excessive or recursive artwork inside the caller's edit rather than retaining a paint
-/// override that would hide subsequent fill and dynamic-part edits.
-pub(crate) fn expand_colored_instances_under(d: &mut Document, root: NodeId) -> Result<()> {
-    let mut total = 0u64;
-    let mut depth = 0;
-    loop {
-        let mut ids = Vec::new();
-        if let Some(n) = d.node(root) {
-            n.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && c.extras().repeater_color.is_some() {
-                    ids.push(c.id);
-                }
-            });
+/// Bake sampled symbol paints into editable art at this node. Leave its children to
+/// Repeat expansion, which must lay out their live Repeats before baking their sources.
+pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64, mut depth: usize) -> Result<usize> {
+    while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }
-        if ids.is_empty() {
-            return Ok(());
-        }
-        if depth == vectorcraft_doc::depth::MAX_DEPTH {
-            return Err(EngineError::Other("Sampled symbol artwork is nested too deeply to expand".into()));
-        }
-        total = ids.iter().filter_map(|id| d.node(*id)).fold(total, |sum, n| sum.saturating_add(expanded_bound(d, n)));
-        if total > MAX_EXPAND_NODES as u64 || break_links(d, &ids)?.len() != ids.len() {
-            return Err(EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into()));
-        }
+        let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
+        *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
+        let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        placed.visible &= art.visible;
+        placed.locked |= art.locked;
+        *art = placed;
         depth += 1;
     }
+    Ok(depth)
 }
 
 /// Object › Expand: the symbol instances under `roots` of `d` ([`expandable_instances`]) replaced
@@ -644,7 +632,7 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
 }
 
 /// How many objects [`break_links`] and [`expand_instances_under`] may make at once.
-const MAX_EXPAND_NODES: usize = 1_000_000;
+pub(crate) const MAX_EXPAND_NODES: usize = 1_000_000;
 
 pub(super) fn selected_instances(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;

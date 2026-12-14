@@ -475,15 +475,21 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
             *inks = None;
         }
     };
-    if !node.appearance.items.is_empty() {
-        for item in &mut node.appearance.items {
+    let colorize_items = |items: &mut [AppearanceItem]| {
+        for item in items {
             match item {
                 AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
                 AppearanceItem::Stroke(stroke) => colorize(&mut stroke.paint, &mut stroke.source_inks),
             }
         }
+    };
+    if !node.appearance.items.is_empty() {
+        colorize_items(&mut node.appearance.items);
     }
     if let NodeKind::Text(text) = &mut node.kind {
+        if let Some(path) = &mut text.type_path_paint {
+            colorize_items(&mut path.items);
+        }
         for run in &mut text.runs {
             colorize(&mut run.style.fill, &mut run.style.fill_source_inks);
             colorize(&mut run.style.stroke, &mut run.style.stroke_source_inks);
@@ -2651,6 +2657,26 @@ mod tests {
                 assert_eq!(mask.art.geometric_bounds(), n.geometric_bounds());
             }
         }
+    }
+
+    #[test]
+    fn sampled_color_replaces_type_path_paints() {
+        use crate::{CharStyle, TextKind, TextObject};
+
+        let original = Paint::solid(vectorcraft_color::Color::BLACK);
+        let sampled = Paint::solid(vectorcraft_color::Color::WHITE);
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+        text.kind = TextKind::Area { frame };
+        text.type_path_paint = Some(Box::new(Appearance::basic(original.clone(), Paint::None, 0.0)));
+        let source = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));
+        let mut copy = source.clone();
+        color_repeat_copy(&mut copy, &sampled);
+
+        let path = copy.type_path_shape().unwrap();
+        assert_eq!(path.appearance.fill_paint(), sampled);
+        assert!(path.appearance.stroke_paint().is_none());
+        assert_eq!(source.type_path_shape().unwrap().appearance.fill_paint(), original);
     }
 
     #[test]

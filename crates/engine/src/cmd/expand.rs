@@ -439,7 +439,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // Repeats too: their instances are copies of art that expands below.
     if object && e.repeats {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::patterncmds::expand_repeats(d, &roots).map(|_| ()))?;
+        s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?;
     }
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;

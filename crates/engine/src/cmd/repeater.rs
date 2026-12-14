@@ -9,12 +9,15 @@
 //! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
 //! Repeater into a clip group when clipped, otherwise a group of whole copies.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Shared};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
+
+use super::textwrap::WrapRefreshBudget;
 
 use super::patterncmds::{is_repeater, roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, id_param, number_or, switch_or};
@@ -137,59 +140,176 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
 }
 
 /// Refresh after an edit to a live Repeater boundary or an artwork definition it may use, in the
-/// same undo step as that edit.
-pub(crate) fn refresh_backdrops(before: &Document, doc: &mut Document) -> bool {
-    let mut changed = false;
+/// same undo step as that edit. Return the laid-out document before the first sample changes.
+pub(crate) fn refresh_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Document>>> {
+    let mut laid_out = None;
     let mut resources = backdrop_resources_changed(before, doc);
     // Stored art must settle before layers sample it. A pass can change a definition used by
     // another definition (or a nested boundary), so propagate until samples stop changing.
     // Use the drawing nesting limit to bound work even for cyclic definitions.
     for stored in [true, false] {
         for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
-            if !refresh_backdrop_roots(before, doc, resources, stored) {
+            let refreshed = if stored {
+                refresh_stored_backdrops(before, doc, resources, placed, wrap, &mut laid_out)?
+            } else {
+                refresh_layer_backdrops(before, doc, resources, placed, wrap, &mut laid_out)?
+            };
+            if !refreshed {
                 break;
             }
-            resources = true;
-            changed = true;
+            // Layer samples are local to their boundaries. Only stored art propagates
+            // through document resources to otherwise untouched Repeaters.
+            resources |= stored;
         }
     }
-    changed
+    Ok(laid_out)
 }
 
-fn refresh_backdrop_roots(before: &Document, doc: &mut Document, resources: bool, stored: bool) -> bool {
-    let roots: Vec<_> = before.art_roots().collect();
-    let layers = doc.layers.len();
-    let mut patched = doc
-        .art_roots()
-        .enumerate()
-        .filter(|(i, _)| (*i >= layers) == stored)
-        .filter_map(|(i, root)| refreshed_backdrop(doc, root, roots.get(i).copied(), resources).map(|new| (i, new)))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .peekable();
-    if patched.peek().is_none() {
-        return false;
+fn refresh_layer_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    resources: bool,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+    laid_out: &mut Option<Arc<Document>>,
+) -> Result<bool> {
+    let mut old_layers_by_id = None;
+    let mut updates = Vec::new();
+    for (i, root) in doc.layers.iter().enumerate() {
+        let old = matching_art(&before.layers, i, root.id, &mut old_layers_by_id);
+        if let Some(new) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+            updates.push((i, new));
+        }
     }
-    for (i, root) in doc.art_roots_mut().enumerate() {
-        if patched.peek().is_some_and(|(pos, _)| *pos == i)
-            && let Some((_, new)) = patched.next()
-        {
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    laid_out.get_or_insert_with(|| doc.clone());
+    let doc = Arc::make_mut(doc);
+    for (i, new) in updates {
+        doc.layers[i] = new;
+    }
+    Ok(true)
+}
+
+fn definition_roots(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+    doc.symbols.iter().map(|s| &s.art).chain(doc.graph_designs.iter().map(|g| &g.art)).chain(doc.mounted_art.iter().map(|(n, _)| n))
+}
+
+fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
+    doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
+}
+
+fn refresh_stored_backdrops(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    resources: bool,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+    laid_out: &mut Option<Arc<Document>>,
+) -> Result<bool> {
+    // All samples in this pass read the same document. Apply the staged results together.
+    let mut roots = Vec::new();
+    let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
+    for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
+        if let Some(art) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+            roots.push((i, refresh_stored_wrap(art, wrap)?));
+        }
+    }
+    let mut tiles = Vec::new();
+    let previous = stored_patterns(before).map(Some).chain(std::iter::repeat(None));
+    for (i, (tile, old)) in stored_patterns(doc).zip(previous).enumerate() {
+        let old = old.filter(|old| old.name == tile.name).map_or(&[][..], |old| old.art.as_slice());
+        if let Some(art) = refresh_tile_backdrops(doc, &tile.art, old, resources, placed, wrap)? {
+            tiles.push((i, art));
+        }
+    }
+    if roots.is_empty() && tiles.is_empty() {
+        return Ok(false);
+    }
+    laid_out.get_or_insert_with(|| doc.clone());
+    let doc = Arc::make_mut(doc);
+    let definitions = doc
+        .symbols
+        .iter_mut()
+        .map(|s| &mut s.art)
+        .chain(doc.graph_designs.iter_mut().map(|g| &mut g.art))
+        .chain(doc.mounted_art.iter_mut().map(|(n, _)| n));
+    apply_backdrop_updates(definitions, roots);
+    let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
+    apply_backdrop_updates(patterns.map(|tile| &mut tile.art), tiles);
+    Ok(true)
+}
+
+fn apply_backdrop_updates<'a, T: 'a>(roots: impl Iterator<Item = &'a mut T>, updates: Vec<(usize, T)>) {
+    let mut roots = roots.enumerate();
+    for (i, new) in updates {
+        if let Some((_, root)) = roots.find(|(pos, _)| *pos == i) {
             *root = new;
         }
     }
-    true
+}
+
+fn refresh_tile_backdrops(
+    doc: &Document,
+    tile: &[Arc<Node>],
+    before: &[Arc<Node>],
+    resources: bool,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Vec<Arc<Node>>>> {
+    let mut changed = None;
+    let mut by_id = None;
+    for (i, root) in tile.iter().enumerate() {
+        let old = matching_art(before, i, root.id, &mut by_id);
+        if let Some(art) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+            changed.get_or_insert_with(|| tile.to_vec())[i] = art;
+        }
+    }
+    let Some(children) = changed else { return Ok(None) };
+    // Resolve against the whole tile in paint order, like the temporary pattern editing layer.
+    let stack = Arc::new(Node::group(NodeId(0), children));
+    let stack = wrap.resolve(&stack, true)?.unwrap_or(stack);
+    Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take))
+}
+
+fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    let group = matches!(art.kind, NodeKind::Group { clip: false, .. });
+    Ok(wrap.resolve(&art, group)?.unwrap_or(art))
+}
+
+/// Reuse the same-position root when possible. A sibling insertion, removal, or reorder
+/// can shift untouched placed artwork without changing where its boundary samples.
+fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &mut Option<HashMap<NodeId, &'a Arc<Node>>>) -> Option<&'a Arc<Node>> {
+    before
+        .get(index)
+        .filter(|node| node.id == id)
+        .or_else(|| by_id.get_or_insert_with(|| before.iter().map(|node| (node.id, node)).collect()).get(&id).copied())
 }
 
 /// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
-fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>, resources: bool) -> Option<Arc<Node>> {
+fn refreshed_backdrop(
+    doc: &Document,
+    root: &Arc<Node>,
+    old: Option<&Arc<Node>>,
+    resources: bool,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Node>>> {
     let old = old.filter(|n| n.id == root.id);
     if !resources && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
-        return None;
+        return Ok(None);
     }
     let mut result = None;
     if let NodeKind::Repeat(spec) = &root.kind
         && let RepeatKind::Repeater(grid) = &spec.kind
         && grid.backdrop.reads_art()
+        && !placed.contains(&root.id)
         && let Some(boundary) = spec.boundary()
     {
         // A live boundary replacement needs its current painting, even if a transform moved
@@ -212,22 +332,24 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
         }
     }
     if let Some(mask) = &root.extras().mask
-        && let Some(art) = refreshed_backdrop(doc, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), resources)
+        && let Some(art) = refreshed_backdrop(doc, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), resources, placed, wrap)?
         && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
     {
-        mask.art = art;
+        mask.art = refresh_stored_wrap(art, wrap)?;
     }
     if let Some(children) = root.children() {
         let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+        let mut old_children_by_id = None;
         for (i, child) in children.iter().enumerate() {
-            if let Some(new) = refreshed_backdrop(doc, child, before.get(i), resources)
+            let old = matching_art(before, i, child.id, &mut old_children_by_id);
+            if let Some(new) = refreshed_backdrop(doc, child, old, resources, placed, wrap)?
                 && let Some(children) = result.get_or_insert_with(|| (**root).clone()).children_mut()
             {
                 children[i] = new;
             }
         }
     }
-    result.map(Arc::new)
+    Ok(result.map(Arc::new))
 }
 
 /// Set the options `p` gives on `g`. An option of the wrong type, or values the layout does not

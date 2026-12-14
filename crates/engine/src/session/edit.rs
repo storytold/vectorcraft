@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::swatch_state::Delivery;
 
 use super::{
@@ -20,35 +22,90 @@ pub(crate) fn previews_run() -> usize {
 }
 
 /// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
-fn refresh_repeater_dependents(st: &mut crate::DocState, before: &Document) {
+fn refresh_repeater_dependents(
+    st: &mut crate::DocState,
+    before: &Document,
+    placed_backdrops: &HashSet<NodeId>,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<()> {
     let same_symbol_editor = st.doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
     // Refreshed symbol and mask art can change other boundaries' paint. Settle the resulting
     // samples and layouts in the same edit, with the draw-depth limit bounding feedback.
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let baseline = previous.as_deref().unwrap_or(before);
-        let sampled = cmd::repeater::refresh_backdrops(baseline, Arc::make_mut(&mut st.doc));
-        if !sampled && previous.is_none() {
-            return;
-        }
+        // Sampling needs the earlier artwork to detect invalidation. Layout has already
+        // caught up and only needs to follow changes made by this pass.
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, &mut st.doc, placed_backdrops, wrap)? {
+            Some(doc) => doc,
+            None if previous.is_some() => st.doc.clone(),
+            None => return Ok(()),
+        };
         let editing = (same_symbol_editor || st.doc.mask_edit.is_some()).then(|| st.doc.clone());
         if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), baseline, Arc::make_mut(&mut st.doc)) {
             st.inline_resolved = Some((st.doc.clone(), m));
         }
         let doc = Arc::make_mut(&mut st.doc);
-        cmd::textwrap::refresh(baseline, doc);
+        wrap.refresh_layers(&laid_out, doc)?;
         if !doc.text_threads.is_empty() {
-            cmd::threads::reflow(baseline, doc);
+            cmd::threads::reflow(&laid_out, doc);
         }
-        let Some(editing) = editing else { return };
+        let Some(editing) = editing else { return Ok(()) };
         let mask_changed = cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
-        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&editing, baseline, doc);
+        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&editing, &laid_out, doc, wrap)?;
         if !mask_changed && !symbol_changed {
-            return;
+            return Ok(());
         }
         previous = Some(editing);
     }
+    Ok(())
+}
+
+fn refresh_edit_text_layout(st: &mut crate::DocState, before: &Document, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<()> {
+    // Symbol editing: the symbol follows its art on the editing layer, before
+    // inline graphics follow their symbols.
+    if st.doc.symbol_edit.is_some() {
+        cmd::symboledit::sync(before, Arc::make_mut(&mut st.doc), wrap)?;
+    }
+    // Inline graphics in text follow their symbols.
+    let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), before, Arc::make_mut(&mut st.doc));
+    let mut resolved = measured.map(|m| (st.doc.clone(), m));
+    // The document the passes below start from, for the symbol to follow what they
+    // change on its editing layer.
+    let synced = st.doc.symbol_edit.is_some().then(|| st.doc.clone());
+    // Text Wrap: area type follows its wrap objects; then threads re-flow.
+    wrap.refresh_layers(before, Arc::make_mut(&mut st.doc))?;
+    // Type in no thread numbers its list paragraphs from 1.
+    cmd::threads::restart_unthreaded_counts(&mut st.doc);
+    // Threaded text re-flows when any of its frames changed.
+    if !st.doc.text_threads.is_empty() {
+        cmd::threads::reflow(before, Arc::make_mut(&mut st.doc));
+    }
+    // Opacity-mask editing: the mask follows the final layout on its editing layer.
+    if st.doc.mask_edit.is_some() {
+        cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
+    }
+    // Write back list numbering and reflow using the shared symbol's wrap shapes.
+    // When the definition changes, its inline graphics and their threads follow.
+    let editing = st.doc.symbol_edit.as_ref().map(|e| e.layer);
+    if let Some(synced) = &synced
+        && editing.is_some()
+        && before.symbol_edit.as_ref().map(|e| e.layer) == editing
+        && cmd::symboledit::sync_text_layout(synced, before, Arc::make_mut(&mut st.doc), wrap)?
+    {
+        let resynced = st.doc.clone();
+        let last = resolved.as_ref().or(st.inline_resolved.as_ref());
+        if let Some(m) = cmd::inline::refresh(last, synced, Arc::make_mut(&mut st.doc)) {
+            resolved = Some((st.doc.clone(), m));
+            wrap.refresh_layers(&resynced, Arc::make_mut(&mut st.doc))?;
+        }
+        if !st.doc.text_threads.is_empty() {
+            cmd::threads::reflow(&resynced, Arc::make_mut(&mut st.doc));
+        }
+    }
+    st.inline_resolved = resolved;
+    Ok(())
 }
 
 impl Session {
@@ -124,12 +181,21 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], |d, sel, _| f(d, sel)))
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], |d, sel, _| f(d, sel)))
+    }
+
+    /// Edit with the IDs of generated Repeaters whose placed samples belong to this edit.
+    pub(crate) fn edit_with_placed_backdrops<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
+    ) -> Result<T> {
         self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
     }
 
@@ -143,7 +209,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, |d, sel, _| f(d, sel)))
     }
 
     fn edit_unwatched<T>(
@@ -152,7 +218,7 @@ impl Session {
         rename: Option<(&str, &str)>,
         propagate_from_before: bool,
         check_ids: &[NodeId],
-        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
     ) -> Result<T> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -179,7 +245,8 @@ impl Session {
         let mut spread = vec![];
         let mut dim_changed = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
-        let result = match f(doc, &mut st.selection).and_then(|v| {
+        let mut placed_backdrops = HashSet::new();
+        let result = match f(doc, &mut st.selection, &mut placed_backdrops).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
@@ -208,46 +275,8 @@ impl Session {
                         let placed = cmd::objects_on_path::refresh(&before, doc);
                         cmd::keep_aligned_in(doc, &placed);
                     }
-                    // Symbol editing: the symbol follows its art on the editing layer, before
-                    // inline graphics follow their symbols.
-                    let symbol_synced =
-                        if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(()) };
-                    // Inline graphics in text follow their symbols.
-                    let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), &before, Arc::make_mut(&mut st.doc));
-                    let mut resolved = measured.map(|m| (st.doc.clone(), m));
-                    // The document the passes below start from, for the symbol to follow what they
-                    // change on its editing layer.
-                    let synced = st.doc.symbol_edit.is_some().then(|| st.doc.clone());
-                    // Text Wrap: area type follows its wrap objects; then threads re-flow.
-                    cmd::textwrap::refresh(&before, Arc::make_mut(&mut st.doc));
-                    // Type in no thread numbers its list paragraphs from 1.
-                    cmd::threads::restart_unthreaded_counts(&mut st.doc);
-                    // Threaded text re-flows when any of its frames changed.
-                    if !st.doc.text_threads.is_empty() {
-                        cmd::threads::reflow(&before, Arc::make_mut(&mut st.doc));
-                    }
-                    // Opacity-mask editing: the mask follows the final layout on its editing layer.
-                    if st.doc.mask_edit.is_some() {
-                        cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
-                    }
-                    // Write back list numbering and reflow using the shared symbol's wrap shapes.
-                    // When the definition changes, its inline graphics and their threads follow.
-                    let editing = st.doc.symbol_edit.as_ref().map(|e| e.layer);
-                    if let Some(synced) = &synced
-                        && symbol_synced.is_ok()
-                        && editing.is_some()
-                        && before.symbol_edit.as_ref().map(|e| e.layer) == editing
-                        && cmd::symboledit::sync_text_layout(synced, &before, Arc::make_mut(&mut st.doc))
-                    {
-                        let resynced = st.doc.clone();
-                        let last = resolved.as_ref().or(st.inline_resolved.as_ref());
-                        if let Some(m) = cmd::inline::refresh(last, synced, Arc::make_mut(&mut st.doc)) {
-                            resolved = Some((st.doc.clone(), m));
-                        }
-                        if !st.doc.text_threads.is_empty() {
-                            cmd::threads::reflow(&resynced, Arc::make_mut(&mut st.doc));
-                        }
-                    }
+                    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+                    let layout = refresh_edit_text_layout(st, &before, &mut wrap);
                     // Asset Export: assets let go of deleted art.
                     if !st.doc.assets.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_assets();
@@ -256,8 +285,7 @@ impl Session {
                     if !st.doc.variables.bindings.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
-                    st.inline_resolved = resolved;
-                    if let Err(e) = symbol_synced.map(|()| refresh_repeater_dependents(st, &before)) {
+                    if let Err(e) = layout.and_then(|()| refresh_repeater_dependents(st, &before, &placed_backdrops, &mut wrap)) {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
@@ -319,6 +347,7 @@ impl Session {
             Err(e) => {
                 st.doc = before;
                 st.selection = before_sel;
+                st.inline_resolved = st.inline_resolved.take().filter(|(measured, _)| Arc::ptr_eq(measured, &st.doc));
                 cmd::globaledit::follow_history(st);
                 Err(e)
             }

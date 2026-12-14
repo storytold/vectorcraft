@@ -1688,8 +1688,11 @@ fn review_sampled_repeater_color_is_judged_before_black_overprint() {
         let opts =
             PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":overprint_black}})), ..Default::default() };
         let p = plan(&d, &opts).unwrap();
-        let cyan = render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&p.plates[0], region, 1.0);
+        let magenta = render_region(&p.plates[1], region, 1.0);
         assert!(cyan.over_white(20, 25)[0] > 200, "generated red knocks out cyan with Overprint Black {overprint_black}");
+        assert!(magenta.over_white(20, 25)[0] < 150, "the red copy deposits magenta with Overprint Black {overprint_black}");
     }
 }
 

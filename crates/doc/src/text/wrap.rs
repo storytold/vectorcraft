@@ -114,22 +114,45 @@ pub fn wrap_copy_units(doc: &Document) -> usize {
 }
 
 fn work(doc: &Document, count_subpaths: bool) -> usize {
+    doc.layers.iter().map(|layer| stack_work([layer.as_ref()], count_subpaths, false)).fold(0, usize::saturating_add)
+}
+
+/// Count the outline allocations and per-frame copies made by [`resolve_symbol_wrap`].
+pub fn symbol_wrap_copy_units(art: &Arc<Node>, group: bool) -> usize {
+    stack_work(symbol_wrap_roots(art, group).iter().map(Arc::as_ref), true, true)
+}
+
+/// Count outline allocations and text-space copies for layers that [`resolve_wrap`] will reflow.
+pub fn changed_wrap_copy_units(before: &Document, doc: &Document) -> usize {
+    doc.layers
+        .iter()
+        .enumerate()
+        .filter(|(index, layer)| !same_layer(before, *index, layer))
+        .map(|(_, layer)| stack_work([layer.as_ref()], true, true))
+        .fold(0, usize::saturating_add)
+}
+
+fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: bool, count_outlines: bool) -> usize {
+    let mut items = vec![];
+    for root in roots {
+        collect(root, &mut items);
+    }
+    let Some(first_text) = items.iter().position(|item| matches!(item, Item::Text(_))) else { return 0 };
     let mut total = 0usize;
-    for layer in &doc.layers {
-        let mut items = vec![];
-        collect(layer, &mut items);
-        let mut above = 0usize;
-        for it in items.iter().rev() {
-            match it {
-                Item::Wrap(n) => {
-                    let (anchors, subpaths) = outline_size(n);
-                    if anchors > 0 {
-                        let subpaths = if count_subpaths { subpaths } else { 0 };
-                        above = above.saturating_add(anchors).saturating_add(subpaths).saturating_add(1);
-                    }
+    let mut above = 0usize;
+    for item in items[first_text..].iter().rev() {
+        match item {
+            Item::Wrap(n) => {
+                let (anchors, subpaths) = outline_size(n);
+                let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
+                if count_outlines {
+                    total = total.saturating_add(units);
                 }
-                Item::Text(_) => total = total.saturating_add(above),
+                if anchors > 0 {
+                    above = above.saturating_add(units);
+                }
             }
+            Item::Text(_) => total = total.saturating_add(above),
         }
     }
     total
@@ -208,6 +231,10 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Ve
     }
 }
 
+fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {
+    before.layers.get(index).is_some_and(|b| Arc::ptr_eq(b, layer)) || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer))
+}
+
 /// Resolve the wrap shapes (`TextObject::wrap`, text space) of each area text object from the
 /// outlines of the wrap objects above it in its layer. With `before`, the layers it holds unchanged
 /// are skipped; without it, every layer is resolved. Returns the area text objects whose shapes
@@ -215,10 +242,7 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Ve
 pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId> {
     let mut updates: Vec<(NodeId, Vec<WrapShape>)> = vec![];
     for (idx, layer) in doc.layers.iter().enumerate() {
-        if let Some(before) = before
-            && (before.layers.get(idx).is_some_and(|b| Arc::ptr_eq(b, layer))
-                || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer)))
-        {
+        if before.is_some_and(|before| same_layer(before, idx, layer)) {
             continue;
         }
         each_text([layer.as_ref()], |n, above| {
@@ -240,18 +264,22 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
     changed
 }
 
+fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
+    if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) }
+}
+
 /// Resolve Text Wrap in a symbol's own coordinate system. An editing layer for a group
 /// holds its members directly, so use those members as the wrap stack in that case.
 pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
     fn apply(node: &Arc<Node>, updates: &mut HashMap<NodeId, Vec<WrapShape>>, refresh: &impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
         if let Some(shapes) = updates.remove(&node.id)
-            && let NodeKind::Text(text) = &node.kind
+            && matches!(node.kind, NodeKind::Text(_))
         {
             let mut copy = (**node).clone();
-            let mut text = text.clone();
-            text.wrap = shapes;
-            refresh(&mut text);
-            copy.kind = NodeKind::Text(text);
+            if let NodeKind::Text(text) = &mut copy.kind {
+                text.wrap = shapes;
+                refresh(text);
+            }
             return Some(Arc::new(copy));
         }
         let mut copy = None;
@@ -268,7 +296,7 @@ pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut T
         copy.map(Arc::new)
     }
 
-    let roots = if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) };
+    let roots = symbol_wrap_roots(art, group);
     let mut updates = HashMap::new();
     each_text(roots.iter().map(Arc::as_ref), |n, above| {
         if let NodeKind::Text(t) = &n.kind {

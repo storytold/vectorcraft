@@ -1108,22 +1108,40 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
 }
 
-/// Normalizing a replaced contour or removing it from a different parent can change how an
-/// untouched contour contributes to a NonZero boundary.
-fn check_nonzero_members(d: &Document, roots: &[NodeId], destination: Option<NodeId>, label: &str) -> Result<()> {
+/// Keep Repeater boundary operations inside one compound, and keep a partial NonZero
+/// replacement from changing the contribution of an untouched member.
+fn check_compound_members(d: &Document, roots: &[NodeId], destination: Option<NodeId>, label: &str) -> Result<()> {
     let selected: BTreeSet<_> = roots.iter().copied().collect();
-    let parents: BTreeSet<_> = roots.iter().filter_map(|id| d.parent_of(*id)).collect();
-    for id in parents {
-        let Some(NodeKind::Compound { children, rule: FillRule::NonZero }) = d.node(id).map(|n| &n.kind) else { continue };
+    let parents: BTreeSet<_> = roots.iter().map(|id| d.parent_of(*id)).collect();
+    for id in parents.iter().flatten().copied() {
+        let Some(NodeKind::Compound { children, rule }) = d.node(id).map(|n| &n.kind) else { continue };
         let boundary = d
             .parent_of(id)
             .and_then(|p| d.node(p))
             .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == id)));
-        if (Some(id) == destination || boundary) && children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
+        if boundary && parents.len() > 1 {
+            return Err(EngineError::Other(format!("{label}: select only members of the same Repeater boundary")));
+        }
+        if *rule == FillRule::NonZero && Some(id) == destination && children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
             return Err(EngineError::Other(format!("{label}: select all paths in the compound boundary")));
         }
     }
     Ok(())
+}
+
+fn shape_mode_node(d: &mut Document, path: PathData, into_compound: bool) -> Node {
+    if into_compound {
+        // A compound reads the path data of its direct members, so keep all contours in one path.
+        Node::path(d.alloc_id(), path, Appearance::default())
+    } else {
+        shape_node(d, path, None)
+    }
+}
+
+fn shape_mode_into_compound(d: &Document, roots: &[NodeId], label: &str) -> Result<bool> {
+    let parent = roots.last().and_then(|id| d.parent_of(*id));
+    check_compound_members(d, roots, parent, label)?;
+    Ok(parent.and_then(|id| d.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
 }
 
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
@@ -1142,12 +1160,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
     let operand_precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
     let (ids, no_area) = s.edit(label, |d, sel| {
-        let parent = roots.last().and_then(|id| d.parent_of(*id));
-        let compound = parent.and_then(|id| d.node(id));
-        let into_compound = shape_mode && compound.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
-        if shape_mode {
-            check_nonzero_members(d, &roots, parent, label)?;
-        }
+        let into_compound = shape_mode && shape_mode_into_compound(d, &roots, label)?;
         let mut prepared = Vec::new();
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
@@ -1346,11 +1359,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 .and_then(|source| source.name)
                 .map(str::to_owned);
             let style = unite_sources.iter().rev().find_map(contributes).transpose()?.map(|source| style_of(source.node));
-            let mut n = if into_compound {
-                Node::path(d.alloc_id(), r.path, Appearance::default())
-            } else {
-                shape_node(d, r.path, None)
-            };
+            let mut n = shape_mode_node(d, r.path, into_compound);
             if let Some(style) = style {
                 style.apply(&mut n);
             }
@@ -1360,13 +1369,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let r =
                 results.into_iter().find(|r| !r.path.is_empty()).ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             let style = styles.get(r.key as usize).ok_or_else(|| EngineError::Other(format!("{label}: lost track of a shape's style")))?;
-            let mut n = if into_compound {
-                // A compound reads the path data of its direct members. Keep all result contours
-                // in one path there so the parent can use them, including as a Repeater boundary.
-                Node::path(d.alloc_id(), r.path, Appearance::default())
-            } else {
-                shape_node(d, r.path, None)
-            };
+            let mut n = shape_mode_node(d, r.path, into_compound);
             style.apply(&mut n);
             n.name = match op {
                 // A subtraction keeps its surviving source's identity, even when unnamed.

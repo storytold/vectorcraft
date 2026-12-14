@@ -5,12 +5,40 @@
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+
+/// Share the copy budget for stored-art writeback and automatic layer reflow
+/// across all roots and passes of one edit.
+pub(crate) struct WrapRefreshBudget(usize);
+
+impl WrapRefreshBudget {
+    pub(crate) fn new() -> Self {
+        Self(2_000_000)
+    }
+
+    pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
+        self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;
+        Ok(vectorcraft_doc::text::resolve_symbol_wrap(art, group, refresh_bounds))
+    }
+
+    pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
+        self.charge(vectorcraft_doc::text::changed_wrap_copy_units(before, doc), "Text Wrap: layer refresh exceeds the wrap work limit")?;
+        refresh(before, doc);
+        Ok(())
+    }
+
+    fn charge(&mut self, units: usize, message: &str) -> Result<()> {
+        self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
+        Ok(())
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

@@ -503,7 +503,7 @@ impl Placing {
         if replacements.is_empty() {
             return false;
         }
-        let reflow = self.reflow_definition_children(doc, root, path, &replacements);
+        let reflow = self.stage_symbol_children(doc, root, path, &replacements);
         if reflow.unwrap_or_else(|| self.heights.replace_children(doc, root, counts, children, &replacements, level)) {
             if let Some(children) = Self::definition_branch_mut(root.art_mut(doc), path).and_then(|n| Arc::make_mut(n).children_mut()) {
                 for (i, child) in replacements {
@@ -526,20 +526,14 @@ impl Placing {
         self.split_definition_children(doc, root, counts, path, slots)
     }
 
-    fn reflow_definition_children(
-        &mut self,
-        doc: &Document,
-        root: DefinitionRoot,
-        path: &[usize],
-        replacements: &[(usize, Arc<Node>)],
-    ) -> Option<bool> {
+    fn stage_symbol_children(&mut self, doc: &Document, root: DefinitionRoot, path: &[usize], replacements: &[(usize, Arc<Node>)]) -> Option<bool> {
         let DefinitionRoot::InlineSymbol(_) = root else { return None };
         let mut candidate = root.art(doc).clone();
         let children = Arc::make_mut(Self::definition_branch_mut(&mut candidate, path)?).children_mut()?;
         for (i, child) in replacements {
             children[*i] = child.clone();
         }
-        self.heights.refresh_inline_layouts(doc, root, &candidate, replacements, path.len() + 2)
+        self.heights.refresh_symbol_users(doc, root, &candidate, replacements, path.len() + 2)
     }
 
     fn split_definition_children(
@@ -616,7 +610,7 @@ impl Placing {
         self.check_limit(
             (self.budget > 0 && self.generation_left > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()),
         )?;
-        let source_count = sym.art.count_with_masks();
+        let source_count = self.heights.source_count(symbol, &sym.art);
         let generation_left = self.check_limit(self.generation_left.checked_sub(source_count))?;
         self.generation_left = generation_left;
         let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);

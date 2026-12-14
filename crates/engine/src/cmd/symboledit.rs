@@ -495,7 +495,12 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
 /// Copy the layout passes' text changes into the existing symbol tree and resolve wrap against
 /// the shared artwork. The editing layer measures outlines and samples Repeater boundaries in
 /// its own coordinates.
-pub(crate) fn sync_text_layout(before: &Document, previous_art: &Document, d: &mut Document) -> bool {
+pub(crate) fn sync_text_layout(
+    before: &Document,
+    previous_art: &Document,
+    d: &mut Document,
+    wrap: &mut super::textwrap::WrapRefreshBudget,
+) -> Result<bool> {
     fn updated(stored: &Arc<Node>, old: &Arc<Node>, edited: &Arc<Node>) -> Option<Arc<Node>> {
         if Arc::ptr_eq(old, edited) {
             return None;
@@ -534,10 +539,10 @@ pub(crate) fn sync_text_layout(before: &Document, previous_art: &Document, d: &m
         copy.map(Arc::new)
     }
 
-    let Some(edit) = &d.symbol_edit else { return false };
-    let Some(index) = d.symbols.iter().position(|s| s.name == edit.symbol) else { return false };
+    let Some(edit) = &d.symbol_edit else { return Ok(false) };
+    let Some(index) = d.symbols.iter().position(|s| s.name == edit.symbol) else { return Ok(false) };
     let (Some(old), Some(edited)) = (before.node(edit.layer).and_then(Node::children), d.node(edit.layer).and_then(Node::children)) else {
-        return false;
+        return Ok(false);
     };
     let old = old.iter().filter(|n| !n.is_ruler_guide());
     let edited = edited.iter().filter(|n| !n.is_ruler_guide());
@@ -557,17 +562,17 @@ pub(crate) fn sync_text_layout(before: &Document, previous_art: &Document, d: &m
     };
     let art_changed = new.is_some() || !previous_art.symbols.iter().any(|symbol| symbol.name == edit.symbol && Arc::ptr_eq(&symbol.art, stored));
     if !art_changed {
-        return false;
+        return Ok(false);
     }
     let candidate = new.as_ref().unwrap_or(stored);
-    let wrapped = vectorcraft_doc::text::resolve_symbol_wrap(candidate, edit.group, super::typecmd::refresh_bounds);
+    let wrapped = wrap.resolve(candidate, edit.group)?;
     let reflowed = reflow_definition_threads(d, wrapped.as_ref().unwrap_or(candidate));
-    let Some(new) = reflowed.or(wrapped).or(new) else { return false };
+    let Some(new) = reflowed.or(wrapped).or(new) else { return Ok(false) };
     d.symbols[index].art = new;
     if let Some(edit) = &mut d.symbol_edit {
         edit.changed = true;
     }
-    true
+    Ok(true)
 }
 
 /// Use the editing layer's story when distributing text among definition frames. The two
@@ -640,7 +645,7 @@ fn replace_thread_frames(art: &Arc<Node>, updates: &mut HashMap<NodeId, TextObje
 /// as it was before); each instance of a dynamic symbol keeps its appearance changes to the objects
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself.
-pub(crate) fn sync(before: &Document, d: &mut Document) -> Result<()> {
+pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<()> {
     let Some(se) = d.symbol_edit.clone() else { return Ok(()) };
     // The layer's art: ruler guides on it are not part of the symbol.
     let art_of = |d: &Document| -> Option<Vec<Arc<Node>>> {
@@ -711,7 +716,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document) -> Result<()> {
         }
     }
     let art = &mut d.symbols[index].art;
-    if let Some(wrapped) = vectorcraft_doc::text::resolve_symbol_wrap(art, group, super::typecmd::refresh_bounds) {
+    if let Some(wrapped) = wrap.resolve(art, group)? {
         *art = wrapped;
     }
     if let Some(e) = d.symbol_edit.as_mut() {
@@ -772,7 +777,7 @@ mod tests {
             _ => panic!("text frame"),
         };
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the first editing frame has space");
-        assert!(sync_text_layout(&before, &before, &mut doc));
+        assert!(sync_text_layout(&before, &before, &mut doc, &mut crate::cmd::textwrap::WrapRefreshBudget::new()).unwrap());
         let stored = doc.symbols[0].art.children().unwrap();
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");

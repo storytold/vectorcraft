@@ -2,8 +2,9 @@
 //! summary of its own depth and its deepest references. Reverse edges keep a change local to
 //! the art that actually draws it, including text that uses it as an inline graphic.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use vectorcraft_color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
@@ -18,23 +19,32 @@ const TOO_DEEP: usize = MAX_DRAWN_DEPTH + 1;
 thread_local! {
     pub(super) static SUMMARY_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SOURCE_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Height for each number of inline expansions still available on a draw path.
 type Heights = [usize; INLINE_LEVELS];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ReferenceKind {
+    Art,
+    Inline,
+    // The instance's effective art was measured in its user's summary.
+    Overridden,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Reference {
     target: usize,
-    inline: bool,
+    kind: ReferenceKind,
 }
 
 impl Reference {
     fn height(self, height: Heights, at: usize, remaining: usize) -> usize {
-        if self.inline && remaining == 0 {
+        if self.kind == ReferenceKind::Overridden || (self.kind == ReferenceKind::Inline && remaining == 0) {
             return 0;
         }
-        (at + height[remaining - usize::from(self.inline)]).min(TOO_DEEP)
+        (at + height[remaining - usize::from(self.kind == ReferenceKind::Inline)]).min(TOO_DEEP)
     }
 }
 
@@ -62,7 +72,7 @@ enum ArtRoot {
 }
 
 impl ArtRoot {
-    fn art(self, doc: &Document) -> (&Node, bool) {
+    fn art(self, doc: &Document) -> (&Arc<Node>, bool) {
         match self {
             Self::Layer(i) => (&doc.layers[i], false),
             Self::Definition(root) => (root.art(doc), true),
@@ -73,10 +83,42 @@ impl ArtRoot {
 #[derive(Default)]
 struct Art {
     summary: Summary,
-    users: HashSet<(usize, bool)>,
+    users: HashSet<(usize, ReferenceKind)>,
     height: Heights,
     printed_root: bool,
     root: Option<ArtRoot>,
+}
+
+struct OverriddenArt {
+    left: u64,
+    watch: Option<usize>,
+    watched_parent: bool,
+    watched_depths: Summary,
+}
+
+impl OverriddenArt {
+    fn place(&mut self, doc: &Document, art: &Node, instance: &Node, source: u64) -> Option<Node> {
+        let NodeKind::SymbolInstance { symbol, xf } = &instance.kind else { return None };
+        self.left = self.left.checked_sub(source)?;
+        let art = vectorcraft_doc::symbol_overrides::instance_art(art, instance);
+        doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
+            let Some(left) = self.left.checked_sub(most.saturating_sub(source)) else { return false };
+            self.left = left;
+            true
+        })
+    }
+
+    fn record(&mut self, visit: &mut impl FnMut(Option<Reference>, usize), reference: Option<Reference>, at: usize) {
+        visit(reference, at);
+        if self.watched_parent {
+            self.watched_depths.add(reference, at);
+        }
+    }
+}
+
+enum StructuralHeight {
+    Exact(usize),
+    AtLeast(usize),
 }
 
 #[derive(Default)]
@@ -87,16 +129,35 @@ pub(super) struct PlacementDepth {
     pattern_art: Vec<Vec<usize>>,
     symbols: HashMap<String, usize>,
     patterns: HashMap<String, usize>,
+    structural_symbols: HashMap<usize, StructuralHeight>,
+    source_counts: RefCell<HashMap<String, (Weak<Node>, usize)>>,
     starts_over_depth: bool,
 }
 
 impl PlacementDepth {
+    /// A staged replacement can change the art under the same name. A weak pointer tracks
+    /// the exact source without keeping the old tree alive or surviving an in-place Arc edit.
+    pub(super) fn source_count(&self, symbol: &str, art: &Arc<Node>) -> usize {
+        let mut counts = self.source_counts.borrow_mut();
+        if let Some((previous, count)) = counts.get(symbol)
+            && std::ptr::eq(previous.as_ptr(), Arc::as_ptr(art))
+        {
+            return *count;
+        }
+        #[cfg(test)]
+        SOURCE_COUNTS.with(|count| count.set(count.get() + 1));
+        let count = art.count_with_masks();
+        counts.insert(symbol.to_owned(), (Arc::downgrade(art), count));
+        count
+    }
+
     pub(super) fn of(doc: &Document) -> Self {
         let mut out = Self::default();
-        for symbol in &doc.symbols {
+        for (i, symbol) in doc.symbols.iter().enumerate() {
             let id = out.add_art();
             out.symbols.entry(symbol.name.clone()).or_insert(id);
             out.symbol_art.push(id);
+            out.art[id].root = Some(ArtRoot::Definition(DefinitionRoot::InlineSymbol(i)));
         }
         for pattern in &doc.patterns {
             let id = out.add_art();
@@ -105,13 +166,12 @@ impl PlacementDepth {
             let mut summary = Summary::default();
             let roots: Vec<_> = pattern.art.iter().map(|_| out.add_art()).collect();
             for &root in &roots {
-                summary.uses.insert(Reference { target: root, inline: false }, 0);
+                summary.uses.insert(Reference { target: root, kind: ReferenceKind::Art }, 0);
             }
             out.set_summary(id, summary);
             out.pattern_art.push(roots);
         }
         for (i, symbol) in doc.symbols.iter().enumerate() {
-            out.art[out.symbol_art[i]].root = Some(ArtRoot::Definition(DefinitionRoot::InlineSymbol(i)));
             out.set_summary(out.symbol_art[i], out.summarize(doc, &symbol.art, 1, true));
         }
         for (i, pattern) in doc.patterns.iter().enumerate() {
@@ -146,7 +206,11 @@ impl PlacementDepth {
 
     /// Symbols that surviving inline graphics use in the indexed art.
     pub(super) fn inline_symbols(&self) -> HashSet<String> {
-        self.symbols.iter().filter(|&(_, &id)| self.art[id].users.iter().any(|&(_, inline)| inline)).map(|(name, _)| name.clone()).collect()
+        self.symbols
+            .iter()
+            .filter(|&(_, &id)| self.art[id].users.iter().any(|&(_, kind)| kind == ReferenceKind::Inline))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn add_art(&mut self) -> usize {
@@ -156,11 +220,15 @@ impl PlacementDepth {
     }
 
     fn summarize(&self, doc: &Document, root: &Node, level: usize, force: bool) -> Summary {
+        self.summarize_watching(doc, root, level, force, None).0
+    }
+
+    fn summarize_watching(&self, doc: &Document, root: &Node, level: usize, force: bool, watch: Option<usize>) -> (Summary, Summary) {
         let mut out = Summary::default();
         let mut slots = HashMap::new();
-        self.each_depth(doc, root, level, force, |reference, at| out.add(reference, at), &mut slots);
+        let watched = self.each_depth(doc, root, level, force, |reference, at| out.add(reference, at), (&mut slots, watch));
         out.slots = slots;
-        out
+        (out, watched)
     }
 
     fn each_depth(
@@ -170,36 +238,83 @@ impl PlacementDepth {
         level: usize,
         force: bool,
         mut visit: impl FnMut(Option<Reference>, usize),
-        slots: &mut HashMap<String, usize>,
-    ) {
+        (slots, watch): (&mut HashMap<String, usize>, Option<usize>),
+    ) -> Summary {
         #[cfg(test)]
         SUMMARIES.with(|count| count.set(count.get() + 1));
+        let mut overridden =
+            OverriddenArt { left: vectorcraft_doc::MAX_SYMBOL_NODES, watch, watched_parent: false, watched_depths: Summary::default() };
+        self.measure_art(doc, root, (level, force), &mut visit, slots, &mut overridden);
+        overridden.watched_depths
+    }
+
+    fn measure_art(
+        &self,
+        doc: &Document,
+        root: &Node,
+        (level, force): (usize, bool),
+        visit: &mut impl FnMut(Option<Reference>, usize),
+        slots: &mut HashMap<String, usize>,
+        overridden: &mut OverriddenArt,
+    ) {
         for (node, at) in drawn_nodes(doc, root, level, force) {
-            #[cfg(test)]
-            SUMMARY_NODES.with(|count| count.set(count.get() + 1));
-            let at = at.min(TOO_DEEP);
-            visit(None, at);
-            let mut add = |target: Option<&usize>, inline| {
-                if let Some(&target) = target {
-                    visit(Some(Reference { target, inline }), at);
-                }
-            };
-            match &node.kind {
-                NodeKind::SymbolInstance { symbol, .. } => add(self.symbols.get(symbol), false),
-                NodeKind::Text(text) => {
-                    for art in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
-                        *slots.entry(art.symbol.clone()).or_default() += 1;
+            self.node_depth(doc, node, at.min(TOO_DEEP), visit, slots, overridden);
+        }
+    }
+
+    fn node_depth(
+        &self,
+        doc: &Document,
+        node: &Node,
+        at: usize,
+        visit: &mut impl FnMut(Option<Reference>, usize),
+        slots: &mut HashMap<String, usize>,
+        overridden: &mut OverriddenArt,
+    ) {
+        #[cfg(test)]
+        SUMMARY_NODES.with(|count| count.set(count.get() + 1));
+        overridden.record(visit, None, at);
+        if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
+            && let Some(&target) = self.symbols.get(symbol)
+        {
+            let extra = node.extras();
+            if extra.symbol_overrides.is_empty() && extra.repeater_color.is_none() {
+                overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Art }), at);
+            } else if let Some(root) = self.art[target].root {
+                overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Overridden }), at);
+                let watched = overridden.watched_parent || overridden.watch == Some(target);
+                // Finish and release this copy before any sibling is placed. The absolute
+                // drawing limit bounds the number of copies on the active path.
+                let source = root.art(doc).0;
+                if at < MAX_DRAWN_DEPTH
+                    && let Some(art) = overridden.place(doc, source, node, self.source_count(symbol, source) as u64)
+                {
+                    let parent = std::mem::replace(&mut overridden.watched_parent, watched);
+                    self.measure_art(doc, &art, (at + 1, true), visit, slots, overridden);
+                    overridden.watched_parent = parent;
+                } else {
+                    visit(None, TOO_DEEP);
+                    if watched {
+                        overridden.watched_depths.add(None, TOO_DEEP);
                     }
-                    for symbol in drawn_inline_symbols(doc, text) {
-                        add(self.symbols.get(symbol), true);
-                    }
                 }
-                _ => {}
             }
-            for paint in drawn_paints(node) {
-                if let Paint::Pattern { pattern, .. } = paint {
-                    add(self.patterns.get(pattern), false);
+        }
+        if let NodeKind::Text(text) = &node.kind {
+            for art in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                *slots.entry(art.symbol.clone()).or_default() += 1;
+            }
+            for symbol in drawn_inline_symbols(doc, text) {
+                if let Some(&target) = self.symbols.get(symbol) {
+                    overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Inline }), at);
                 }
+            }
+        }
+        for paint in drawn_paints(node) {
+            if let Paint::Pattern { pattern, .. } = paint
+                && let Some(&target) = self.patterns.get(pattern)
+            {
+                overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Art }), at);
             }
         }
     }
@@ -218,12 +333,12 @@ impl PlacementDepth {
     fn set_summary(&mut self, id: usize, summary: Summary) -> Summary {
         let old = std::mem::replace(&mut self.art[id].summary, summary);
         for reference in old.uses.keys() {
-            self.art[reference.target].users.remove(&(id, reference.inline));
+            self.art[reference.target].users.remove(&(id, reference.kind));
         }
         // Copy these cheap keys since a definition may refer to itself.
         let references: Vec<_> = self.art[id].summary.uses.keys().copied().collect();
         for reference in references {
-            self.art[reference.target].users.insert((id, reference.inline));
+            self.art[reference.target].users.insert((id, reference.kind));
         }
         old
     }
@@ -234,8 +349,11 @@ impl PlacementDepth {
         while let Some((id, old)) = queue.pop_front() {
             let height = self.art[id].height;
             let users: Vec<_> = self.art[id].users.iter().copied().collect();
-            for (user, inline) in users {
-                let reference = Reference { target: id, inline };
+            for (user, kind) in users {
+                if kind == ReferenceKind::Overridden {
+                    continue;
+                }
+                let reference = Reference { target: id, kind };
                 let summary = &self.art[user].summary;
                 let Some(&at) = summary.uses.get(&reference) else { continue };
                 let before = self.art[user].height;
@@ -283,12 +401,15 @@ impl PlacementDepth {
             if self.art[id].printed_root && height[INLINE_LEVELS - 1] > MAX_DRAWN_DEPTH {
                 return false;
             }
-            for &(user, inline) in &self.art[id].users {
-                let reference = Reference { target: id, inline };
+            for &(user, kind) in &self.art[id].users {
+                if kind == ReferenceKind::Overridden {
+                    continue;
+                }
+                let reference = Reference { target: id, kind };
                 let at = self.art[user].summary.uses[&reference];
                 let old = reached.entry(user).or_insert([0; INLINE_LEVELS]);
                 let next = std::array::from_fn(|i| {
-                    let remaining = i.saturating_sub(usize::from(inline));
+                    let remaining = i.saturating_sub(usize::from(kind == ReferenceKind::Inline));
                     if height[remaining] == 0 { old[i] } else { old[i].max(reference.height(height, at, i)) }
                 });
                 if *old != next {
@@ -300,11 +421,66 @@ impl PlacementDepth {
         true
     }
 
+    /// A lower bound from groups and unsliced symbol instances. Appearance overrides can
+    /// change paint references and placement can change live layouts, so neither contributes
+    /// here. Memoize the structural contribution when many copies use the same definition.
+    fn structural_depth(&self, doc: &Document, node: &Node, force: bool, left: usize, symbols: &mut HashMap<usize, StructuralHeight>) -> usize {
+        if left == 0 || !super::shown_for_placement(node, force) {
+            return 0;
+        }
+        #[cfg(test)]
+        SUMMARY_NODES.with(|count| count.set(count.get() + 1));
+        match &node.kind {
+            NodeKind::Group { children, .. } => {
+                1 + children.iter().map(|child| self.structural_depth(doc, child, false, left - 1, symbols)).max().unwrap_or(0)
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let Some(&id) = self.symbols.get(symbol) else { return 1 };
+                match symbols.get(&id) {
+                    Some(StructuralHeight::Exact(height)) => return (*height).min(left),
+                    Some(StructuralHeight::AtLeast(height)) if *height >= left => return left,
+                    _ => {}
+                }
+                let height = if doc.symbol_nine_slice(symbol).is_none()
+                    && let Some(root) = self.art[id].root
+                {
+                    1 + self.structural_depth(doc, root.art(doc).0, true, left - 1, symbols)
+                } else {
+                    1
+                };
+                let measured = if height < left { StructuralHeight::Exact(height) } else { StructuralHeight::AtLeast(left) };
+                symbols.insert(id, measured);
+                height
+            }
+            _ => 1,
+        }
+    }
+
+    fn fits_structural_depth<'a>(
+        &mut self,
+        doc: &Document,
+        id: usize,
+        branches: impl IntoIterator<Item = &'a Node>,
+        level: usize,
+        force: bool,
+    ) -> bool {
+        if !self.starts_over_depth {
+            return true;
+        }
+        let mut symbols = std::mem::take(&mut self.structural_symbols);
+        let height = branches.into_iter().map(|node| self.structural_depth(doc, node, force, TOO_DEEP, &mut symbols)).max().unwrap_or(0);
+        self.structural_symbols = symbols;
+        height == 0 || self.fits_users(id, [(level - 1 + height).min(TOO_DEEP); INLINE_LEVELS])
+    }
+
     /// Try new outgoing edges and restore them and all changed heights on refusal.
     pub(super) fn replace_definition(&mut self, doc: &Document, root: DefinitionRoot, art: &Node) -> bool {
         let id = self.definition_id(root);
-        if let Some(result) = self.refresh_inline_layouts(doc, root, art, &[], 1) {
+        if let Some(result) = self.refresh_symbol_users(doc, root, art, &[], 1) {
             return result;
+        }
+        if !self.fits_structural_depth(doc, id, [art], 1, true) {
+            return false;
         }
         let summary = self.summarize(doc, art, 1, true);
         let height = std::array::from_fn(|i| self.height(&summary, i));
@@ -313,16 +489,18 @@ impl PlacementDepth {
         }
         let old_summary = self.set_summary(id, summary);
         if self.try_height(id, height) {
+            if matches!(root, DefinitionRoot::InlineSymbol(_)) {
+                self.structural_symbols.clear();
+            }
             return true;
         }
         self.set_summary(id, old_summary);
         false
     }
 
-    /// A symbol's bounds are live inputs to text layout, including for slots that are
-    /// currently overset. Stage the new art while resolving those users and check the
-    /// resulting graph before accepting either the art or the layout changes.
-    pub(super) fn refresh_inline_layouts(
+    /// Stage the new symbol before measuring placed overrides and text layout. The symbol's
+    /// bounds may also change which inline graphics draw, including formerly overset slots.
+    pub(super) fn refresh_symbol_users(
         &mut self,
         doc: &Document,
         root: DefinitionRoot,
@@ -331,27 +509,43 @@ impl PlacementDepth {
         level: usize,
     ) -> Option<bool> {
         let DefinitionRoot::InlineSymbol(_) = root else { return None };
+        let replaced = self.definition_id(root);
+        let overridden = Reference { target: replaced, kind: ReferenceKind::Overridden };
+        let has_overrides = self.art[replaced].users.iter().any(|&(_, kind)| kind == ReferenceKind::Overridden);
         let names: HashSet<_> = self.art.iter().flat_map(|art| art.summary.slots.keys()).cloned().collect();
-        if names.is_empty() {
+        if names.is_empty() && !has_overrides {
             return None;
         }
         let mut staged = doc.clone();
         *root.art_mut(&mut staged) = Arc::new(art.clone());
-        let changed: HashSet<_> = names.into_iter().filter(|name| doc.inline_art_bounds(name) != staged.inline_art_bounds(name)).collect();
-        if changed.is_empty() {
+        let names: Vec<_> = names.into_iter().collect();
+        let changed: HashSet<_> = if names.is_empty() {
+            HashSet::new()
+        } else {
+            let before = doc.inline_art_bounds_for(names.iter().map(String::as_str));
+            let after = staged.inline_art_bounds_for(names.iter().map(String::as_str));
+            names.into_iter().zip(before.into_iter().zip(after)).filter_map(|(name, (a, b))| (a != b).then_some(name)).collect()
+        };
+        if changed.is_empty() && !has_overrides {
             return None;
         }
 
-        let replaced = self.definition_id(root);
-        let affected = |entry: &Art| entry.summary.slots.keys().any(|name| changed.contains(name));
+        let affected = |entry: &Art| entry.summary.uses.contains_key(&overridden) || entry.summary.slots.keys().any(|name| changed.contains(name));
         let mut updates = Vec::new();
+        let mut overridden_checks = Vec::new();
         for (id, entry) in self.art.iter().enumerate() {
             if id != replaced
                 && affected(entry)
                 && let Some(root) = entry.root
             {
                 let (art, force) = root.art(&staged);
-                let refreshed = self.summarize(&staged, art, 1, force);
+                // Check the changed instance on its own when unrelated artwork already
+                // saturates this layer's depth.
+                let watch = (self.starts_over_depth && entry.summary.uses.contains_key(&overridden)).then_some(replaced);
+                let (refreshed, contribution) = self.summarize_watching(&staged, art, 1, force, watch);
+                if watch.is_some() {
+                    overridden_checks.push((id, contribution));
+                }
                 if refreshed != entry.summary {
                     updates.push((id, refreshed));
                 }
@@ -361,6 +555,7 @@ impl PlacementDepth {
         // A bound can change without changing the printed references. Keep the
         // incremental sibling path when the changed children have no text to reflow.
         if updates.is_empty()
+            && overridden_checks.is_empty()
             && !affected(&self.art[replaced])
             && replacing_children
             && replacements.iter().all(|(_, child)| {
@@ -375,25 +570,38 @@ impl PlacementDepth {
         if self.starts_over_depth && replacing_children {
             let mut slots = HashMap::new();
             for (_, child) in replacements {
-                self.each_depth(&staged, child, level, false, |reference, at| proposed.add(reference, at), &mut slots);
+                self.each_depth(&staged, child, level, false, |reference, at| proposed.add(reference, at), (&mut slots, None));
             }
         }
-        Some(self.try_layout_updates(replaced, replacing_children.then_some(proposed), updates))
+        let accepted = self.try_layout_updates(replaced, replacing_children.then_some(proposed), updates, overridden_checks);
+        if accepted {
+            self.structural_symbols.clear();
+        }
+        Some(accepted)
     }
 
-    fn try_layout_updates(&mut self, replaced: usize, proposed: Option<Summary>, updates: Vec<(usize, Summary)>) -> bool {
+    fn try_layout_updates(
+        &mut self,
+        replaced: usize,
+        proposed: Option<Summary>,
+        updates: Vec<(usize, Summary)>,
+        overridden_checks: Vec<(usize, Summary)>,
+    ) -> bool {
         let heights: Vec<_> = self.art.iter().map(|art| art.height).collect();
         let old: Vec<_> = updates.into_iter().map(|(id, summary)| (id, self.set_summary(id, summary))).collect();
         self.settle_heights();
         // Check newly drawing paths even on a layer that was already saturated.
         let proposed_height = proposed.map_or(self.art[replaced].height, |summary| std::array::from_fn(|i| self.height(&summary, i)));
         let fits = self.fits_users(replaced, proposed_height)
+            && overridden_checks.iter().all(|(id, summary)| self.fits_users(*id, std::array::from_fn(|i| self.height(summary, i))))
             && self.layers.iter().all(|&id| self.art[id].height[INLINE_LEVELS - 1] <= MAX_DRAWN_DEPTH || self.art[id].height == heights[id])
             && old.iter().all(|(id, before)| {
-                self.art[*id].summary.uses.iter().all(|(&reference, &at)| {
-                    before.uses.get(&reference).is_some_and(|&old_at| old_at >= at)
-                        || self.fits_users(*id, std::array::from_fn(|i| reference.height(self.art[reference.target].height, at, i)))
-                })
+                let summary = &self.art[*id].summary;
+                (*id == replaced || before.own >= summary.own || self.fits_users(*id, [summary.own; INLINE_LEVELS]))
+                    && summary.uses.iter().all(|(&reference, &at)| {
+                        before.uses.get(&reference).is_some_and(|&old_at| old_at >= at)
+                            || self.fits_users(*id, std::array::from_fn(|i| reference.height(self.art[reference.target].height, at, i)))
+                    })
             });
         if !fits {
             for (id, summary) in old {
@@ -432,7 +640,7 @@ impl PlacementDepth {
             1,
             true,
             |reference, at| *counts.depths.entry(reference).or_default().entry(at).or_default() += 1,
-            &mut counts.slots,
+            (&mut counts.slots, None),
         );
         counts
     }
@@ -449,6 +657,9 @@ impl PlacementDepth {
         level: usize,
     ) -> bool {
         let id = self.definition_id(root);
+        if !self.fits_structural_depth(doc, id, replacements.iter().map(|(_, node)| node.as_ref()), level, false) {
+            return false;
+        }
         let mut deltas = HashMap::new();
         let mut previous_slots = HashMap::new();
         let mut next_slots = HashMap::new();
@@ -460,7 +671,7 @@ impl PlacementDepth {
                 level,
                 false,
                 |reference, at| *deltas.entry((reference, at)).or_insert(0) -= 1,
-                &mut previous_slots,
+                (&mut previous_slots, None),
             );
             self.each_depth(
                 doc,
@@ -473,7 +684,7 @@ impl PlacementDepth {
                         summary.add(reference, at);
                     }
                 },
-                &mut next_slots,
+                (&mut next_slots, None),
             );
         }
         if let Some(summary) = proposed
@@ -517,6 +728,9 @@ impl PlacementDepth {
             height
         });
         if self.try_height(id, height) {
+            if matches!(root, DefinitionRoot::InlineSymbol(_)) {
+                self.structural_symbols.clear();
+            }
             counts.update_slots(previous_slots, next_slots);
             self.art[id].summary.slots.clone_from(&counts.slots);
             return true;
@@ -536,10 +750,10 @@ impl PlacementDepth {
         if let Some(r) = reference {
             if at == 0 {
                 self.art[id].summary.uses.remove(&r);
-                self.art[r.target].users.remove(&(id, r.inline));
+                self.art[r.target].users.remove(&(id, r.kind));
             } else {
                 self.art[id].summary.uses.insert(r, at);
-                self.art[r.target].users.insert((id, r.inline));
+                self.art[r.target].users.insert((id, r.kind));
             }
         } else {
             self.art[id].summary.own = at;
@@ -587,18 +801,22 @@ impl DepthCounts {
     }
 }
 
-/// Appearance items from the writer's shape and text paths, including character paints.
+/// Paints the writer reads from shapes, characters, and type paths.
 fn drawn_paints(node: &Node) -> impl Iterator<Item = &Paint> {
     let items = match &node.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => node.appearance.items.as_slice(),
         _ => &[],
     };
-    let runs = match &node.kind {
-        NodeKind::Text(text) => text.runs.as_slice(),
-        _ => &[],
+    let (runs, type_path) = match &node.kind {
+        NodeKind::Text(text) => {
+            let path = if node.extras().perspective.is_none() { text.type_path_appearance() } else { None };
+            (text.runs.as_slice(), path.map_or(&[][..], |a| a.items.as_slice()))
+        }
+        _ => (&[][..], &[][..]),
     };
     items
         .iter()
+        .chain(type_path)
         .filter_map(|item| match item {
             AppearanceItem::Fill(fill) if fill.visible => Some(&fill.paint),
             AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 => Some(&stroke.paint),
@@ -635,7 +853,11 @@ fn drawn_nodes<'a>(doc: &'a Document, root: &'a Node, level: usize, force: bool)
                 NodeKind::Repeat(_) => (&[][..], at + 1),
                 _ => (node.children().map(Vec::as_slice).unwrap_or_default(), at + 1),
             };
-            pending.extend(children.iter().map(|child| (&**child, child_at, false, show_members)));
+            let intertwine = matches!(node.kind, NodeKind::Intertwine { .. });
+            pending.extend(children.iter().map(|child| {
+                let raised = intertwine && child.visible && vectorcraft_doc::intertwine::tier_areas(child).next().is_some();
+                (&**child, child_at + usize::from(raised), false, show_members)
+            }));
             if let Some(mask) = node.extras().mask.as_deref().filter(|mask| !mask.disabled) {
                 pending.push((&mask.art, at + 1, true, false));
             }
@@ -655,6 +877,240 @@ mod tests {
         use craft_geom::{Rect, shapes};
 
         Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vectorcraft_doc::Appearance::default_art())
+    }
+
+    #[test]
+    fn overridden_symbol_copies_are_measured_before_placing_siblings() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Arc::new(square(doc.alloc_id()));
+        doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+        let art = Arc::new(square(doc.alloc_id()));
+        doc.symbols.push(Symbol { name: "Stamp".into(), dynamic: true, art });
+        let mut children = Vec::new();
+        for _ in 0..24 {
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+            instance
+                .extras_mut()
+                .symbol_overrides
+                .push(SymbolOverride { fill: Some(vectorcraft_doc::pattern::pattern_paint("Tile")), ..Default::default() });
+            children.push(Arc::new(instance));
+        }
+        let root = Node::group(doc.alloc_id(), children);
+        let index = PlacementDepth::of(&doc);
+        let mut awaiting_copy = false;
+        let mut copies = 0;
+        index.each_depth(
+            &doc,
+            &root,
+            1,
+            true,
+            |reference, _| {
+                if let Some(reference) = reference {
+                    if reference.kind == ReferenceKind::Overridden {
+                        assert!(!awaiting_copy, "a sibling was encountered before measuring the placed paint");
+                        awaiting_copy = true;
+                    } else if reference.target == index.patterns["Tile"] {
+                        assert!(awaiting_copy);
+                        awaiting_copy = false;
+                        copies += 1;
+                    }
+                }
+            },
+            (&mut HashMap::new(), None),
+        );
+        assert_eq!(copies, root.children().unwrap().len());
+    }
+
+    #[test]
+    fn rejected_overrides_reuse_the_source_count() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let members = (0..64).map(|_| Arc::new(square(doc.alloc_id()))).collect();
+        let art = Arc::new(Node::group(doc.alloc_id(), members));
+        doc.symbols.push(Symbol { name: "Stamp".into(), dynamic: true, art });
+        let children = (0..24)
+            .map(|_| {
+                let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+                Arc::new(instance)
+            })
+            .collect();
+        let root = Node::group(doc.alloc_id(), children);
+        let index = PlacementDepth::of(&doc);
+        let measure = |doc: &Document, left| {
+            let mut overridden = OverriddenArt { left, watch: None, watched_parent: false, watched_depths: Summary::default() };
+            let mut refused = 0;
+            index.measure_art(
+                doc,
+                &root,
+                (1, true),
+                &mut |reference, at| refused += usize::from(reference.is_none() && at == TOO_DEEP),
+                &mut HashMap::new(),
+                &mut overridden,
+            );
+            refused
+        };
+
+        let source = doc.symbols[0].art.count_with_masks() as u64;
+        let copies = root.children().unwrap().len();
+        SOURCE_COUNTS.set(0);
+        assert_eq!(measure(&doc, source), copies - 1, "one copy fits");
+        assert_eq!(measure(&doc, source - 1), copies, "all copies exceed the remaining allowance");
+        assert_eq!(SOURCE_COUNTS.get(), 1, "measure the same definition once even across passes");
+        let mask = square(doc.alloc_id());
+        Arc::make_mut(&mut doc.symbols[0].art).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        assert_eq!(measure(&doc, source), copies, "a changed definition needs a fresh count including its mask");
+        assert_eq!(SOURCE_COUNTS.get(), 2);
+    }
+
+    #[test]
+    fn saturated_structural_depth_reuses_shared_symbol_branches() {
+        use craft_geom::Affine;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let instance =
+            |doc: &mut Document, name: &str| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let mut art = square(doc.alloc_id());
+        for _ in 0..MAX_DRAWN_DEPTH {
+            art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        }
+        let branches = 12;
+        for i in 0..branches {
+            let name = format!("Branch {i}");
+            doc.symbols.push(Symbol { name: name.clone(), dynamic: false, art: Arc::new(art) });
+            let children = vec![Arc::new(instance(&mut doc, &name)), Arc::new(instance(&mut doc, &name))];
+            art = Node::group(doc.alloc_id(), children);
+        }
+        let tile = Arc::new(square(doc.alloc_id()));
+        doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+        let mut mark = square(doc.alloc_id());
+        mark.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        doc.insert(doc.default_layer(), usize::MAX, mark).unwrap();
+        let unrelated = instance(&mut doc, "Branch 0");
+        doc.insert(doc.default_layer(), usize::MAX, unrelated).unwrap();
+        let mut index = PlacementDepth::of(&doc);
+        assert!(index.starts_over_depth);
+        SUMMARY_NODES.with(|count| count.set(0));
+        assert!(!index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &art));
+        let visited = SUMMARY_NODES.with(std::cell::Cell::get);
+        assert!(visited < MAX_DRAWN_DEPTH + 4 * branches, "{visited} visits for {branches} shared branches");
+
+        let branch = instance(&mut doc, "Branch 0");
+        let mut symbols = HashMap::new();
+        assert_eq!(index.structural_depth(&doc, &branch, true, 2, &mut symbols), 2);
+        assert_eq!(index.structural_depth(&doc, &branch, true, 4, &mut symbols), 4, "a larger remaining depth must refine the cached cutoff");
+    }
+
+    #[test]
+    fn raised_intertwine_members_use_the_clipped_draw_depth() {
+        for raised in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Arc::new(square(doc.alloc_id()));
+            doc.patterns.push(PatternDef::new("Tile", vec![Arc::clone(&tile)]));
+            let mut member = square(doc.alloc_id());
+            member.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+            if raised {
+                member.extras_mut().intertwine = member.path_data().cloned().map(Box::new);
+            }
+            let mut art = Node::new(doc.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+            for _ in 0..MAX_DRAWN_DEPTH - 5 {
+                art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            }
+            doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+            let replacement = Node::group(doc.alloc_id(), vec![tile]);
+            let mut index = PlacementDepth::of(&doc);
+            assert_eq!(index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &replacement), !raised);
+        }
+    }
+
+    #[test]
+    fn pattern_depth_follows_the_effective_symbol_override() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+        for overridden in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Arc::new(square(doc.alloc_id()));
+            doc.patterns.push(PatternDef::new("Tile", vec![Arc::clone(&tile)]));
+            let art = Arc::new(square(doc.alloc_id()));
+            doc.symbols.push(Symbol { name: "Stamp".into(), dynamic: true, art });
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+            if overridden {
+                instance
+                    .extras_mut()
+                    .symbol_overrides
+                    .push(SymbolOverride { fill: Some(vectorcraft_doc::pattern::pattern_paint("Tile")), ..Default::default() });
+            }
+            for _ in 0..MAX_DRAWN_DEPTH - 4 {
+                instance = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            }
+            doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
+            let replacement = Node::group(doc.alloc_id(), vec![tile]);
+            let mut index = PlacementDepth::of(&doc);
+            assert_eq!(index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &replacement), !overridden);
+        }
+    }
+
+    #[test]
+    fn symbol_replacement_rechecks_overridden_drawing_depth() {
+        use craft_geom::{Affine, Point};
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+        for (deep, saturated) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let leaf = Arc::new(square(doc.alloc_id()));
+            let symbol = Arc::new(Node::group(doc.alloc_id(), vec![leaf.clone()]));
+            doc.symbols.push(Symbol { name: "Stamp".into(), dynamic: true, art: symbol.clone() });
+            let mut text = TextObject::point(Point::ZERO, "\u{FFFC}", CharStyle::default());
+            text.runs[0].inline = Some(InlineArt::new("Stamp"));
+            let inline = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            doc.insert(doc.default_layer(), usize::MAX, inline).unwrap();
+
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+            instance.extras_mut().symbol_overrides.push(SymbolOverride {
+                path: vec![0],
+                fill: Some(Paint::solid(vectorcraft_color::Color::BLACK)),
+                ..Default::default()
+            });
+            if deep {
+                for _ in 0..MAX_DRAWN_DEPTH - 4 {
+                    instance = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+                }
+            }
+            doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
+            if saturated {
+                // Model a printing layer already saturated by an independent branch.
+                let mut unrelated = square(doc.alloc_id());
+                for _ in 0..MAX_DRAWN_DEPTH {
+                    unrelated = Node::group(doc.alloc_id(), vec![Arc::new(unrelated)]);
+                }
+                doc.insert(doc.default_layer(), usize::MAX, unrelated).unwrap();
+            }
+
+            let grown = Arc::new(Node::group(doc.alloc_id(), vec![leaf]));
+            let candidate = Node::group(symbol.id, vec![grown.clone()]);
+            let root = DefinitionRoot::InlineSymbol(0);
+            let mut staged = doc.clone();
+            staged.symbols[0].art = Arc::new(candidate.clone());
+            assert_eq!(doc.inline_art_bounds_for(["Stamp"]), staged.inline_art_bounds_for(["Stamp"]), "the inline bounds stay the same");
+            let mut index = PlacementDepth::of(&doc);
+            assert_eq!(index.starts_over_depth, saturated);
+            assert_eq!(index.replace_definition(&doc, root, &candidate), !deep, "whole replacement, saturated={saturated}");
+            let mut index = PlacementDepth::of(&doc);
+            assert_eq!(
+                index.refresh_symbol_users(&doc, root, &candidate, &[(0, grown)], 2),
+                Some(!deep),
+                "branch replacement, saturated={saturated}"
+            );
+            if deep {
+                assert!(index.replace_definition(&doc, root, &symbol), "a refusal restores the original summary and edges");
+            }
+        }
     }
 
     #[test]
@@ -849,6 +1305,39 @@ mod tests {
             let replacement = Node::group(doc.alloc_id(), vec![tile]);
             let mut index = PlacementDepth::of(&doc);
             assert_eq!(index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &replacement), !draws, "{visible} {stroke_width:?}");
+        }
+    }
+
+    #[test]
+    fn type_path_patterns_constrain_definition_placement_when_drawn() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::{Appearance, TextKind};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Arc::new(Node::group(doc.alloc_id(), vec![]));
+        doc.patterns.push(PatternDef::new("Tile", vec![Arc::clone(&tile)]));
+        let replacement = Node::group(doc.alloc_id(), vec![tile]);
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)) };
+        let mut appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0);
+        let id = doc.alloc_id();
+        let root = DefinitionRoot::Pattern(0, 0);
+        for (visible, projected, draws) in [(false, false, false), (true, true, false), (true, false, true)] {
+            appearance.fill_mut().unwrap().visible = visible;
+            text.type_path_paint = Some(Box::new(appearance.clone()));
+            let mut frame = Node::new(id, NodeKind::Text(Box::new(text.clone())));
+            if projected {
+                frame.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 1.0)));
+            }
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(frame.clone()));
+            assert!(PlacementDepth::of(&doc).replace_definition(&doc, root, &replacement), "a shallow user fits");
+            let mut deep = frame;
+            for _ in 0..MAX_DRAWN_DEPTH - 3 {
+                deep = Node::group(doc.alloc_id(), vec![Arc::new(deep)]);
+            }
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0] = Arc::new(deep);
+            assert_eq!(PlacementDepth::of(&doc).replace_definition(&doc, root, &replacement), !draws, "visible={visible}, projected={projected}");
         }
     }
 

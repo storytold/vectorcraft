@@ -1090,13 +1090,16 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-fn fix_ids(d: &mut Document, n: &mut Node) {
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
     if n.id == NodeId(0) {
         n.id = d.alloc_id();
+        if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.backdrop.sample.is_some())) {
+            placed.insert(n.id);
+        }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
+            fix_ids(d, Arc::make_mut(c), placed);
         }
     }
 }
@@ -1121,9 +1124,10 @@ fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> 
 
 fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
-    let ids = s.edit("Expand Repeat", |d, sel| {
+    let ids = s.edit_with_placed_backdrops("Expand Repeat", |d, sel, placed| {
+        let mut work = RepeatExpansion::new(placed);
         for r in &reps {
-            expand_repeat(d, *r)?;
+            work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
         Ok(reps.clone())
@@ -1131,41 +1135,78 @@ fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-/// Repeat `r` replaced by a group of its instances, keeping its id and place; every generated
-/// instance node gets a fresh id.
-fn expand_repeat(d: &mut Document, r: NodeId) -> Result<()> {
-    let Some(n) = d.node(r).cloned() else { return Ok(()) };
-    let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
-    let mut g = vectorcraft_doc::live::expanded_group_hooks(&n, hooks);
-    if let Some(ch) = g.children_mut() {
-        for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
-        }
-    }
-    let (par, idx, _) = d.position(r).ok_or(EngineError::NoNode(r))?;
-    d.remove(r)?;
-    d.insert(par, idx, g)?;
-    super::brushsym::expand_colored_instances_under(d, r)?;
-    Ok(())
+struct RepeatExpansion<'a> {
+    placed: &'a mut HashSet<NodeId>,
+    copies_left: usize,
+    symbols_left: u64,
 }
 
-/// Object › Expand: every repeat in the subtrees of `roots` becomes a group of its instances
-/// ([`expand_repeat`]), inner ones first so an outer repeat repeats plain art. Returns how many.
-pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut reps = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if pattern::is_repeat(c) {
-                    reps.push(c.id);
-                }
-            });
+impl<'a> RepeatExpansion<'a> {
+    fn new(placed: &'a mut HashSet<NodeId>) -> Self {
+        Self { placed, copies_left: vectorcraft_doc::live::MAX_GENERATED, symbols_left: super::brushsym::MAX_EXPAND_NODES as u64 }
+    }
+
+    /// Install the completed subtree at the original Repeat's ID and position.
+    fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let mut art = self.copies(d, &n)?;
+        self.finish_copies(d, &mut art, nested, 0)?;
+        let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+        d.remove(id)?;
+        d.insert(parent, index, art)?;
+        Ok(())
+    }
+
+    fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
+        let (mut group, _) = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.copies_left)
+            .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        for child in group.children_mut().into_iter().flatten() {
+            fix_ids(d, Arc::make_mut(child), self.placed);
+        }
+        Ok(group)
+    }
+
+    // Lay out live Repeats before touching their sources. Repeat Expand leaves a
+    // nested Repeat live, including the sampled paint on its source instances.
+    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize) -> Result<()> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        }
+        let depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        if pattern::is_repeat(art) {
+            if !nested {
+                return Ok(());
+            }
+            *art = self.copies(d, art)?;
+        }
+        for child in art.children_mut().into_iter().flatten() {
+            self.finish_copies(d, Arc::make_mut(child), nested, depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// Object › Expand: replace all Repeats below the selected roots with their placed copies.
+pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>) -> Result<()> {
+    fn gather(n: &Node, out: &mut Vec<NodeId>) {
+        if pattern::is_repeat(n) {
+            out.push(n.id);
+        } else if let Some(children) = n.children() {
+            for child in children {
+                gather(child, out);
+            }
         }
     }
-    for r in reps.iter().rev() {
-        expand_repeat(d, *r)?;
+    let mut reps = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        gather(n, &mut reps);
     }
-    Ok(reps.len())
+    let mut work = RepeatExpansion::new(placed);
+    for id in reps {
+        work.replace(d, id, true)?;
+    }
+    Ok(())
 }
 
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {

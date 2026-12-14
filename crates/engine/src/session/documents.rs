@@ -765,10 +765,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         let edited = d.symbol_edit.as_ref().map(|e| e.changed);
         let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
         let old_art = symbol_art(d);
-        if d.symbol_edit.is_some()
-            && let Err(e) = cmd::symboledit::sync(&before, d)
-        {
-            log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        if d.symbol_edit.is_some() {
+            let mut staged = d.clone();
+            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+                Ok(()) => *d = staged,
+                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
+            }
         }
         // When that changes the symbol (its area type took new wrap shapes), its inline graphics
         // follow it and the threads they are in flow again, as after an edit.
