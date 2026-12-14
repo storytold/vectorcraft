@@ -1,11 +1,12 @@
 use craft::behavior::{CanvasView, PixelSize};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::Tokens;
+use craft::theme::{Srgba, Tokens};
 use craft::ui::canvas::{AppPaint, CanvasSpace, RasterDisplay};
 use craft::ui::contract::Show as _;
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::frame;
+use craft::ui::style::StyleCx;
 use craft_geom::{Affine, Point, Rect};
 use egui::{Color32, Ui, pos2, vec2};
 
@@ -110,7 +111,7 @@ pub(super) fn changed_pixels(
     }
 }
 
-fn web_patch_renderer(slot: &mut Option<Box<vectorcraft_render::Renderer>>) -> &mut vectorcraft_render::Renderer {
+fn patch_renderer(slot: &mut Option<Box<vectorcraft_render::Renderer>>) -> &mut vectorcraft_render::Renderer {
     slot.get_or_insert_with(|| {
         let mut renderer = vectorcraft_render::Renderer::new();
         renderer.threads = 0;
@@ -230,7 +231,7 @@ fn isolation_changed(
         kept.show(&mut app.canvas);
         if let Some(region) = changed_pixels(app, key, doc, opts, view, w, h) {
             app.canvas.isolation_frame = Some(current);
-            app.canvas.web_patch_renderer = None;
+            app.canvas.patch_renderer = None;
             return Some(region);
         }
         // Too much changed: the whole frame renders, and the frame shown stays until it is drawn.
@@ -440,6 +441,12 @@ pub(super) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
     if longest.round() <= max { ppp } else { ppp * (max / longest) }
 }
 
+fn frame_size(size: egui::Vec2, ppp: f32) -> (u32, u32) {
+    // Match Renderer::render_as before recording the cache extent or building its view.
+    let side = |length: f32| ((length * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX));
+    (side(size.x), side(size.y))
+}
+
 /// Where a frame drawn `size` points across from `min` goes on a display of `device_ppp` pixels a
 /// point: `min` moved to the nearest device pixel, the size unchanged. A canvas whose corner falls
 /// between device pixels would otherwise draw every pixel of the frame across two device pixels,
@@ -493,11 +500,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let device_ppp = ui.ctx().pixels_per_point();
     let max_side = ui.ctx().input(|i| i.max_texture_side);
     let ppp = frame_ppp(rect.size(), device_ppp, max_side);
-    // Match Renderer::render_as before recording the cache extent or building its view.
-    let (w, h) = (
-        ((rect.width() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-        ((rect.height() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-    );
+    let (w, h) = frame_size(rect.size(), ppp);
     // View › Pixel Preview: the art as it rasterizes, one pixel per point, while a document pixel
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
@@ -807,7 +810,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     app.canvas.from_worker = true;
     app.canvas.whole_frames = done.view_sized;
     app.canvas.view_sized_bounds = None;
-    app.canvas.web_patch_renderer = None;
+    app.canvas.patch_renderer = None;
 }
 
 /// The size and view matrix of the frame to render: the pixel region in Pixel Preview, else the whole canvas.
@@ -878,6 +881,53 @@ pub(super) fn frame_options(
         rich_black: key.rich_black,
         ..opts
     }
+}
+
+/// Samples one pixel of the canvas artwork and the paper under it in sRGB. Display monitor
+/// conversion, selection outlines, and other controls are outside the artwork composite.
+pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView, at: Point) -> Option<Srgba> {
+    if !view.rect.contains(view.to_screen(at)) {
+        return None;
+    }
+    let st = app.session.active()?;
+    let env = Env::of(ui);
+    let ppp = ui.ctx().pixels_per_point();
+    let max_side = ui.ctx().input(|i| i.max_texture_side);
+    let pixel = (app.ui.view.pixel_preview && view.zoom * f64::from(ppp) > 1.0).then(|| pixel_region(view, max_side)).flatten();
+    let ppp = frame_ppp(view.rect.size(), ppp, max_side);
+    let (w, h) = frame_size(view.rect.size(), ppp);
+    let smooth = smooth_images(&app.session.prefs, pixel.is_some());
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, (0, 0), 0));
+    let opts = frame_options(app, &key, st.shown_mask(), smooth);
+    let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
+    let point = matrix * at;
+    if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {
+        return None;
+    }
+    let (x, y) = (point.x.floor() as u32, point.y.floor() as u32);
+    let center = matrix.inverse() * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+    let paper = if key.outline {
+        [255; 3]
+    } else {
+        artwork_backdrop(app, st).paper_at(center, view.zoom).unwrap_or_else(|| {
+            let c = super::artboards::pasteboard_color(app, st, false)
+                .fill()
+                .map_or_else(|| StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.surface.canvas).egui(), |c| c.0);
+            [c.r(), c.g(), c.b()]
+        })
+    };
+    // Keep neighboring pixels for gradient mesh edges, which spread color out from their filled pixels.
+    const MARGIN: u32 = 3;
+    let (left, top) = (x.saturating_sub(MARGIN), y.saturating_sub(MARGIN));
+    let (right, bottom) = (w.min(x + MARGIN + 1), h.min(y + MARGIN + 1));
+    let sample = Affine::translate((-f64::from(left), -f64::from(top))) * matrix;
+    let renderer = patch_renderer(&mut app.canvas.patch_renderer);
+    let image = st.plugin_effects.view(|| canvas_render(renderer, |r| r.render(&st.doc, right - left, bottom - top, sample, &opts)));
+    let offset = (4 * ((y - top) * image.width + x - left)) as usize;
+    let &[r, g, b, a] = image.pixels.get(offset..)?.first_chunk::<4>()?;
+    let under = 255 - u32::from(a);
+    let mix = |art, paper| (u32::from(art) + (u32::from(paper) * under + 127) / 255).min(255) as f32 / 255.0;
+    Some(Srgba::rgb(mix(r, paper[0]), mix(g, paper[1]), mix(b, paper[2])))
 }
 
 /// A frame to render: here, or on the worker.
@@ -978,7 +1028,7 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
     if let (Some([x0, y0, x1, y1]), Some(tex)) = (region, &mut app.canvas.texture) {
         let part_view = Affine::translate((-f64::from(x0), -f64::from(y0))) * *view;
         let plain_patch = app.canvas.view_sized_bounds.is_some();
-        let renderer = if plain_patch { web_patch_renderer(&mut app.canvas.web_patch_renderer) } else { &mut app.canvas.renderer };
+        let renderer = if plain_patch { patch_renderer(&mut app.canvas.patch_renderer) } else { &mut app.canvas.renderer };
         let part = effects.view(|| {
             canvas_render(renderer, |renderer| {
                 if plain_patch {
@@ -1069,7 +1119,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // part of the frame shown is drawn again here, unless that part would differ ([`draw_changed`]).
     let same_doc = app.canvas.key.as_ref().is_some_and(|k| k.doc == key.doc);
     if !same_doc {
-        app.canvas.web_patch_renderer = None;
+        app.canvas.patch_renderer = None;
     }
     let settling = app.canvas.moved && !key.interacting;
     let staying = key.interacting && app.canvas.from_worker;
@@ -1139,7 +1189,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             app.canvas.whole_frames = stats.view_sized > 0 || stats.previewed > 0;
             app.canvas.view_sized_bounds = if app.canvas.waits_for_still && stats.previewed == 0 { stats.view_sized_bounds() } else { None };
             if app.canvas.view_sized_bounds.is_none() {
-                app.canvas.web_patch_renderer = None;
+                app.canvas.patch_renderer = None;
             }
             app.canvas.from_worker = false;
             // Stacks left for a later frame: rendered whole again once still.
@@ -1168,10 +1218,14 @@ pub(super) fn backdrop(
     if outline || app.display_profile.transform(app.session.prefs.monitor_profile_display).is_none() {
         return None;
     }
+    Some(std::sync::Arc::new(artwork_backdrop(app, st)))
+}
+
+fn artwork_backdrop(app: &VectorcraftApp, st: &vectorcraft_engine::DocState) -> crate::display_profile::Backdrop {
     let rgb = |c: Color32| [c.r(), c.g(), c.b()];
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
-    let b = if shows_artboards(app) {
+    if shows_artboards(app) {
         crate::display_profile::Backdrop {
             // In Overprint Preview the canvas around the artboards is white paper.
             everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
@@ -1183,8 +1237,7 @@ pub(super) fn backdrop(
         }
     } else {
         crate::display_profile::Backdrop { everywhere: Some(rgb(paper)), artboards: vec![], grid: None }
-    };
-    Some(std::sync::Arc::new(b))
+    }
 }
 
 /// The last rendered frame, placed through the current view `view` while a new one is on its way.
