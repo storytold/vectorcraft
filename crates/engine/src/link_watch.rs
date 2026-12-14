@@ -437,7 +437,11 @@ impl Session {
                         self.link_stamps.insert((uid, path.clone()), *old);
                     }
                 }
-                Ok(json!({"updated": r["updated"], "ask": [], "modified": []}))
+                let mut out = json!({"updated": r["updated"], "ask": [], "modified": []});
+                if let Some(warnings) = r.get("warnings") {
+                    out["warnings"] = warnings.clone();
+                }
+                Ok(out)
             }
             "askWhenModified" => Ok(json!({"updated": [], "ask": ids, "modified": []})),
             _ => Ok(json!({"updated": [], "ask": [], "modified": ids})),

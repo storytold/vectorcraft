@@ -198,6 +198,56 @@ fn update_link_reads_the_plates_again() {
 }
 
 #[test]
+fn pasted_dcs_link_keeps_its_spot_rename_after_reopening_and_updating() {
+    let dir = temp_dir("pasted-ink");
+    let source = write(&dir, "pic.eps", &two_plates());
+    let saved = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({ "path": source })).unwrap();
+    s.execute("select.set", &json!({ "ids": placed["ids"] })).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({ "width": 100, "height": 100 })).unwrap();
+    s.execute("swatch.new", &json!({ "name": "PANTONE 185 C", "color": "#0000ff", "global": true, "spot": true })).unwrap();
+    let pasted = s.execute("edit.paste", &json!({ "swatchConflict": "add" })).unwrap();
+    let id = image_of(&s, &pasted["ids"][0]).id;
+    let check = |s: &Session, samples: [u8; 4]| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { not_an_image() };
+        let separated = d.images[&im.key].separated().unwrap();
+        assert_eq!(separated.plates[1].name, "PANTONE 185 C 2");
+        assert_eq!(separated.plates[1].data, samples);
+    };
+    check(&s, [128, 0, 128, 0]);
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    check(&s, [128, 0, 128, 0]);
+    let changed = single_file(
+        &[("Cyan", plate_eps([0; 4])), ("PANTONE 185 C", plate_eps([255, 0, 255, 0]))],
+        "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n",
+    );
+    std::fs::write(&source, changed).unwrap();
+    let updated = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(updated["updated"], json!([id.0]));
+    check(&s, [0, 255, 0, 255]);
+    let moved = dir.join("moved.eps");
+    std::fs::rename(&source, &moved).unwrap();
+    s.execute("links.relink", &json!({ "ids": [id.0], "path": moved })).unwrap();
+    check(&s, [0, 255, 0, 255]);
+
+    let collision = single_file(
+        &[("PANTONE 185 C", plate_eps([127; 4])), ("PANTONE 185 C 2", plate_eps([255; 4]))],
+        "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n%%+ 0 .5 .5 0 (PANTONE 185 C 2)\n",
+    );
+    std::fs::write(&moved, collision).unwrap();
+    let update = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(update["updated"], json!([]));
+    assert_eq!(update["missing"], json!([]));
+    assert!(update["warnings"][0].as_str().unwrap().contains("image plate names cannot be stored"), "{update}");
+    check(&s, [0, 255, 0, 255]);
+}
+
+#[test]
 fn update_link_takes_the_files_new_clipping_path() {
     let dir = temp_dir("update-clip");
     let path = write(&dir, "pic.eps", &two_plates());
