@@ -393,13 +393,29 @@ fn line_interval(a: Point, b: Point) -> Option<(f64, f64)> {
     (start < end).then_some((start, end))
 }
 
-/// Find runs of a curve inside the unit brush circle. The control hull can prove inclusion
-/// or exclusion without sampling. Bisect the small pieces around crossings conservatively.
-fn curve_intervals(cub: CubicBez, start: f64, end: f64, depth: u8, work: &mut usize, out: &mut Vec<(f64, f64)>) {
-    let Some(left) = work.checked_sub(1) else { return };
-    *work = left;
-    let points = [cub.p0, cub.p1, cub.p2, cub.p3];
-    if points.iter().all(|p| p.to_vec2().hypot2() <= 1.0) {
+/// The Bernstein coefficients of the cubic's squared distance from the brush center minus one.
+/// Multiplying Bernstein bases of degree three gives bases of degree six.
+fn brush_distance(cub: CubicBez) -> [f64; 7] {
+    const CUBIC: [f64; 4] = [1.0, 3.0, 3.0, 1.0];
+    const SQUARED: [f64; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+    let control = [cub.p0.to_vec2(), cub.p1.to_vec2(), cub.p2.to_vec2(), cub.p3.to_vec2()];
+    let mut distance = [0.0; 7];
+    for (i, a) in control.iter().enumerate() {
+        for (j, b) in control.iter().enumerate() {
+            distance[i + j] += CUBIC[i] * CUBIC[j] * (a.dot(*b) - 1.0) / SQUARED[i + j];
+        }
+    }
+    distance
+}
+
+/// Clip in parameter space. A uniformly signed coefficient row is entirely inside or outside.
+/// Mixed rows use up sign changes at crossings, so an earlier grazing interval cannot starve a
+/// later crossing. Limit the refinement depth for roots near floating-point precision.
+fn curve_intervals(mut distance: [f64; 7], start: f64, end: f64, depth: u8, out: &mut Vec<(f64, f64)>) {
+    if distance.iter().all(|d| *d >= 0.0) {
+        return;
+    }
+    if distance.iter().all(|d| *d <= 0.0) {
         if let Some((_, last)) = out.last_mut().filter(|(_, last)| *last == start) {
             *last = end;
         } else {
@@ -407,18 +423,23 @@ fn curve_intervals(cub: CubicBez, start: f64, end: f64, depth: u8, work: &mut us
         }
         return;
     }
-    let hull = points[1..].iter().fold(Rect::from_points(points[0], points[0]), |rect, point| rect.union_pt(*point));
-    if !hull.is_finite() {
+    if depth == 24 {
         return;
     }
-    let nearest = Point::new(0.0_f64.clamp(hull.x0, hull.x1), 0.0_f64.clamp(hull.y0, hull.y1));
-    if depth == 24 || nearest.to_vec2().hypot2() >= 1.0 {
-        return;
+    let mut left = [0.0; 7];
+    let mut right = [0.0; 7];
+    left[0] = distance[0];
+    right[6] = distance[6];
+    for row in 1..=6 {
+        for col in 0..=6 - row {
+            distance[col] = distance[col] * 0.5 + distance[col + 1] * 0.5;
+        }
+        left[row] = distance[0];
+        right[6 - row] = distance[6 - row];
     }
     let mid = (start + end) * 0.5;
-    let (left, right) = cub.subdivide();
-    curve_intervals(left, start, mid, depth + 1, work, out);
-    curve_intervals(right, mid, end, depth + 1, work, out);
+    curve_intervals(left, start, mid, depth + 1, out);
+    curve_intervals(right, mid, end, depth + 1, out);
 }
 
 /// Split only the portions of the path inside the brush. Entry and exit points keep the
@@ -446,9 +467,10 @@ fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParam
             cub.p2 = cub.p0.lerp(cub.p3, 2.0 / 3.0);
         } else {
             let local = CubicBez::new(local(cub.p0), local(cub.p1), local(cub.p2), local(cub.p3));
-            // Bound the search on pathological curves repeatedly grazing the brush edge.
-            let mut work = 512;
-            curve_intervals(local, 0.0, 1.0, 0, &mut work, &mut intervals);
+            let distance = brush_distance(local);
+            if distance.iter().all(|d| d.is_finite()) {
+                curve_intervals(distance, 0.0, 1.0, 0, &mut intervals);
+            }
         }
         let mut last = 0.0;
         let mut cur = seg;
@@ -1082,6 +1104,22 @@ mod tests {
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
         let d = dabs(&[Point::new(0.0, 0.0), Point::new(f64::MAX, f64::MAX)], 1.0);
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
+    }
+
+    #[test]
+    fn a_graze_does_not_hide_a_later_brush_crossing() {
+        let rotate = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let brush_curve = CubicBez::new(
+            rotate * Point::new(1.0, 0.0),
+            rotate * Point::new(1.0, 1.0 / 3.0),
+            rotate * Point::new(11.0 / 12.0, 2.0 / 3.0),
+            rotate * Point::new(-0.25, 1.0),
+        );
+        let mut intervals = Vec::new();
+        curve_intervals(brush_distance(brush_curve), 0.0, 1.0, 0, &mut intervals);
+        assert_eq!(intervals.len(), 1, "{intervals:?}");
+        let (start, end) = intervals[0];
+        assert!(0.3 < start && start < 0.75 && 0.75 < end && end < 1.0, "{start}..{end}");
     }
 
     #[test]
