@@ -3182,6 +3182,36 @@ fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
     );
 }
 
+#[test]
+fn a_filled_intertwine_member_occludes_the_lone_anchor_where_it_is_raised() {
+    let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
+    let layer = doc.layers[0].id;
+    let (group, fill, lone) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+    let rect = |x0, y0, x1, y1| craft_geom::shapes::rectangle(Rect::new(x0, y0, x1, y1));
+    let mut behind = Node::path(fill, rect(100.0, 100.0, 200.0, 200.0), vectorcraft_doc::Appearance::default_art());
+    behind.extras_mut().intertwine = Some(Box::new(rect(130.0, 130.0, 160.0, 160.0)));
+    let covered = Point::new(150.0, 150.0);
+    let in_front = Point::new(180.0, 180.0);
+    let path = PathData::new(vec![craft_geom::SubPath::polyline(&[covered], false), craft_geom::SubPath::polyline(&[in_front], false)]);
+    let above = Node::path(lone, path, vectorcraft_doc::Appearance::default_art());
+    let kind = NodeKind::Intertwine { children: vec![Arc::new(behind), Arc::new(above)] };
+    doc.insert(Some(layer), 0, Node::new(group, kind)).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = cx(&doc, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    assert_eq!(hovered_anchor(&c, covered), None);
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, covered.x, covered.y)),
+        vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]
+    );
+    assert_eq!(hovered_anchor(&c, in_front), Some((lone, in_front)));
+    let mut tool = DirectSelectionTool::new(false);
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, in_front.x, in_front.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": lone.0, "anchors": [[1, 0]], "mode": "set"}))]
+    );
+}
+
 /// A selected path's Bézier direction handle positioned over a background filled rectangle
 /// can be hit and dragged without being occluded by the background fill.
 #[test]

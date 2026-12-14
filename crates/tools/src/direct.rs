@@ -702,15 +702,36 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
         return None;
     }
     let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
-    unselected.iter().copied().find_map(|id| {
+    let mut candidates = unselected.iter().copied().filter_map(|id| {
         let pd = cx.doc.node(id).and_then(editable_path)?;
         let (si, ai, a) = nearest_anchor(&pd, p, tol, None)?;
         unoccluded_anchor(cx, id, p, tol, hit.as_ref()).then_some((id, si, ai, a))
-    })
+    });
+    let first = candidates.next()?;
+    // Only an Intertwine ancestor can lift a later candidate above the first hit.
+    let intertwines = cx
+        .doc
+        .ancestry(first.0)
+        .is_some_and(|ancestors| ancestors.into_iter().any(|id| cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Intertwine { .. }))));
+    if !intertwines {
+        return Some(first);
+    }
+    Some(candidates.fold(first, |front, part| if above(cx, p, part.0, front.0) { part } else { front }))
 }
 
-fn above(cx: &ToolContext, id: NodeId, other: NodeId) -> bool {
-    cx.doc.index_path(id).zip(cx.doc.index_path(other)).is_some_and(|(a, b)| !a.starts_with(&b) && a > b)
+/// Compare the two branches at their first different child. Intertwine can lift a branch only
+/// inside a tier's area, so its paint order depends on the pointer position.
+fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bool {
+    let Some((a, b)) = cx.doc.index_path(id).zip(cx.doc.index_path(other)) else { return false };
+    let Some(at) = a.iter().zip(&b).position(|(a, b)| a != b) else { return false };
+    if at > 0
+        && let Some(parent) = cx.doc.node_at(&a[..at])
+        && let NodeKind::Intertwine { children } = &parent.kind
+    {
+        let order = |i: usize| (vectorcraft_doc::intertwine::tier_at(&children[i], p), i);
+        return order(a[at]) > order(b[at]);
+    }
+    a[at] > b[at]
 }
 
 fn unoccluded_anchor(cx: &ToolContext, id: NodeId, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
@@ -718,7 +739,7 @@ fn unoccluded_anchor(cx: &ToolContext, id: NodeId, p: Point, tol: f64, hit: Opti
     id == fill.leaf
         || fill.ancestry.contains(&id)
         || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
-        || above(cx, id, fill.leaf)
+        || above(cx, p, id, fill.leaf)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -1752,7 +1773,11 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
                 && unoccluded_anchor(cx, *id, p, tol, hit)
         })
         .fold(painted, |best, (id, a)| {
-            if best.is_none_or(|(other, b)| if id == other { a.distance(p) < b.distance(p) } else { above(cx, id, other) }) { at(id) } else { best }
+            if best.is_none_or(|(other, b)| if id == other { a.distance(p) < b.distance(p) } else { above(cx, p, id, other) }) {
+                at(id)
+            } else {
+                best
+            }
         })
 }
 
