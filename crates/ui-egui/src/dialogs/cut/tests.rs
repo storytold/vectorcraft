@@ -1027,6 +1027,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
 }
 
 #[test]
+fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-panel-pending");
+    let file = dir.join("job.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "export waits for the cutter panel request");
+    assert!(!file.exists());
+    assert!(!control.canceled(), "the pending panel request is kept");
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL)["ok"], true);
+
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "the file is written once the request completes");
+}
+
+#[test]
 fn opening_cut_again_while_a_send_runs_keeps_the_send() {
     use std::io::Read as _;
 
