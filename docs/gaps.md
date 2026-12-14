@@ -646,7 +646,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** 2 Preferences options stored but not acted on (#394), each waiting on a subsystem of its own:
   Plug-ins & Scratch Disks › Primary and Secondary (documents are kept in memory; nothing pages to
   disk), and Clipboard Handling › Legacy vector clipboard with its Preserve Paths / Preserve Appearance and
-  Overprints choice (Illustrator's own clipboard flavour, which has no public specification). Also Properties
+  Overprints choice (Illustrator's own clipboard flavour, which has no public specification). The Preferences
+  window does not show them, and its Reset Section leaves them as they are; `prefs.set` and `prefs.get` still
+  read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
+  scratch disk choices `Startup` and `None` (a folder path there is an error). Also Properties
   panel per context, and context menus in the panels that have none.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.

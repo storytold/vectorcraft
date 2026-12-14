@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
+            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
             has_selection,
             create_outlines
         ),
@@ -341,10 +341,10 @@ pub(crate) fn refresh_bounds(t: &mut TextObject) {
 /// The part of [`refresh_bounds`] after Block has fitted the lines.
 fn refresh_fitted(t: &mut TextObject) {
     auto_height(t);
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
 }
 
 /// [`refresh_bounds`] after a change that set the leading of the character at `at` to `leading`
@@ -384,10 +384,10 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
     block::block_fit(t);
     auto_height(t);
     let stamp = vectorcraft_text::LayoutStamp::now();
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
     vectorcraft_text::keep_layout(t, stamp, lay);
 }
 
@@ -694,6 +694,11 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
         if texts.is_empty() {
             return Err(EngineError::Other("Create Outlines: select text objects".into()));
         }
+        if texts.iter().any(|id| {
+            d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
+        }) {
+            return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
+        }
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
@@ -784,6 +789,10 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
                 if !above.is_empty() {
                     children.push(whole(above));
                 }
+            }
+            if let Some(mut path) = n.type_path_shape() {
+                path.id = d.alloc_id();
+                children.insert(0, Arc::new(path));
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
@@ -1183,6 +1192,13 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.kind = before;
         return false;
     }
+    if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
+        && let Some(a) = area_frame_affine(old, new)
+    {
+        let changed = std::mem::replace(&mut t.kind, before.clone());
+        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+    }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
     if let (Some(a), Some(b)) = (was, height(t))
         && (a - b).abs() > 1e-6
@@ -1191,6 +1207,25 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     }
     refresh_bounds(t);
     true
+}
+
+/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
+    let (a, b) = (old.bounds()?, new.bounds()?);
+    if a.width() <= 1e-9 || a.height() <= 1e-9 {
+        return None;
+    }
+    let xf = Affine::translate(b.origin().to_vec2())
+        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::translate(-a.origin().to_vec2());
+    let mapped = old.transformed(xf);
+    let left: Vec<_> = mapped.anchors().collect();
+    let right: Vec<_> = new.anchors().collect();
+    let same = left.len() == right.len()
+        && left.iter().zip(right).all(|((si, ai, a), (sj, aj, b))| {
+            *si == sj && *ai == aj && a.p.distance(b.p) < 1e-6 && a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6
+        });
+    same.then_some(xf)
 }
 
 /// Area type's text, if `n` is area type.

@@ -143,6 +143,10 @@ impl Scratch {
     }
 
     fn plain_inner(&mut self, n: &Node) -> Node {
+        // Keep the glyph clip separate from the frame and run artwork before outlining them.
+        if let Some(group) = effects::separate_type_clip(n) {
+            return self.plain(&group);
+        }
         let made = match &n.kind {
             NodeKind::Text(_) => outlined_text(n),
             NodeKind::SymbolInstance { .. } => {
@@ -373,6 +377,7 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
 
 /// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
+    to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
     to.blend = from.blend;

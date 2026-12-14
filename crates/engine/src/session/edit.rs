@@ -153,6 +153,7 @@ impl Session {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
                 spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
+            cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
@@ -166,6 +167,9 @@ impl Session {
             Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
                 Ok(shaper_changed) => {
+                    if shaper_changed {
+                        cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
+                    }
                     // Attached Shaper groups whose art was rebuilt go back on their path.
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);
@@ -376,7 +380,8 @@ impl Session {
 
     /// Give document `uid` back a selection it had, new art included, through the selection
     /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
-    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// artboard that is not new art are left out. Saved type paths also leave out targets hidden,
+    /// locked or outside isolation, matching `select.typePath`. In the active document, outside a command and an
     /// interaction, the journal records the selection that comes back, with the current layer kept,
     /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
     /// them (with New Art Has Basic Appearance on, a symbol part or an Objects on Path member does
@@ -388,6 +393,13 @@ impl Session {
         let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;
         st.selection = selection;
+        // A frame selection is journaled through select.typePath, which rejects hidden,
+        // locked and isolated-out targets. Filter them before restoring or recording it.
+        if st.selection.is_type_paths() {
+            let locks = st.doc.locked_artboards();
+            st.selection.objects.retain(|id| st.doc.is_editable_with(&locks, *id) && cmd::select::is_selectable(&st.doc, st.isolation, &locks, *id));
+            st.selection.prune(&st.doc);
+        }
         self.select_in_document(uid, |_, _| {})?;
         if !active {
             return Ok(());
@@ -474,10 +486,16 @@ impl Session {
         self.deferred_overlay_cache = None;
     }
 
-    /// The interaction's latest preview command when the document is still its snapshot (deferred
-    /// Real-time Drawing), regardless of the preference at commit or overlay time.
+    /// The interaction's queued preview command, regardless of the preference at commit or overlay time.
     pub(crate) fn unapplied_interaction_preview(&self) -> Option<(String, Value)> {
-        self.active().and_then(|d| d.interaction.as_ref().filter(|it| std::sync::Arc::ptr_eq(&it.doc, &d.doc)).and_then(|it| it.preview.clone()))
+        self.active().and_then(|d| {
+            d.interaction
+                .as_ref()
+                // The public preview field also accepts deferred commands without a queue flag.
+                // Applied direct commands are tracked separately and must never run twice.
+                .filter(|it| it.preview_queued || (it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &d.doc)))
+                .and_then(|it| it.preview.clone())
+        })
     }
 
     /// Keep `warning`, from a preview that settling an interaction applied, for whatever collects
@@ -723,6 +741,7 @@ impl Session {
                 it.selection = Arc::new(st.selection.clone());
             }
             it.preview = None;
+            it.preview_commands.clear();
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -734,6 +753,7 @@ impl Session {
         // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.preview_commands.clear();
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
@@ -828,6 +848,8 @@ impl Session {
             appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
+            preview_queued: false,
+            preview_commands: Vec::new(),
             tool: false,
             dialog: false,
             dialog_preview: false,
@@ -858,8 +880,14 @@ impl Session {
         Ok(())
     }
 
+    /// Counts each preview run or queued and each tool drag that begins or joins an interaction.
+    pub fn preview_count(&self) -> u64 {
+        self.preview_count
+    }
+
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
         self.put_back_interaction();
@@ -898,9 +926,12 @@ impl Session {
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
-                || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
+                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some()
-                || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
+                || (!new_art_basic
+                    && it.selection.is_empty()
+                    && (it.preview.is_some() || !it.preview_commands.is_empty())
+                    && cmd.starts_with("paint."));
             let paint = it.paint.clone();
             let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
             // A preview that took the new-art paints from the art it drew puts back the paints it
@@ -964,7 +995,13 @@ impl Session {
         if let Some(paint) = color_mode_paint {
             self.paint = paint;
         }
-        let params = self.noted(params);
+        // A batch's resolved steps replace its input array; ordinary noted parameters keep
+        // explicit caller values, which would discard the artboards the batch filled in.
+        let resolved_steps = if cmd == "command.batch" { self.journal_note.get("commands").cloned() } else { None };
+        let mut params = self.noted(params);
+        if let Some(commands) = resolved_steps {
+            params["commands"] = commands;
+        }
         let batch_paint = (r.is_ok() && cmd == "command.batch").then(|| self.paint.clone());
         // A failed preview leaves the document at the snapshot, so the new-art paints that earlier
         // previews changed (a `paint.*` preview with nothing selected) go back to the paints from
@@ -990,6 +1027,8 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.preview_queued = false;
+            it.preview_commands.clear();
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -1039,7 +1078,9 @@ impl Session {
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
-            .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
+            .filter(|it| {
+                it.preview.is_none() && it.preview_commands.is_empty() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used)
+            })
             .map(|it| it.paint.clone())
         {
             self.paint = paint;
@@ -1049,7 +1090,8 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
-        let Some(preview) = it.preview.take() else {
+        let mut direct = std::mem::take(&mut it.preview_commands);
+        let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
@@ -1121,8 +1163,36 @@ impl Session {
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        self.note_shape_drawn(&preview.0, &preview.1);
-        self.journal.push(preview);
+        let entry = if direct.is_empty() {
+            preview
+        } else if preview.0 == "command.batch" {
+            // Artboards are resolved in the preview's steps. Its execution restrictions must
+            // also stay with those steps, rather than apply to appended standalone commands.
+            let file_access = preview.1.get("fileAccess").cloned();
+            let require_save_path = preview.1.get("requireSavePath").cloned();
+            if let Some(commands) = preview.1.get_mut("commands").and_then(Value::as_array_mut) {
+                for step in commands.iter_mut().filter_map(Value::as_object_mut) {
+                    if file_access == Some(Value::Bool(false)) {
+                        step.insert("fileAccess".into(), Value::Bool(false));
+                    }
+                    if require_save_path == Some(Value::Bool(true)) {
+                        step.insert("requireSavePath".into(), Value::Bool(true));
+                    }
+                }
+                commands.extend(direct.into_iter().map(standalone_batch_step));
+            }
+            if let Some(options) = preview.1.as_object_mut() {
+                for key in ["artboard", "fileAccess", "requireSavePath"] {
+                    options.remove(key);
+                }
+            }
+            preview
+        } else {
+            let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
+            ("command.batch".into(), serde_json::json!({ "commands": commands }))
+        };
+        self.note_shape_drawn(&entry.0, &entry.1);
+        self.journal.push(entry);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
@@ -1162,21 +1232,8 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
-        if let Some(paint) = self
-            .active()
-            .and_then(|st| st.interaction.as_ref())
-            .filter(|it| {
-                tool_paints
-                    || it.tool_paints
-                    || it.used_defaults_only
-                    || it.preserve_paint_on_cancel
-                    || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
-                    || it.color_mode_paints.is_some()
-                    || it.inherited_preview_paint.is_some()
-                    || it.inherited_preview_paint_used
-                    || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
-            })
-            .map(|it| it.paint.clone())
+        if let Some(paint) =
+            self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
             self.paint = paint;
         }
@@ -1393,7 +1450,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         return vec![("object.objectsOnPath.selectMember".into(), json!({ "member": member.0 }))];
     } else {
         let ids: Vec<u64> = selection.objects.iter().map(|id| id.0).collect();
-        let mut steps = vec![("select.set".to_string(), json!({ "ids": ids }))];
+        let command = if selection.is_type_paths() { "select.typePath" } else { "select.set" };
+        let mut steps = vec![(command.to_string(), json!({ "ids": ids }))];
         // `select.set` selects each path whole: subtracting the anchors that are not selected leaves
         // the ones that are, and keeps the order of the objects. A path with every anchor selected
         // as anchors gets them back with `select.anchors`, which keeps them all as anchors.
@@ -1434,4 +1492,18 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         steps.push(("select.key".into(), json!({ "id": key.0 })));
     }
     steps
+}
+
+/// Preserve standalone paint updates and targets when converting to a batch step. Batch Fit to Artwork
+/// Bounds otherwise uses the Artboard tool's selection, while the standalone command uses board 0.
+fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
+    if command == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none() {
+        if params.is_null() {
+            params = serde_json::json!({});
+        }
+        if let Some(o) = params.as_object_mut() {
+            o.insert("index".into(), serde_json::json!(0));
+        }
+    }
+    serde_json::json!({ "command": command, "params": params, "standalonePaints": true })
 }

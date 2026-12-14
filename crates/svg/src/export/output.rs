@@ -171,10 +171,24 @@ impl Writer<'_> {
                 art.insert(n.id);
             });
         }
+        // Unpainted clip geometry is emitted only inside an anonymous clip definition.
+        // Its name must not reserve the identity of the visible art split from it.
+        // Track the node itself: combined documents can reuse a numeric id for a layer.
+        let mut unpainted_clips = HashSet::new();
+        self.doc.walk(|n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
+            {
+                let paint = clip.clip_paint();
+                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                    unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
+                }
+            }
+        });
         let mut named: Vec<(NodeId, String)> = Vec::new();
         self.doc.walk(|n| {
             // Ruler guides are not written, so their names reserve no id.
-            if n.is_ruler_guide() || art.contains(&n.id) {
+            if n.is_ruler_guide() || art.contains(&n.id) || unpainted_clips.contains(&std::ptr::from_ref(n)) {
                 return;
             }
             if let Some(name) = &n.name {
@@ -192,7 +206,7 @@ impl Writer<'_> {
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers also retain their import marker.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous {
+        if self.anonymous || self.suppress_identity {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
@@ -438,9 +452,21 @@ impl Writer<'_> {
         }
         let mut lines = vec![(2, format!("{open}>"))];
         for g in guides {
-            let at = self.xf * Point::new(g.pos, g.pos);
-            let pos = self.num(if g.vertical { at.x } else { at.y });
-            let mut s = format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" });
+            let mut s = if g.slant().is_some() {
+                // An angled guide keeps its line: its angle, and its distance from the file's origin square to it.
+                let Some(line) = g.mapped(self.xf) else { continue };
+                let pos = self.num(line.pos);
+                match line.slant() {
+                    Some(angle) => format!("<vectorcraft:guide orientation=\"angled\" position=\"{pos}\" angle=\"{angle}\""),
+                    None => {
+                        format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if line.vertical { "vertical" } else { "horizontal" })
+                    }
+                }
+            } else {
+                let at = self.xf * Point::new(g.pos, g.pos);
+                let pos = self.num(if g.vertical { at.x } else { at.y });
+                format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" })
+            };
             if g.artboard.is_some() && keep_artboard {
                 s.push_str(" artboard=\"true\"");
             }

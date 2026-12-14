@@ -37,7 +37,7 @@ use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
 use super::{
     CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, ids_param, index, leaf_targets,
-    object_param, ok, paint_targets, str_param, switch_or, targets, u64_req,
+    object_param, ok, paint_targets, switch_or, targets, u64_req,
 };
 use crate::EngineError;
 
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
+            "{index: paint-order item index in the first selected object's stack (with type paths selected, its type path's stack) | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom and transparency.set calls that omit `item`, and effect.* calls only for ordinary object selections (effect edits on selected type paths are unsupported); a fill row brings the Fill proxy forward, a stroke row the Stroke proxy. null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
             has_selection,
             set_active_item
         ),
@@ -181,6 +181,8 @@ pub(crate) struct ActiveItem {
     objects: Arc<[NodeId]>,
     owner: NodeId,
     index: usize,
+    /// Whether the row belongs to the selected type paths rather than their text objects.
+    type_paths: bool,
 }
 
 pub(crate) fn selected_appearance_owner<'a>(st: &'a crate::DocState, node: &'a Node) -> &'a Node {
@@ -218,44 +220,70 @@ impl Session {
     }
 
     /// The object whose Appearance stack is shown for a selected subject. A targeted layer or
-    /// object keeps its own stack. Selecting a compound's member shows the stack that draws it.
+    /// object keeps its own stack, and a selected type path belongs to its own text object.
+    /// Selecting a compound's member shows the stack that draws it.
     pub fn appearance_subject(&self, id: NodeId) -> Option<&Node> {
         let st = self.active()?;
         let node = st.doc.node(id)?;
-        Some(selected_appearance_owner(st, node))
+        Some(if st.selection.is_type_paths() { node } else { selected_appearance_owner(st, node) })
     }
 
     pub(crate) fn first_appearance_subject(&self) -> Option<&Node> {
         self.appearance_subject(*self.active()?.selection.subjects().first()?)
     }
 
-    /// The Appearance panel's active fill or stroke in the first subject's stack.
+    /// The active fill or stroke in the first subject's appearance owner or selected type path.
     pub fn appearance_item(&self) -> Option<usize> {
         let a = self.active_appearance_item.as_ref()?;
         let st = self.active()?;
-        if st.uid != a.doc || st.selection.subjects() != a.objects.as_ref() {
+        if st.uid != a.doc || st.selection.subjects() != a.objects.as_ref() || st.selection.is_type_paths() != a.type_paths {
             return None;
         }
         let n = self.first_appearance_subject()?;
-        (a.owner == n.id && a.index < n.appearance.items.len()).then_some(a.index)
+        // A selected type path's rows are its stored fills and strokes; the selection keeps only
+        // type that has a type path, so its geometry is not rebuilt here.
+        let len = match &n.kind {
+            NodeKind::Text(t) if a.type_paths => t.type_path_paint.as_deref().map_or(0, |ap| ap.items.len()),
+            _ if a.type_paths => return None,
+            _ => n.appearance.items.len(),
+        };
+        (a.owner == n.id && a.index < len).then_some(a.index)
+    }
+
+    /// The active Appearance row's opacity and blend mode, read from the first selected object's
+    /// stack or its type path's own stack while type paths are selected. None without an active row.
+    pub fn appearance_item_transparency(&self) -> Option<(f32, BlendMode)> {
+        let st = self.active()?;
+        let n = self.first_appearance_subject()?;
+        let shape = st.selection.is_type_paths().then(|| super::typepath::shape_of(n)).flatten();
+        let n = if st.selection.is_type_paths() { shape.as_ref()? } else { n };
+        let it = n.appearance.items.get(self.appearance_item()?)?;
+        Some((it.opacity(), it.blend()))
     }
 
     /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
-    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    /// restored gradient mark was selected on, including a selected type path. Nothing changes without that row.
     pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
         let Some(st) = self.active() else { return };
         let Some(node) = self.first_appearance_subject() else { return };
         let objects: Arc<[NodeId]> = st.selection.subjects().into();
-        if index < node.appearance.items.len() {
-            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, owner: node.id, index });
+        let type_paths = st.selection.is_type_paths();
+        let shape = type_paths.then(|| super::typepath::shape_of(node)).flatten();
+        let Some(n) = (if type_paths { shape.as_ref() } else { Some(node) }) else { return };
+        if index < n.appearance.items.len() {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, owner: node.id, index, type_paths });
         }
     }
 
-    /// Restore a history row and bring its valid paint kind forward.
+    /// Restore a history row and bring its owning object or type path paint kind forward.
     pub(crate) fn restore_appearance_item(&mut self, item: Option<ActiveItem>) {
+        let type_paths = item.as_ref().is_some_and(|row| row.type_paths);
         self.active_appearance_item = item;
         if let Some(index) = self.appearance_item()
-            && let Some(row) = self.first_appearance_subject().and_then(|n| n.appearance.items.get(index))
+            && let Some(row) = self.first_appearance_subject().and_then(|n| match &n.kind {
+                NodeKind::Text(t) if type_paths => t.type_path_paint.as_deref()?.items.get(index),
+                _ => n.appearance.items.get(index),
+            })
         {
             self.fill_active = row.is_fill();
         }
@@ -276,6 +304,7 @@ impl Session {
         let panel_only = self.active().is_some_and(|st| std::sync::Arc::ptr_eq(baseline, &st.doc));
         if (changed || panel_only)
             && let Some(a) = &mut self.active_appearance_item
+            && !a.type_paths
             && ids.contains(&a.owner)
         {
             match f(a.index) {
@@ -607,9 +636,17 @@ fn targets_from_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Ve
     Ok(ids)
 }
 
-/// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
+/// The objects [`appearance_targets`] starts from: non-null `ids`/`id`, else the [`subject_roots`].
+/// Implicit targets are refused while only type paths are selected.
 fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
-    if p.get("ids").is_none() && p.get("id").is_none() {
+    if !["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        // A selected type path takes a fill and a stroke (the paint and stroke commands), and its
+        // type's own appearance stack is not what is selected.
+        if s.doc()?.selection.is_type_paths() {
+            return Err(EngineError::Other(
+                "the selected type paths take only a fill and a stroke: give `ids`, or select the type to edit its appearance".into(),
+            ));
+        }
         let roots = subject_roots(s)?;
         if resolve_owners { appearance_owners(s, &roots) } else { Ok(roots) }
     } else {
@@ -1031,6 +1068,7 @@ pub(crate) fn index_param(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     u64_req(p, key, cmd).map(index)
 }
 
+/// Select a fill or stroke row of the first selected object or type path, refusing a missing row.
 fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.setActiveItem";
     let index = match p.get("index") {
@@ -1045,11 +1083,14 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let objects: Arc<[NodeId]> = st.selection.subjects().into();
     let first = s.first_appearance_subject().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
-    let fill = first.appearance.items.get(index).ok_or_else(|| bad(C, format!("no appearance item {index}")))?.is_fill();
+    let type_paths = st.selection.is_type_paths();
     let owner = first.id;
+    let shape = type_paths.then(|| super::typepath::shape_of(first)).flatten();
+    let first = if type_paths { shape.as_ref().ok_or_else(|| bad(C, "no type path"))? } else { first };
+    let fill = first.appearance.items.get(index).ok_or_else(|| bad(C, format!("no appearance item {index}")))?.is_fill();
     let doc = st.uid;
     s.fill_active = fill;
-    s.active_appearance_item = Some(ActiveItem { doc, objects, owner, index });
+    s.active_appearance_item = Some(ActiveItem { doc, objects, owner, index, type_paths });
     clear_preview_item(s);
     Ok(json!({ "index": index }))
 }
@@ -1507,18 +1548,48 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
+/// Edit each target's fill or stroke row. Selected type paths match the first listed path's row
+/// by kind and rank, skipping paths without that row, and record all changes in one undo step.
+/// Invalid `target` and `aligned` parameters are refused for type paths too. Supplied blends
+/// must parse as blend mode names before either route edits; a null blend counts as omitted.
+pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = index_param(p, "index", "appearance.setItem")?;
     super::paint::check_keep_model(p, "appearance.setItem")?;
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
     let paint = paint_from(s, p)?;
+    let type_paths = super::typepath::targets(s, p)?;
+    let blend = match p.get("blend") {
+        None | Some(Value::Null) => None,
+        Some(b) => Some(b.as_str().and_then(BlendMode::parse).ok_or_else(|| bad("appearance.setItem", format!("unknown blend mode {b}")))?),
+    };
+    // Selected type paths: the row of each one's own fills and strokes, as the panel lists them.
+    if !type_paths.is_empty() {
+        aligned(p, "appearance.setItem")?;
+        targets_contents(p)?;
+        let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
+        super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {
+            let Some(&idx) = rows.get(&id) else { return Ok(()) };
+            if p.get("weight").and_then(Value::as_f64).is_none()
+                && let Some(pa) = &paint
+            {
+                super::paint::restore_unpainted_stroke(ap, Some(idx), pa);
+            }
+            if let Some(item) = ap.items.get_mut(idx) {
+                set_row(item, p, paint.as_ref(), blend, Some(bounds));
+            }
+            Ok(())
+        })?;
+        if let Some(pa) = &paint {
+            s.remember_paint(pa);
+        }
+        return ok();
+    }
     let ids = row_targets(s, p, "appearance.setItem")?;
     if ids.is_empty() {
         return Err(bad("appearance.setItem", "select objects or give ids"));
     }
     check_part_rows(s, p, aligned(p, "appearance.setItem")?, "appearance.setItem")?;
-    let blend = str_param(p, "blend").and_then(BlendMode::parse);
     // When every object comes out as it was (for example, when none has item `index`), the document
     // and its undo history stay as they are.
     let before = s.doc()?.doc.clone();
@@ -1540,28 +1611,7 @@ fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             let bounds = n.geometric_bounds();
             let Some(item) = n.appearance.items.get_mut(idx) else { continue };
             reached.push(*id);
-            let (pp, op, bl, vis, bounds) = match item {
-                AppearanceItem::Fill(f) => (&mut f.paint, &mut f.opacity, &mut f.blend, &mut f.visible, bounds),
-                AppearanceItem::Stroke(st) => {
-                    if let Some(w) = p.get("weight").and_then(Value::as_f64) {
-                        st.width = w.max(0.0);
-                    }
-                    let bounds = bounds.map(|b| st.paint_bounds(b));
-                    (&mut st.paint, &mut st.opacity, &mut st.blend, &mut st.visible, bounds)
-                }
-            };
-            if let Some(pa) = &paint {
-                *pp = super::gradient::place_paint(&super::paint::keep_pattern_xf(pa, p, Some(&*pp)), p, bounds);
-            }
-            if let Some(o) = p.get("opacity").and_then(Value::as_f64) {
-                *op = percent(o);
-            }
-            if let Some(b) = blend {
-                *bl = b;
-            }
-            if let Some(v) = p.get("visible").and_then(Value::as_bool) {
-                *vis = v;
-            }
+            set_row(item, p, paint.as_ref(), blend, bounds);
             super::object::snap_if_aligned(n);
             let items = &n.appearance.items;
             if let Some(fill) =
@@ -1601,6 +1651,34 @@ fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         s.remember_paint(pa);
     }
     ok()
+}
+
+/// `appearance.setItem`'s edit of fill or stroke row `item` with params `p`: its `paint` (placed on
+/// `bounds`, the object's geometric bounds; a stroke's grown by its weight), a stroke's `weight`,
+/// and the row's `opacity`, `blend` and `visible`.
+fn set_row(item: &mut AppearanceItem, p: &Value, paint: Option<&Paint>, blend: Option<BlendMode>, bounds: Option<Rect>) {
+    let (pp, op, bl, vis, bounds) = match item {
+        AppearanceItem::Fill(f) => (&mut f.paint, &mut f.opacity, &mut f.blend, &mut f.visible, bounds),
+        AppearanceItem::Stroke(st) => {
+            if let Some(w) = p.get("weight").and_then(Value::as_f64) {
+                st.width = w.max(0.0);
+            }
+            let bounds = bounds.map(|b| st.paint_bounds(b));
+            (&mut st.paint, &mut st.opacity, &mut st.blend, &mut st.visible, bounds)
+        }
+    };
+    if let Some(pa) = paint {
+        *pp = super::gradient::place_paint(&super::paint::keep_pattern_xf(pa, p, Some(&*pp)), p, bounds);
+    }
+    if let Some(o) = p.get("opacity").and_then(Value::as_f64) {
+        *op = percent(o);
+    }
+    if let Some(b) = blend {
+        *bl = b;
+    }
+    if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+        *vis = v;
+    }
 }
 
 /// The paint-order item indices a command acts on (`indices`, else `index`), ascending and
@@ -1996,6 +2074,10 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         s.eyedropper_sample = Some(src);
         return Ok(json!({ "ids": [id.0] }));
     }
+    let copy_ids = if defaults_only { None } else { ids_param(p, "ids", C)? };
+    if !defaults_only && copy_ids.is_none() && s.doc()?.selection.is_type_paths() {
+        return Err(bad(C, "select whole objects or give explicit ids to copy an appearance"));
+    }
     let range = if !defaults_only && !reverse && !append && p.get("ids").is_none() {
         super::textedit::editing_range(s)?.filter(|(_, a, b)| a != b)
     } else {
@@ -2004,7 +2086,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = if defaults_only {
         vec![]
     } else {
-        match ids_param(p, "ids", C)? {
+        match copy_ids {
             Some(v) => outermost(&s.doc()?.doc, v),
             None => selected_roots(s)?,
         }

@@ -96,9 +96,9 @@ const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
-/// The fit tolerance the Eraser requests, in screen pixels. A release can use a smooth cut when
+/// The fit tolerance the Knife and Eraser request, in screen pixels. A release can use a smooth cut when
 /// it passes the fit checks and saves enough anchors. A pointer can report whole pixels.
-const ERASER_FIDELITY_PX: f64 = 1.0;
+const CUT_FIDELITY_PX: f64 = 1.0;
 
 /// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
 /// ([`super::MIN_FIT_TOLERANCE`]..[`super::MAX_FIT_TOLERANCE`]).
@@ -1790,11 +1790,17 @@ impl GestureTool {
                     "roundnessVariation": self.roundness_variation
                 });
                 if self.tip_modes().iter().all(|mode| *mode == Variation::Fixed) {
-                    params["fidelity"] = json!(fit_tolerance(cx, ERASER_FIDELITY_PX));
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
                 }
                 vec![Action::Exec("path.eraseRegion".into(), params)]
             }
-            "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
+            "knife" if pts.len() >= 2 => {
+                let mut params = json!({"points": points_json(pts)});
+                if !self.straight {
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
+                }
+                vec![Action::Exec("path.knife".into(), params)]
+            }
             "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))],
             "pathEraser" if has_sel => vec![Action::Exec("path.eraseSegments".into(), json!({"points": points_json(pts), "width": reach(cx, 8.0)}))],
             "join" if pts.len() >= 2 => vec![Action::Exec("path.joinScrub".into(), json!({"points": points_json(pts), "tolerance": tol}))],

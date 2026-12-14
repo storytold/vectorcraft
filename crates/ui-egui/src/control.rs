@@ -199,7 +199,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
         // The display profile the canvas is drawn through, or why none (Preferences ›
-        // Performance › Use Monitor Profile for Canvas).
+        // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
         // With Preferences › General › Display Print Size at 100% Zoom on, the measured density of
         // the main window's display in points per inch (null where none was measured), and the
@@ -1538,7 +1538,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(app.run(id, params))
         }
-        "engine.commands" => ok(all_commands(app)),
+        "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
         #[cfg(not(target_arch = "wasm32"))]

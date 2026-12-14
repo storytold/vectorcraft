@@ -4713,6 +4713,93 @@ fn touched_by_path_symbol_instance_respects_ignore_fills() {
     assert_eq!(touched_by_path(&d, &stroke_drag, ignore), [inst], "ignore_fills keeps symbol painted stroke effect");
 }
 
+#[test]
+fn painted_type_paths_take_clicks_and_marquees_away_from_characters() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    for on_path in [false, true] {
+        for painted in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let frame = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+            let mut t = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle::default());
+            t.kind = if on_path { TextKind::OnPath { path: frame, start: 0.0, end: None } } else { TextKind::Area { frame } };
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, 40.0, 24.0));
+            let b = t.type_path_outline().unwrap().bounds().unwrap();
+            let inside = Point::new(b.x0 + b.width() * 0.75, b.y0 + b.height() * 0.75);
+            let r = Rect::from_center_size(inside, (b.width() * 0.1, b.height() * 0.1));
+            if painted {
+                t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+            }
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+            let expected = if painted || on_path { vec![id] } else { vec![] };
+            assert_eq!(hit_test(&d, inside, HitOptions::default()).map(|h| h.leaf), (painted || on_path).then_some(id), "on path: {on_path}");
+            assert_eq!(touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions::default()), expected);
+            if painted {
+                assert_eq!(marquee(&d, r, None, true), [id]);
+                if !on_path {
+                    assert!(
+                        touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions { ignore_fills: true, ..Default::default() })
+                            .is_empty()
+                    );
+                }
+                assert_eq!(hit_test(&d, inside, HitOptions::default()).unwrap().kind, HitKind::Fill);
+            }
+        }
+    }
+}
+
+#[test]
+fn painted_type_path_strokes_are_picked_outside_text_bounds() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    for on_path in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut t = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle::default());
+        t.kind = if on_path { TextKind::OnPath { path: frame, start: 0.0, end: None } } else { TextKind::Area { frame } };
+        t.cached_bounds = Some(Rect::new(0.0, 0.0, 40.0, 24.0));
+        let b = t.type_path_outline().unwrap().bounds().unwrap();
+        let width = b.width() * 0.1;
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width)));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let opt = HitOptions { tol: width * 0.1, ..Default::default() };
+        let near = Point::new(b.x1 + width * 0.55, b.center().y);
+        let far = Point::new(b.x1 + width * 0.7, b.center().y);
+        assert_eq!(hit_test(&d, near, opt).map(|h| h.leaf), Some(id));
+        assert!(hit_test(&d, far, opt).is_none());
+        let edge = Point::new(b.x1 + width * 0.4, b.center().y);
+        let r = Rect::from_center_size(edge, (width * 0.1, width * 0.1));
+        assert_eq!(marquee(&d, r, None, true), [id]);
+        assert_eq!(touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions::default()), [id]);
+    }
+}
+
+/// Effect artwork can be compound: its own fill and rule apply to the combined contours.
+#[test]
+fn type_path_review_marquee_respects_compound_effect_art() {
+    let doc = Document::new(200.0, 200.0);
+    let contours = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 20.0, 80.0, 80.0)]
+        .into_iter()
+        .map(|r| Arc::new(Node::path(NodeId(0), shapes::rectangle(r), Appearance::default())))
+        .collect();
+    let mut compound = Node::new(NodeId(1), NodeKind::Compound { children: contours, rule: FillRule::EvenOdd });
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let hole = Probe::from_path(&[Point::new(40.0, 50.0), Point::new(60.0, 50.0)]).unwrap();
+    let ring = Probe::from_path(&[Point::new(5.0, 40.0), Point::new(10.0, 60.0)]).unwrap();
+    let symbols = doc.symbol_boxes();
+    assert!(painted_path_touches(&compound, &symbols, &ring, false));
+    assert!(!painted_path_touches(&compound, &symbols, &hole, false));
+    assert!(!painted_path_touches(&compound, &symbols, &ring, true));
+    let NodeKind::Compound { rule, .. } = &mut compound.kind else { panic!("compound") };
+    *rule = FillRule::NonZero;
+    assert!(painted_path_touches(&compound, &symbols, &hole, false));
+    compound.visible = false;
+    let group = Node::group(NodeId(2), vec![Arc::new(compound)]);
+    assert!(!painted_path_touches(&group, &symbols, &ring, false));
+}
+
 /// A clipped rectangular probe keeps filled constraints through nested clipping groups.
 #[test]
 fn review_rectangular_probe_keeps_nested_constraints_and_containment() {
@@ -4939,4 +5026,67 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
     let mut empty = Node::group(NodeId(2), vec![]);
     empty.extras_mut().clip_intersect = true;
     assert!(AncestorClips(vec![PreparedClip::new(&empty, true)]).clip_line(line).is_empty());
+}
+
+/// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.
+#[test]
+fn review13_clipping_frame_outer_stroke_hit() {
+    use crate::{CharStyle, TextKind, TextObject};
+    for (ancestor, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 20.0)));
+        let id = d.alloc_id();
+        let foreground = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), Appearance::default_art());
+        let foreground_id = foreground.id;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))), Arc::new(foreground)]);
+        group.set_clips(true);
+        if ancestor {
+            let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+            group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(group)]);
+            group.set_clips(true);
+        }
+        let expected = if symbol {
+            d.symbols.push(crate::Symbol { name: "Clip".into(), dynamic: false, art: Arc::new(group) });
+            let instance = d.alloc_id();
+            group = Node::new(instance, NodeKind::SymbolInstance { symbol: "Clip".into(), xf: craft_geom::Affine::IDENTITY });
+            instance
+        } else {
+            id
+        };
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let opt = HitOptions { tol: 1.0, ..Default::default() };
+        assert_eq!(hit_test(&d, Point::new(205.0, 150.0), opt).map(|h| h.leaf), if ancestor { None } else { Some(expected) });
+        assert!(hit_test(&d, Point::new(230.0, 150.0), opt).is_none());
+        if symbol {
+            let inst = d.node(expected).unwrap();
+            assert_eq!(symbol_part_at(&d, inst, Point::new(205.0, 150.0), opt), (!ancestor).then(|| vec![0]));
+            assert!(symbol_part_at(&d, inst, Point::new(230.0, 150.0), opt).is_none());
+            if !ancestor {
+                assert_eq!(symbol_part_at(&d, inst, Point::new(150.0, 150.0), opt), Some(vec![1]));
+                let mut locked = d.clone();
+                let root = Arc::make_mut(&mut locked.symbols[0].art);
+                Arc::make_mut(&mut root.children_mut().unwrap()[0]).locked = true;
+                let inst = locked.node(expected).unwrap();
+                assert!(symbol_part_at(&locked, inst, Point::new(205.0, 150.0), opt).is_none());
+                assert_eq!(hit_test(&locked, Point::new(205.0, 150.0), opt).map(|h| h.leaf), Some(expected));
+            }
+        }
+        if !symbol {
+            if !ancestor {
+                assert_eq!(
+                    hit_test(&d, Point::new(150.0, 150.0), opt).map(|h| h.leaf),
+                    Some(foreground_id),
+                    "clipped foreground art paints above the frame background"
+                );
+            }
+            d.node_mut(id).unwrap().locked = true;
+            assert_eq!(locked_objects_at(&d, Point::new(205.0, 150.0), opt).contains(&id), !ancestor);
+            let mut full: Vec<_> = (0..MAX_LOCKED_AT).map(|i| NodeId(i as u64)).collect();
+            let before = full.clone();
+            locked_children(&d.layers[0].children().unwrap()[0], Point::new(205.0, 150.0), opt, &d.symbol_boxes(), &mut full);
+            assert_eq!(full, before, "a full result list stays within its limit");
+        }
+    }
 }
