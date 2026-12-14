@@ -1142,10 +1142,16 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let mut unite_sources = Vec::new();
         // `hidden`: the masks hide the operand altogether, and its empty path stands for it.
         let mut push =
-            |mut path: PathData, mut rule: FillRule, mut st: Style, name: Option<String>, clip: Option<&Clip>, hidden: bool| -> Result<()> {
+            |mut path: PathData, mut rule: FillRule, source: &Node, name: Option<String>, clip: Option<&Clip>, hidden: bool| -> Result<()> {
                 if path.is_empty() && !(hidden && keeps_hidden) {
                     return Ok(());
                 }
+                if op == PathfinderOp::Unite {
+                    // Unite has already clipped these operands and gets its style from a contributing source.
+                    shapes.push(po::Shape::new(path, rule, 0));
+                    return Ok(());
+                }
+                let mut st = style_of(source);
                 // Trim, Merge and Crop remove any strokes (and Merge then merges by fill alone), as the
                 // public Pathfinder documentation describes.
                 if matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop) {
@@ -1210,7 +1216,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 let Some((top, ..)) = parts.last() else {
                     // The masks hide the whole group.
                     if let Some((top, _)) = lv.last() {
-                        push(PathData::default(), FillRule::NonZero, style_of(top), n.name.clone(), None, true)?;
+                        push(PathData::default(), FillRule::NonZero, top, n.name.clone(), None, true)?;
                     }
                     continue;
                 };
@@ -1222,17 +1228,17 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                         unite_sources.truncate(first_source);
                     }
                     let name = n.name.clone().or_else(|| parts.iter().find_map(|(l, ..)| l.name.clone()));
-                    push(united, FillRule::NonZero, style_of(top), name, None, false)?;
+                    push(united, FillRule::NonZero, top, name, None, false)?;
                 } else {
                     for (l, p, r) in parts {
-                        push(p, r, style_of(l), None, None, false)?;
+                        push(p, r, l, None, None, false)?;
                     }
                 }
             } else {
                 for (l, clip) in lv {
                     if let Some((p, r)) = node_path(l) {
                         no_area = no_area || (shape_mode && has_open_subpath_without_area(&p, r));
-                        push(p, r, style_of(l), n.name.clone().or_else(|| l.name.clone()), clip.as_deref(), clip.is_some())?;
+                        push(p, r, l, n.name.clone().or_else(|| l.name.clone()), clip.as_deref(), clip.is_some())?;
                     }
                 }
             }
@@ -1296,7 +1302,12 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 results.into_iter().next().ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             // Test clipped leaves against the final outline, including art joined across roots.
             let outline = UniteOutline { path: &r.path, contours: OnceCell::new() };
+            let sole_source = unite_sources.len() == 1;
             let contributes = |source| {
+                // The sole prepared source supplies the nonempty result.
+                if sole_source {
+                    return Some(Ok(source));
+                }
                 outline
                     .contributes(source)
                     .map(|visible| visible.then_some(source))
@@ -2571,6 +2582,7 @@ mod unite_tests {
             unite_clip_visible(&clip.path, clip.rule, precision)
         });
         assert_eq!(probes, HashMap::from([(Arc::as_ptr(&shared), 1), (Arc::as_ptr(&other), 1)]));
+        assert_eq!(prepared[0].1.len(), 4);
         assert!(prepared[0].1.iter().all(|(_, clip)| clip.as_ref().is_some_and(|c| c.path.is_empty())));
     }
 }

@@ -387,13 +387,13 @@ fn turned_square_stack(s: &mut Session) -> Vec<NodeId> {
 
 /// Unite combines a stack whose edges overlap too often for one sweep (as 2,000 blend steps
 /// expanded on top of one another do) into one outline, run by run, instead of giving no result.
-/// Two strips thinner than the precision, one behind the stack and one in front of it so they fall
-/// in different runs, share an edge and are kept as the one strip thicker than it they make.
+/// A separate region has two adjoining strips whose combined width survives the final precision.
 #[test]
 fn unite_combines_a_stack_too_complex_for_one_sweep() {
     let mut s = session();
     let back = rect(&mut s, 500.0, 500.0, 100.0, 0.008);
     let stack = turned_square_stack(&mut s);
+    assert!(!stack.is_empty());
     let front = rect(&mut s, 500.0, 500.008, 100.0, 0.008);
     let paths: Vec<(PathData, FillRule)> = stack.iter().map(|id| path_of(&s, *id)).collect();
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
@@ -427,6 +427,25 @@ fn unite_combines_a_stack_too_complex_for_one_sweep() {
     let (path, rule) = path_of(&s, r[0]);
     assert_eq!(path.subpaths.len(), 2, "the stack's outline and the square apart");
     assert!((craft_pathops::area(&path, rule) - area - 100.0).abs() < 1.0);
+}
+
+#[test]
+fn unite_joins_thin_strips_from_different_runs_in_one_band() {
+    let mut s = session();
+    let back = rect(&mut s, 257.0, 258.0, 28.0, 0.008);
+    // The longest chord is horizontal, so a slanted split cannot isolate the strips.
+    let bar = rect(&mut s, 100.0, 195.0, 200.0, 10.0);
+    let stack = turned_square_stack(&mut s);
+    let front = rect(&mut s, 257.0, 258.008, 28.0, 0.008);
+    // The strips lie outside the turned squares but inside both axis projections of the stack.
+    // Put them at opposite ends of object order so different runs must carry their geometry.
+    let selected: Vec<_> = [back, bar].into_iter().chain(stack).chain([front]).map(|id| id.0).collect();
+    s.execute("select.set", &json!({ "ids": selected })).unwrap();
+    let result = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, _) = path_of(&s, result[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack and one joined strip");
+    let strip = Rect::new(257.0, 258.0, 285.0, 258.016);
+    assert!(path.subpaths.iter().any(|sub| sub.anchors.control_bounds().is_some_and(|bounds| close(bounds, strip, 0.001))));
 }
 
 /// Unite keeps the thicker strip a thin strip in a complex group and an adjoining object make together.
@@ -823,10 +842,8 @@ fn unite_skips_metadata_from_a_group_with_an_empty_union() {
     }
 }
 
-#[test]
-fn unite_reports_unresolved_clipped_metadata_without_editing_art() {
-    let mut s = session();
-    let art = rect(&mut s, -100.0, -100.0, 3_000.0, 5_000.0);
+fn dense_clipped_source(s: &mut Session) -> (NodeId, NodeId) {
+    let art = rect(s, -100.0, -100.0, 3_000.0, 5_000.0);
     let holes = diagonal_strips(800, 0.0, 3.0, 2.0, 1.0);
     s.edit("Add diagonal holes", |d, _| {
         let NodeKind::Path { path, rule, .. } = &mut d.node_mut(art).unwrap().kind else { panic!("expected a path") };
@@ -837,17 +854,39 @@ fn unite_reports_unresolved_clipped_metadata_without_editing_art() {
     .unwrap();
     // The enclosing rectangle keeps the holes in one band. The outline fits one sweep,
     // while intersecting it with another copy exceeds the sweep budget.
-    let mask = rect(&mut s, -200.0, -200.0, 3_500.0, 5_500.0);
-    let group = clip_group(&mut s, &[art, mask]);
+    let mask = rect(s, -200.0, -200.0, 3_500.0, 5_500.0);
+    (clip_group(s, &[art, mask]), art)
+}
+
+#[test]
+fn unite_keeps_metadata_from_its_sole_clipped_source() {
+    let mut s = session();
+    let (group, art) = dense_clipped_source(&mut s);
+    let color = Color::rgb(0.0, 0.3, 0.8);
+    name_sources(&mut s, group, art, [Some("Slit panel"), None]);
+    set_fill(&mut s, art, color);
+    s.execute("select.set", &json!({ "ids": [group.0] })).unwrap();
+    let output = s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let result = ids(&output)[0];
+    assert_eq!(node(&s, result).name.as_deref(), Some("Slit panel"));
+    assert_eq!(node(&s, result).appearance.fill_paint(), Paint::solid(color));
+    assert!(path_of(&s, result).0.subpaths.len() > 1, "the outline still has holes");
+}
+
+#[test]
+fn unite_reports_unresolved_clipped_metadata_without_editing_art() {
+    let mut s = session();
+    let back = rect(&mut s, -90.0, -90.0, 10.0, 10.0);
+    let (group, _) = dense_clipped_source(&mut s);
     for name in [None, Some("Slit panel")] {
-        name_sources(&mut s, group, art, [name, None]);
-        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
-        let original = node(&s, group);
+        name_sources(&mut s, group, back, [name, None]);
+        s.execute("select.set", &json!({"ids": [back.0, group.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
         let undo_count = s.doc().unwrap().history.undo.len();
         let error = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
         assert!(error.contains("cannot determine which clipped objects contribute"), "{error}");
-        assert_eq!(node(&s, group), original);
-        assert_eq!(s.doc().unwrap().selection.objects, [group]);
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+        assert_eq!(s.doc().unwrap().selection.objects, [back, group]);
         assert_eq!(s.doc().unwrap().history.undo.len(), undo_count);
     }
 }
