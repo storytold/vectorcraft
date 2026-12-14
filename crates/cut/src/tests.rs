@@ -377,6 +377,81 @@ fn an_open_path_is_cut_from_its_nearer_end() {
 }
 
 #[test]
+fn overcut_order_keeps_a_fitting_direction() {
+    let corner = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0), (pt(10.0), pt(10.0))], false);
+    let options = Options { overcut_mm: 1.0, limits: Limits { media_length_mm: Some(100.0), ..Limits::default() }, ..Options::default() };
+    // The nearer lower endpoint would overcut above the top edge.
+    let fitted = plan(&[&corner], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (0.0, 0.0)));
+    assert!(fitted.bounds_mm[1] >= 0.0);
+    // With room on every side, the nearer lower endpoint remains available.
+    let away = Options { layout: Layout { position_mm: (2.0, 2.0), ..Layout::default() }, ..options.clone() };
+    let fitted = plan(&[&corner], &away).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (12.0, 12.0)));
+    // Neither direction fits a sheet exactly as wide as the unextended path.
+    let tight = Options { limits: Limits { media_width_mm: Some(10.0), ..options.limits }, ..options };
+    assert!(matches!(plan(&[&corner], &tight), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
+    let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
+    let marks = options.print_and_cut.unwrap().marks;
+    let top = marks.inside()[1] + 2.0;
+    let right = marks.inside()[2];
+    let corner_at = |right: f64| {
+        poly(
+            1,
+            &[(100.0 + pt(right - 10.0), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top + 10.0))],
+            false,
+        )
+    };
+    // Forward overcut crosses the right boundary; reverse overcut fits above the corner.
+    let fitted = plan(&[&corner_at(right)], &options).unwrap();
+    let (ox, oy) = marks.origin_mm();
+    assert!(near(fitted.toolpaths[0][0], (right - ox, top + 10.0 - oy)), "{:?}", fitted.toolpaths);
+    // Away from the boundary, the closer forward direction is available again.
+    let fitted = plan(&[&corner_at(right - 2.0)], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (right - 12.0 - ox, top - oy)));
+    assert!(matches!(plan(&[&corner_at(right + 1.0)], &options), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_keeps_fitting_directions_after_the_pick_limit() {
+    let path = vec![(10.0, 10.0), (10.0, 0.0), (0.0, 0.0)];
+    let fits = |p: &craft_plotter::Path| {
+        let cut = craft_plotter::overcut_path(p, 1.0);
+        craft_plotter::find_bbox(&[cut]).is_some_and(|(y0, x0, y1, x1)| check_media(&[x0, y0, x1, y1], &Limits::default()).is_ok())
+    };
+    let (paths, warning) = order::order_fitting(vec![path; 400], (0.0, 0.0), fits);
+    assert_eq!(warning, Some(order::UNSORTED));
+    assert_eq!(paths.len(), 400);
+    assert!(paths.iter().all(fits));
+}
+
+#[test]
+fn hpgl_cuts_the_path_nearest_its_opening_position_first() {
+    let top = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0)], false);
+    let bottom = poly(2, &[(0.0, pt(90.0)), (pt(10.0), pt(90.0))], false);
+    let starts_nearer = |plan: &Plan, language| {
+        let [origin, first] = plan.opening_move(language).unwrap();
+        let [_, other] = plan.toolpaths.as_slice() else { panic!("expected two paths: {:?}", plan.toolpaths) };
+        let other_distance = dist(origin, *other.first().unwrap()).min(dist(origin, *other.last().unwrap()));
+        assert!(dist(origin, first) < other_distance, "{language:?} {origin:?} {first:?} {other:?}");
+    };
+    for media_length_mm in [Some(100.0), None] {
+        let options = Options {
+            language: Language::Hpgl,
+            layout: Layout { position_mm: (0.0, 5.0), ..Layout::default() },
+            limits: Limits { media_length_mm, ..Limits::default() },
+            ..Options::default()
+        };
+        starts_nearer(&plan(&[&top, &bottom], &options).unwrap(), Language::Hpgl);
+        starts_nearer(&plan(&[&top, &bottom], &Options { language: Language::Gpgl, ..options }).unwrap(), Language::Gpgl);
+    }
+}
+
+#[test]
 fn curves_are_flattened_within_the_tolerance_on_the_media() {
     // A circle of 72 pt radius (25.4 mm), cut at twice its size: 50.8 mm on the media.
     let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 144.0, 144.0)));
@@ -446,7 +521,7 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
     paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
     // A ring around the far square, painted before it: both still wait when the picks run out.
     paths.insert(0, vec![(4007.0, 10.0), (4030.0, 10.0), (4030.0, 35.0), (4007.0, 35.0), (4007.0, 10.0)]);
-    let (ordered, warning) = order(paths.clone());
+    let (ordered, warning) = order(paths.clone(), (0.0, 0.0));
     assert_eq!(warning, Some(order::UNSORTED));
     assert_eq!(ordered.len(), paths.len());
     let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
@@ -596,15 +671,15 @@ fn export_writes_the_program_in_each_language() {
     assert_eq!(encoded(&plan, Language::Hpgl).0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
     // GP-GL: feed first, 0.1 mm steps, ETX after each command, parked below the cut.
     assert_eq!(encoded(&plan, Language::Gpgl).0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
-    // With the media's length, HP-GL's y is measured up from the media's bottom edge, so the
-    // layout's distance from the top is kept.
+    // With a media length, HP-GL starts from the nearer lower endpoint and measures y up from
+    // the media's bottom edge, so the layout's distance from the top is kept.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let options = Options { layout: Layout { position_mm: (0.0, y), ..Layout::default() }, limits, ..Options::default() };
         encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0
     };
-    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU0,3600;\nPD1016,3600,1016,2584;\nPU;\nSP0;\n".to_vec());
-    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU0,3200;\nPD1016,3200,1016,2184;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU1016,2584;\nPD1016,3600,0,3600;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU1016,2184;\nPD1016,3200,0,3200;\nPU;\nSP0;\n".to_vec());
 }
 
 #[test]

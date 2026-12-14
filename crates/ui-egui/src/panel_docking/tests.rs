@@ -1411,6 +1411,42 @@ fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
     assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
 }
 
+/// A short docked Repeater form scrolls its last buttons into the visible panel body.
+#[test]
+fn a_short_repeater_panel_scrolls_its_last_controls_into_view() {
+    let mut h = Harness::new();
+    h.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    h.app.run("object.repeater.make", json!({})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "repeater"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "transparency", "below": "repeater"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "repeater", "column": 1})).unwrap();
+    let mut layout = h.layout();
+    layout.apply(Action::resize_group("repeater".into(), Some(150.0))).unwrap();
+    h.set_layout(layout);
+    h.frames(3);
+    let body = h.named("Repeater", egui::accesskit::Role::TabPanel).expect("the Repeater body is drawn");
+    let footer_visible = |h: &Harness| {
+        ["Expand", "Release"]
+            .iter()
+            .all(|label| h.named(label, egui::accesskit::Role::Button).is_some_and(|rect| rect.is_positive() && body.contains_rect(rect)))
+    };
+    assert!(!footer_visible(&h), "the form is taller than its visible body {body:?}");
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(body.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    assert!(footer_visible(&h), "scrolling brings Expand and Release inside the visible panel body");
+}
+
 /// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
 /// short, keeps its footer buttons inside the panel, and scrolled to its end shows nothing from its
 /// list in the strip between those buttons and the panel's bottom edge.
