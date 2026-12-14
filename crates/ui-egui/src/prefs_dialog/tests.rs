@@ -2418,13 +2418,174 @@ fn reset_section_leaves_the_options_of_an_options_row_alone() {
     }
 }
 
-/// Automation answers an options dialog open over the window, not the window: `ui.dialog.set` is refused while it is
-/// open, and `ui.dialog.confirm` gives the dialog OK and leaves Preferences open. The options it set then win over a
-/// pending Reset All Preferences, which still resets the other settings.
+/// `ui.dialog.confirm` on an options dialog returns an error, and the dialog stays open with the options unchanged,
+/// when its form refuses OK and when its command does.
+#[test]
+fn automation_reports_both_kinds_of_options_confirmation_refusal() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    open_options_dialog(&mut a, "openPathfinderOptions");
+    let before = a.session.prefs.to_json()["pathfinder"].clone();
+    let w = a.prefs.as_mut().unwrap();
+    let id = w.options_asked.as_ref().unwrap().id;
+    w.nested.get_mut_by_id::<HostedParamDialog>(id).unwrap().refuse_field("precision", Some("Invalid precision".into()));
+
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], false, "a form that refuses to file OK returns an error: {r}");
+    assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
+    assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
+
+    let w = a.prefs.as_mut().unwrap();
+    w.nested.get_mut_by_id::<HostedParamDialog>(id).unwrap().refuse_field("precision", None);
+    w.options_asked.as_mut().unwrap().ok = Box::new(|app, _| app.run("object.pathfinder.options", json!({"precision": 0})).map(drop));
+    let ctx = a.ui_ctx.clone().unwrap();
+    let changed = !before["removeRedundantPoints"].as_bool().unwrap();
+    a.prefs.as_mut().unwrap().nested.set_json_field(&ctx, id, "removeRedundantPoints", json!(changed)).unwrap();
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], false, "an options command that refuses OK returns an error: {r}");
+    assert!(r["error"].as_str().unwrap().contains("precision must be"), "{r}");
+    assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
+    assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
+}
+
+/// `ui.inspect` lists the options dialog, `ui.dialog.set` with `"top"` or its id edits and answers it, and requests
+/// to `"preferences"` are refused while it is open, so the window's draft stays as it was.
+#[test]
+fn automation_inspects_edits_and_answers_the_nested_dialog() {
+    let mut a = app();
+    open(&mut a, Some("Smart Guides"));
+    let parent = field(&a, "keyboardIncrement");
+    let before = a.session.prefs.to_json()["pixelSnap"].clone();
+    let drawing = !before["drawing"].as_bool().unwrap();
+    let method = crate::testing::control_reply;
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+
+    let inspected = method(&mut a, "ui.inspect", json!({}));
+    let child = inspected["result"]["dialogs"].as_array().unwrap().last().unwrap();
+    assert_eq!(child["key"], "pixelSnapOptions");
+    assert_eq!(child["fields"]["drawing"], before["drawing"]);
+    let id = &child["id"];
+    let r = method(&mut a, "ui.dialog.set", json!({"dialog": "preferences", "field": "keyboardIncrement", "value": 9}));
+    assert_eq!(r["ok"], false, "the parent draft is protected: {r}");
+    let r = method(
+        &mut a,
+        "ui.dialog.set",
+        json!({
+            "fields": [{"field": "drawing", "value": drawing}, {"field": "keyboardIncrement", "value": 9}], "action": "confirm"
+        }),
+    );
+    assert_eq!(r["ok"], false, "an unknown field refuses the entire edit: {r}");
+    let r = method(&mut a, "ui.inspect", json!({}));
+    assert_eq!(r["result"]["dialogs"].as_array().unwrap().last().unwrap(), child);
+
+    let r = method(&mut a, "ui.dialog.set", json!({"dialog": id, "field": "drawing", "value": drawing}));
+    assert_eq!(r["result"]["fields"]["drawing"], drawing, "{r}");
+    let r = method(&mut a, "ui.dialog.set", json!({"fields": [], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["id"], *id);
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"], before);
+
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+    let r = method(&mut a, "ui.dialog.set", json!({"fields": [{"field": "drawing", "value": drawing}], "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["drawing"], drawing);
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], drawing);
+    assert_eq!(field(&a, "keyboardIncrement"), parent);
+    assert!(is_open(&a));
+}
+
+/// The parent draft stays open and unchanged until the options dialog closes after accepting OK.
+#[test]
+fn automation_blocks_preferences_until_accepted_options_close() {
+    let mut a = app();
+    let ctx = a.ui_ctx.clone().unwrap();
+    let saved = a.session.prefs.keyboard_increment;
+    let staged = json!(saved + 1.0);
+    open(&mut a, Some("Smart Guides"));
+    set_field(&mut a, "keyboardIncrement", staged.clone()).unwrap();
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+
+    let request = |a: &mut VectorcraftApp, method, params| {
+        let (request, _) = craft::automation::ControlRequest::new(method, params);
+        let craft::automation::Reply::Done(reply) = crate::control::handle(a, &ctx, &request) else {
+            panic!("expected an immediate reply to {method}");
+        };
+        reply
+    };
+    let r = request(&mut a, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(options_id(&a).is_none(), "the accepted options dialog cannot receive another request");
+    for method in ["ui.dialog.confirm", "ui.dialog.cancel", "ui.dialog.set"] {
+        let params = if method == "ui.dialog.set" {
+            json!({"dialog": "preferences", "field": "keyboardIncrement", "value": saved + 2.0})
+        } else {
+            json!({"dialog": "preferences"})
+        };
+        let r = request(&mut a, method, params);
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        assert_eq!(field(&a, "keyboardIncrement"), staged);
+        assert_eq!(a.session.prefs.keyboard_increment, saved);
+    }
+
+    frame(&mut a, &ctx);
+    let r = request(&mut a, "ui.dialog.confirm", json!({"dialog": "preferences"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"], staged);
+}
+
+/// OK in Eyedropper Options preserves a staged flag beside the flag it applies in the same tree.
+#[test]
+fn confirming_eyedropper_options_preserves_a_staged_flag_in_the_same_tree() {
+    let mut a = app();
+    let mut pick_up = a.session.prefs.to_json()["eyedropper"]["pickUp"].clone();
+    let character = !pick_up["character"].as_bool().unwrap();
+    let paragraph = !pick_up["paragraph"].as_bool().unwrap();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "eyedropper", json!({"pickUp": {"character": character}})).unwrap();
+
+    open_options_dialog(&mut a, "openEyedropperOptions");
+    pick_up["paragraph"] = json!(paragraph);
+    answer_options_dialog(&mut a, Some(("pickUp", pick_up)));
+    assert_eq!(a.session.prefs.to_json()["eyedropper"]["pickUp"]["character"], !character);
+    assert_eq!(field(&a, "eyedropper")["pickUp"]["character"], character);
+    assert_eq!(field(&a, "eyedropper")["pickUp"]["paragraph"], paragraph);
+
+    confirm(&mut a).unwrap();
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["eyedropper"]["pickUp"]["character"], character);
+    assert_eq!(prefs["eyedropper"]["pickUp"]["paragraph"], paragraph);
+}
+
+/// OK in Preferences applies its staged field and keeps a later command's edit of the field the options dialog applied.
+#[test]
+fn confirming_preferences_preserves_a_later_edit_to_an_applied_option() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": {"moving": true, "drawing": true}})).unwrap();
+    open(&mut a, Some("Smart Guides"));
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": "pixelSnap", "value": {"moving": false}}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+    answer_options_dialog(&mut a, Some(("drawing", json!(false))));
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["moving"], true, "Moving is still staged");
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], false, "Drawing applies immediately");
+    assert_eq!(field(&a, "pixelSnap")["moving"], false);
+    assert_eq!(field(&a, "pixelSnap")["drawing"], false);
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": {"drawing": true}})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["moving"], false);
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], true);
+}
+
+/// `ui.dialog.confirm` gives an options dialog open over the window its OK and leaves Preferences open. The options
+/// it set then win over a pending Reset All Preferences, which still resets the other settings.
 #[test]
 fn an_options_dialog_takes_automation_and_wins_over_a_pending_reset() {
     let mut a = app();
     a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": {"moving": false}})).unwrap();
     let on = a.session.prefs.to_json()["pixelSnap"]["drawing"].as_bool().expect("a flag");
     open(&mut a, Some("Smart Guides"));
     reset_preferences(&mut a, PromptChoice::Proceed);
@@ -2441,9 +2602,10 @@ fn an_options_dialog_takes_automation_and_wins_over_a_pending_reset() {
     assert!(is_open(&a), "Preferences stays open");
     assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], json!(!on), "OK in the dialog sets the option");
     frame(&mut a, &ctx);
-    assert!(!options_open(&a), "the dialog closes");
+    assert!(options_id(&a).is_none(), "the dialog closes");
     confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], json!(!on), "the dialog's option wins over the reset");
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"]);
     assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment, "the reset applies to the rest");
 }
 

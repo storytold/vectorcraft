@@ -70,7 +70,32 @@ pub(super) struct OptionsAsked {
     /// The values it opened with: OK with the same values runs nothing.
     opening: DialogFields,
     /// What its OK runs.
-    ok: HeldOk<ParamResult>,
+    pub(super) ok: HeldOk<ParamResult>,
+}
+
+/// Copies the leaves that differ from `before` into `target`. A boolean Eyedropper branch supplies the value for
+/// each of its flags until a leaf is replaced.
+fn overlay_group_changes(target: &mut Value, before: Option<&Value>, after: &Value) {
+    if before == Some(after) {
+        return;
+    }
+    let Value::Object(fields) = after else {
+        *target = after.clone();
+        return;
+    };
+    if target.is_null() {
+        *target = Value::Object(Map::new());
+    } else if target.is_boolean() {
+        *target = Value::Object(fields.keys().map(|key| (key.clone(), target.clone())).collect());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in fields {
+            let old = before.and_then(|before| before.get(key));
+            if old != Some(value) {
+                overlay_group_changes(target.entry(key.clone()).or_insert(Value::Null), old, value);
+            }
+        }
+    }
 }
 
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
@@ -416,7 +441,7 @@ impl Live<'_> {
                 self.set_color(&done.key, done.picked.color);
             }
         }
-        self.take_options_answer();
+        let _ = self.take_options_answer();
     }
 
     /// Opens the options dialog of the row `key` ([`OPTION_DIALOGS`]) over the window, once.
@@ -436,52 +461,61 @@ impl Live<'_> {
         };
         if let Some((dialog, ok)) = opened {
             let opening = dialog.fields().clone();
-            let id = self.w.nested.open(dialog.held_ok());
+            let id = self.w.nested.open(dialog.instance("preferences").held_ok());
             self.w.options_asked = Some(OptionsAsked { id, opening, ok });
         }
     }
 
     /// The answer of the open options dialog: OK with changed values applies them, and a refusal keeps the dialog open
     /// with the reason. The options it changed then show in the draft as they are now, replacing a pending reset of
-    /// them, so OK in Preferences keeps them; the window's other changes stay as they were.
-    fn take_options_answer(&mut self) {
-        let Some(mut asked) = self.w.options_asked.take() else { return };
+    /// them, so OK in Preferences keeps them; the window's other changes stay as they were. Returns the verdict of
+    /// the OK it ran, or `None` when no OK was filed.
+    pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
+        let mut asked = self.w.options_asked.take()?;
         let id = asked.id;
-        if let Some(answer) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok) {
+        let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|answer| {
             let before = self.app.session.prefs.to_json();
             let verdict = if answer.fields == asked.opening { Ok(()) } else { (asked.ok)(self.app, &answer) };
-            let after = self.app.session.prefs.to_json();
-            for key in PREF_GROUPS {
-                if let Some(value) = after.get(*key)
-                    && before.get(*key) != Some(value)
-                    && self.w.draft.get::<Value>(key).is_some()
-                {
-                    self.w.read(key, value);
-                    self.w.opened.set(key, value);
-                }
+            if verdict.is_ok() {
+                self.merge_options(&before, &self.app.session.prefs.to_json());
             }
             if let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id) {
-                dialog.answer_ok(verdict.map_err(Into::into));
+                dialog.answer_ok(verdict.clone().map_err(Into::into));
             }
-        }
+            verdict
+        });
         if self.w.nested.take_by_id::<HostedParamDialog>(id).is_none() {
             self.w.options_asked = Some(asked);
         }
+        verdict
     }
 
-    /// Answers the open options dialog as its OK (`confirm`) or Cancel button would; false when none is open.
-    pub(super) fn answer_options(&mut self, ctx: &egui::Context, confirm: bool) -> bool {
-        let Some(id) = self.w.options_asked.as_ref().map(|asked| asked.id).filter(|id| self.w.nested.stack().contains(*id)) else {
-            return false;
-        };
-        if confirm {
-            // The dialog holds its OK: the answer is filed for the window, which runs the command.
-            self.w.nested.confirm_by_id(ctx, id);
-        } else {
-            self.w.nested.cancel_by_id(ctx, id);
+    /// Puts the leaves an options dialog changed (`before` to `after`) into the draft and its baselines. Other
+    /// staged leaves stay in the draft, including defaults staged by Reset All Preferences.
+    fn merge_options(&mut self, before: &Value, after: &Value) {
+        for &key in PREF_GROUPS {
+            let (Some(new), Some(mut draft)) = (after.get(key), self.w.draft.get::<Value>(key)) else {
+                continue;
+            };
+            let old = before.get(key);
+            if old == Some(new) {
+                continue;
+            }
+            if self.w.edited(key) {
+                // For a group set in the window, every supplied leaf is staged, even one equal to the live value.
+                let mut source = if self.w.touched.remove(key) { Value::Null } else { self.w.source.get::<Value>(key).unwrap_or_default() };
+                overlay_group_changes(&mut draft, old, new);
+                overlay_group_changes(&mut source, old, new);
+                if draft != source {
+                    self.w.draft.set(key, &draft);
+                    self.w.source.set(key, &source);
+                    self.w.opened.set(key, &source);
+                    continue;
+                }
+            }
+            self.w.read(key, new);
+            self.w.opened.set(key, new);
         }
-        self.take_answers();
-        true
     }
 
     /// A slider over `range` for the number row `key`, which writes `to_value` of its result.
@@ -674,6 +708,15 @@ impl PreferencesDraft for Live<'_> {
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
+            })
+            .map(|(key, mut value)| {
+                if PREF_GROUPS.contains(&key.as_str()) && !self.w.touched.contains(&key) {
+                    let source = self.w.source.get::<Value>(&key);
+                    let mut staged = Value::Null;
+                    overlay_group_changes(&mut staged, source.as_ref(), &value);
+                    value = staged;
+                }
+                (key, value)
             })
             .collect();
         let values: Map<String, Value> =
