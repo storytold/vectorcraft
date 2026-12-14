@@ -987,6 +987,11 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
 /// group of the same kind), each object's change to the shown and unlocked object at its place;
 /// otherwise as one object, whose new children keep `n`'s ids in order.
 fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document) {
+    // Mesh conversion must preserve a peer's own painted subpaths, even when its
+    // shape matches a model whose different stroke leaves the dot invisible.
+    if matches!(b.kind, NodeKind::Mesh(_)) && super::live::mesh_path_has_multiple_drawable_subpaths(n) {
+        return;
+    }
     let mut changed = Changed::between(a, b);
     let len = a.children().map(Vec::len);
     let kept = matches!((&a.kind, &b.kind, &n.kind), (NodeKind::Group { clip: x, .. }, NodeKind::Group { clip: y, .. }, NodeKind::Group { .. }) if x == y)

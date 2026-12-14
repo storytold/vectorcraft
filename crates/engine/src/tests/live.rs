@@ -1385,6 +1385,68 @@ fn mesh_create_reports_global_edit_conversions() {
     assert!(matches!(node(&s, c).kind, NodeKind::Path { .. }));
 }
 
+/// Shape-only Global Edit preserves a peer's visible dot, including within groups.
+#[test]
+fn mesh_create_global_edit_preserves_visible_peer_dots() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+    for grouped in [false, true] {
+        for requested in [false, true] {
+            let mut s = session();
+            let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+            let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+            let c = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+            for (id, x, width) in [(a, 98.0, 1.0), (b, 298.0, 4.0), (c, 498.0, 1.0)] {
+                s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+                s.edit("Set dot", |d, _| {
+                    let n = d.node_mut(id).unwrap();
+                    let stroke = n.appearance.stroke_mut().unwrap();
+                    stroke.cap = LineCap::Square;
+                    stroke.align = StrokeAlign::Outside;
+                    stroke.width = width;
+                    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected path") };
+                    path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], true));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut members = vec![a, b, c];
+            if grouped {
+                for member in &mut members {
+                    sel(&mut s, &[*member]);
+                    *member = id_of(&s.execute("object.group", &json!({})).unwrap());
+                }
+            }
+            sel(&mut s, &[members[0]]);
+            let started = s.execute("select.globalEdit", &json!({})).unwrap();
+            assert_eq!(started["count"], 3, "{started}");
+            let peer = node(&s, b);
+            let selected = if requested { vec![a, b, c] } else { vec![a] };
+            sel(&mut s, &selected);
+            let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+            assert!(s.execute("object.mesh.create", &json!({"ids": [b.0]})).is_err());
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+            let r = s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+            assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
+            assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)), "eligible peer outside at");
+            assert_eq!(node(&s, b), peer, "{r}");
+            if requested {
+                assert_eq!(r["ids"], json!([a.0, c.0]));
+                assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
+                assert_eq!(r["skipped"][0]["id"], b.0);
+                assert!(r["warning"].as_str().unwrap().contains("several subpaths"));
+            } else {
+                assert!(r.get("skipped").is_none(), "{r}");
+            }
+            assert_eq!(undo_len(&s), before.1 + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before.0);
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(node(&s, b), peer);
+            assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)));
+        }
+    }
+}
+
 /// Internal contours, retraces across the closing seam, and tangent curves paint no clipped dot.
 fn check_mesh_dot_fill_boundaries(curves: bool) {
     use vectorcraft_doc::{LineCap, StrokeAlign};

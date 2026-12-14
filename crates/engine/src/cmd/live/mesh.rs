@@ -66,25 +66,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
-                let rule = match &n.kind {
-                    NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
-                    _ => continue,
-                };
-                // A gradient mesh has one outline and no holes, so an object of more than one drawn
-                // subpath stays as it is. A closed one-anchor subpath counts when a stroke draws a
-                // dot there that shows ([`DotLook`]).
-                let mut look = None;
-                let drawable_subpaths = path.subpaths.iter().filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
-                    (0, _) => false,
-                    (1, Some(anchor)) => {
-                        sp.closed && {
-                            let look = look.get_or_insert_with(|| DotLook::new(&path, rule));
-                            n.appearance.painted_strokes().enumerate().any(|(i, st)| look.shows_dot(i, st, anchor.p, &path))
-                        }
-                    }
-                    _ => true,
-                });
-                if drawable_subpaths.take(2).count() > 1 {
+                if mesh_path_has_multiple_drawable_subpaths(&n) {
                     let e = bad(
                         C,
                         if matches!(n.kind, NodeKind::Compound { .. }) {
@@ -180,6 +162,32 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         r["skipped"] = json!(skipped);
     }
     Ok(r)
+}
+
+/// A mesh has one outline and no holes. Share this gate with Global Edit, whose
+/// shape matching permits peers with different strokes, including visible lone-anchor dots.
+pub(in crate::cmd) fn mesh_path_has_multiple_drawable_subpaths(n: &Node) -> bool {
+    let rule = match &n.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        _ => return false,
+    };
+    let Some(path) = outline_of(n) else { return false };
+    let mut look = None;
+    path.subpaths
+        .iter()
+        .filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
+            (0, _) => false,
+            (1, Some(anchor)) => {
+                sp.closed && {
+                    let look = look.get_or_insert_with(|| DotLook::new(&path, rule));
+                    n.appearance.painted_strokes().enumerate().any(|(i, st)| look.shows_dot(i, st, anchor.p, &path))
+                }
+            }
+            _ => true,
+        })
+        .take(2)
+        .count()
+        > 1
 }
 
 /// Stroke and fill geometry shared by all closed one-anchor subpaths of a path.
@@ -1110,13 +1118,17 @@ mod dot_tests {
 
     #[test]
     fn mesh_dot_ignores_internal_contours() {
-        let mut path = PathData::default();
-        path.subpaths = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(25.0, 25.0, 75.0, 75.0)]
-            .into_iter()
-            .map(|r| {
-                craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
-            })
-            .collect();
+        let mut path = PathData {
+            subpaths: [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(25.0, 25.0, 75.0, 75.0)]
+                .into_iter()
+                .map(|r| {
+                    craft_geom::SubPath::polyline(
+                        &[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)],
+                        true,
+                    )
+                })
+                .collect(),
+        };
         for cap in [LineCap::Square, LineCap::Round] {
             for dir in [Vec2::new(1.0, 0.0), Vec2::new(0.6, 0.8)] {
                 let fill = DotFill::new(&path, FillRule::NonZero);
