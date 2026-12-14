@@ -460,11 +460,10 @@ fn collect_outlines(
         if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
-            [(p, FillRule::NonZero)]
-                if ((!auto_space && sample.is_none()) || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
-            {
-                p.to_bezpath()
-            }
+            // Bearing measurement needs the source master contours, even when their signed
+            // areas cancel. Validate the fill during outline conversion before comparing them.
+            [(p, FillRule::NonZero)] if preserve_metric_contours.contains(&ch) => p.to_bezpath(),
+            [(p, FillRule::NonZero)] if !auto_space && sample.is_none() && p.to_bezpath().area() != 0. => p.to_bezpath(),
             _ => {
                 let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
                 craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
