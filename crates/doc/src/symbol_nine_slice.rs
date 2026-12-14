@@ -185,6 +185,30 @@ pub fn charge_symbol_art<T>(used: &mut u64, most: u64, place: impl FnOnce() -> (
     Some(art)
 }
 
+/// Outcome of placing a symbol instance within an expansion budget ([`Document::place_symbol_instance_within`]).
+pub enum PlacedSymbol {
+    /// The instance was placed and charged against the budget.
+    Placed(Node),
+    /// No symbol definition matched, or placement produced nothing.
+    Empty,
+    /// Placing would exceed [`MAX_SYMBOL_NODES`]; the budget is unchanged.
+    OverBudget,
+}
+
+impl PlacedSymbol {
+    /// Returns the placed art, calling `on_over_budget` when the expansion budget was exceeded.
+    pub fn into_art(self, on_over_budget: impl FnOnce()) -> Option<Node> {
+        match self {
+            Self::Placed(art) => Some(art),
+            Self::Empty => None,
+            Self::OverBudget => {
+                on_over_budget();
+                None
+            }
+        }
+    }
+}
+
 /// The effects that paint past the edges of what an object draws without reshaping it: drop
 /// shadow, outer glow and Gaussian blur. [`NineSliceMap::place`] applies them once to all the
 /// cells of art that crosses the guides.
@@ -565,8 +589,26 @@ impl NineSliceMap {
         if !self.clips || draws_symbol_art(n, boxes.document()) {
             return whole;
         }
-        let (cols, rows) = self.clip_cells(n, boxes, b).0;
-        let cells = ((cols[1] - cols[0] + 1) * (rows[1] - rows[0] + 1)) as u64;
+        let keep = n.appearance.effects.iter().rposition(|e| e.visible && !PAINTED_EFFECTS.contains(&e.id.as_str())).map_or(0, |i| i + 1);
+        let piece = (keep < n.appearance.effects.len()).then(|| {
+            let mut piece = n.clone();
+            piece.appearance.effects.truncate(keep);
+            piece
+        });
+        let n = piece.as_ref().unwrap_or(n);
+        let ((cols, rows), v) = self.clip_cells(n, boxes, b);
+        let mut cells = 0u64;
+        for j in rows[0]..=rows[1] {
+            for i in cols[0]..=cols[1] {
+                if self.x.part(i, v.x0, v.x1).is_none() || self.y.part(j, v.y0, v.y1).is_none() {
+                    continue;
+                }
+                if self.cell_local(i, j).determinant().abs() < 1e-18 {
+                    continue;
+                }
+                cells += 1;
+            }
+        }
         cells.saturating_mul(whole.saturating_add(2)).saturating_add(1)
     }
 
@@ -832,6 +874,28 @@ impl Document {
         match boxes.slice_map(name, xf).map(|m| m.unclipped()) {
             Some(m) => (m.most_placed_with(art, &boxes) <= MAX_SYMBOL_NODES).then(|| m.place_with(art, &boxes)),
             None => Some(transformed(art, xf)),
+        }
+    }
+
+    /// Places `instance` of symbol `symbol` at `xf` within `used`'s share of [`MAX_SYMBOL_NODES`]
+    /// objects (`clips` chooses [`Self::place_symbol_art`] over [`Self::place_symbol_art_unclipped`]).
+    pub fn place_symbol_instance_within(&self, symbol: &str, instance: &Node, xf: Affine, clips: bool, used: &mut u64) -> PlacedSymbol {
+        let Some(sym) = self.symbols.iter().find(|s| s.name == symbol) else {
+            return PlacedSymbol::Empty;
+        };
+        let art = crate::symbol_overrides::instance_art(&sym.art, instance);
+        let count = art.count_with_masks() as u64;
+        // Placed through 9-slice guides it can make more objects than `art` holds.
+        let most =
+            self.symbol_slice_map(symbol, xf).map_or(count, |m| if clips { m.most_placed(&art, self) } else { m.most_placed_unclipped(&art, self) });
+        match charge_symbol_art(used, most, || {
+            let placed = if clips { self.place_symbol_art(symbol, &art, xf) } else { self.place_symbol_art_unclipped(symbol, &art, xf) };
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        }) {
+            Some(Some(art)) => PlacedSymbol::Placed(art),
+            Some(None) => PlacedSymbol::Empty,
+            None => PlacedSymbol::OverBudget,
         }
     }
 }
@@ -1374,6 +1438,27 @@ mod tests {
         }
         let most = m.most_placed(&deep, &d);
         assert!(most >= m.place(&deep, &d).count() as u64 && most <= deep.count() as u64 * MAX_SLICE_GROWTH, "{most}");
+    }
+
+    #[test]
+    fn collapsed_slice_cells_do_not_reject_art_that_fits_the_budget() {
+        let mut d = markers(Some(SymbolNineSlice::default()));
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(gradient, Paint::None, 0.0));
+        for scale in [(0.4, 1.5), (0.4, 0.4)] {
+            let map = d.symbol_slice_map("S", Affine::scale_non_uniform(scale.0, scale.1)).unwrap();
+            let placed = map.place(&art, &d);
+            let count = placed.count_with_masks() as u64;
+            assert!(count > 1, "the placement keeps visible cells at {scale:?}");
+            let mut used = MAX_SYMBOL_NODES - count;
+            let accepted = charge_symbol_art(&mut used, map.most_placed(&art, &d), || {
+                let placed = map.place(&art, &d);
+                let count = placed.count_with_masks() as u64;
+                (placed, count)
+            });
+            assert!(accepted.is_some(), "the {count}-object placement fits the remaining budget at {scale:?}");
+            assert_eq!(used, MAX_SYMBOL_NODES);
+        }
     }
 
     /// The bound counts the art of opacity masks, which placing copies into each cell (unlinked)

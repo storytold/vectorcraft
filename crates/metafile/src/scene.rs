@@ -31,6 +31,7 @@ const OPAQUE: f32 = 0.998;
 
 const TRANSPARENCY: &str = "transparency is left out of paths: transparent fills and strokes are written opaque";
 const BLENDING: &str = "blending modes are left out";
+const EXPANSION_LEFT_OUT: &str = "Metafile export omitted symbol instances that hold too many objects";
 const MASKS: &str = "opacity masks are left out";
 const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
@@ -144,6 +145,8 @@ pub(crate) struct Scene<'a> {
     tiles_left: usize,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
     gradient_px_left: usize,
+    /// The objects of the symbol art written so far, within [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+    expanded: u64,
     /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
     /// so each tile draws the same parts (the fill's clip still trims them).
     whole_tiles: bool,
@@ -167,6 +170,10 @@ impl<'a> Scene<'a> {
             nest: 0,
             tiles_left: MAX_TILES,
             gradient_px_left: MAX_GRADIENT_PIXELS,
+            #[cfg(test)]
+            expanded: crate::tests::initial_expansion_used(),
+            #[cfg(not(test))]
+            expanded: 0,
             whole_tiles: false,
             crop: None,
         }
@@ -177,6 +184,15 @@ impl<'a> Scene<'a> {
     pub fn with_gradient_pixels(mut self, px: usize) -> Self {
         self.gradient_px_left = px;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expanded_objects(mut self) -> u64 {
+        let doc = self.doc;
+        for layer in &doc.layers {
+            self.node(layer, false);
+        }
+        self.expanded
     }
 
     /// The operations (clipped to the region when the format clips) and the warnings.
@@ -268,18 +284,7 @@ impl<'a> Scene<'a> {
                 }
                 None => self.image(&self.doc.shown_image(n, im)),
             },
-            NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
-                    && let Some(art) =
-                        if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
-                {
-                    self.nest += 1;
-                    self.node(&art, true);
-                    self.nest -= 1;
-                }
-            }
+            NodeKind::SymbolInstance { symbol, xf } => self.symbol_instance(n, symbol, *xf),
             // Live blends, envelopes, meshes and repeats are written as their evaluated art.
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
@@ -296,6 +301,18 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+    }
+
+    fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine) {
+        if self.nest >= MAX_NEST {
+            return;
+        }
+        let placed = self.doc.place_symbol_instance_within(symbol, n, xf, self.clips, &mut self.expanded);
+        if let Some(art) = placed.into_art(|| self.warn(EXPANSION_LEFT_OUT)) {
+            self.nest += 1;
+            self.node(&art, true);
+            self.nest -= 1;
+        }
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
@@ -389,13 +406,15 @@ impl<'a> Scene<'a> {
             }
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
                 let area = bp.bounding_box().intersect(self.region);
-                let tiles = self.doc.pattern(pattern).map(|def| def.instances_in(*xf, area)).unwrap_or_default();
-                if tiles.len() > self.tiles_left {
+                // Over what the budget has left, none are built.
+                let tiles =
+                    self.doc.pattern(pattern).map(|def| def.instances_in_at_most(*xf, area, false, self.tiles_left, false)).unwrap_or_default();
+                let Some(tiles) = tiles else {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);
                     self.flat_fill(bp, rule, paint, opacity);
                     return;
-                }
+                };
                 self.tiles_left -= tiles.len();
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
@@ -405,7 +424,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 let mut chunks = Vec::new();
-                let (whole, left, gradient_px, warned) = (self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
+                let (whole, left, gradient_px, spent, warned) =
+                    (self.whole_tiles, self.tiles_left, self.gradient_px_left, self.expanded, self.warnings.len());
                 self.whole_tiles = per_tile.is_some();
                 for (i, t) in tiles.iter().enumerate() {
                     if per_tile.is_some_and(|k| k > 0 && i % k == 0) {
@@ -424,6 +444,7 @@ impl<'a> Scene<'a> {
                     // only the second pass reports what it wrote.
                     self.tiles_left = left;
                     self.gradient_px_left = gradient_px;
+                    self.expanded = spent;
                     self.warnings.truncate(warned);
                     tiles.iter().for_each(|t| self.node(t, true));
                 }
