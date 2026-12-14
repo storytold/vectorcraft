@@ -1058,3 +1058,34 @@ impl Document {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_svg_source_ids_checks_deleted_assignments_together() {
+        let mut doc = Document::new(120., 100.);
+        let layer = doc.layers[0].id;
+        let path = craft_geom::shapes::rectangle(Rect::new(5., 5., 15., 15.));
+        let ids: Vec<_> = (0..8)
+            .map(|index| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), index, Node::path(id, path.clone(), crate::Appearance::default_art())).unwrap();
+                id
+            })
+            .collect();
+        doc.retain_svg_source_ids(ids.iter().copied().map(|node| SvgSourceId { node, base: "path".into(), id: format!("path{}", node.0) }).collect());
+        doc.remove_many(&ids[1..]).unwrap();
+        assert!(doc.node(ids[0]).is_some());
+
+        let lookups = crate::id_index::path_lookups();
+        let walks = crate::id_index::tree_walks();
+        doc.prune_svg_source_ids();
+        assert_eq!(crate::id_index::path_lookups(), lookups, "pruning should not look up each retained ID separately");
+        assert_eq!(crate::id_index::tree_walks() - walks, 1);
+        let retained = format!("path{}", ids[0].0);
+        assert_eq!(doc.svg_source_id(ids[0], "path"), Some(retained.as_str()));
+        assert!(ids[1..].iter().all(|&id| doc.svg_source_id(id, "path").is_none()));
+    }
+}
