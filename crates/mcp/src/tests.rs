@@ -2310,6 +2310,33 @@ fn highlight_alternate_glyphs_pref_round_trips_for_agents() {
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap(), json!(true));
 }
 
+/// After a Type click has finished, deletion keys still edit the text at the caret.
+#[test]
+fn headless_type_delete_keys_preserve_the_edited_object() {
+    for (key, from_end, expected) in [("Backspace", true, "HELL"), ("Delete", false, "ELLO")] {
+        let mut s = server();
+        let create = call(&mut s, 1, "run_command", json!({"command": "text.create", "params": {"x": 100, "y": 100, "text": "HELLO", "size": 48}}));
+        assert_eq!(create["isError"], false, "{create}");
+        let made: Value = serde_json::from_str(&text_of(&create)).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        let bounds = &made["bounds"];
+        let left = bounds["x"].as_f64().unwrap();
+        let x = if from_end { left + bounds["width"].as_f64().unwrap() - 1.0 } else { left + 1.0 };
+        let point = json!([{"kind": "down", "x": x, "y": 80}, {"kind": "up", "x": x, "y": 80}]);
+        let press = call(&mut s, 2, "pointer_gesture", json!({"tool": "type", "events": point}));
+        assert_eq!(press["isError"], false, "{press}");
+        let active: Value = serde_json::from_str(&text_of(&press)).unwrap();
+        assert_eq!(active["selection"], json!([id]));
+        assert_eq!(active["tool"], "type");
+
+        let r = call(&mut s, 3, "press_key", json!({"key": key}));
+        assert_eq!(r["isError"], false, "{r}");
+        let text = call(&mut s, 4, "run_command", json!({"command": "text.getRange", "params": {"id": id}}));
+        assert_eq!(text["isError"], false, "{key} must preserve the edited text object: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&text)).unwrap()["text"], expected, "{key} edits the text");
+    }
+}
+
 /// Type preferences reach agents (#394): type the Type tool places starts with placeholder text,
 /// selected; Alt+→ tracks it by Tracking and Cmd+Shift+. steps its size by Size/Leading.
 #[test]
