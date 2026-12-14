@@ -180,9 +180,10 @@ An entry contains an integer `advance` from 0 to 16,000 and an integer
 `leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
 override fitted margins for those glyphs. Reset the metrics to use fitted
 margins again.
-An import stores `features.trueTypeBearings` so the other export formats
-can preserve the same horizontal placement. TrueType measures from the stored
-points of the glyph. CFF measures from the visible edge of its outline.
+`features.trueTypeBearings` selects the left-bearing reference for every export
+format. `true` or an omitted flag uses the glyph's point bounds. `false` uses the
+visible outline's left edge. Import saves this setting to preserve horizontal
+placement when you export to another font format.
 
 ### OpenType features
 
