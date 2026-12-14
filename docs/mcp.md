@@ -2238,6 +2238,29 @@ open in RGB so each draw keeps its transfer function. Images whose soft mask dec
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
+the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
+Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
+each ink into its own CMYK channels. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
+samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
+entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
+soft mask, fill overprint, or isolated or knockout group.
+The file must be unencrypted, with a classic cross-reference table of up to 1,024 entries and a file size of up to 8 MiB.
+Incremental updates, output intents, DefaultCMYK or DefaultGray spaces, and transfer functions prevent plate preservation.
+The spot ink must have a single definition. Duplicate definitions can specify the same DeviceCMYK alternate directly or
+through an indirect object if the colorant order and tint function reference match.
+Editable placement copies an embedded image's spot swatch and gives conflicting plates a free name. An embedded plate
+without a source swatch keeps its stored process color. Repeated placement can reuse the renamed TIFF and pattern definition.
+Aliases include a fingerprint when the source name needs shortening or could be a prefix left by older shortening rules.
+Placement and paste can reuse an ordinary numbered alias when its full source name fits and identifies the plate.
+Linked images keep their original plates. Renaming the swatch of an embedded separated image also renames its plate.
+The new name must be free of process plates, plates used by current or restorable artwork, and active linked plate
+mappings, including mappings on missing links. The image must have its own embedded pixels.
+Placing the original TIFF file again uses the plate names from that file. When the importer identifies a mixed DeviceN
+image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
+A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
+The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
+mask in the resources captured when the mask was set, once paint uses that mask.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -9625,6 +9648,25 @@ at the back in Minus Front, or a line in front in Minus Back), the error says so
 the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
+When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by
+gaps along the canvas axes or across a shared slant if their refitted outlines stay separate. A separated
+region can use its own slant. Within a region, Unite can combine overlapping shapes in runs of up to
+64 neighbors, as it does for thousands of stacked
+blend steps. It refits intermediate runs to 0.000001 pt and applies the selected precision to the final
+result. If a region still exceeds the budget, Unite reports an error and leaves the art unchanged.
+The other Shape Modes, and Divide, Trim, Merge, Crop, and Outline on closed paths, leave the art unchanged and
+report an error ending in "select fewer objects" when the final planar map exceeds its sweep's work budget.
+For Shape Modes, a group with multiple leaves selected alongside other objects is united first. Unite uses
+0.000001 pt for clipping and for the group's union so thin pieces can join before final refitting.
+Unite can skip art behind isolated nested masks when their combined bounds limit every contour's mean width
+to less than the selected precision and the masks disappear at that precision. A sole prepared source supplies the
+result's style and name directly. When there are multiple sources, Unite checks whether clipped leaves share area
+with the final outline. Thin clipped pieces can supply the style or name when they join into surviving artwork,
+including across selected objects.
+A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
+clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
+that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -21065,6 +21107,19 @@ Swatch choice lists the document's global and spot swatches.
 ```json
 {"name":"run_command","arguments":{"command":"addon.color.randomFill","params":{"scheme":"tint","swatch":"Ink","min":20,"max":80,"seed":7}}}
 ```
+
+### Smart Connectors
+
+Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
+left, and center ports attach when the pointer comes close. The Control bar sets Straight, Curved, or Elbow routing
+and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
+Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
+on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
+line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
+released artwork. The connector reroutes when a retained port moves.
+
+`connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
+to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
 
 ### Selection Tools
 
