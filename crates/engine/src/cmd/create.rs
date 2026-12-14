@@ -1283,3 +1283,29 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     }
     Ok(style)
 }
+
+#[cfg(test)]
+mod path_create_tests {
+    use super::*;
+    use vectorcraft_doc::NodeId;
+
+    #[test]
+    fn path_create_corrects_svg_arcs_and_rejects_invalid_input_atomically() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        let created = session.execute("path.create", &json!({"d": "M50 150 A0.000001 0.000001 0 0 , 1 150 150"})).unwrap();
+        let id = NodeId(created["id"].as_u64().unwrap());
+        let active = session.active().unwrap();
+        let path = active.doc.node(id).unwrap().path_data().unwrap();
+        assert!(path.bounds().unwrap().height() > 49.0);
+        let revision = active.revision;
+        let selection = active.selection.clone();
+
+        for invalid in ["M0 0 L5 5 A10".into(), format!("M0 0 {}", "h1 ".repeat(100_000))] {
+            assert!(matches!(session.execute("path.create", &json!({"d": invalid})), Err(EngineError::BadParams { .. })));
+            let active = session.active().unwrap();
+            assert_eq!(active.revision, revision);
+            assert_eq!(active.selection, selection);
+        }
+    }
+}
