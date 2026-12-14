@@ -209,6 +209,14 @@ fn slices_cover_everything_the_stroke_paints() {
     // At t = 0.875 ((0, 50) midpoint of left edge, normal = (-1, 0)), shifted profile is at 0.5 (full ±5 pt width).
     assert!((param(&sl, Point::new(-2.5, 50.0)).unwrap() - 0.25).abs() < 0.05);
     assert!((param(&sl, Point::new(2.5, 50.0)).unwrap() - 0.75).abs() < 0.05);
+
+    // Taper Start with a shifted seam keeps full incoming Across band right up to the seam step.
+    let mut taper = stroke(100.0, StrokeGradientMode::Across);
+    taper.profile = Some(WidthProfile::taper_start());
+    taper.profile_start = 0.375;
+    let sl = slices(&sq, &taper);
+    // Just before the shifted seam at t = 0.375 ((100, 50) going down, normal = (1, 0)): at y = 49, x = 125 is halfway to outer edge (+50) -> param ~0.25.
+    assert!((param(&sl, Point::new(125.0, 49.0)).unwrap() - 0.25).abs() < 0.05);
 }
 
 #[test]

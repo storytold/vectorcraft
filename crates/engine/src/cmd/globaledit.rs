@@ -931,43 +931,48 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
             let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
-        (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
-            let StrokeLayer {
-                source_inks: _,
-                paint,
-                width,
-                cap,
-                join,
-                miter_limit,
-                align,
-                dash,
-                start_arrow,
-                end_arrow,
-                arrow_scale,
-                profile,
-                profile_start,
-                brush,
-                brush_options,
-                opacity,
-                blend,
-                visible,
-                effects,
-                arrow_align,
-                overprint,
-                gradient_mode,
-                pressure: _,
-                tilt: _,
-                bearing: _,
-                rotation: _,
-                wheel: _,
-            } = m;
-            give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
-            // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
-            if a.brush != b.brush {
-                n.brush_options = brush_options.clone();
-            }
-        }
+        (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
         _ => {}
+    }
+}
+
+fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut StrokeLayer) {
+    let StrokeLayer {
+        source_inks: _,
+        paint,
+        width,
+        cap,
+        join,
+        miter_limit,
+        align,
+        dash,
+        start_arrow,
+        end_arrow,
+        arrow_scale,
+        profile,
+        profile_start,
+        brush,
+        brush_options,
+        opacity,
+        blend,
+        visible,
+        effects,
+        arrow_align,
+        overprint,
+        gradient_mode,
+        pressure: _,
+        tilt: _,
+        bearing: _,
+        rotation: _,
+        wheel: _,
+    } = m;
+    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
+    if n.profile.is_none() {
+        n.profile_start = 0.0;
+    }
+    // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
+    if a.brush != b.brush {
+        n.brush_options = brush_options.clone();
     }
 }
 

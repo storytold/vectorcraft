@@ -434,7 +434,9 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
 /// Interpolate a stroke's paint, weight, opacity, miter limit, dashes, arrowhead scale, width
 /// profile and the pen pressure, tilt, bearing, rotation and wheel its brush reads into `o` (a
 /// copy of the nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway).
-fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
+/// `closed` reports whether each key's stroke runs on closed subpaths (open keys ignore dormant
+/// `profile_start` offsets).
+fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64, closed: (bool, bool)) {
     let tf = t as f32;
     o.paint = lerp_paint(&x.paint, &y.paint, tf);
     o.width = lerp_f64(x.width, y.width, t);
@@ -442,7 +444,8 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
     o.miter_limit = lerp_f64(x.miter_limit, y.miter_limit, t);
     o.dash = lerp_dash(x.dash.as_ref(), y.dash.as_ref(), t);
     o.arrow_scale = (lerp_f64(x.arrow_scale.0, y.arrow_scale.0, t), lerp_f64(x.arrow_scale.1, y.arrow_scale.1, t));
-    let (xs, ys) = (x.profile_start_norm(), y.profile_start_norm());
+    let xs = if closed.0 { x.profile_start_norm() } else { 0.0 };
+    let ys = if closed.1 { y.profile_start_norm() } else { 0.0 };
     if (xs - ys).abs() <= 1e-12 {
         o.profile = lerp_profile(x.profile.as_ref(), y.profile.as_ref(), t);
         o.profile_start = xs;
@@ -465,6 +468,10 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
 /// and stroke only (on the structure of the nearer key).
 pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
+    lerp_appearance_with_closure(a, b, t, (true, true))
+}
+
+fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closed: (bool, bool)) -> Appearance {
     let tf = t as f32;
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
     let same = a.items.len() == b.items.len()
@@ -478,7 +485,7 @@ pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
                     o.paint = lerp_paint(&x.paint, &y.paint, tf);
                     o.opacity = lerp_f32(x.opacity, y.opacity, tf);
                 }
-                (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => lerp_stroke(o, x, y, t),
+                (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => lerp_stroke(o, x, y, t, closed),
                 _ => {}
             }
         }
@@ -495,7 +502,7 @@ pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
         let (xs, ys) = (a.stroke().cloned(), b.stroke().cloned());
         if let Some(s) = out.stroke_mut() {
             if let (Some(x), Some(y)) = (&xs, &ys) {
-                lerp_stroke(s, x, y, t);
+                lerp_stroke(s, x, y, t, closed);
             }
             s.width = w;
         }
@@ -761,7 +768,7 @@ impl Orient {
             (Some(a), Some(b)) => (a - b).abs() < 1e-9,
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
+        self.closed == o.closed && self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
     }
 }
 
@@ -1799,7 +1806,8 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
-        n.appearance = lerp_appearance(&a.appearance, &b.appearance, tc).into();
+        let all_closed = |node: &Node| node_path(node).is_some_and(|(p, ..)| !p.subpaths.is_empty() && p.subpaths.iter().all(|sp| sp.closed));
+        n.appearance = lerp_appearance_with_closure(&a.appearance, &b.appearance, tc, (all_closed(a), all_closed(b))).into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;

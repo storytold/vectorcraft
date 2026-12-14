@@ -675,39 +675,48 @@ impl StrokeLayer {
             let sub_len = (cb - ca).hypot();
             let f0 = (prefix[i] / total).clamp(0.0, 1.0);
             let f1 = (prefix[i + 1] / total).clamp(0.0, 1.0);
-            let mut seg_max_f = profile_max_on_range(pr, f0, f1);
-            if closed && i + 1 == segs.len() {
+            let ps = if closed { self.profile_start_norm() } else { 0.0 };
+            let ranges = shifted_ranges(f0, f1, ps);
+            let mut seg_max_f = ranges.into_iter().flatten().fold(0.0_f64, |m, (r0, r1)| m.max(profile_max_on_range(pr, r0, r1)));
+            if closed && ((ps == 0.0 && i + 1 == segs.len()) || (ps > 0.0 && ps >= f0 - 1e-9 && ps <= f1 + 1e-9)) {
                 let (l0, r0) = pr.at(0.0);
-                seg_max_f = seg_max_f.max(l0.max(r0));
+                let (l1, r1) = pr.at(1.0);
+                seg_max_f = seg_max_f.max(l0.max(r0)).max(l1.max(r1));
             }
             // Check every profile knot lying on this reachable segment directly (O(log K + K_seg)).
-            let lo_k = (f0 - 1e-9).max(0.0);
-            let hi_k = (f1 + 1e-9).min(1.0);
-            let start = pr.points.partition_point(|q| q.0.clamp(0.0, 1.0) < lo_k);
-            for &(t, _, _) in &pr.points[start..] {
-                let frac = t.clamp(0.0, 1.0);
-                if frac > hi_k {
-                    break;
-                }
-                let local = (frac * total - prefix[i]).clamp(0.0, lens[i]);
-                let u = if lens[i] <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
-                let at = seg.eval(u);
-                if !seg_bb.contains(at) {
-                    continue;
-                }
-                let p_near = sub_line.eval(sub_line.nearest(at, 1e-9).t);
-                if sub.hits_seg(self, i, p_near, arclen) {
-                    return true;
-                }
-                let tn = tangent(&seg, u);
-                let (lf, rf) = pr.at(frac);
-                let ln = Vec2::new(tn.y, -tn.x);
-                let c0 = at - ln * (half * rf.max(0.0));
-                let c1 = at + ln * (half * lf.max(0.0));
-                if let Some(pt) = segment_intersects_segment(ca, cb, c0, c1)
-                    && sub.hits_seg(self, i, pt, arclen)
-                {
-                    return true;
+            for (r0, r1) in ranges.into_iter().flatten() {
+                let lo_k = (r0 - 1e-9).max(0.0);
+                let hi_k = (r1 + 1e-9).min(1.0);
+                let start = pr.points.partition_point(|q| q.0.clamp(0.0, 1.0) < lo_k);
+                for &(t, _, _) in &pr.points[start..] {
+                    let prof_f = t.clamp(0.0, 1.0);
+                    if prof_f > hi_k {
+                        break;
+                    }
+                    let frac = self.path_t(prof_f, closed);
+                    if frac < f0 - 1e-9 || frac > f1 + 1e-9 {
+                        continue;
+                    }
+                    let local = (frac * total - prefix[i]).clamp(0.0, lens[i]);
+                    let u = if lens[i] <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
+                    let at = seg.eval(u);
+                    if !seg_bb.contains(at) {
+                        continue;
+                    }
+                    let p_near = sub_line.eval(sub_line.nearest(at, 1e-9).t);
+                    if sub.hits_seg(self, i, p_near, arclen) {
+                        return true;
+                    }
+                    let tn = tangent(&seg, u);
+                    let (lf, rf) = pr.at(prof_f);
+                    let ln = Vec2::new(tn.y, -tn.x);
+                    let c0 = at - ln * (half * rf.max(0.0));
+                    let c1 = at + ln * (half * lf.max(0.0));
+                    if let Some(pt) = segment_intersects_segment(ca, cb, c0, c1)
+                        && sub.hits_seg(self, i, pt, arclen)
+                    {
+                        return true;
+                    }
                 }
             }
             if sub_len <= 1e-12 {
@@ -786,17 +795,24 @@ impl StrokeLayer {
             let yb = sign * (qb - l.p0).dot(ln);
             let fa = (f0 + (f1 - f0) * ((qa - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let fb = (f0 + (f1 - f0) * ((qb - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let ps = if sub.closed { self.profile_start_norm() } else { 0.0 };
             if (fb - fa).abs() > 1e-12 {
                 let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
                 let target_slope = ((yb - ya) / (fb - fa)) / half;
-                for t in pr.slope_roots(is_left, f_lo, f_hi, target_slope) {
-                    let lam = ((t - fa) / (fb - fa)).clamp(0.0, 1.0);
-                    if sub.hits_seg(self, i, qa.lerp(qb, lam), arclen) {
-                        return true;
+                for (r0, r1) in shifted_ranges(f_lo, f_hi, ps).into_iter().flatten() {
+                    for t in pr.slope_roots(is_left, r0, r1, target_slope) {
+                        let pf = self.path_t(t, sub.closed);
+                        if pf < f_lo - 1e-9 || pf > f_hi + 1e-9 {
+                            continue;
+                        }
+                        let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
+                        if sub.hits_seg(self, i, qa.lerp(qb, lam), arclen) {
+                            return true;
+                        }
                     }
                 }
             }
-            if profile_step_hits_line(sub, pr, is_left, (fa, fb), (ya, yb), (qa, qb)) {
+            if profile_step_hits_line(sub, pr, ps, is_left, (fa, fb), (ya, yb), (qa, qb)) {
                 return true;
             }
         }
@@ -1241,11 +1257,28 @@ impl SubpathCtx<'_> {
     }
 }
 
+/// Map a path-fraction interval `[lo, hi]` into one or two unshifted profile intervals when a
+/// closed stroke has a non-zero `profile_start` (`ps`).
+fn shifted_ranges(lo: f64, hi: f64, ps: f64) -> [Option<(f64, f64)>; 2] {
+    let lo = lo.clamp(0.0, 1.0);
+    let hi = hi.clamp(0.0, 1.0);
+    if ps == 0.0 || hi <= lo {
+        return [Some((lo, hi)), None];
+    }
+    let len = (hi - lo).clamp(0.0, 1.0);
+    let mut a = (lo - ps).rem_euclid(1.0);
+    if a >= 1.0 - 1e-12 {
+        a = 0.0;
+    }
+    if a + len <= 1.0 + 1e-12 { [Some((a, (a + len).min(1.0))), None] } else { [Some((a, 1.0)), Some((0.0, (a + len - 1.0).clamp(0.0, 1.0)))] }
+}
+
 /// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
 /// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
 fn profile_step_hits_line(
     sub: &SubpathCtx<'_>,
     pr: &WidthProfile,
+    ps: f64,
     is_left: bool,
     (fa, fb): (f64, f64),
     (ya, yb): (f64, f64),
@@ -1253,43 +1286,65 @@ fn profile_step_hits_line(
 ) -> bool {
     let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
     let has_span = (fb - fa).abs() > 1e-12;
-    let pts = &pr.points;
-    let mut k = pts.partition_point(|q| q.0.clamp(0.0, 1.0) < f_lo - 1e-9);
-    if k < pts.len() {
-        while k > 0 && (pts[k].0 - pts[k - 1].0).abs() <= 1e-9 {
-            k -= 1;
-        }
-    }
-    while k < pts.len() {
-        let t_step = pts[k].0.clamp(0.0, 1.0);
-        if t_step > f_hi + 1e-9 {
-            break;
-        }
-        let mut end_k = k;
-        while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
-            end_k += 1;
-        }
-        if end_k > k {
-            let bf = if is_left { pts[k].1 } else { pts[k].2 };
-            let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
-            let step_w = sub.half * bf.max(af).max(0.0);
-            if has_span {
-                if t_step >= f_lo && t_step <= f_hi {
-                    let lam = ((t_step - fa) / (fb - fa)).clamp(0.0, 1.0);
-                    let pt = qa.lerp(qb, lam);
-                    let y_at_t = ya + (yb - ya) * lam;
-                    if y_at_t <= step_w && sub.on_side(pt, y_at_t) {
-                        return true;
-                    }
-                }
-            } else if (t_step - 0.5 * (fa + fb)).abs() <= 1e-12 {
-                let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
-                if y_near <= step_w && sub.on_side(pt_near, y_near) {
+    let check_step = |pf: f64, bf: f64, af: f64| -> bool {
+        let step_w = sub.half * bf.max(af).max(0.0);
+        if has_span {
+            if pf >= f_lo - 1e-9 && pf <= f_hi + 1e-9 {
+                let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
+                let pt = qa.lerp(qb, lam);
+                let y_at_t = ya + (yb - ya) * lam;
+                if y_at_t <= step_w && sub.on_side(pt, y_at_t) {
                     return true;
                 }
             }
+        } else if (pf - 0.5 * (fa + fb)).abs() <= 1e-12 {
+            let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
+            if y_near <= step_w && sub.on_side(pt_near, y_near) {
+                return true;
+            }
         }
-        k = end_k + 1;
+        false
+    };
+    if sub.closed && ps > 0.0 && ps >= f_lo - 1e-9 && ps <= f_hi + 1e-9 {
+        let (bl, br) = pr.around(1.0).0;
+        let (al, ar) = pr.around(0.0).1;
+        let (bf, af) = if is_left { (bl, al) } else { (br, ar) };
+        if (bf - af).abs() > 1e-12 && check_step(ps, bf, af) {
+            return true;
+        }
+    }
+    let pts = &pr.points;
+    for (r0, r1) in shifted_ranges(f_lo, f_hi, ps).into_iter().flatten() {
+        let mut k = pts.partition_point(|q| q.0.clamp(0.0, 1.0) < r0 - 1e-9);
+        if k < pts.len() {
+            while k > 0 && (pts[k].0 - pts[k - 1].0).abs() <= 1e-9 {
+                k -= 1;
+            }
+        }
+        while k < pts.len() {
+            let t_step = pts[k].0.clamp(0.0, 1.0);
+            if t_step > r1 + 1e-9 {
+                break;
+            }
+            let mut end_k = k;
+            while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
+                end_k += 1;
+            }
+            if end_k > k {
+                let pf = if ps == 0.0 {
+                    t_step
+                } else {
+                    let p = (t_step + ps).rem_euclid(1.0);
+                    if p >= 1.0 - 1e-12 { 0.0 } else { p }
+                };
+                let bf = if is_left { pts[k].1 } else { pts[k].2 };
+                let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
+                if check_step(pf, bf, af) {
+                    return true;
+                }
+            }
+            k = end_k + 1;
+        }
     }
     false
 }
@@ -1916,6 +1971,25 @@ mod tests {
         assert!(
             !butt.hits_segment(&bp, FillRule::NonZero, Point::new(105.0, -50.0), Point::new(105.0, 50.0)),
             "segment past a butt cap still misses"
+        );
+    }
+
+    #[test]
+    fn hits_segment_finds_shifted_profile_peak_on_closed_path() {
+        let sq = PathData::single(craft_geom::SubPath::polyline(
+            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+            true,
+        ))
+        .to_bezpath();
+        let st = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.10, 0.0, 0.0), (0.12, 1.0, 1.0), (0.14, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+            s.profile_start = 0.5;
+        });
+        assert!(
+            st.hits_segment(&sq, FillRule::NonZero, Point::new(20.0, 104.0), Point::new(80.0, 104.0)),
+            "segment crossing shifted peak at (52, 104) must hit"
         );
     }
 }

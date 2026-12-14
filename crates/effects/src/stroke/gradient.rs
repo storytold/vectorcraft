@@ -116,16 +116,26 @@ impl Lay<'_> {
         self.half(t, closed) * diag + self.margin
     }
 
+    /// Incoming and outgoing across bands at fraction `t` of a subpath whose visible side is `side`
+    /// (`Some(true)`: left; `None`: both, a centred stroke). They differ at a closed seam or a
+    /// discontinuous width step.
+    fn bands(&self, t: f64, closed: bool, side: Option<bool>) -> ((f64, f64), (f64, f64)) {
+        let ((bl, br), (al, ar)) = self.around(t, closed);
+        let clip = |(l, r): (f64, f64)| {
+            let (l, r) = (self.hw * l.max(0.0), self.hw * r.max(0.0));
+            match side {
+                None => (l, r),
+                Some(true) => (l, 0.0),
+                Some(false) => (0.0, r),
+            }
+        };
+        (clip((bl, br)), clip((al, ar)))
+    }
+
     /// The across band at fraction `t` of a subpath whose visible side is `side` (`Some(true)`:
     /// left; `None`: both, a centred stroke).
     fn band(&self, t: f64, closed: bool, side: Option<bool>) -> (f64, f64) {
-        let (l, r) = self.st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(self.st.profile_t(t, closed)));
-        let (l, r) = (self.hw * l.max(0.0), self.hw * r.max(0.0));
-        match side {
-            None => (l, r),
-            Some(true) => (l, 0.0),
-            Some(false) => (0.0, r),
-        }
+        self.bands(t, closed, side).1
     }
 
     /// The ribs at a turn at `p` from direction `din` to `dout` (unit vectors), reaching `r`
@@ -309,15 +319,27 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
-        let ribs = lay.turn(pts[v], dir[(v + seg_count - 1) % seg_count], dir[v % seg_count], reach(v), t, lay.band(t, closed, side));
-        // A closed subpath starts after the fan of its first corner and ends with it.
-        let skip = if closed && i == 0 { ribs.len() - 1 } else { 0 };
-        out.extend(ribs.into_iter().skip(skip));
+        let (before, after) = lay.bands(t, closed, side);
+        let (din, dout) = (dir[(v + seg_count - 1) % seg_count], dir[v % seg_count]);
+        if closed && i == 0 {
+            let ribs = lay.turn(pts[v], din, dout, reach(v), t, after);
+            let skip = ribs.len().saturating_sub(1);
+            // A closed subpath starts after the fan of its first corner and ends with it.
+            out.extend(ribs.into_iter().skip(skip));
+        } else if before != after {
+            // Emit separate incoming and outgoing ribs at a width step or shifted seam so the
+            // incoming slice/mesh keeps its pre-step band instead of collapsing into the post-step one.
+            out.extend(lay.turn(pts[v], din, dout, reach(v), t, before));
+            out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
+        } else {
+            out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
+        }
     }
     if closed {
-        out.extend(lay.turn(pts[0], dir[seg_count - 1], dir[0], reach(0), 1.0, lay.band(1.0, closed, side)));
+        let before = lay.bands(1.0, closed, side).0;
+        out.extend(lay.turn(pts[0], dir[seg_count - 1], dir[0], reach(0), 1.0, before));
     } else {
-        let (d, b) = (dir[seg_count - 1], lay.band(1.0, closed, side));
+        let (d, b) = (dir[seg_count - 1], lay.bands(1.0, closed, side).0);
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));
         out.push(Rib::square(pts[n - 1] + d * lay.ext.1, d, reach(n - 1), 1.0, b));
     }
