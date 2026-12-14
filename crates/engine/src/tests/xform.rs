@@ -1169,8 +1169,8 @@ fn mesh_create_reports_the_distorted_image_it_skips() {
 }
 
 /// Create Gradient Mesh gives distorted images one cause in `warning`, and lists in `skipped` an
-/// image whose pixels can't be read and, with `at`, an object the point is outside, when another
-/// object converts. An `at` of `null` is refused and changes nothing.
+/// image whose pixels can't be read, a path with no outline and, with `at`, a path outside the
+/// point's reach. Existing meshes are ignored. An `at` of `null` is refused and changes nothing.
 #[test]
 fn mesh_create_reports_every_object_it_leaves() {
     let mut s = session();
@@ -1180,23 +1180,33 @@ fn mesh_create_reports_every_object_it_leaves() {
     s.execute("object.distort", &json!({ "corners": [[30, 0], [70, 0], [100, 100], [0, 100]] })).unwrap();
     let unread = placed_image(&mut s);
     let path = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
-    let out = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, unread.0, path.0], "rows": 1, "cols": 1})).unwrap();
+    let no_outline = rect(&mut s, 400.0, 100.0, 10.0, 10.0);
+    s.edit("Leave a lone anchor", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(no_outline).unwrap().kind else { panic!("expected a path") };
+        path.subpaths = vec![craft_geom::SubPath::polyline(&[Point::new(400.0, 100.0)], true)];
+        Ok(())
+    })
+    .unwrap();
+    let out = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, unread.0, path.0, no_outline.0], "rows": 1, "cols": 1})).unwrap();
     assert_eq!(out["ids"], json!([path.0]), "{out}");
     let mut ids: Vec<u64> = out["skipped"].as_array().expect("skipped").iter().filter_map(|k| k["id"].as_u64()).collect();
     ids.sort();
-    let mut want = vec![a.0, b.0, unread.0];
+    let mut want = vec![a.0, b.0, unread.0, no_outline.0];
     want.sort();
     assert_eq!(ids, want, "{out}");
     let warning = out["warning"].as_str().unwrap_or_default();
     assert_eq!(warning.matches("Perspective Distort or Free Distort").count(), 1, "{warning}");
     assert!(warning.contains("the image's pixels can't be read"), "{warning}");
-    // With `at`, the object the point is outside stays as it is and is listed.
+    assert!(warning.contains("the path has no outline a gradient mesh can follow"), "{warning}");
     let inside = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
     let outside = rect(&mut s, 400.0, 300.0, 10.0, 10.0);
-    let out = s.execute("object.mesh.create", &json!({"ids": [inside.0, outside.0], "at": [450, 50]})).unwrap();
+    let existing_mesh = s.doc().unwrap().doc.node(path).unwrap().clone();
+    let out = s.execute("object.mesh.create", &json!({"ids": [inside.0, outside.0, path.0], "at": [450, 50]})).unwrap();
     assert_eq!(out["ids"], json!([inside.0]), "{out}");
+    assert_eq!(out["skipped"].as_array().unwrap().len(), 1, "{out}");
     assert_eq!(out["skipped"][0]["id"], json!(outside.0), "{out}");
     assert!(out["warning"].as_str().unwrap_or_default().contains("point is outside the object"), "{out}");
+    assert_eq!(s.doc().unwrap().doc.node(path), Some(&existing_mesh));
     // `at` given as null is refused.
     let before = s.doc().unwrap().doc.clone();
     let undo = undo_len(&s);

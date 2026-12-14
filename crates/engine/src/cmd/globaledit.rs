@@ -73,7 +73,9 @@
 //! takes the selection there is. Whenever the document is put back (Undo, Redo, a cancelled drag
 //! or scrub, an edit that failed), the members it lacks (or no longer supports) leave the Global
 //! Edit, and it ends when fewer than two are left ([`follow_history`]), so that an object made
-//! later under a freed id is never edited.
+//! later under a freed id is never edited. Already matched members can stay as meshes or groups
+//! containing meshes. After a partial mesh conversion, geometry edits stay with peers of the
+//! same geometry type. Shared properties such as opacity still reach both paths and meshes.
 //!
 //! A member that is a group takes, of an edit made inside the model group, what changed about
 //! each object in it, given by the same rules to the object at the same place in the member (its
@@ -390,23 +392,23 @@ const SQUARE: f64 = 1e-9;
 /// type, linked files, objects with an opacity mask, clipping paths or guides (the help page lists
 /// images, text, masks and links as unsupported).
 fn supported(n: &Node) -> bool {
-    n.extras().mask.is_none() && has_form(n)
+    supports_shape(n, false)
 }
 
-/// Does [`Form::of`] give `n` a form? The same walk and the same box, without collecting the
-/// points or placing them in a unit box.
-fn has_form(n: &Node) -> bool {
+/// Check masks and the bounds from [`Form::of`] without collecting or normalizing points.
+/// History also allows meshes because existing members keep their transforms.
+fn supports_shape(n: &Node, include_meshes: bool) -> bool {
     let mut b = None;
-    form_box(n, 0, &mut b).is_some()
+    n.extras().mask.is_none()
+        && form_box(n, 0, include_meshes, &mut b).is_some()
         && b.is_some_and(|b: Rect| {
             let side = b.width().max(b.height());
             side.is_finite() && side > 1e-9
         })
 }
 
-/// [`Form::add`] without the form: `b` grows by each point it would add; `None` when `n` isn't
-/// supported.
-fn form_box(n: &Node, depth: usize, b: &mut Option<Rect>) -> Option<()> {
+/// Grow `b` by the control bounds of `n` and its supported children.
+fn form_box(n: &Node, depth: usize, include_meshes: bool, b: &mut Option<Rect>) -> Option<()> {
     match &n.kind {
         NodeKind::Path { path, clipping, guide: false, .. } if !*clipping || depth > 0 => grow_by_path(b, path),
         NodeKind::Compound { children, .. } => {
@@ -419,12 +421,16 @@ fn form_box(n: &Node, depth: usize, b: &mut Option<Rect>) -> Option<()> {
                 grow(b, p);
             }
         }
+        NodeKind::Mesh(mesh) if include_meshes && mesh.is_valid() => {
+            let bounds = mesh.bounds()?;
+            *b = Some(b.map_or(bounds, |b| b.union(bounds)));
+        }
         NodeKind::Group { children, .. } if plain_group(n) && depth < vectorcraft_doc::MAX_DEPTH => {
             for c in children {
                 if c.extras().mask.is_some() {
                     return None;
                 }
-                form_box(c, depth + 1, b)?;
+                form_box(c, depth + 1, include_meshes, b)?;
             }
         }
         _ => return None,
@@ -776,7 +782,7 @@ fn editable(d: &Document, id: NodeId) -> bool {
 pub(crate) fn follow_history(st: &mut crate::DocState) {
     let Some(ge) = &mut st.global_edit else { return };
     let d = &st.doc;
-    ge.members.retain(|(id, _)| d.node(*id).is_some_and(supported));
+    ge.members.retain(|(id, _)| d.node(*id).is_some_and(|n| supports_shape(n, true)));
     if ge.members.len() < 2 {
         st.global_edit = None;
     }
@@ -986,13 +992,25 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
 /// values of `m` (`b` placed on `n`): in a group that kept its objects (as many, the group still a
 /// group of the same kind), each object's change to the shown and unlocked object at its place;
 /// otherwise as one object, whose new children keep `n`'s ids in order.
-fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document) {
-    // Mesh conversion must preserve a peer's own painted subpaths, even when its
-    // shape matches a model whose different stroke leaves the dot invisible.
-    if matches!(b.kind, NodeKind::Mesh(_)) && super::live::mesh_path_has_multiple_drawable_subpaths(n) {
-        return;
-    }
+fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document, mesh_refusals: &mut std::collections::BTreeSet<&'static str>) {
     let mut changed = Changed::between(a, b);
+    if changed.outline {
+        let model_was_mesh = matches!(a.kind, NodeKind::Mesh(_));
+        let peer_is_mesh = matches!(n.kind, NodeKind::Mesh(_));
+        if !model_was_mesh
+            && !peer_is_mesh
+            && matches!(b.kind, NodeKind::Mesh(_))
+            && let Some(reason) = super::live::mesh_peer_refusal(n)
+        {
+            // A refused conversion preserves the peer's outline and appearance together.
+            mesh_refusals.insert(reason);
+            return;
+        }
+        if model_was_mesh != peer_is_mesh {
+            // Mixed peers keep their own geometry and still share non-outline changes.
+            changed.outline = false;
+        }
+    }
     let len = a.children().map(Vec::len);
     let kept = matches!((&a.kind, &b.kind, &n.kind), (NodeKind::Group { clip: x, .. }, NodeKind::Group { clip: y, .. }, NodeKind::Group { .. }) if x == y)
         && [b, &m, &*n].iter().all(|x| x.children().map(Vec::len) == len);
@@ -1000,7 +1018,7 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document) {
         if let (Some(ac), Some(bc), Some(mc), Some(nc)) = (a.children(), b.children(), m.children(), n.children_mut()) {
             for (((p, q), mq), t) in ac.iter().zip(bc).zip(mc).zip(nc.iter_mut()) {
                 if !std::sync::Arc::ptr_eq(p, q) && t.visible && !t.locked {
-                    give(p, q, (**mq).clone(), std::sync::Arc::make_mut(t), d);
+                    give(p, q, (**mq).clone(), std::sync::Arc::make_mut(t), d, mesh_refusals);
                 }
             }
         }
@@ -1017,12 +1035,18 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, d: &mut Document) {
     changed.apply(m, n);
 }
 
+#[derive(Default)]
+pub(crate) struct Propagation {
+    pub edited: Vec<NodeId>,
+    pub mesh_refusals: std::collections::BTreeSet<&'static str>,
+}
+
 /// After an edit made while Global Edit is on (`before` → `d`): the first member selected before
 /// or after the edit (or holding an object that is) that it changed is the model, and every other
 /// member that is shown and unlocked gets what changed about it, placed by the members'
 /// transforms. → the members it changed so (which [`Session::edit`] checks stay within the canvas,
-/// as it checks the selection).
-pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2]) -> Vec<NodeId> {
+/// as it checks the selection), and why any mesh conversions were refused.
+pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2]) -> Propagation {
     let model = ge.members.iter().find_map(|(id, xf)| {
         let (a, b) = (before.node(*id)?, d.node(*id)?);
         if std::ptr::eq(a, b) || !Changed::between(a, b).any() || !selected.iter().any(|s| holds(a, s) || holds(b, s)) {
@@ -1030,9 +1054,9 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         }
         Some((*id, *xf, a, b.clone()))
     });
-    let Some((model_id, model_xf, was, model)) = model else { return vec![] };
+    let mut result = Propagation::default();
+    let Some((model_id, model_xf, was, model)) = model else { return result };
     let back = model_xf.inverse();
-    let mut edited = vec![];
     for (id, xf) in &ge.members {
         if *id == model_id || !editable(d, *id) {
             continue;
@@ -1040,16 +1064,16 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         let Some(mut n) = d.node(*id).cloned() else { continue };
         let mut placed = model.clone();
         placed.transform(*xf * back, Scaling::default());
-        give(was, &model, placed, &mut n, d);
+        give(was, &model, placed, &mut n, d, &mut result.mesh_refusals);
         super::object::keep_pixel_aligned(&mut n, Scaling::default());
         if let Some(slot) = d.node_mut(*id) {
             *slot = n;
-            edited.push(*id);
+            result.edited.push(*id);
         }
         super::object::keep_compound_aligned(d, *id, Scaling::default());
     }
-    keep_series_changes(before, d, &edited);
-    edited
+    keep_series_changes(before, d, &result.edited);
+    result
 }
 
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph

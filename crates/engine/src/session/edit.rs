@@ -92,12 +92,21 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f)).map(|(value, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+        self.edit_with_propagation(label, f).map(|(value, _)| value)
+    }
+
+    /// Like [`Session::edit`], also returns the Global Edit outcome after a successful edit.
+    pub(crate) fn edit_with_propagation<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<(T, cmd::globaledit::Propagation)> {
         self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
     }
 
@@ -111,7 +120,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f)).map(|(value, _)| value)
     }
 
     fn edit_unwatched<T>(
@@ -121,7 +130,7 @@ impl Session {
         propagate_from_before: bool,
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, cmd::globaledit::Propagation)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -144,7 +153,7 @@ impl Session {
         let before_sel = st.selection.clone();
         let doc = Arc::make_mut(&mut st.doc);
         // The Global Edit members the edit reached besides the selection.
-        let mut spread = vec![];
+        let mut spread = cmd::globaledit::Propagation::default();
         let mut dim_changed = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let result = match f(doc, &mut st.selection).and_then(|v| {
@@ -238,7 +247,7 @@ impl Session {
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
+                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread.edited) && objects_in_range(&st.doc, check_ids) {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
@@ -306,7 +315,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r
+        r.map(|value| (value, spread))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`

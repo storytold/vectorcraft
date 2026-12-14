@@ -1254,6 +1254,7 @@ fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
         (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[4.0, 2.0]), none(), false),
         (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[-1.0, 2.0]), none(), true),
         (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[1e-7]), none(), true),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[0.001, 0.001]), none(), true),
         // A dot on the outline where the outline's own dashes put one is still not drawn.
         (true, LineCap::Round, StrokeAlign::Center, 100.0, dashes(&[0.0, 10.0]), none(), false),
         (true, LineCap::Round, StrokeAlign::Center, 140.0, None, taper(), false),
@@ -1273,6 +1274,7 @@ fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
             stroke.profile = profile.clone();
             let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
             path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], closed));
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 60.0)], closed));
             path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
             Ok(())
         })
@@ -1385,66 +1387,156 @@ fn mesh_create_reports_global_edit_conversions() {
     assert!(matches!(node(&s, c).kind, NodeKind::Path { .. }));
 }
 
+fn mesh_dot_peers(s: &mut Session) -> [NodeId; 3] {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+    let a = rect(s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(s, 200.0, 0.0, 100.0, 100.0);
+    let c = rect(s, 400.0, 0.0, 100.0, 100.0);
+    for (id, x, width) in [(a, 98.0, 1.0), (b, 298.0, 4.0), (c, 498.0, 1.0)] {
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Set dot", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = LineCap::Square;
+            stroke.align = StrokeAlign::Outside;
+            stroke.width = width;
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected path") };
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], true));
+            Ok(())
+        })
+        .unwrap();
+    }
+    [a, b, c]
+}
+
+#[test]
+fn mesh_create_keeps_global_edit_during_opacity_scrubs() {
+    check_mesh_opacity_scrub(false);
+}
+
+#[test]
+fn mesh_create_keeps_grouped_global_edit_during_opacity_scrubs() {
+    check_mesh_opacity_scrub(true);
+}
+
+fn check_mesh_opacity_scrub(grouped: bool) {
+    let mut s = session();
+    let [a, b, c] = mesh_dot_peers(&mut s);
+    let model = if grouped {
+        [a, b, c].map(|id| {
+            sel(&mut s, &[id]);
+            id_of(&s.execute("object.group", &json!({})).unwrap())
+        })[0]
+    } else {
+        a
+    };
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    let peer = node(&s, b);
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
+    assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)));
+    assert_eq!(node(&s, b), peer);
+
+    let check = |s: &Session, opacity| {
+        assert_eq!(node(s, a).opacity, opacity);
+        let mut expected = peer.clone();
+        expected.opacity = opacity;
+        assert_eq!(node(s, b), expected, "the refused peer follows opacity and keeps its path and paint");
+        assert_eq!(node(s, c).opacity, opacity);
+    };
+    s.begin_interaction("Opacity").unwrap();
+    for (percent, opacity) in [(50, 0.5), (25, 0.25)] {
+        s.preview("transparency.set", &json!({"opacity": percent})).unwrap();
+        check(&s, opacity);
+    }
+    s.cancel_interaction().unwrap();
+    check(&s, 1.0);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
+    sel(&mut s, &[a]);
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+    s.commit_interaction().unwrap();
+    check(&s, 0.5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s, 1.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s, 0.5);
+
+    // A path can still drive shared edits after redo without replacing either mesh.
+    let meshes = [node(&s, a), node(&s, c)];
+    sel(&mut s, &[b]);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert!(node(&s, b).kind != peer.kind, "the refused path moved");
+    for (id, mesh) in [a, c].into_iter().zip(meshes) {
+        assert!(node(&s, id) == mesh, "moving the refused path must preserve mesh {id:?}");
+    }
+    s.execute("transparency.set", &json!({"opacity": 75})).unwrap();
+    assert!([a, b, c].into_iter().all(|id| node(&s, id).opacity == 0.75));
+}
+
 /// Shape-only Global Edit preserves a peer's visible dot, including within groups.
 #[test]
 fn mesh_create_global_edit_preserves_visible_peer_dots() {
-    use vectorcraft_doc::{LineCap, StrokeAlign};
-    for grouped in [false, true] {
-        for requested in [false, true] {
-            let mut s = session();
-            let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
-            let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
-            let c = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
-            for (id, x, width) in [(a, 98.0, 1.0), (b, 298.0, 4.0), (c, 498.0, 1.0)] {
-                s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
-                s.edit("Set dot", |d, _| {
-                    let n = d.node_mut(id).unwrap();
-                    let stroke = n.appearance.stroke_mut().unwrap();
-                    stroke.cap = LineCap::Square;
-                    stroke.align = StrokeAlign::Outside;
-                    stroke.width = width;
-                    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected path") };
-                    path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], true));
-                    Ok(())
-                })
-                .unwrap();
-            }
-            let mut members = vec![a, b, c];
-            if grouped {
-                for member in &mut members {
-                    sel(&mut s, &[*member]);
-                    *member = id_of(&s.execute("object.group", &json!({})).unwrap());
-                }
-            }
-            sel(&mut s, &[members[0]]);
-            let started = s.execute("select.globalEdit", &json!({})).unwrap();
-            assert_eq!(started["count"], 3, "{started}");
-            let peer = node(&s, b);
-            let selected = if requested { vec![a, b, c] } else { vec![a] };
-            sel(&mut s, &selected);
-            let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
-            assert!(s.execute("object.mesh.create", &json!({"ids": [b.0]})).is_err());
-            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
-            let r = s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
-            assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
-            assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)), "eligible peer outside at");
-            assert_eq!(node(&s, b), peer, "{r}");
-            if requested {
-                assert_eq!(r["ids"], json!([a.0, c.0]));
-                assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
-                assert_eq!(r["skipped"][0]["id"], b.0);
-                assert!(r["warning"].as_str().unwrap().contains("several subpaths"));
-            } else {
-                assert!(r.get("skipped").is_none(), "{r}");
-            }
-            assert_eq!(undo_len(&s), before.1 + 1);
-            s.execute("edit.undo", &json!({})).unwrap();
-            assert_eq!(s.doc().unwrap().doc, before.0);
-            s.execute("edit.redo", &json!({})).unwrap();
-            assert_eq!(node(&s, b), peer);
-            assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)));
+    for (grouped, requested) in [(false, false), (false, true), (true, false), (true, true)] {
+        check_mesh_dot_peer_conversion(grouped, requested);
+    }
+}
+
+fn check_mesh_dot_peer_conversion(grouped: bool, requested: bool) {
+    let mut s = session();
+    let [a, b, c] = mesh_dot_peers(&mut s);
+    let mut members = vec![a, b, c];
+    if grouped {
+        for member in &mut members {
+            sel(&mut s, &[*member]);
+            *member = id_of(&s.execute("object.group", &json!({})).unwrap());
         }
     }
+    sel(&mut s, &[members[0]]);
+    let started = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert_eq!(started["count"], 3, "{started}");
+    let peer = node(&s, b);
+    let selected = if requested { vec![a, b, c] } else { vec![a] };
+    sel(&mut s, &selected);
+    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    assert!(s.execute("object.mesh.create", &json!({"ids": [b.0]})).is_err());
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+    let r = s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
+    assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)), "eligible peer outside at");
+    assert_eq!(node(&s, b), peer, "{r}");
+    if requested {
+        assert_eq!(r["ids"], json!([a.0, c.0]));
+        assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["skipped"][0]["id"], b.0);
+    } else {
+        assert!(r.get("skipped").is_none(), "{r}");
+    }
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("several subpaths")), "{r}");
+    assert_eq!(undo_len(&s), before.1 + 1);
+    let eligible = node(&s, c);
+    let moved = s.execute("object.mesh.movePoints", &json!({"id": a.0, "points": [0], "dx": 5, "dy": 0})).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    assert_eq!(node(&s, b), peer);
+    assert_ne!(node(&s, c).kind, eligible.kind);
+    s.execute("transparency.set", &json!({"ids": [a.0], "opacity": 50})).unwrap();
+    assert_eq!(node(&s, b).opacity, 0.5, "opacity reaches the peer that kept its path");
+    assert_eq!(node(&s, b).kind, peer.kind);
+    assert_eq!(node(&s, b).appearance, peer.appearance);
+    assert_eq!(node(&s, c).opacity, 0.5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(node(&s, b), peer);
+    assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)));
 }
 
 /// Internal contours, retraces across the closing seam, and tangent curves paint no clipped dot.
@@ -1454,6 +1546,7 @@ fn check_mesh_dot_fill_boundaries(curves: bool) {
         ("internal contour", "M0 0H100V100H0V0L25 25H75V75H25V25L0 0Z", Point::new(25.0, 50.0), StrokeAlign::Outside, true),
         ("boundary", "M0 0H100V100H0Z", Point::new(0.0, 50.0), StrokeAlign::Outside, false),
         ("seam", "M160 40L130 40L100 40L100 100L0 100L0 0L100 0L100 40Z", Point::new(130.0, 41.0), StrokeAlign::Inside, true),
+        ("reverse seam", "M160 40L100 40L100 0L0 0L0 100L100 100L100 40L130 40Z", Point::new(130.0, 41.0), StrokeAlign::Inside, true),
         ("thin seam", "M160 40L130 40.001L100 40L100 100L0 100L0 0L100 0L100 40Z", Point::new(130.0, 41.0), StrokeAlign::Inside, false),
         ("tangent", "M47 57C49 51 51 54 53 66L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, true),
         ("crossing", "M47 56.999C49 50.999 51 53.999 53 65.999L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, false),
@@ -1462,6 +1555,9 @@ fn check_mesh_dot_fill_boundaries(curves: bool) {
         ("quad crossing", "M47 57.999Q50 49.999 53 57.999L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, false),
     ];
     for (name, outline, at, align, invisible) in cases {
+        if matches!(name, "tangent" | "crossing" | "clear" | "quad tangent" | "quad crossing") != curves {
+            continue;
+        }
         let mut s = session();
         let id = id_of(&s.execute("path.create", &json!({"d": outline})).unwrap());
         s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
@@ -1473,13 +1569,15 @@ fn check_mesh_dot_fill_boundaries(curves: bool) {
             stroke.width = 4.0;
             let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("expected path") };
             *rule = craft_geom::FillRule::NonZero;
-            path.subpaths.push(craft_geom::SubPath::polyline(&[at], true));
+            // Repeated caps would spend the path's overlap budget on the same unpainted seam.
+            let count = if matches!(name, "seam" | "reverse seam") { 2048 } else { 1 };
+            path.subpaths.extend((0..count).map(|i| {
+                let center = Point::new(at.x + f64::from(i) / 4096.0, at.y);
+                craft_geom::SubPath::polyline(&[center], true)
+            }));
             Ok(())
         })
         .unwrap();
-        if matches!(name, "tangent" | "crossing" | "clear" | "quad tangent" | "quad crossing") != curves {
-            continue;
-        }
         sel(&mut s, &[id]);
         let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
         let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1}));
@@ -1493,6 +1591,75 @@ fn check_mesh_dot_fill_boundaries(curves: bool) {
 #[test]
 fn mesh_create_dot_retrace_across_seam() {
     check_mesh_dot_fill_boundaries(false);
+}
+
+#[test]
+fn mesh_create_bounds_overlap_work_across_dots() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    // A single contour winds around the dots many times. Each cap misses every edge,
+    // but certifying that it is completely filled still requires a winding query.
+    let mut outline = Vec::new();
+    for i in 0..128 {
+        let lo = 250.0 - f64::from(i);
+        let hi = 350.0 + f64::from(i);
+        outline.extend([(lo, 300.0), (lo, lo), (hi, lo), (hi, hi), (lo, hi), (lo, 300.0)]);
+    }
+    let points: Vec<_> = outline.into_iter().map(|(x, y)| Point::new(x, y)).collect();
+    for (count, converts) in [(2, true), (1024, false)] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Set nested outline and dots", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = LineCap::Square;
+            stroke.align = StrokeAlign::Outside;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("expected a path") };
+            *rule = craft_geom::FillRule::NonZero;
+            path.subpaths = vec![craft_geom::SubPath::polyline(&points, true)];
+            path.subpaths.extend((0..count).map(|i| {
+                let x = 299.0 + f64::from(i) / 1024.0;
+                craft_geom::SubPath::polyline(&[Point::new(x, 300.0)], true)
+            }));
+            Ok(())
+        })
+        .unwrap();
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let result = s.execute("object.mesh.create", &json!({"ids": [id.0], "rows": 1, "cols": 1}));
+        if converts {
+            assert_eq!(result.unwrap()["ids"], json!([id.0]));
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+
+            let other = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+            let original = node(&s, id);
+            s.edit("Match the outline for Global Edit", |d, _| {
+                d.node_mut(other).unwrap().kind = original.kind.clone();
+                Ok(())
+            })
+            .unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [other.0], "none": true})).unwrap();
+            sel(&mut s, &[other]);
+            let peers = s.execute("select.globalEdit", &json!({})).unwrap();
+            assert_eq!(peers["count"], 2, "{peers}");
+            let mixed = s.execute("object.mesh.create", &json!({"ids": [id.0, other.0], "rows": 1, "cols": 1})).unwrap();
+            assert_eq!(mixed["ids"], json!([other.0]));
+            assert_eq!(mixed["skipped"], json!([{"id": id.0, "reason": err}]));
+            assert_eq!(mixed["warning"], err);
+            assert!(err.contains("the stroke dot overlap check reached its work limit"), "{err}");
+            assert_eq!(node(&s, id), original);
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            let direct = s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+            assert_eq!(direct["ids"], json!([other.0]));
+            assert_eq!(node(&s, id), original);
+            assert_eq!(direct["warning"], err);
+            assert!(direct.get("skipped").is_none(), "{direct}");
+        }
+    }
 }
 
 #[test]

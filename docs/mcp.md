@@ -2966,17 +2966,28 @@ mesh objects). A compound path with a single drawable outline can still convert.
 when a round or projecting stroke cap draws a visible dot. A dashed stroke draws a dot there only if its pattern places
 one there. An invalid or too-fine dash pattern draws the stroke solid. A solid stroke with a width profile draws no dot
 there. If the path's last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An
-outside-aligned dot counts only if it extends past the fill area. A gradient fill's colors are taken over the box of the
-path's segments, without its lone anchors. On success, `ids` lists the converted objects.
-Global Edit leaves peers with multiple drawable subpaths unchanged. It can also convert an eligible matching peer outside
-`at`; a converted peer among the requested objects is included in `ids` and excluded from `skipped` and `warning`. `skipped` lists the objects
-left as they are: paths and compound paths with multiple drawable subpaths, paths with no outline a mesh can follow,
-distorted, linked or unreadable images and, with `at`, objects the point is outside. Each entry has an `id` and a
-`reason`. For paths and compound paths, `reason` contains
+outside-aligned dot counts only if it extends past the fill area. This check uses the document's stroke width and ignores
+the canvas's zoom-dependent minimum. A path stays unchanged if the dot check reaches its overlap work limit or
+cannot determine which dots are visible. A gradient fill's colors are sampled over the bounds of the path's segments,
+excluding lone anchors.
+
+On success, `ids` lists the requested objects that converted. Global Edit preserves peers with multiple drawable
+subpaths or an inconclusive dot check during conversion. After a partial conversion, paths and meshes keep their own
+geometry when the other type is edited. Shared changes such as opacity scrubs still reach both.
+Global Edit can convert an eligible peer outside `at`. If that peer was requested, its entry goes in `ids` and its skip
+reason is dropped.
+
+`skipped` lists paths and compound paths with multiple drawable subpaths, an inconclusive dot check, or no outline a mesh
+can follow, and distorted, linked, or unreadable images. With `at`, it also lists eligible paths, compound paths, and images
+beyond the point's tolerance.
+Other object kinds are ignored. Each skipped entry has an `id` and a `reason`. For multi-subpath refusals, the reason contains
 `` a path of several subpaths can't become a gradient mesh: release it first `` or
-`` a compound path can't become a gradient mesh: release it first ``. `warning` gives the skipped objects' causes,
-each once, joined by `; `; distorted images share one cause, without their ids. If nothing converts, the command
-returns an error.
+`` a compound path can't become a gradient mesh: release it first ``. Other path reasons include
+`` the stroke dot overlap check reached its work limit ``, `` the stroke dot check couldn't determine which dots are visible ``,
+`` the path has no outline a gradient mesh can follow ``, and `` point is outside the object ``.
+`warning` gives the causes for requested skips and refused Global Edit peer conversions once each, joined by `; `.
+Distorted images share one cause with no object IDs. `skipped` lists only requested objects.
+If nothing converts, the command returns an error.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -11424,9 +11435,9 @@ refuse a clipping group that holds a distorted image of a DCS file's plates. Pla
 a raster image or a DCS file puts the new image's pixels between the old image's corners, in one undo step; the new
 image's transform is the old one scaled to the new pixel size, the clipping path a PSD, PSB or DCS file names is
 drawn through the corners, and each slice a PSD or PSB file brings in covers the box around its part of the pixels
-where the corners put it. Create Gradient Mesh (`object.mesh.create`) converts the other objects it is
-given and lists each distorted image it leaves as it is in `skipped`, with its `id` and the error as `reason`; with
-nothing else to convert, it returns that error. Update Links (`links.update`) and Relink
+where the corners put it. When Create Gradient Mesh (`object.mesh.create`) converts an eligible object, it lists
+each requested distorted image in `skipped` with its `id` and `reason`. If all requested objects are distorted images,
+it returns the first refusal as an error. Update Links (`links.update`) and Relink
 (`links.relink`) put the file's pixels between a distorted image's corners, without applying its Placement Options or
 Relink's `preserve`. When `preserve` is given, Relink adds a `warnings` entry naming those images; without it, Relink
 adds none for them. The clipping path a PSD, PSB or DCS

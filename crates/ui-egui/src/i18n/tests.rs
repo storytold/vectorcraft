@@ -1551,6 +1551,22 @@ fn untranslated_report_checks_every_message_crate() {
     }
 }
 
+#[test]
+fn untranslated_report_includes_mesh_conversion_refusals() {
+    let reported = reported_messages();
+    let missing: Vec<_> = [
+        "a compound path can't become a gradient mesh: release it first",
+        "a path of several subpaths can't become a gradient mesh: release it first",
+        "the stroke dot overlap check reached its work limit",
+        "the stroke dot check couldn't determine which dots are visible",
+        "an image changed by Perspective Distort or Free Distort can't become a gradient mesh",
+    ]
+    .into_iter()
+    .filter(|reason| !reported.contains(*reason))
+    .collect();
+    assert!(missing.is_empty(), "the report skips mesh conversion reasons {missing:?}");
+}
+
 /// Banner Hems and Grommets' errors and the status of a recovery copy that failed without a folder
 /// to name have an `@msg` row in every complete-message catalog.
 #[test]
