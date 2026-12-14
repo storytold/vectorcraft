@@ -1443,6 +1443,10 @@ impl Session {
     }
 
     fn tool_key_now(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        // A key acts on the text on show: a panel field's preview is kept first as its own undo step.
+        if self.field_preview_open() {
+            self.commit_interaction()?;
+        }
         self.tell_tool_history_moved();
         self.note_cmd_held(&mods);
         // 1–4 pick the active perspective plane while the grid is shown.
@@ -2042,6 +2046,10 @@ impl Session {
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
+        // A panel field's tentative text stays out of the Type tool's undo tracking while the selection stays the same.
+        if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
+            return;
+        }
         if self.in_tool_actions || (!self.tool.wants_text() && !matches!(self.tool.id(), "eyedropper" | vectorcraft_tools::curvature_circle::ID)) {
             return;
         }
@@ -2136,6 +2144,12 @@ impl Session {
         r
     }
 
+    /// Whether the open interaction is a panel field's preview ([`crate::Interaction::keep_on_switch`]) that no tool
+    /// drag joined.
+    pub(crate) fn field_preview_open(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.keep_on_switch && !it.tool && !it.tool_joined)
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
@@ -2146,6 +2160,10 @@ impl Session {
             }
             match a {
                 Action::Begin(label) => {
+                    // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
+                    if label == "Typing" && self.field_preview_open() {
+                        self.commit_interaction()?;
+                    }
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     // Beginning settles typing in progress and opens a new interaction, even when the

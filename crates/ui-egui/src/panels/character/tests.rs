@@ -1545,9 +1545,13 @@ fn select_all_in_threaded_text_formats_and_copies_the_whole_story() {
 
 /// A story threaded through three frames in order, the first `height` tall.
 fn three_frame_story(height: u32) -> (VectorcraftApp, u64, u64, u64) {
+    three_frames_of(&"The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(6), height)
+}
+
+/// `story` threaded through three frames in order, the first `height` tall.
+fn three_frames_of(story: &str, height: u32) -> (VectorcraftApp, u64, u64, u64) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
-    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(6);
     let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": height}});
     let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
     let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
@@ -1572,6 +1576,830 @@ fn story_frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
 
 fn story_sizes(app: &VectorcraftApp, id: u64) -> Vec<f64> {
     story_frame(app, id).runs.iter().map(|r| r.style.size).collect()
+}
+
+/// `read` of the style of each byte of the story threaded through `frames`, in reading order.
+fn story_bytes(app: &VectorcraftApp, frames: &[u64], read: fn(&CharStyle) -> f64) -> Vec<f64> {
+    let mut values = Vec::new();
+    for id in frames {
+        for run in &story_frame(app, *id).runs {
+            values.extend(std::iter::repeat_n(read(&run.style), run.text.len()));
+        }
+    }
+    values
+}
+
+/// The bytes of `values` that do not hold what a scrub to `value` over bytes `range` leaves, where the other bytes
+/// keep `rest`.
+fn off(values: &[f64], range: std::ops::Range<usize>, value: f64, rest: f64) -> Vec<(usize, f64)> {
+    values.iter().copied().enumerate().filter(|&(i, v)| v != if range.contains(&i) { value } else { rest }).collect()
+}
+
+/// Edits bytes `start..end` of the text in frame `id` with the Type tool.
+fn edit_range(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+}
+
+/// The gesture of the scrubs below.
+fn scrub() -> craft::behavior::GestureId {
+    craft::behavior::GestureId::new(1)
+}
+
+fn begin_scrub(app: &mut VectorcraftApp, from: CharacterChange) {
+    apply_character_event(app, EditEvent::begin(scrub(), Mixed::Same(from), "Character".into(), None));
+}
+
+fn scrub_to(app: &mut VectorcraftApp, to: CharacterChange) {
+    apply_character_event(app, EditEvent::update(scrub(), to));
+}
+
+fn release_scrub(app: &mut VectorcraftApp, from: CharacterChange, to: CharacterChange) {
+    apply_character_event(app, EditEvent::commit(scrub(), Mixed::Same(from), to));
+}
+
+fn cancel_scrub(app: &mut VectorcraftApp) {
+    apply_character_event(app, EditEvent::cancel(scrub(), craft::behavior::CancelReason::Escape, None));
+}
+
+/// One scrub of a Character field over a Type tool range that reaches the end of a frame that threads on sets each of
+/// its values on the whole range and nothing else, though the value before it moved part of the range, or all of it, on
+/// to the next frame. The scrub is one undo step, named as one value's step is, and one command in the journal.
+#[test]
+fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_the_whole_range() {
+    let size = CharacterChange::Size;
+    for whole in [false, true] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, a).plain_text().len();
+        let start = if whole { len - 6 } else { len / 2 };
+        edit_range(&mut app, a, start, len);
+        let target = character_target(&app, true);
+        let (undo, journal) = (undo_steps(&app), app.session.journal.len());
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        let held = story_frame(&app, a).plain_text().len();
+        assert!(held < if whole { start + 1 } else { len }, "the larger type moves selected characters on (whole {whole}): {held} of {len}");
+        for value in [26.0, 30.0] {
+            scrub_to(&mut app, size(value));
+            assert_eq!(off(&sizes(&app), start..len, f64::from(value), 12.0), [], "{value} pt is on the selected characters only (whole {whole})");
+            assert_eq!(values(&mut app).size, Some(value), "the field shows the selected characters' size (whole {whole})");
+            assert_eq!(character_target(&app, true), target, "the field keeps its edit target (whole {whole})");
+        }
+        release_scrub(&mut app, size(12.0), size(28.0));
+        assert_eq!(off(&sizes(&app), start..len, 28.0, 12.0), [], "the last value is on the selected characters only (whole {whole})");
+        assert!(!app.session.in_interaction(), "no preview stays open (whole {whole})");
+        assert_eq!(app.session.journal.len(), journal + 1, "the journal keeps the last value's command (whole {whole})");
+        assert_eq!(undo_steps(&app), undo + 1, "the scrub is one undo step (whole {whole})");
+        assert_eq!(app.session.active().unwrap().history.undo.last().unwrap().label, "Character");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(distinct(sizes(&app)), [12.0], "one undo takes the scrub back (whole {whole})");
+    }
+}
+
+/// At a caret a field sets all the text its frame holds: each value of a scrub sets the text the frame held when the
+/// scrub began.
+#[test]
+fn a_scrub_at_a_caret_in_a_threaded_frame_sets_each_value_on_the_text_it_began_with() {
+    let size = CharacterChange::Size;
+    for at_end in [false, true] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, b).plain_text().len();
+        let start = story_frame(&app, a).plain_text().len();
+        let caret = if at_end { len } else { 0 };
+        edit_range(&mut app, b, caret, caret);
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        begin_scrub(&mut app, size(12.0));
+        for value in [24.0, 30.0, 18.0] {
+            scrub_to(&mut app, size(value));
+            assert!(story_frame(&app, b).plain_text().len() < len, "the larger type moves characters on");
+            assert_eq!(off(&sizes(&app), start..start + len, f64::from(value), 12.0), [], "{value} pt (at the end {at_end})");
+            assert_eq!(values(&mut app).size, Some(value), "the field shows the size it set (at the end {at_end})");
+        }
+        release_scrub(&mut app, size(12.0), size(18.0));
+        assert_eq!(off(&sizes(&app), start..start + len, 18.0, 12.0), [], "the last value (at the end {at_end})");
+    }
+}
+
+/// A tracking scrub at the start of a paragraph shows that paragraph's Auto Leading.
+#[test]
+fn a_tracking_scrub_keeps_the_carets_paragraph_leading() {
+    let first = "First paragraph\n";
+    let story = format!("{first}{}", "The second paragraph flows into another frame. ".repeat(4));
+    let (mut app, a, b, _) = three_frames_of(&story, 60);
+    let caret = first.len();
+    assert!(!story_frame(&app, b).plain_text().is_empty());
+    app.run("text.setFormat", json!({"id": a, "start": caret, "end": caret + 1, "autoLeading": 150})).unwrap();
+    edit_range(&mut app, a, 0, 0);
+    let first_leading = shared_leading(&app);
+    edit_range(&mut app, a, caret, caret);
+    let second_leading = shared_leading(&app);
+    assert!(second_leading.is_some());
+    assert_ne!(second_leading, first_leading);
+
+    let tracking = CharacterChange::Tracking;
+    begin_scrub(&mut app, tracking(0.0));
+    scrub_to(&mut app, tracking(100.0));
+    assert_eq!(shared(&app, |s| s.tracking), Some(100.0));
+    assert_eq!(shared_leading(&app), second_leading);
+}
+
+/// Cancel takes a scrub in threaded text back. A cancel that arrives when the scrub has no preview open, as after a
+/// press on the canvas kept it, leaves another gesture's preview open.
+#[test]
+fn canceling_a_scrub_in_threaded_text_takes_back_its_own_values_only() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, len / 2, len);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    cancel_scrub(&mut app);
+    assert_eq!(sizes(&app), [12.0], "the cancel takes the values back");
+    assert_eq!(undo_steps(&app), undo, "the cancel leaves no undo step");
+    assert!(!app.session.in_interaction());
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.session.commit_interaction().unwrap();
+    app.begin_interaction("Move").unwrap();
+    cancel_scrub(&mut app);
+    assert!(app.session.in_interaction(), "the other gesture goes on");
+    assert_eq!(sizes(&app), [12.0, 24.0], "the kept value stays");
+}
+
+/// Undo of an unrelated edit preserves the Type selection after a canceled size scrub.
+/// Undo of a kept scrub places the caret where the frame text changes.
+#[test]
+fn undo_tracks_a_threaded_size_scrub_only_when_it_is_kept() {
+    let size = CharacterChange::Size;
+    for read_preview in [false, true] {
+        let (mut app, a, _, _) = three_frame_story(60);
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 250, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let len = story_frame(&app, a).plain_text().len();
+        edit_range(&mut app, a, len / 2, len);
+        let range = Some((NodeId(a), len / 2, len));
+        let undo = undo_steps(&app);
+        app.run("object.transform", json!({"ids": [other], "matrix": [1, 0, 0, 1, 10, 0]})).unwrap();
+        assert_eq!(text_editing(&app), range);
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert!(story_frame(&app, a).plain_text().len() < len, "the scrub reflows the frame");
+        if read_preview {
+            app.session.execute("document.info", &json!({})).unwrap();
+        }
+        cancel_scrub(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(undo_steps(&app), undo);
+        assert_eq!(text_editing(&app), range, "undoing the move preserves the range (document.info: {read_preview})");
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        app.session.commit_interaction().unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(text_editing(&app), Some((NodeId(a), len, len)), "undoing the kept reflow places the caret at the restored text's end");
+    }
+}
+
+/// A size scrub moves the opening Bold text into the previous frame.
+/// Bold reads the Regular text that stays selected and changes that same text.
+#[test]
+fn bold_reads_the_range_left_by_a_kept_size_scrub() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+    let text = "Lead\nBold\nRegular\nRegular\nRegular";
+    let area = json!({"x": 10, "y": 10, "text": text, "font": TWO_AXIS_FAMILY, "size": 80, "area": {"width": 150, "height": 34}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 5, "size": 12})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 5, "end": 10, "style": "Bold"})).unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    let before = story_frame(&app, b);
+    assert!(before.plain_text().starts_with("Bold\n"));
+    assert_eq!(before.first_style().font_style, "Bold");
+    edit_range(&mut app, b, 0, before.plain_text().len());
+
+    let size = CharacterChange::Size;
+    begin_scrub(&mut app, size(80.0));
+    scrub_to(&mut app, size(12.0));
+    let shown = story_frame(&app, b);
+    assert!(shown.plain_text().starts_with("Regular"));
+    assert_eq!(shown.first_style().font_style, "Regular");
+    let split = story_frame(&app, a).plain_text().len();
+    let bold_bytes = |app: &VectorcraftApp| story_bytes(app, &[a, b], |s| f64::from(u8::from(s.font_style == "Bold")));
+    let before = bold_bytes(&app);
+    assert_eq!(toggle_face(&mut app, Face::Bold).unwrap(), json!({"style": "Bold"}));
+    let after = bold_bytes(&app);
+    assert_eq!(after[..split], before[..split]);
+    assert_eq!(distinct(after[split..].iter().copied()), [1.0]);
+}
+
+/// A size scrub in threaded text uses an undo scope during another preview.
+/// Cancel and commit leave the original interaction open with its label and preview command.
+#[test]
+fn a_size_scrub_leaves_another_preview_open() {
+    let size = CharacterChange::Size;
+    for cancel in [true, false] {
+        let (mut app, a, _, _) = three_frame_story(60);
+        edit_range(&mut app, a, 0, 3);
+        app.begin_interaction("3D").unwrap();
+        app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+        let interaction = app.session.active().unwrap().interaction.as_ref().unwrap();
+        let id = interaction.id;
+        let preview = interaction.preview.clone().unwrap();
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert!(app.edit_scopes.contains_key(&scrub()));
+        assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "3D");
+        assert_eq!(story_sizes(&app, a)[0], 24.0);
+        if cancel {
+            cancel_scrub(&mut app);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+            assert_eq!(story_sizes(&app, a)[0], 30.0);
+        }
+        assert!(!app.edit_scopes.contains_key(&scrub()));
+        let interaction = app.session.active().unwrap().interaction.as_ref().unwrap();
+        assert_eq!(interaction.id, id);
+        assert_eq!(interaction.label, "3D");
+        assert_eq!(interaction.preview.as_ref(), Some(&preview));
+    }
+}
+
+/// Copy leaves the size preview open and the scrub can still cancel it.
+#[test]
+fn copy_leaves_a_size_scrub_open() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("edit.copy", json!({})).unwrap();
+    assert_eq!(app.session.clipboard.text().as_deref(), Some("The"));
+    assert!(app.session.in_interaction());
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    cancel_scrub(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
+/// Cut at a collapsed caret leaves the size preview open and the scrub can still apply values.
+#[test]
+fn cut_at_a_caret_leaves_a_size_scrub_open() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 0);
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("edit.cut", json!({})).unwrap();
+    assert!(app.session.in_interaction());
+    assert_eq!(undo_steps(&app), undo);
+    scrub_to(&mut app, size(30.0));
+    assert_eq!(story_sizes(&app, a)[0], 30.0);
+}
+
+/// A character toggle keeps the size preview before applying to the selected characters.
+/// The scrub's later values leave both edits in place.
+#[test]
+fn a_character_toggle_settles_a_scrub_in_threaded_text() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, 0, len);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let shown = story_frame(&app, a).plain_text().len();
+    assert!(shown > 0 && shown < len, "part of the selected range moves on");
+    let underlines = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+    assert_eq!(toggle_underline(&mut app).unwrap(), json!(true));
+    assert!(!app.session.in_interaction());
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(off(&underlines(&app), 0..shown, 1.0, 0.0), [], "the selected characters are underlined");
+    assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), 0..len, 24.0, 12.0), [], "the kept size stays");
+
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": shown, "underline": true})).unwrap();
+    edit_range(&mut app, a, 0, len);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert_eq!(story_frame(&app, a).plain_text().len(), shown);
+    assert!(shown < len, "part of the selected range moves on");
+    let underlines = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+    assert_eq!(off(&underlines(&app), 0..shown, 1.0, 0.0), [], "only the characters that stay are underlined");
+    assert_eq!(run(&mut app, "ui.character.toggle", &json!({"key": "underline"})), Some(Ok(json!(false))));
+    assert!(!app.session.in_interaction());
+    assert_eq!(distinct(underlines(&app)), [0.0], "the toggle removes the underline from the characters that stay");
+}
+
+/// A scrub in threaded text keeps the edit another caller makes while it runs, as its own undo step, and goes on from
+/// it: its next value, its release and the removal of its field each leave both.
+#[test]
+fn a_scrub_in_threaded_text_keeps_another_callers_edit() {
+    let scale = CharacterChange::HorizontalScale;
+    for (update, remove) in [(false, false), (true, false), (false, true)] {
+        let case = format!("update {update}, remove {remove}");
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, b).plain_text().len();
+        edit_range(&mut app, b, 0, len);
+        let original = app.session.active().unwrap().doc.clone();
+        let start = story_frame(&app, a).plain_text().len();
+        let scales = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.h_scale);
+        begin_scrub(&mut app, scale(100.0));
+        scrub_to(&mut app, scale(150.0));
+        assert!(story_frame(&app, b).plain_text().len() < len, "selected characters move to the next frame");
+        app.run("paint.setFill", json!({"ids": [a], "color": "#ff0000"})).unwrap();
+        let filled = story_frame(&app, a).runs[0].style.fill.clone();
+        assert_eq!(off(&scales(&app), start..start + len, 150.0, 100.0), [], "the scrub's value stays on show ({case})");
+        let mut value = 150.0;
+        if update {
+            value = 160.0;
+            scrub_to(&mut app, scale(160.0));
+            assert_eq!(off(&scales(&app), start..start + len, 160.0, 100.0), [], "the scrub goes on ({case})");
+        }
+        if remove {
+            crate::edits::end_removed(&mut app, &[scrub()]);
+        } else {
+            value = 170.0;
+            release_scrub(&mut app, scale(100.0), scale(170.0));
+        }
+        assert!(!app.session.in_interaction(), "no preview stays open ({case})");
+        assert_eq!(off(&scales(&app), start..start + len, value, 100.0), [], "the scrub keeps its last value ({case})");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(distinct(scales(&app)), [100.0], "one undo removes the scrub ({case})");
+        assert!(story_frame(&app, a).runs.iter().all(|run| run.style.fill == filled), "the other caller's edit stays ({case})");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "the other caller's edit has its own undo step ({case})");
+    }
+}
+
+/// A scrub's later values leave the text alone when another caller reflows the edited story.
+#[test]
+fn a_scrub_in_threaded_text_ignores_later_values_after_its_frame_reflows() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let before = story_frame(&app, a).plain_text();
+    edit_range(&mut app, b, 0, 6);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(sizes(&app).contains(&24.0));
+    app.run("text.reshapeArea", json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+    assert_ne!(story_frame(&app, a).plain_text(), before, "the narrower frame holds less of the story");
+    scrub_to(&mut app, size(28.0));
+    assert_eq!(sizes(&app), [12.0], "the update leaves every character at 12 pt");
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(sizes(&app), [12.0], "the commit leaves every character at 12 pt");
+}
+
+/// A scrub whose frame another caller reflowed stays over after another field's edit, and leaves later typing open.
+#[test]
+fn another_field_edit_keeps_a_scrub_settled_after_its_frame_reflows() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let before = story_frame(&app, a).plain_text();
+    edit_range(&mut app, b, 0, 6);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(sizes(&app).contains(&24.0));
+    app.run("text.reshapeArea", json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+    assert_ne!(story_frame(&app, a).plain_text(), before, "the narrower frame holds less of the story");
+    change(&mut app, CharacterChange::Tracking(10.0));
+    scrub_to(&mut app, size(28.0));
+    assert_eq!(sizes(&app), [12.0], "the update leaves every character at 12 pt");
+    app.session.tool_text("x", vectorcraft_engine::ViewInfo::default()).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(sizes(&app), [12.0], "the commit leaves every character at 12 pt");
+    assert_eq!(app.session.tool_options()["typing"], json!(true), "the commit leaves typing open");
+}
+
+/// A command that changes no text, such as a selection of other art, leaves a scrub in threaded text running, and the
+/// removal of its field then keeps its value.
+#[test]
+fn a_scrub_in_threaded_text_goes_on_after_a_selection_command() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len - 6;
+    edit_range(&mut app, a, start, len);
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("paint.toggleActive", json!({})).unwrap();
+    scrub_to(&mut app, size(26.0));
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the scrub goes on after a command that edits nothing");
+    app.run("select.set", json!({"ids": [a, c]})).unwrap();
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the value stays on show");
+    crate::edits::end_removed(&mut app, &[scrub()]);
+    assert!(!app.session.in_interaction(), "no preview stays open");
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the removed field's value stays");
+}
+
+/// Select All keeps the size on show on the scrub's original range as one undo step.
+/// An update or release leaves the rest of the story alone.
+#[test]
+fn a_scrub_in_threaded_text_keeps_its_range_when_select_all_runs() {
+    let size = CharacterChange::Size;
+    for update in [true, false] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, a).plain_text().len();
+        let start = len / 2;
+        edit_range(&mut app, a, start, len);
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), start..len, 24.0, 12.0), []);
+        let shown = app.session.active().unwrap().doc.clone();
+
+        app.run("select.all", json!({})).unwrap();
+        assert_eq!(text_story(&app), Some(vec![NodeId(a), NodeId(b), NodeId(c)]));
+        assert!(app.session.in_interaction());
+        if update {
+            scrub_to(&mut app, size(26.0));
+            assert_eq!(app.session.active().unwrap().doc, shown);
+            assert_eq!(undo_steps(&app), undo + 1);
+        }
+        release_scrub(&mut app, size(12.0), size(28.0));
+        assert_eq!(app.session.active().unwrap().doc, shown);
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
+}
+
+/// A drag on a field's mark goes on after its first value moves selected characters to the next frame.
+#[test]
+fn a_label_scrub_goes_on_after_it_moves_selected_characters_to_the_next_frame() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len / 2;
+    edit_range(&mut app, a, start, len);
+    let scales = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.h_scale);
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let mark = panel.painted("↔T").first().copied().unwrap_or_else(|| panic!("no Horizontal scale mark in {:?}", panel.texts())).center();
+    panel.drag_hold_between(mark, mark + egui::vec2(200.0, 0.0));
+    let first = scales(&panel.app())[start];
+    assert!(first > 100.0, "the first pointer move widens the selected text");
+    assert!(story_frame(&panel.app(), a).plain_text().len() < len, "selected text moves on to the next frame");
+    panel.frame();
+    let at = panel.ctx().input(|input| input.pointer.latest_pos()).unwrap();
+    panel.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(200.0, 0.0))]);
+    let last = scales(&panel.app())[start];
+    assert!(last > first, "the second pointer move goes on with the scrub: {first}, then {last}");
+    panel.release();
+    assert_eq!(off(&scales(&panel.app()), start..len, last, 100.0), [], "the release keeps the last value on the selected text");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(distinct(scales(&panel.app())), [100.0], "one undo takes the scrub back");
+}
+
+/// Each notch of a wheel run over the Font Size field steps from the size the notch before it set, though that size
+/// moved the whole selected word on to the next frame.
+#[test]
+fn a_font_size_wheel_run_goes_on_after_it_moves_its_range_to_the_next_frame() {
+    use crate::tests::panel_harness::Panel;
+    // A frame height at which one more point of size moves the frame's last word on.
+    let probe = |height: u32| {
+        let (mut app, a, b, c) = three_frame_story(height);
+        let text = story_frame(&app, a).plain_text();
+        let start = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+        app.run("text.setRangeStyle", json!({"id": a, "start": start, "end": text.len(), "size": 13})).unwrap();
+        let moves_on = story_frame(&app, a).plain_text().len() <= start;
+        app.run("edit.undo", json!({})).unwrap();
+        edit_range(&mut app, a, start, text.len());
+        moves_on.then_some((app, a, b, c, start, text.len()))
+    };
+    let found = (30..=90).find_map(probe);
+    let (app, a, b, c, start, len) = found.unwrap_or_else(|| panic!("no frame height moves the last word on to the next frame"));
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    let undo = undo_steps(&app);
+    let mut panel = Panel::new(app, |app, ui| size_field(app, ui, "Font Size"));
+    panel.focus("Font Size");
+    let at = panel.rect("Font Size").center();
+    panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+    for size in [13.0, 14.0, 15.0] {
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        panel.frame();
+        assert_eq!(off(&sizes(&panel.app()), start..len, size, 12.0), [], "the notch to {size} pt");
+        assert!(story_frame(&panel.app(), a).plain_text().len() <= start, "the range is in the next frame at {size} pt");
+    }
+    panel.advance(1.0);
+    panel.frame();
+    panel.frame();
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "the run is one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(distinct(sizes(&panel.app())), [12.0], "one undo takes the run back");
+}
+
+/// A scrub of the Kerning field at a caret sets the pair it began at, and the field shows that pair's kerning after it
+/// moves on to the next frame.
+#[test]
+fn a_kerning_scrub_at_a_threaded_frames_end_stays_on_its_pair() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    // The caret before the last letter of the frame's last word.
+    edit_range(&mut app, a, len - 2, len - 2);
+    let kerning = |v: f32| CharacterChange::Kerning(Kerning::Manual(v));
+    begin_scrub(&mut app, kerning(0.0));
+    for value in [4000.0, 5000.0] {
+        scrub_to(&mut app, kerning(value));
+        assert!(story_frame(&app, a).plain_text().len() < len - 2, "the wider pair moves on");
+        let set = story_bytes(&app, &[a, b, c], |s| s.kerning.unwrap_or(0.0));
+        assert_eq!(off(&set, len - 3..len - 2, f64::from(value), 0.0), [], "the pair at the caret takes the value");
+        assert_eq!(caret_kerning(&mut app), Some((f64::from(value), false)), "the field shows the pair's kerning");
+    }
+    release_scrub(&mut app, kerning(0.0), kerning(5000.0));
+    assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.kerning.unwrap_or(0.0)), len - 3..len - 2, 5000.0, 0.0), []);
+}
+
+/// A Variable Font slider's scrub sets each value on the whole range, and one that ends at the value it began with
+/// leaves no undo step.
+#[test]
+fn an_axis_scrub_over_a_threaded_frames_end_sets_each_value_on_the_whole_range() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    // The font's heaviest weight widens these letters.
+    let (mut app, a, b, c) = three_frames_of(&"Inn Ill nil ".repeat(30), 60);
+    app.run("text.setRangeStyle", json!({"id": a, "story": true, "font": TWO_AXIS_FAMILY, "fontAxes": {"wght": 500}})).unwrap();
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len / 2;
+    edit_range(&mut app, a, start, len);
+    let weights = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.font_axes["wght"]);
+    let axes = |value| CharacterChange::Axes(vec![(*b"wght", value)]);
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, axes(500.0));
+    for value in [700.0, 600.0, 500.0, 650.0] {
+        scrub_to(&mut app, axes(value));
+        assert!(value < 700.0 || story_frame(&app, a).plain_text().len() < len, "the heaviest weight moves characters on");
+        assert_eq!(off(&weights(&app), start..len, f64::from(value), 500.0), [], "weight {value}");
+    }
+    release_scrub(&mut app, axes(500.0), axes(500.0));
+    assert_eq!(distinct(weights(&app)), [500.0], "the scrub can end where it began");
+    assert_eq!(undo_steps(&app), undo, "a scrub that ends where it began is no undo step");
+}
+
+/// Typing in progress is kept before a scrub in threaded text previews, whether the scrub ends or is canceled, and the
+/// scrub sets the typed characters selected since.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_typing_before_it() {
+    let size = CharacterChange::Size;
+    for (real_time, cancel) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("real time {real_time}, cancel {cancel}");
+        let (mut app, a, b, c) = three_frame_story(60);
+        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        edit_range(&mut app, a, 0, 0);
+        app.session.tool_text("Wow ", vectorcraft_engine::ViewInfo::default()).unwrap();
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+        begin_scrub(&mut app, size(12.0));
+        for value in [24.0, 30.0] {
+            scrub_to(&mut app, size(value));
+            assert!(app.session.in_interaction(), "{value} pt is a preview ({case})");
+            assert!(story_frame(&app, a).plain_text().starts_with("Wow The "), "the typing stays at {value} pt ({case})");
+        }
+        if cancel {
+            cancel_scrub(&mut app);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+        }
+        assert_eq!(&story_frame(&app, a).plain_text()[..8], "Wow The ", "the typing stays ({case})");
+        let set = if cancel { 12.0 } else { 30.0 };
+        assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), 0..4, set, 12.0), [], "the typed characters take the value ({case})");
+    }
+}
+
+/// Characters typed on the canvas while a wheel run's preview is open stay when the run goes on, ends or is canceled.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_typing_during_it() {
+    let size = CharacterChange::Size;
+    for real_time in [true, false] {
+        for end in ["update", "release", "cancel"] {
+            let case = format!("real time {real_time}, {end}");
+            let (mut app, a, b, c) = three_frame_story(60);
+            app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+            edit_range(&mut app, a, 0, 3);
+            begin_scrub(&mut app, size(12.0));
+            scrub_to(&mut app, size(24.0));
+            app.session.tool_text("Wow", vectorcraft_engine::ViewInfo::default()).unwrap();
+            assert_eq!(app.session.tool_options()["typing"], json!(true));
+            match end {
+                "update" => scrub_to(&mut app, size(30.0)),
+                "release" => release_scrub(&mut app, size(12.0), size(30.0)),
+                _ => cancel_scrub(&mut app),
+            }
+            assert_eq!(app.session.tool_options()["typing"], json!(true), "typing stays open ({case})");
+            end_typing(&mut app);
+            let text: String = [a, b, c].iter().map(|&id| story_frame(&app, id).plain_text()).collect();
+            assert!(text.starts_with("Wow quick"), "the typing stays ({case}): {}", &text[..12]);
+            let sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+            assert_eq!(distinct(sizes[3..].iter().copied()), [12.0], "the text after Wow keeps 12 pt ({case})");
+        }
+    }
+}
+
+/// With Real-time Drawing off, two keystrokes on a blank line survive a Kerning scrub that has no pair to adjust.
+/// Releasing the scrub leaves typing open and adds no undo step.
+#[test]
+fn a_kerning_scrub_at_a_blank_line_keeps_deferred_typing() {
+    let (mut app, a, b, c) = three_frames_of("First\n\nLast", 100);
+    app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let caret = "First\n".len();
+    edit_range(&mut app, a, caret, caret);
+    assert_eq!(caret_kerning(&mut app), None);
+    let undo = undo_steps(&app);
+    let before = app.session.active().unwrap().doc.clone();
+    let kerning = |value| CharacterChange::Kerning(Kerning::Manual(value));
+    begin_scrub(&mut app, kerning(0.0));
+    scrub_to(&mut app, kerning(50.0));
+    assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
+
+    for key in ["x", "y"] {
+        app.session.tool_text(key, vectorcraft_engine::ViewInfo::default()).unwrap();
+    }
+    release_scrub(&mut app, kerning(0.0), kerning(75.0));
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    end_typing(&mut app);
+    let text: String = [a, b, c].iter().map(|&id| story_frame(&app, id).plain_text()).collect();
+    assert_eq!(text, "First\nxy\nLast");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// Alt+Right with the Type tool during a size scrub keeps the size on show and changes the tracking, each as its own
+/// undo step, and the scrub's later values leave the text alone.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_tracking_step_during_it() {
+    use vectorcraft_tools::{Mods, ToolKey};
+
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let frames = [a, b, c];
+    edit_range(&mut app, a, 0, 3);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+
+    app.session.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, vectorcraft_engine::ViewInfo::default()).unwrap();
+    let tracking = app.session.prefs.tracking_increment;
+    let check = |app: &VectorcraftApp, tracking: f64, size: f64, when: &str| {
+        assert_eq!(off(&story_bytes(app, &frames, |s| s.tracking), 0..3, tracking, 0.0), [], "tracking {when}");
+        assert_eq!(off(&story_bytes(app, &frames, |s| s.size), 0..3, size, 12.0), [], "size {when}");
+    };
+    check(&app, tracking, 24.0, "after the key");
+    scrub_to(&mut app, size(28.0));
+    check(&app, tracking, 24.0, "after the update");
+    release_scrub(&mut app, size(12.0), size(28.0));
+    check(&app, tracking, 24.0, "after the release");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, 0.0, 24.0, "after one undo");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, 0.0, 12.0, "after two");
+}
+
+/// Dismissing a font hover preview keeps an open size scrub as its own undo step.
+/// The scrub's later commit leaves the size and font in place.
+#[test]
+fn a_font_hover_preview_keeps_the_open_size_scrub() {
+    use craft::behavior::Preview;
+
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    let undo = undo_steps(&app);
+    let before = app.session.active().unwrap().doc.clone();
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(app.session.in_interaction());
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    let sized = app.session.active().unwrap().doc.clone();
+
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+    assert_eq!(undo_steps(&app), undo + 1);
+    font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    assert!(!app.session.in_interaction());
+
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    assert_eq!(undo_steps(&app), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// A direct font pick during a size scrub keeps the size and the font as separate undo steps.
+#[test]
+fn a_direct_font_pick_keeps_the_open_size_scrub() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let sized = app.session.active().unwrap().doc.clone();
+
+    font_menu::apply_font(&mut app, "Source Serif 4", Some("Regular"), Live::Released);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    assert_eq!(undo_steps(&app), undo + 2);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// A size scrub keeps the font-family wheel preview as its own undo step.
+/// Each size applies to the whole selected range as it flows across the frames.
+#[test]
+fn a_size_scrub_keeps_the_range_after_a_font_family_wheel_run() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frames_of("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen", 60);
+    let end = "One\nTwo".len();
+    edit_range(&mut app, a, 0, end);
+    let undo = undo_steps(&app);
+    let family = "Source Serif 4";
+    let wheel = craft::behavior::GestureId::new(2);
+    let original_family = font_field_style(&app).unwrap().font_family;
+    assert_ne!(original_family, family);
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same(original_family), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, family.into()), Some("Regular".into()));
+    assert!(app.session.in_interaction());
+    assert_eq!(undo_steps(&app), undo);
+    let font_preview = app.session.active().unwrap().doc.clone();
+
+    begin_scrub(&mut app, size(12.0));
+    assert_eq!(undo_steps(&app), undo + 1);
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, end)));
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    for value in [48.0, 54.0] {
+        scrub_to(&mut app, size(value));
+        assert!(story_frame(&app, a).plain_text().len() < end);
+        assert_eq!(off(&sizes(&app), 0..end, f64::from(value), 12.0), []);
+        assert_eq!(shared(&app, |s| s.font_family.clone()).as_deref(), Some(family));
+    }
+    release_scrub(&mut app, size(12.0), size(54.0));
+    assert_eq!(off(&sizes(&app), 0..end, 54.0, 12.0), []);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, family);
+    assert_eq!(undo_steps(&app), undo + 2);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, font_preview);
+}
+
+/// A size scrub dismisses the font hover, and its preview stays open when the picker ends.
+/// Cancel restores the original style, and release keeps the size as one undo step.
+#[test]
+fn a_size_scrub_owns_its_preview_after_a_font_hover() {
+    use craft::behavior::Preview;
+
+    for (update, cancel) in [(true, true), (true, false), (false, false)] {
+        let size = CharacterChange::Size;
+        let (mut app, a, _, _) = three_frame_story(60);
+        app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+        edit_range(&mut app, a, 0, 3);
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        let owner = egui::Id::unique("font hover");
+        font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+
+        begin_scrub(&mut app, size(12.0));
+        if update {
+            scrub_to(&mut app, size(24.0));
+            font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+            assert!(app.session.in_interaction());
+            assert_eq!(story_sizes(&app, a)[0], 24.0);
+        }
+        if cancel {
+            cancel_scrub(&mut app);
+            assert_eq!(undo_steps(&app), undo);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+            font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+            assert_eq!(story_sizes(&app, a)[0], 30.0);
+            assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Inter");
+            assert_eq!(undo_steps(&app), undo + 1);
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
 }
 
 /// The frames that Select All saved are not the frames of the story once the first of them has

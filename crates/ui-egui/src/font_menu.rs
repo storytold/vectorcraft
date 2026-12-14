@@ -242,9 +242,11 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Sets `family` (and `style`, else the closest the family has) on the text the font fields act on, in
 /// the phase of the gesture.
-fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
+pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
     if phase == Live::Released {
-        crate::panels::character::end_typing(app);
+        if crate::panels::character::text_editing_kept(app).is_err() {
+            return;
+        }
     } else {
         // The interaction `live_run` previews on begins before the range is read, so the range is clamped
         // to the text the preview edits, with the typing that beginning it keeps. On an error `live_run`
@@ -276,8 +278,7 @@ pub(crate) fn apply_style_preview(app: &mut VectorcraftApp, owner: egui::Id, pre
                 cancel_preview(app);
             }
             if app.font_preview_owner.is_none() {
-                crate::panels::character::end_typing(app);
-                if app.session.in_interaction() {
+                if crate::panels::character::text_editing_kept(app).is_err() || app.session.in_interaction() {
                     return;
                 }
                 if let Err(e) = app.begin_interaction(PREVIEW_LABEL) {
@@ -310,7 +311,7 @@ pub(crate) fn end_previews(app: &mut VectorcraftApp, ended: &[egui::Id]) {
 }
 
 /// Takes the preview back.
-fn cancel_preview(app: &mut VectorcraftApp) {
+pub(crate) fn cancel_preview(app: &mut VectorcraftApp) {
     if app.font_preview_owner.take().is_some_and(|owner| owner.owns(app)) {
         // No interaction left to cancel is the state this wants.
         app.session.cancel_interaction().ok();

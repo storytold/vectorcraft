@@ -7,7 +7,7 @@
 
 // PLAN: assumed import paths for the framework items below (behavior::{IconId, Mixed}, keymap::CommandRef,
 // text::ui::character, ui::{buttons, choice::Select, controls::Checkbox, menu, popover, runtime::access::PopupKind}).
-use craft::behavior::{IconId, Mixed};
+use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::i18n::WordSet as _;
 use craft::keymap::CommandRef;
 use craft::text::ui::character::{DirectionRow, ParagraphChange, ParagraphControls, ParagraphDirection, ParagraphValues, ParagraphWords, TextAlign};
@@ -33,9 +33,8 @@ use vectorcraft_doc::{
     ParaStyle, SingleWordJustify,
 };
 
-use super::character::{Metric, Shared, doc_unit, paragraph_target, text_style};
+use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
 use crate::VectorcraftApp;
-use crate::edits::{self, EditPath};
 
 pub const ALIGNMENTS: [(Justify, &str, &str, &str); 7] = [
     (Justify::Left, "dc-para-left", "Align left", "left"),
@@ -101,6 +100,7 @@ fn set_justify(app: &mut VectorcraftApp, justify: &str) {
 /// Composer. Paragraphs that all use a Standard composer keep it; any other mix takes the Middle
 /// Eastern & South Asian one. Returns the composer set.
 pub(crate) fn toggle_composer(app: &mut VectorcraftApp) -> Result<Value, String> {
+    super::character::text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let to_single = shared_para(app, |p| p.composer.is_single_line()) == Some(false);
     let standard = shared_para(app, |p| p.composer.shapes_complex_scripts()) == Some(false);
@@ -123,6 +123,7 @@ fn composer_id(composer: Composer) -> &'static str {
 /// `type.hyphenate` (Cmd+Alt+Shift+H): what the Hyphenate checkbox does, on the paragraphs the
 /// panel acts on. Returns whether they now hyphenate.
 pub(crate) fn toggle_hyphenate(app: &mut VectorcraftApp) -> Result<Value, String> {
+    super::character::text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let on = shared_hyphenate(app) != Some(true);
     format(app, json!({ "hyphenate": on }));
@@ -138,7 +139,7 @@ fn para_cmd(app: &mut VectorcraftApp, cmd: &str, p: Value) {
 /// ([`super::character::selected_stories`]).
 pub(crate) fn run_on_paragraphs(app: &mut VectorcraftApp, cmd: &str, mut p: Value) -> Result<Value, String> {
     target_paragraphs(app, &mut p)?;
-    app.run(cmd, p)
+    super::character::run_on_text(app, cmd, p)
 }
 
 /// Gives the command parameters `p` the paragraphs the Paragraph panel acts on ([`run_on_paragraphs`]). The Type tool's
@@ -164,7 +165,7 @@ pub(crate) fn target_paragraphs(app: &mut VectorcraftApp, p: &mut Value) -> Resu
 /// right to left: its Paragraph Direction, else from its first strong character?
 fn resolved_rtl(app: &VectorcraftApp, para: &ParaStyle) -> bool {
     let editing = super::character::text_editing(app);
-    let text = editing.and_then(|(id, _, _)| match app.session.active().and_then(|d| d.doc.node(id)).map(|n| &n.kind) {
+    let text = editing.and_then(|(id, _, _)| match app.session.active().and_then(|st| edited_doc(st).node(id)).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) => Some(t.as_ref()),
         _ => None,
     });
@@ -267,12 +268,13 @@ fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
         }
         return;
     }
-    if let Some((id, a, b)) = super::character::text_editing(app)
-        && let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind)
-    {
-        let range = text.paragraphs_in(a, b);
-        for i in range {
-            f(text.para_at(i));
+    if let Some(pieces) = super::character::shown_paragraphs(app) {
+        for (id, a, b) in pieces {
+            if let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind) {
+                for i in text.paragraphs_in(a, b) {
+                    f(text.para_at(i));
+                }
+            }
         }
         return;
     }
@@ -388,7 +390,7 @@ fn selected_paragraph_direction(app: &VectorcraftApp, fallback: &ParaStyle) -> O
         return if texts.into_iter().all(|t| collect_text_direction(t, None, &mut shared)) { shared.or(default) } else { None };
     }
     if let Some((id, a, b)) = super::character::text_editing(app)
-        && let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind)
+        && let Some(NodeKind::Text(text)) = edited_doc(st).node(id).map(|n| &n.kind)
     {
         return if collect_text_direction(text, Some((a, b)), &mut shared) { shared.or(default) } else { None };
     }
@@ -415,7 +417,7 @@ fn selected_alignment(app: &VectorcraftApp, fallback: &ParaStyle) -> Option<Just
         return if texts.into_iter().all(|t| collect_text_alignment(t, None, &mut shared)) { shared.or(default) } else { None };
     }
     if let Some((id, a, b)) = super::character::text_editing(app)
-        && let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind)
+        && let Some(NodeKind::Text(text)) = edited_doc(st).node(id).map(|n| &n.kind)
     {
         return if collect_text_alignment(text, Some((a, b)), &mut shared) { shared.or(default) } else { None };
     }
@@ -778,6 +780,11 @@ fn apply(app: &mut VectorcraftApp, change: &ParagraphChange) {
     }
 }
 
+/// Runs one edit event of the panel's controls, each gesture as one undo step.
+fn apply_paragraph_event(app: &mut VectorcraftApp, event: &EditEvent<ParagraphChange>) {
+    apply_text_event(app, event, apply);
+}
+
 /// A labelled select whose entries are numbered from 0; the committed pick, if any, this pass.
 /// `current` is blank when `None`. Browsing a popup must not apply paragraph formatting.
 fn pick_row(ui: &mut Ui, label: &'static str, salt: &'static str, entries: &[Entry<u32>], current: Option<u32>) -> Option<u32> {
@@ -842,11 +849,13 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .edit
         });
         if let Some(response) = out.inner {
-            edits::apply_edits(app, &response, EditPath::Scope, |app, value: &Option<f64>, _| {
-                if let Some(percent) = value {
-                    format(app, json!({(key): percent}));
-                }
-            });
+            for event in response.events.iter() {
+                apply_text_event(app, event, |app, value: &Option<f64>| {
+                    if let Some(percent) = value {
+                        format(app, json!({(key): percent}));
+                    }
+                });
+            }
         }
     }
     if Button::new(tl!("Use Mojikumi Preset Spacing")).enabled(has_override).show(ui).clicked() {
@@ -927,7 +936,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let out =
         if words.iter().next().is_some() { with_env(ui, |overrides| overrides.words = Some(WordsOverride::Overlay(words)), show) } else { show(ui) };
     for event in &out.edits {
-        edits::apply_event(app, event, &EditPath::Scope, &mut |app, change, _| apply(app, change));
+        apply_paragraph_event(app, event);
     }
     if hidden {
         return;
@@ -1073,21 +1082,24 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             Ok(Value::Null)
         }
         "reset" => text_style(app).ok_or_else(|| "select some type first".to_string()).map(|_| reset_panel(app)).map(|()| Value::Null),
-        "toggle" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|(_, para)| toggle_row(app, key, &para)),
+        "toggle" => toggle_row(app, key),
         "set" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|_| set_row(app, key, value)),
         _ => Err(format!("unknown paragraph command {id}")),
     })
 }
 
 /// A `ui.paragraph.toggle` row.
-fn toggle_row(app: &mut VectorcraftApp, key: Option<&str>, para: &ParaStyle) -> Result<Value, String> {
-    match key {
-        Some("romanHangingPunctuation") => format(app, json!({"romanHangingPunctuation": !para.roman_hanging})),
-        Some("kurikaeshiMojiShori") => toggle_kurikaeshi_moji_shori(app),
-        Some("bunriKinshi") => toggle_bunri_kinshi(app),
-        Some("koreanLineBreakAnywhere") => toggle_korean_line_break_anywhere(app),
+fn toggle_row(app: &mut VectorcraftApp, key: Option<&str>) -> Result<Value, String> {
+    let toggle: fn(&mut VectorcraftApp, &ParaStyle) = match key {
+        Some("romanHangingPunctuation") => |app, para| format(app, json!({"romanHangingPunctuation": !para.roman_hanging})),
+        Some("kurikaeshiMojiShori") => |app, _| toggle_kurikaeshi_moji_shori(app),
+        Some("bunriKinshi") => |app, _| toggle_bunri_kinshi(app),
+        Some("koreanLineBreakAnywhere") => |app, _| toggle_korean_line_break_anywhere(app),
         _ => return Err(format!("unknown paragraph option {key:?}")),
-    }
+    };
+    super::character::text_editing_kept(app)?;
+    let (_, para) = text_style(app).ok_or("select some type first")?;
+    toggle(app, &para);
     Ok(Value::Null)
 }
 

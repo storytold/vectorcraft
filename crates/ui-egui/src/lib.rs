@@ -306,6 +306,9 @@ pub struct VectorcraftApp {
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The next command on the text the Type tool edits is the preview of a field's gesture
+    /// ([`panels::character::apply_text_event`]).
+    pub(crate) text_preview: bool,
     /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
     pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.

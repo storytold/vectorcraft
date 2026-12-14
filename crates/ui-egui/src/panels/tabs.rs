@@ -1225,6 +1225,12 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
     if let Some(edit) = &app.ui.tabs_panel.edit {
         crate::edits::settle_open_preview(app, edit.id);
     }
+    if let Err(e) = super::character::text_editing_kept(app) {
+        return Some(Err(e));
+    }
+    if !can(app, id) {
+        return Some(Err(format!("{id} is not available")));
+    }
     Some(match id {
         CLEAR_ALL => super::paragraph::run_on_paragraphs(app, "text.tabs.clear", json!({})),
         DELETE_TAB => delete_tab(app),

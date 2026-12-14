@@ -702,6 +702,9 @@ impl Session {
     /// and so does one with anchors or segments selected on a path the command changed in more
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
+    /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
+    /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
+    /// in `ids`, or changes the story's frame list or the plain text of any frame.
     pub(crate) fn put_back_interaction(&mut self) {
         let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, appearance_item, paint, journaled, refused }) =
             self.held_interaction.take()
@@ -805,10 +808,12 @@ impl Session {
             }
             return;
         }
-        // The drag's anchors and segments are numbered in the paths it began on. When the command
-        // changed one of those paths in more than a move, the numbers can name other points, and
-        // the drag ends without a step.
-        if renumbered(&it.selection, &it.doc, &st.doc) {
+        let field = it.dialog && it.keep_on_switch;
+        // Path edits can change which points the drag's indices name, and text edits can change
+        // which characters a field's byte offsets name. An invalid target ends the interaction.
+        if renumbered(&it.selection, &it.doc, &st.doc)
+            || (field && it.preview.as_ref().is_some_and(|(_, p)| field_target_changed(p, &it.doc, &st.doc)))
+        {
             self.clear_deferred_overlay_cache();
             return;
         }
@@ -824,13 +829,16 @@ impl Session {
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
-        // values it shows then, so nothing is applied here.
+        // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::keep_on_switch`])
+        // waits for another value before it previews on its own, so this code replays its shown preview.
         if it.dialog {
             if st.selection != *it.selection {
                 it.selection = Arc::new(st.selection.clone());
             }
-            it.preview = None;
-            it.preview_commands.clear();
+            if !field {
+                it.preview = None;
+                it.preview_commands.clear();
+            }
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -839,7 +847,6 @@ impl Session {
         let reselect = (active && st.selection != *it.selection)
             .then(|| selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         // The objects the drag's preview names leave out those the command removed, hid or locked.
-        // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
             it.preview_commands.clear();
@@ -864,14 +871,25 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         if let Some((cmd, p)) = again {
-            match self.preview(&cmd, &p) {
-                Ok(v) => {
-                    if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                        self.note_settled_warning(w);
-                    }
-                }
-                Err(e) => self.note_settled_warning(&e.to_string()),
+            let count = self.preview_count;
+            self.preview_again(&cmd, &p);
+            // The field's gesture still holds the interaction's latest preview.
+            if field {
+                self.preview_count = count;
             }
+        }
+    }
+
+    /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
+    /// or error for that command's result.
+    fn preview_again(&mut self, cmd: &str, p: &Value) {
+        match self.preview(cmd, p) {
+            Ok(v) => {
+                if let Some(w) = v.get("warning").and_then(Value::as_str) {
+                    self.note_settled_warning(w);
+                }
+            }
+            Err(e) => self.note_settled_warning(&e.to_string()),
         }
     }
 
@@ -969,7 +987,8 @@ impl Session {
         Ok(())
     }
 
-    /// Counts each preview run or queued and each tool drag that begins or joins an interaction.
+    /// Counts each preview run or queued and each tool drag that begins or joins an interaction. A panel field's preview
+    /// applied again after a command from outside it ([`Session::put_back_interaction`]) does not count.
     pub fn preview_count(&self) -> u64 {
         self.preview_count
     }
@@ -1160,6 +1179,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
+        let field_preview = self.field_preview_open();
         if let Some(paint) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.preview_paint.clone()) {
             self.paint = paint;
         }
@@ -1285,6 +1305,9 @@ impl Session {
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
+        }
+        if changed && field_preview {
+            self.after_command(None);
         }
         Ok(())
     }
@@ -1445,6 +1468,27 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
     let (was, now) = (began.editable(), doc.editable());
     ids.retain(|v| v.as_u64().map(vectorcraft_doc::NodeId).is_none_or(|id| doc.node(id).is_some() && (now(id) || !was(id))));
     !ids.is_empty()
+}
+
+/// Whether an object a field preview names by `id` or in `ids` is missing, loses editability, or belongs to a text story
+/// with a different frame list or different plain text in any frame.
+fn field_target_changed(params: &Value, began: &Document, doc: &Document) -> bool {
+    let plain_text = |d: &Document, id| match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => Some(t.plain_text()),
+        _ => None,
+    };
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
+    let (was, now) = (began.editable(), doc.editable());
+    params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).any(|id| {
+        if doc.node(id).is_none() || (!now(id) && was(id)) {
+            return true;
+        }
+        if !matches!(began.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            return false;
+        }
+        let frames = began.story_of(id);
+        frames != doc.story_of(id) || frames.into_iter().any(|frame| plain_text(began, frame) != plain_text(doc, frame))
+    })
 }
 
 /// Whether a path with anchors or segments in `selection` is other in `doc` than in `began`, the

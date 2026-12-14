@@ -275,11 +275,10 @@ impl Session {
         // the rest of the batch; one that keeps on a switch is kept; anything else in progress (a
         // drag) is cancelled.
         if self.batch_stash.is_none() {
-            let _ = if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
-                self.commit_interaction()
-            } else {
-                self.cancel_interaction()
-            };
+            let interaction = self.active().and_then(|st| {
+                st.interaction.as_ref().or_else(|| self.held_interaction.as_ref().filter(|held| held.uid == st.uid).map(|held| &held.interaction))
+            });
+            let _ = if interaction.is_some_and(|it| it.keep_on_switch) { self.commit_interaction() } else { self.cancel_interaction() };
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());

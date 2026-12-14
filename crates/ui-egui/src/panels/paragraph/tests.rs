@@ -27,6 +27,167 @@ fn editing_text(text: &str) -> (VectorcraftApp, Value) {
     (app, id)
 }
 
+/// The text frame `id`.
+fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not text"),
+    }
+}
+
+/// `text` threaded from a frame `height` tall into a second one that holds the rest, both 150 wide.
+fn two_frames(text: &str, height: u32) -> (VectorcraftApp, u64, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": height}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 280]})).unwrap()["id"].as_u64().unwrap();
+    (app, a, b)
+}
+
+/// Edits bytes `start..end` of the text in frame `id` with the Type tool.
+fn edit_range(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+}
+
+/// The gesture of the scrubs below.
+fn scrub() -> craft::behavior::GestureId {
+    craft::behavior::GestureId::new(1)
+}
+
+/// A scrub of a Paragraph field over a Type tool range that reaches the end of a frame that threads on sets each of
+/// its values on every paragraph the range touches, though the value before it moved some or all of them on to the
+/// next frame, and the field shows those paragraphs' value.
+#[test]
+fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_range() {
+    let space = ParagraphChange::SpaceBefore;
+    // The range's first paragraph, with the paragraphs the first value moves on: two of three, or the only one.
+    for first in [1, 2] {
+        let (mut app, a, b) = two_frames("a\nb\nc\nd", 60);
+        edit_range(&mut app, a, first * 2, 5);
+        let spaces = |app: &VectorcraftApp| -> Vec<(char, f64)> {
+            let mut spaces = Vec::new();
+            for text in [frame(app, a), frame(app, b)] {
+                for (i, line) in text.plain_text().split('\n').enumerate() {
+                    spaces.extend(line.chars().map(|c| (c, text.para_at(i).space_before)));
+                }
+            }
+            spaces
+        };
+        let target = paragraph_target(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+        for value in [60.0, 70.0, 80.0] {
+            apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(value)));
+            assert!(frame(&app, a).plain_text().len() <= first * 2, "the paragraphs move on to the next frame");
+            let set = |i: usize| if (first..=2).contains(&i) { f64::from(value) } else { 0.0 };
+            assert_eq!(spaces(&app), [('a', set(0)), ('b', set(1)), ('c', set(2)), ('d', set(3))], "{value} pt from paragraph {first}");
+            assert_eq!(shared_para_field(&app, |p| p.space_before), Some(f64::from(value)), "the field shows the paragraphs' value");
+            assert_eq!(paragraph_target(&app), target, "the field keeps its edit target");
+        }
+        apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(0.0)), space(80.0)));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(spaces(&app).iter().all(|(_, v)| *v == 0.0), "one undo takes the scrub back");
+    }
+}
+
+/// When a size scrub moves the caret's paragraph into the next frame, Hyphenate reads and changes the
+/// paragraph at the clamped caret in the original frame.
+#[test]
+fn hyphenate_toggles_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+    use super::super::character::range_style;
+
+    let (mut app, a, b) = two_frames("A\u{2028}A\nB\nC", 60);
+    let caret = frame(&app, a).plain_text().find('B').unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": 0, "end": 0, "hyphenate": false})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": caret, "end": caret, "hyphenate": true})).unwrap();
+    edit_range(&mut app, a, caret, caret);
+    let size = |app: &mut VectorcraftApp, size: &f64| range_style(app, json!({"size": size}));
+    apply_text_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(12.0), "Character".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(scrub(), 36.0), size);
+
+    let first = frame(&app, a);
+    let plain = first.plain_text();
+    assert!(plain.starts_with('A') && !plain.contains('\n'), "the first frame ends within the first paragraph");
+    assert!(!first.para_at(0).hyphenate);
+    assert_eq!(shared_hyphenate(&app), Some(true), "the preview reads the paragraph that moves to the next frame");
+
+    assert_eq!(app.run("type.hyphenate", json!({})).unwrap(), json!(true));
+    assert!(!app.session.in_interaction());
+    assert!(frame(&app, a).para_at(0).hyphenate);
+    let next = frame(&app, b);
+    let moved = next.plain_text().find('B').unwrap();
+    assert!(next.para_at(next.paragraphs_in(moved, moved).start).hyphenate);
+}
+
+/// A Space Before scrub at a frame-ending newline includes the next frame's first paragraph in the panel readout.
+#[test]
+fn a_scrub_at_a_threaded_frames_final_newline_shows_mixed_space_after() {
+    let space = ParagraphChange::SpaceBefore;
+    let (mut app, a, b) = two_frames("A\nB\nC", 35);
+    app.run("text.setFormat", json!({"ids": [b], "start": 0, "end": 0, "spaceAfter": 8})).unwrap();
+    assert_eq!(frame(&app, a).plain_text(), "A\nB\n");
+    assert_eq!(frame(&app, b).plain_text(), "C");
+    edit_range(&mut app, a, 0, 4);
+    assert_eq!(shared_para_field(&app, |p| p.space_after), None);
+
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+    apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(1.0)));
+    assert_eq!(shared_para_field(&app, |p| p.space_after), None);
+
+    apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(0.0)), space(1.0)));
+    let next = frame(&app, b);
+    assert_eq!(next.plain_text(), "C");
+    assert_eq!(next.para_at(0).space_before, 1.0);
+}
+
+/// A Space Before scrub at a caret stays on the caret's paragraph when its value moves that paragraph into the frame
+/// before, where another paragraph takes its place: the panel shows the first paragraph's spacing, alignment and
+/// direction.
+#[test]
+fn a_space_before_scrub_follows_its_paragraph_into_the_previous_frame() {
+    let space = ParagraphChange::SpaceBefore;
+    let (mut app, a, b) = two_frames("A\nB\nC", 35);
+    assert_eq!(frame(&app, a).plain_text(), "A\nB\n");
+    app.run("text.setStyle", json!({"id": b, "justify": "right"})).unwrap();
+    app.run("text.setStyle", json!({"id": a, "start": 2, "end": 2, "justify": "center"})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": 2, "end": 2, "direction": "rightToLeft", "spaceBefore": 40})).unwrap();
+    assert_eq!((frame(&app, a).plain_text().as_str(), frame(&app, b).plain_text().as_str()), ("A\n", "B\nC"));
+    edit_range(&mut app, b, 0, 0);
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(40.0)), "Paragraph".into(), None));
+    for value in [4.0, 2.0, 0.0] {
+        apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(value)));
+        let first = frame(&app, a);
+        assert_eq!(first.plain_text(), "A\nB\n", "the paragraph moves into the first frame");
+        assert_eq!([first.para_at(0).space_before, first.para_at(1).space_before], [0.0, f64::from(value)]);
+        assert_eq!(frame(&app, b).para_at(0).space_before, 0.0, "the paragraph that takes its place keeps its spacing");
+        assert_eq!(shared_para_field(&app, |p| p.space_before), Some(f64::from(value)), "the field shows the value just set");
+        assert_eq!(selected(&app), [Justify::Center]);
+        assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+    }
+    apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(40.0)), space(0.0)));
+    assert_eq!(frame(&app, a).para_at(1).space_before, 0.0);
+}
+
+/// A scrub that splits a paragraph between two frames leaves the direction the panel shows for it: Auto takes it from
+/// the whole paragraph the scrub began with, not from the part a frame holds.
+#[test]
+fn a_scrub_that_splits_a_paragraph_keeps_the_direction_it_shows() {
+    let indent = ParagraphChange::StartIndent;
+    // Digits have no direction of their own, so the paragraph takes it from the Hebrew word at its end.
+    let (mut app, a, _) = two_frames(&format!("{}שלום\nlast", "12 ".repeat(12)), 45);
+    let len = frame(&app, a).plain_text().find('\n').unwrap_or_else(|| panic!("the first frame holds the paragraph"));
+    edit_range(&mut app, a, 0, len);
+    assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(indent(0.0)), "Paragraph".into(), None));
+    apply_paragraph_event(&mut app, &EditEvent::update(scrub(), indent(120.0)));
+    assert!(!frame(&app, a).plain_text().contains('ש'), "the Hebrew word moves on to the next frame");
+    assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+}
+
 /// The minimum-width Paragraph dock keeps translated alignment and spacing controls usable.
 #[test]
 fn compact_paragraph_dock_keeps_localized_alignment_and_spacing_usable() {

@@ -1841,6 +1841,81 @@ fn paragraph_stops(app: &VectorcraftApp, id: u64) -> Vec<Vec<(f64, String, char)
     (0..t.paragraph_count()).map(|i| t.para_at(i).tabs.iter().map(|s| (s.position, s.leader.clone(), s.align_on)).collect()).collect()
 }
 
+/// Clear All Tabs returns an error on a paragraph without stops and leaves a size scrub open.
+#[test]
+fn clear_all_without_stops_leaves_a_size_scrub_open() {
+    use super::super::character::{apply_text_event, format};
+    use craft::behavior::{CancelReason, Mixed};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "One paragraph.", "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    assert!(stop_positions(&app).is_empty());
+    let before = app.session.active().unwrap().doc.clone();
+
+    let id = GestureId::new(1);
+    let size = |app: &mut VectorcraftApp, value: &f64| format(app, json!({"size": value}));
+    apply_text_event(&mut app, &EditEvent::begin(id, Mixed::Same(12.0), "Size".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(id, 24.0), size);
+    assert_eq!(text_of(&app, a).runs[0].style.size, 24.0);
+    assert_eq!(app.run(CLEAR_ALL, json!({})), Err(format!("{CLEAR_ALL} is not available")));
+    assert!(app.session.in_interaction());
+    apply_text_event(&mut app, &EditEvent::cancel(id, CancelReason::Escape, None), size);
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// Delete Tab uses the paragraph at the caret after a size scrub reflows threaded text.
+/// The other paragraph keeps its stops, and the size and stop edits undo separately.
+#[test]
+fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
+    use super::super::character::{apply_text_event, format, text_editing};
+    use craft::behavior::Mixed;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let first = "First paragraph wraps over lines.\n";
+    let text = format!("{first}Second paragraph.");
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let caret = first.len() + 1;
+    for (at, stops) in [(0, [36, 72]), (caret, [90, 110])] {
+        let stops = json!([{"position": stops[0]}, {"position": stops[1]}]);
+        app.run("text.tabs.set", json!({"id": a, "start": at, "end": at, "stops": stops})).unwrap();
+    }
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": caret, "caret": caret}));
+    assert_eq!(stop_positions(&app), [90.0, 110.0]);
+    let before = app.session.active().unwrap().doc.clone();
+
+    let id = GestureId::new(1);
+    let size = |app: &mut VectorcraftApp, value: &f64| format(app, json!({"size": value}));
+    apply_text_event(&mut app, &EditEvent::begin(id, Mixed::Same(12.0), "Size".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(id, 30.0), size);
+    assert_eq!(text_editing(&app), Some((NodeId(a), caret, caret)));
+    assert!(text_of(&app, a).plain_text().len() < first.len(), "the caret now shows in the first paragraph");
+    assert_eq!(stop_positions(&app), [36.0, 72.0]);
+    let sized = app.session.active().unwrap().doc.clone();
+    let other = paragraph_stops(&app, b).pop().unwrap();
+    assert_eq!(other.iter().map(|s| s.0).collect::<Vec<_>>(), [90.0, 110.0]);
+
+    tab_command(&mut app, DELETE_TAB);
+    assert_eq!(stop_positions(&app), [72.0]);
+    assert_eq!(paragraph_stops(&app, b).last(), Some(&other));
+    apply_text_event(&mut app, &EditEvent::commit(id, Mixed::Same(12.0), 36.0), size);
+    assert_eq!(text_of(&app, a).runs[0].style.size, 30.0);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
 /// An X value typed with the Type tool's insertion point in the first paragraph and not yet
 /// entered is dropped when the insertion point moves to the second paragraph, or the selection
 /// grows over both, though both paragraphs hold the same stops.
