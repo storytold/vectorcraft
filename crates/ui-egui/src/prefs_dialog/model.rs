@@ -212,6 +212,9 @@ impl Live<'_> {
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+            // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
+            // the label's semibold face.
+            "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
             "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
