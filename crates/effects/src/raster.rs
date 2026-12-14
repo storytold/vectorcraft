@@ -302,10 +302,6 @@ impl Rasterize {
         let undo_edges = source_anti_alias && self.anti_alias && straight && !self.white && self.color_model == RasterColorModel::Bitmap;
         // A whole sample weighs 255, so weights saturate no sooner than color sums.
         let weight_scale: u32 = if undo_edges { 255 } else { 1 };
-        let sample = |p: [u8; 4], x: usize, y: usize| {
-            let share = if undo_edges { cover(x as f64, y as f64) } else { 1.0 };
-            if share > 0.0 && share < 1.0 { p.map(|c| (f64::from(c) / share).round().min(255.0) as u8) } else { p }
-        };
         // Anti-aliased: the sums of each pixel's raster pixels (premultiplied) and their weight,
         // which saturate past 16 million raster pixels to an image pixel. They are kept for the
         // whole grid when it has no more pixels than the raster, else for the pixels the raster
@@ -367,7 +363,7 @@ impl Rasterize {
                     let center = to_raster * Point::new(area.x0 + (at.0 + 0.5) * cell, area.y0 + (at.1 + 0.5) * cell);
                     let (x, y) = (center.x.floor(), center.y.floor());
                     let inside = x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64;
-                    if inside { sample(drawn.get(y as usize * w + x as usize).copied().unwrap_or_default(), x as usize, y as usize) } else { [0; 4] }
+                    if inside { drawn.get(y as usize * w + x as usize).copied().unwrap_or_default() } else { [0; 4] }
                 })
             };
             let shared = |v: [u8; 4]| if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };

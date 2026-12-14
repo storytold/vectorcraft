@@ -13986,11 +13986,18 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 `none`), `clippingMask` and `addAround` (points). The image covers the object's bounds and the room around them,
 its first pixel at their top-left corner. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
-are part of the image, and the shadows and glows below it are cast by the image. The canvas draws an image of up to
-8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
-screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
-(lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn, in its color model.
-Dark art that a transparent `bitmap` image draws in pixels smaller than those keeps its alpha on the canvas only.
+are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
+JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the
+view's zoom or the export's resolution: an image pixel wider than a screen or export pixel shows as one flat square,
+and smaller ones are averaged. A larger image is made from the art drawn at the resolution of the canvas or export.
+The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
+Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
+model. Dark art drawn into smaller pixels in a transparent `bitmap` image keeps its alpha, so a larger image can show
+partly transparent art. Object › Rasterize always makes black and clear pixels for a transparent `bitmap` image.
+Expand Appearance does too when Rasterize is applied to the object itself, is its only raster effect, and makes an
+image of at most 64 million pixels and at most 32,768 pixels per side. The other images it makes can keep that alpha.
+PDF export and SVG export make transparent `bitmap` images as Expand Appearance does, except where a PDF setting
+flattens transparency or resamples images.
 In a CMYK document with Separations Preview off, only the outermost transparent `bitmap` effect, the last one in its
 stack, reads its content blended in inks. The ones inside that content or above it in the stack read screen colors.
 With Separations Preview on, all of them read the preview's colors.
