@@ -2485,6 +2485,8 @@ vectorcraft-cli run --cmd file.new --params '{"width":800,"height":600}' \
 (counting from 0, as `"$N"` references do) and its command. `--params` applies to the `--cmd` just before it. `run`
 also accepts the host commands `file.open`, `file.save`, `file.export`, `file.exportForScreens`, `tool.select` and
 `tool.selectLastSelection`.
+For a filename pattern or export preset, use `document.exportForScreens`: the headless `file.exportForScreens`
+alias rejects `name` and `exportPreset`.
 `run --in`, `convert` and `info` read every format `document.open` reads (`vectorcraft-cli --help` lists them).
 
 ### Steps from a file or standard input
@@ -2806,6 +2808,13 @@ them:
 {"id": "document.save", "params": {"path": "a.pdf", "options": {"noSuchOption": true}}}
 → invalid parameters for `document.save`: unknown parameter `options.noSuchOption`; no save format takes it (see file.formatOptions)
 ```
+
+In `document.exportForScreens` and the desktop `file.exportForScreens` command, `name` sets the Filename Pattern for the export.
+For example, `"name": "<name>-####"` uses the item's name and a four-digit counter. Pass
+`"name": ""` to use the default names for the exported items. Omitting `name` uses the pattern from
+`exportPreset` when the preset supplies one.
+In headless MCP, use `document.exportForScreens` for these parameters: the `file.exportForScreens` alias
+rejects both `name` and `exportPreset`.
 
 `document.exportForScreens` and `file.exportForScreens` refuse a key the command doesn't take. In each row of `formats`
 and in the options `settings` gives a format, they refuse a key that no format takes, as `document.export` does, and an
@@ -9413,6 +9422,38 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
+`object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
+grid that fills the boundary, a path or compound path. `boundary` names the boundary; without it, the object with the
+largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
+the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
+and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
+the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
+and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
+`shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
+default 0).
+`fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching
+or shrinking the steps while leaving the cell extents unchanged. Before shifts, the outer cell centers sit half a
+fitted step inside the edges.
+`verticalFirst: true` draws the copies column by column. `flipRowsHorizontal`, `flipRowsVertical`,
+`flipColumnsHorizontal` and `flipColumnsVertical` flip every other row or column; rows and columns are counted from
+the cell at the boundary's center. With `fixedTileCount` on, each row and column keeps its count of cells and a shift
+moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
+cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
+segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
+`boundary: null` is invalid. These are VectorCraft's own rules and defaults.
+`object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
+`{changed}`; duplicate IDs count once, and a call that changes nothing records no undo step. The panel edits only the displayed Repeater. Release is required before removing a Repeater's boundary. Both commands reject a param of the wrong type, an
+`extentW` or `extentH` that is not above 0, a `spaceX` or `spaceY` that leaves no step between cells, and a `content`
+outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
+selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
+with the shapes selected, a click on a
+path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
+without one). `object.repeat.release` gives the shapes and the boundary back, and `object.repeat.expand` and Object ›
+Expand turn a Repeater into a clip group only with Clipped Content on; otherwise they give a group of whole copies.
+The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+`object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
+
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
 mode moves the tile by the same offset: `object.move`, `object.nudge`, `object.transform` with a translation, and drags
 with the Selection tool. A move of only some of the art, a move of direct-selected anchors, a copy, a rotation and a
@@ -11574,8 +11615,8 @@ selected anchor's handle end, or an anchor as near to the pointer as the center 
 the press there. `rectanglesOnly: true` sets them on
 the live rectangles among the targets alone and leaves the other objects as they are (the Rectangle Properties corner fields and menus send it with the
 selection, so an action that records them acts on the rectangles selected when it plays). Several objects each with their own corners are one call:
-`items: [{id, corners?}]` in place of `ids` and `corners`. Alt-clicking one cycles their kind. Double-clicking one with Direct Selection opens Corners (`ui.corners {id?, corners?}`,
-dialog `corners`: `kind`, `radii`, `radius`, a percentage of each corner's own maximum while `radii` is `relative`; OK runs
+`items: [{id, corners?}]` in place of `ids` and `corners`. Alt-clicking one cycles their kind. Double-clicking one with Direct Selection opens Corners (`ui.corners {id?, corners?, recoverRoundedCorners?}`,
+set `recoverRoundedCorners: true` to edit recognizable circular corners on expanded paths; dialog `corners`: `kind`, `radii`, `radius`, a percentage of each corner's own maximum while `radii` is `relative`; OK runs
 `object.setLiveShape`, as one undo step for corners whose maximums differ). Double-clicking a selected live shape's corner
 widget with the Selection tool shows and selects the Transform panel, as the Rectangle, Rounded Rectangle, Ellipse,
 Polygon and Star tools do. With the headless backend, the `pointer_gesture` reply carries `{"panel": "transform"}` in its
@@ -11928,7 +11969,7 @@ key), alone or with Shift. Space and the backtick key cannot be hold shortcuts, 
 Alt. Hold shortcuts act only while the preference `holdShortcuts` is on; it is off by default, and Edit › Keyboard
 Shortcuts shows it as the Hold Shortcuts checkbox, with a ? button that explains it. While it is off, the dialog shows
 no Hold column and every key runs on its press. While it is on, the dialog shows a Hold column and the Hold Shortcut
-Delay (`keyHoldDelay`, 0.2 to 1.0 s, 0.35 s by default; VectorCraft's own values). Preferences › General › Options
+Delay (`keyHoldDelay`, 0.2 to 1.0 s, 0.35 s by default; VectorCraft's own values). Preferences › General › Mouse, Trackpad and Keyboard
 lists both settings too, with Hold Shortcut Delay dimmed while Hold Shortcuts is off. A key with a hold shortcut then
 waits when it goes down: held for the delay, it runs its hold shortcut once and its repeats are ignored until it is let
 go; let go sooner, it runs what the key runs without a hold shortcut, at the release. Another key pressed while one
@@ -12297,7 +12338,7 @@ the user opens or places embedded in the app, or that `file.place` run in the ap
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
 
-`monitorProfileDisplay` (Preferences › Performance › Use Monitor Profile for Canvas, on by default; desktop app)
+`monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last
 step before it is drawn: the art, the artboards' paper and the transparency grid. On Windows the profile is the
 display's default profile for its standard color mode; on X11 it is colord's profile for the RandR output, then the
@@ -12335,7 +12376,7 @@ point deltas from an unnamed source in the desktop app, or line deltas that are 
 trackpad gesture holds Alt, it zooms until it ends, also after Alt is let go. The control channel's
 `ui.wheel` with `cmd: true` turns the wheel with Cmd/Ctrl held.
 
-`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, off by default; Windows and Linux)
+`altSelectsMenuBar` (Preferences › General › Mouse, Trackpad and Keyboard › Alt Key Selects the Menu Bar, off by default; Windows and Linux)
 decides whether Alt reaches the in-window menu bar. On, Alt pressed and released alone gives the menu bar the keyboard
 (except while the canvas has the keys, where the tools take it) and Alt with a menu's underlined letter opens that menu,
 the standard Windows menu keys ([About Menus](https://learn.microsoft.com/en-us/windows/win32/menurc/about-menus)). Off,
@@ -12361,7 +12402,7 @@ the dialog or after it closes.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
-Smart Guides preferences › Force Snap to Grid (`forceSnapToGrid`, on by default) pulls to the nearest grid line
+Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
@@ -12759,7 +12800,7 @@ four: General (rulers, positions and sizes, the Info panel, dialog distances, ca
 (`document.inspect` → `units`): `document.setUnits {units}` (Document Setup) sets it for that document, and
 `prefs.set {key: "unitsGeneral", value}` sets it for the active document too (one undo step) and is the units
 `file.new` starts in when it gets no `units`. With `documentUnits: false`, `prefs.set` sets only the preference and
-leaves the document's units as they are; Reset Preferences followed by OK in the Preferences dialog does this. Stroke, Type and East Asian Type are the preferences `unitsStroke`,
+leaves the document's units as they are; Reset All Preferences… followed by OK in the Preferences dialog does this. Stroke, Type and East Asian Type are the preferences `unitsStroke`,
 `unitsType` and `unitsAsianType`. Only `unitsAsianType` also takes `q` (Q, `Q`) and `ha` (Ha, `Ha`), each a quarter of
 a millimetre (0.709 pt); the other preferences, `document.setUnits` and the rulers do not list them, and it is Points
 by default. A length typed with a unit
@@ -12780,11 +12821,21 @@ first; no spaces), stored back as the object name.
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
 `edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
-`__search` field (`ui.dialog.set`) holds the search text: while it has text, the category list is replaced by the
-settings whose label, section or category contains it, ignoring case, in the interface language or in English, or by
-"No settings found". Choosing a setting sets `__category` to its category, sets `__found` to its key (the row is
-highlighted until another category is shown) and clears `__search`. Cmd/Ctrl+F focuses the field again; Escape in the
-field with text clears it, and Escape in the empty field closes the dialog. Its Reset Preferences button opens a
+`__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
+or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
+include its English label, key, section title in the interface language and in English, and other search terms. A listed
+page shows only matching visible rows unless its title or keywords match, in which case it shows all visible rows.
+The dialog keeps the selected page when the search hides it. Setting `__category` keeps `__search`.
+Cmd/Ctrl+F focuses the field again; Escape in the
+field with text clears it, and Escape in the empty field closes the dialog. Pages with more than two settings include
+titled sections, and a few settings show on another page than their category: Move Locked and Hidden Artwork with Artboard
+(`moveLockedWithArtboard`) on General › Artboards, Select Same Tint % (`selectSameTintPercent`) on Selection & Anchor
+Display › Selection, Force Snap to Grid (`forceSnapToGrid`) on Guides & Grid › Grid, Use Monitor Profile for Canvas
+(`monitorProfileDisplay`) and both Display Bitmaps settings (`smoothBitmaps`, `antiAliasedBitmaps`) on User Interface ›
+Canvas, Linux Display Server (`linuxDisplayServer`) on User Interface › Window, and Enable Contextual Task Bar
+(`__taskBar`) on User Interface › Panels and Tools. `prefs.list` still reports each preference's own `category`, and
+`prefs.reset {category}` still resets it. The search also finds a setting by its section's title. The Reset All
+Preferences… button, at the top of General under Preferences File, opens a
 question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
 Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
 Preferences. `prefs.reset` resets the preferences at once, without the question. OK in Preferences writes only the
@@ -12800,9 +12851,11 @@ and adds no undo step.
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"unitsGeneral","value":"millimeters"}}}
 ```
 
-Reset Preferences also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
-(`__taskBar` takes the value the current workspace was saved with). A category's own reset sets the field of that
-category (Smart Guides, Guides & Grid or General), and File Handling's also resets the app chosen for Edit Original.
+Reset All Preferences… also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
+(`__taskBar` takes the value the current workspace was saved with). A page's Reset Section resets the settings that page
+shows, those this platform hides included: Smart Guides resets `__smartGuides`, Guides & Grid `__snapToGrid` and
+`forceSnapToGrid`, User Interface `__taskBar`, `monitorProfileDisplay`, `smoothBitmaps`, `antiAliasedBitmaps` and
+`linuxDisplayServer`, and File Handling also resets the app chosen for Edit Original.
 The Preferences window's Reset Section leaves the hidden `scratchPrimary`, `scratchSecondary`, `copyAicb` and
 `aicbMode` settings as they are, and `prefs.reset {category}` still resets them.
 `prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog. In the app, `prefs.reset` also resets Smart Guides,
@@ -13272,7 +13325,8 @@ color first.
 A global or spot swatch whose name the document gives another colour is a conflict: `clipboard.conflicts` lists
 them (with `allArtboards: true`, the colors as Paste on All Artboards brings them, without the background colors of
 copied artboards), and `swatchConflict` answers: `"merge"` (the default: the objects take the document's swatch), `"add"` (the
-pasted swatch comes in renamed) or one answer per name. When a merged swatch turns a pie's wedge from light to dark
+pasted swatch comes in renamed) or one answer per name. When paste renames a spot swatch, it also renames the
+corresponding plate of a separated image. When a merged swatch turns a pie's wedge from light to dark
 or back, the legend labels in that pie's wedges take the contrast a redraw gives them (white on a dark wedge, black on
 a light one), unless the legend labels have a fill of their own. The same applies to a pie in the art of a symbol,
 pattern, brush or graph design that the paste brings in. Pasting back into the document the objects came from
@@ -13620,7 +13674,7 @@ is given differs from the artboard.
 
 Artboard Options' Global checkboxes are application preferences, not artboard properties: `fadeRegionOutsideArtboard`
 (Fade Region Outside Artboard) and `artboardUpdateWhileDragging` (Update While Dragging), both on by default
-(`prefs.set {values: {fadeRegionOutsideArtboard: false}}`; also Edit › Preferences › General › Artboard Options). With
+(`prefs.set {values: {fadeRegionOutsideArtboard: false}}`; also Edit › Preferences › General › Artboards). With
 the first on, the canvas draws everything outside the artboards darker while the Artboard tool is active, the pasteboard
 and the art on it: each color channel at 60% of its value, VectorCraft's own amount. With the second off, that area
 draws as usual while the Artboard tool moves or resizes an artboard and darker again when the drag ends. When crossing
@@ -13849,7 +13903,8 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 `path` and `folder` and relinks each link to its own file. An unknown scope, `paths` without `each`, `each` with `ids`,
 `path` or `folder`, an entry without `path` or `ids`, an id in two entries and `missingInFolder` with `folder` are
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
-(`ui.relinkDialog`) with a Replace menu of these four choices. Its OK relinks only in the document where the dialog
+(`ui.relinkDialog`) with a Replace menu of these four choices; the web build cannot pick a file to link to, so there
+Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
@@ -15166,9 +15221,11 @@ then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to
 left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
 reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
 [book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146)),
-`"dmpl"` (`;:` and `EC1`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
-command per line, in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
-moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, and the program has
+`"dmpl"` (`;:`, `EC1` and `A`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
+command per line, in absolute coordinates in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
+moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, `A` selects absolute
+addressing as section 2.1 of the [Summa Cutters Programmer's Guide](https://support.summa.eu/helpdesk/attachments/43536422444)
+describes, and the program has
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
@@ -18745,7 +18802,7 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening` and `minDot` work as in the live effect, and an unknown screening or a `minDot` outside 1 to 20 is refused. An image in the
+tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
 applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
@@ -20957,11 +21014,14 @@ editing an applied effect shows that effect's values.
 | `fromArt` | bool (false) | Mono: each dot takes the art's colour under it (one path per colour) |
 | `invert` | bool (false) | Dots for light tones |
 | `clip` | bool (true) | The dots clipped to the art's outline |
-| `screening` | `am`, `hybrid` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
+| `screening` | `am`, `hybrid`, `scattered` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. `scattered` places round dots of varied size at irregular positions, about one per cell area and none nearer than 0.76 of a cell to another, with no grid or angle. Dots that come close run together with rounded necks as the tone rises, into blobs with small light holes and then solid ink, and the coverage over an area follows the tone. Where two dots would meet in a point, a small dot joins them with a round neck, and a hole among three dots narrower than the smallest dot's radius is filled. It does not use `shape`, `style` or `angle`, and the dialog hides them. Each CMYK screen has its own positions, and with `fromArt` joined dots of different colors are cut halfway between them. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
 | `minDot` | percent of the cell 1…20 (10) | The smallest dot or hole `hybrid` screening draws; `effect.apply` and `effect.setParams` refuse a value outside the range |
+| `spread` | percent 0…100 (50) | How readily `scattered` dots run together: at 0 neighbors join only where they touch, at 50 they join in the middle tones, and at 100 they make heavy blobs of several dots; `effect.apply` and `effect.setParams` refuse a value outside the range |
+| `seed` | whole number 0…999999 (0) | Picks the positions of `scattered` dots. The same art in the same place, settings and seed give the same dots; `effect.apply` and `effect.setParams` refuse any other value |
 
 The object is sampled as it draws with its other effects (its own transparency and opacity mask apply to the dots).
-Each screen takes at most 100000 cells: past that, or for art without area, the object draws as it is. The dots are kept
+Each screen takes at most 100000 cells: past that, or for art without area, the object draws as it is; so does art more
+than 10¹² cells from the document's origin with `scattered` screening, which `object.vectorHalftone` refuses. The dots are kept
 while the object and what it reads from the document (symbols, patterns, fonts, colour settings) stay the same, so
 redrawing, measuring or exporting unchanged art doesn't sample it again. Effect › Expand Appearance turns the object
 into the dots, a group of one path per ink (per colour with `fromArt`), and the SVG, PDF, EPS and AI exporters write

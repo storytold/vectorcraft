@@ -1412,7 +1412,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             }
             if MenuItem::new(tl!("Update Link").to_string()).enabled(linked).show(ui).ran {
                 let msg = match app.run("links.update", json!({ "ids": [id] })) {
-                    Ok(v) => crate::panels::links::updated_status(v["updated"].as_array().map_or(0, Vec::len)),
+                    Ok(v) => crate::panels::links::update_reply_status(&v),
                     Err(e) => e,
                 };
                 app.status(msg);
