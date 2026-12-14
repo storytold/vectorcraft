@@ -576,6 +576,11 @@ impl Recovery {
         self.store = Some(store);
     }
 
+    /// The installed host's clock, also available when the system clock is unavailable in WebAssembly.
+    pub(crate) fn host_time(&self) -> Option<i64> {
+        self.store.as_deref().and_then(RecoveryStore::now)
+    }
+
     /// The folder copies go to while the `recoveryFolder` preference is empty (desktop; `None`:
     /// none, so Data Recovery is off until the preference names one).
     pub fn set_default_folder(&mut self, folder: Option<String>) {

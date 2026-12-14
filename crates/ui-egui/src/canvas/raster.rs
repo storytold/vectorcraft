@@ -453,9 +453,9 @@ pub(super) fn snapped_rect(min: egui::Pos2, size: egui::Vec2, device_ppp: f32) -
 }
 
 /// Whether a view smooths the bitmaps it draws larger than their pixels. While Pixel Preview draws
-/// its own pixel raster, it follows File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview.
+/// its own pixel raster, it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images in Pixel Preview.
 /// This requires a document pixel larger than a screen pixel and a region within the display's texture limit.
-/// Otherwise it follows File Handling › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
+/// Otherwise it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
 /// a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
 pub(super) fn smooth_images(prefs: &vectorcraft_engine::Prefs, pixel_preview: bool) -> bool {
     if pixel_preview { prefs.anti_aliased_bitmaps } else { prefs.smooth_bitmaps }

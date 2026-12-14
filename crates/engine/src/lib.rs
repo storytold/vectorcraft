@@ -41,7 +41,7 @@ pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::constrain_click;
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
-pub use cmd::gradient::{GradientEditPaints, StopOwner};
+pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
@@ -79,12 +79,16 @@ pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
+    preview_count: u64,
     pub prefs: Prefs,
     /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
     /// the UI sets them when a workspace becomes current. Never saved with the preferences.
     pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
+    /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
+    pub caps_lock_set: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -204,9 +208,15 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectStop` commands on any gradient, including the same index or none.
+    pub(crate) gradient_stop_writes: u64,
+    /// Live watches for successful gradient stop and midpoint selection commands, keyed by gradient owner.
+    pub(crate) gradient_selections: Vec<(StopOwner, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
     /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
     /// on: read it with [`Session::selected_gradient_midpoint`].
     pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectMidpoint` commands on any gradient, including the same index or none.
+    pub(crate) gradient_midpoint_writes: u64,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,

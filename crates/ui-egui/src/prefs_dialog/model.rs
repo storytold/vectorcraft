@@ -136,6 +136,10 @@ fn counted(unit: &str) -> Option<UnitKind> {
     }
 }
 
+/// Preferences nothing reads yet. The window does not show them and its Reset Section leaves them alone; they stay
+/// stored, and prefs.set, prefs.get, prefs.import and Reset All Preferences still take them.
+const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
+
 /// The note under a setting the desktop app reads once, when it starts.
 fn applies_at_start() -> String {
     tl!("Applies the next time VectorCraft starts.").to_string()
@@ -178,8 +182,6 @@ impl Live<'_> {
     /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
     fn enabled(&self, key: &str) -> bool {
         match key {
-            // These settings are saved for compatibility while their features are unavailable.
-            "scratchPrimary" | "scratchSecondary" | "copyAicb" | "aicbMode" => false,
             // Only tells points from picas: dimmed unless a unit is Picas.
             "numbersWithoutUnitsArePoints" => self.picas_in_use(),
             // Replaces the tool tips: dimmed while Show Tool Tips is off.
@@ -199,9 +201,10 @@ impl Live<'_> {
         }
     }
 
-    /// Whether this platform shows the row `key`.
+    /// Whether the window shows the row `key` on this platform.
     fn visible(&self, key: &str) -> bool {
         match key {
+            key if UNREAD.contains(&key) => false,
             // macOS always has the system's title bar, the web has none.
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
@@ -555,7 +558,7 @@ impl PreferencesModel for Live<'_> {
     /// included. A preference shown on another page than its category's is reset there.
     fn reset_page(&mut self, page: &str) {
         let Some(placed) = placement::page(page) else { return };
-        self.w.reset_keys(placed.keys());
+        self.w.reset_keys(placed.keys().filter(|key| !UNREAD.contains(key)));
         self.reset_ui_rows(|key| placed.keys().any(|k| k == key));
         // The Edit Original row of its page.
         if placed.keys().any(|k| k == "editOriginal") {

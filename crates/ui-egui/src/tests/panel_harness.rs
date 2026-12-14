@@ -459,6 +459,13 @@ impl Panel {
         self.secondary_click_at(at);
     }
 
+    /// Right-clicks the control of `role` named `name`, where nodes of other roles share the name.
+    pub(crate) fn secondary_click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
+        self.frame();
+        let at = self.aim(name, self.look_role(name, role)).center();
+        self.secondary_click_at(at);
+    }
+
     fn look_nth(&self, role: craft::ui::contract::Role, index: usize) -> Target {
         self.fixture.by_role(role).into_iter().nth(index).unwrap_or_else(|| panic!("no {role:?} at {index} in {:?}", self.names()))
     }
