@@ -248,13 +248,19 @@ fn home_retries_waiting_recent_file_probe_after_cancelling_a_running_probe() {
     let now = Instant::now();
     let calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = calls.clone();
-    let (started, running) = mpsc::channel();
+    #[derive(Debug, PartialEq, Eq)]
+    enum WorkerEvent {
+        Started,
+        Finished,
+    }
+    let (events, worker_events) = mpsc::channel();
+    let started = events.clone();
     let (finish, release_probe) = mpsc::channel();
     let caller = std::thread::current().id();
     let before = source.revision_with(&key, now, move |path| {
         assert_ne!(std::thread::current().id(), caller, "the probe runs off the calling thread");
         probe_calls.fetch_add(1, Ordering::Relaxed);
-        started.send(()).unwrap();
+        started.send(WorkerEvent::Started).unwrap();
         release_probe.recv().unwrap();
         FileStamp::at(path)
     });
@@ -262,8 +268,12 @@ fn home_retries_waiting_recent_file_probe_after_cancelling_a_running_probe() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert_eq!(jobs.accepted.waiting(), 1);
     let accepted = jobs.clone();
-    let worker = std::thread::spawn(move || accepted.accepted.run_all());
-    running.recv().unwrap();
+    let worker = std::thread::spawn(move || {
+        let count = accepted.accepted.run_all();
+        let _ = events.send(WorkerEvent::Finished);
+        count
+    });
+    assert_eq!(worker_events.recv().unwrap(), WorkerEvent::Started);
     let in_flight = now + PROBE_RETRY;
     repaints.lock().unwrap().clear();
     source.collect(&recent, in_flight);
