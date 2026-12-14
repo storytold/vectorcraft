@@ -559,6 +559,17 @@ fn typed(o: &FormatOption, value: Value) -> Value {
 /// Opens the save options dialog of format `f` before writing `path`: `action` is the save command
 /// it finishes, and `pick` (the web's Save As) also names the file and chooses the format.
 pub(crate) fn open(app: &mut VectorcraftApp, action: &str, f: &'static Format, path: &str, pick: bool) -> Value {
+    open_with(app, action, f, path, pick, None)
+}
+
+/// The web's Save As dialog filled with `name`, a numbered name Save suggested from the document's
+/// file name `base` because another open document has that name. OK checks the name again while it
+/// is still the suggestion, in whichever format.
+pub(crate) fn open_suggested(app: &mut VectorcraftApp, action: &str, f: &'static Format, base: &str, name: &str) -> Value {
+    open_with(app, action, f, name, true, Some(base))
+}
+
+fn open_with(app: &mut VectorcraftApp, action: &str, f: &'static Format, path: &str, pick: bool, suggested_from: Option<&str>) -> Value {
     let Some(ctx) = app.ui_ctx.clone() else { return json!({ "pending": Value::Null }) };
     let formats: Vec<&'static str> = match (pick, SaveMode::of(action)) {
         (false, _) => vec![],
@@ -590,6 +601,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, action: &str, f: &'static Format, p
     values.insert("__shownFormat".into(), json!(f.id));
     values.insert("path".into(), json!(path));
     values.insert("format".into(), json!(f.id));
+    if let Some(base) = suggested_from {
+        values.insert("__suggestedFrom".into(), json!(base));
+        values.insert("__suggested".into(), json!(path));
+    }
     let menus = Arc::new(menus);
     let legacy = is_legacy(f.id, values.get("aiVersion").and_then(Value::as_str));
     let mut fields = form::fields_of(&params(f, &menus, legacy), &values);
@@ -623,6 +638,13 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     let pick = fields.bool("__pick").unwrap_or(false);
     let path = if pick { with_extension(path.trim(), f) } else { path };
+    // The numbered name Save suggested, kept as suggested (only its extension may follow the
+    // format): the file's own name it counts up from.
+    let suggested_from = fields
+        .text("__suggestedFrom")
+        .zip(fields.text("__suggested"))
+        .filter(|(_, name)| pick && fileio::file_stem(name) == fileio::file_stem(&path))
+        .map(|(base, _)| base.to_string());
     let legacy = legacy_ai(fields);
     let d = form::json_of(&params(f, &Arc::new(Menus::default()), legacy), fields);
     // Only the options the file reads: a `.ai` file's version takes its own (when the document's
@@ -668,10 +690,17 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         }
     }
     let action = action.clone();
-    Ok(Some(Box::new(move |app: &mut VectorcraftApp| match SaveMode::of(&action) {
-        Some(mode) if own_dialog(f) => crate::io::ask_format_options(app, mode, f, &path),
-        Some(mode) => crate::io::save(app, mode, &json!({ "path": path, "format": f.id, "options": options }), false),
-        None => Err(format!("`{action}` is no save command")),
+    Ok(Some(Box::new(move |app: &mut VectorcraftApp| {
+        if let Some(base) = &suggested_from
+            && let Some(asked) = crate::io::retake_host_name(app, base, f, &path, own_dialog(f))
+        {
+            return Ok(asked);
+        }
+        match SaveMode::of(&action) {
+            Some(mode) if own_dialog(f) => crate::io::ask_format_options(app, mode, f, &path),
+            Some(mode) => crate::io::save(app, mode, &json!({ "path": path, "format": f.id, "options": options }), false),
+            None => Err(format!("`{action}` is no save command")),
+        }
     })))
 }
 

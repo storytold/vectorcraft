@@ -59,7 +59,8 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   name and a format, and one that opened with something left out asks before it is replaced. A
   file whose name another open document already saves under opens untitled, and Save of a
   document whose name another open document also saves under asks, suggesting a numbered name
-  (`figure-2.svg`) that no open document uses. Names compare as the host
+  (`figure-2.svg`) that no open document uses. When the page opens a file under the suggested
+  name before the dialog's OK, Save asks again with the next unused name. Names compare as the host
   receives them (the last path component, trimmed). Save As and Save a Copy still ask. A PDF's
   pages never open linked in the web build.
 - **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`: Save,

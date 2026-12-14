@@ -249,6 +249,11 @@ pub(crate) struct Saves {
     pub(crate) replace_files_ok: Vec<String>,
     /// The original snapshot for the export command a confirmation runs again.
     pub(super) export_retry: Option<WriteSnapshot>,
+    /// Web: per document, the numbered file name Save suggested because another open document had
+    /// its name, with the document's own file name the numbers count up from, while the SVG Options
+    /// or Save PDF dialog that the Save As dialog's OK opened waits. The Save or Save As that comes
+    /// back with that name checks it again before it writes.
+    host_suggested: HashMap<u64, (String, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
 }
@@ -284,6 +289,7 @@ impl Saves {
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
             export_retry: None,
+            host_suggested: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
         }
@@ -1392,7 +1398,9 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
 /// format). On the web, Save without a `path` opens that dialog too when the file name it would
-/// write under is another open document's, suggesting the first unused numbered name. With
+/// write under is another open document's, suggesting the first unused numbered name; when the
+/// dialog answers with that name and another document has taken it since, it asks again with the
+/// next unused one. With
 /// `ask_options` and no options in `p`,
 /// a format picked that way that has options asks for them before anything is written (SVG
 /// Options, the Save PDF dialog, or the save options dialog: native files on Save As only, `.ai`
@@ -1419,14 +1427,32 @@ pub(super) fn save_suggesting(
     // On the web, Save asks when another open document uses the destination's file name.
     let web = is_web(app);
     let uid = app.session.active().map(|st| st.uid);
-    if mode == SaveMode::Save
-        && web
-        && p.get("path").and_then(Value::as_str).is_none()
-        && let Some(name) = host_file_name(first.path.as_deref().unwrap_or(&first.name))
+    let given = p.get("path").and_then(Value::as_str);
+    // `(base, name)`: the name to check, and the document's own file name the numbered names
+    // count up from. A suggested name the Save As dialog passed on to the SVG Options or Save PDF
+    // dialog is checked again here, since another document may have taken it while that dialog
+    // waited; the SVG Options dialog finishes the save as Save As.
+    let check = match given {
+        None if mode == SaveMode::Save => host_file_name(first.path.as_deref().unwrap_or(&first.name)).map(|name| (name.clone(), name)),
+        Some(path) if matches!(mode, SaveMode::Save | SaveMode::SaveAs) => {
+            // Kept while the save names it, so a retry after a failed write checks again; a save
+            // under another name ends it.
+            let name = host_file_name(path);
+            let suggested = uid.and_then(|uid| app.saves.host_suggested.get(&uid)).filter(|(_, s)| name.as_deref() == Some(s.as_str())).cloned();
+            if suggested.is_none()
+                && let Some(uid) = uid
+            {
+                app.saves.host_suggested.remove(&uid);
+            }
+            suggested
+        }
+        _ => None,
+    };
+    if web
+        && let Some((base, name)) = check
         && host_name_taken(app, &name, uid)
     {
-        let name = available_host_name(app, &name, first.format, uid);
-        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &name, true));
+        return Ok(suggest_host_name(app, &base, first.format, uid));
     }
     if web && ask_options && first.path.is_none() {
         return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
@@ -1461,6 +1487,34 @@ pub(super) fn save_suggesting(
     }
     let picked = with_picked_type(&name, &name, None, first.format, mode);
     finish_picked(app, mode, p, ask_options, &picked, retrying)
+}
+
+/// Opens the web's Save As dialog with the first numbered name after `base` that no other open
+/// document has.
+fn suggest_host_name(app: &mut VectorcraftApp, base: &str, f: &'static Format, uid: Option<u64>) -> Value {
+    let name = available_host_name(app, base, f, uid);
+    dialogs::save_options::open_suggested(app, SaveMode::Save.command(), f, base, &name)
+}
+
+/// Web: the Save As dialog's OK with the numbered name Save suggested from `base`, now `path` in
+/// format `f`. When another open document has taken that name since, or the new format's
+/// extension made it longer than the hosting page keeps, asks again with the next unused name
+/// that fits. Otherwise, when the SVG Options or Save PDF dialog comes before the write (`later`),
+/// the save that follows it checks the name again. `None`: the save goes on.
+pub(crate) fn retake_host_name(app: &mut VectorcraftApp, base: &str, f: &'static Format, path: &str, later: bool) -> Option<Value> {
+    if !is_web(app) {
+        return None;
+    }
+    let uid = app.session.active().map(|st| st.uid);
+    let name = host_file_name(path)?;
+    let whole = fileio::file_name(path).rsplit(['/', '\\']).next().unwrap_or_default().trim().chars().count();
+    if whole > HOST_FILE_NAME_LIMIT || host_name_taken(app, &name, uid) {
+        return Some(suggest_host_name(app, base, f, uid));
+    }
+    if later && let Some(uid) = uid {
+        app.saves.host_suggested.insert(uid, (base.to_string(), name));
+    }
+    None
 }
 
 /// Finds the first numbered file name available to this document on the hosting page.

@@ -485,6 +485,150 @@ fn a_web_save_to_a_name_another_document_saves_under_asks() {
     assert_eq!(written.first().map(|(name, _)| name.as_str()), Some("figure-3.svg"), "OK writes under the suggested name");
 }
 
+/// Opens `figure.svg` and a second document whose file name is also `figure.svg` from the page, and
+/// starts Save of the second one, which suggests `figure-2.svg`; answers the second one's index.
+fn suggesting_figure_2(app: &mut VectorcraftApp, page: &crate::services::Inbox) -> usize {
+    host_opens(app, page, "figure.svg", HOSTED_SVG);
+    host_opens(app, page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    let index = app.session.active_index().unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(app);
+    assert_eq!(dialog(app).text("path"), Some("figure-2.svg"));
+    index
+}
+
+/// The page opens `name`, and the document at `index` becomes the active one again.
+fn page_takes(app: &mut VectorcraftApp, page: &crate::services::Inbox, name: &str, index: usize) {
+    page.lock().unwrap().push((name.into(), HOSTED_SVG.to_vec()));
+    app.drain_inbox();
+    frame(app);
+    assert!(app.session.documents().iter().any(|st| st.path.as_deref() == Some(name)), "the page's file took {name}");
+    assert!(app.session.set_active(index));
+}
+
+/// The page opens a file under the name Save suggested while the Save As dialog or the SVG Options
+/// dialog after it waits: the OK writes nothing and asks again with the next unused name, which
+/// the next OK writes.
+#[test]
+fn a_suggested_name_another_document_takes_before_ok_is_asked_again() {
+    for before_svg_options in [true, false] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        if before_svg_options {
+            page_takes(&mut app, &page, "figure-2.svg", index);
+        } else {
+            ok(&mut app); // Save As opens SVG Options.
+            page_takes(&mut app, &page, "figure-2.svg", index);
+            assert_eq!(open_dialogs(&mut app), 1, "SVG Options still open");
+        }
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "before SVG Options {before_svg_options}: nothing written under the taken name");
+        assert_eq!(open_dialogs(&mut app), 1, "before SVG Options {before_svg_options}: asked again");
+        assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "before SVG Options {before_svg_options}: asks again");
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-3.svg"));
+    }
+}
+
+/// A suggested name whose extension followed a change of format is still the suggestion: it is
+/// checked in the new format and the next name keeps that format.
+#[test]
+fn a_suggested_name_in_another_format_is_checked_again() {
+    let (mut app, written, page) = hosted(true);
+    let index = suggesting_figure_2(&mut app, &page);
+    page_takes(&mut app, &page, "taken.svg", index);
+    let taken = app.session.documents().iter().find(|st| st.path.as_deref() == Some("taken.svg")).unwrap().uid;
+    app.session.document_mut(taken).unwrap().path = Some("figure-2.vectorcraft".into());
+    set(&mut app, "format", json!("vectorcraft"));
+    frame(&mut app);
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-2.vectorcraft"), "the name follows the format");
+    ok(&mut app);
+    assert!(written.borrow().is_empty(), "nothing written under the taken name");
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-3.vectorcraft"));
+}
+
+/// A suggested name at the hosting page's length limit that a longer extension pushes past it is
+/// asked about again, with the stem shortened so the whole name fits.
+#[test]
+fn a_suggested_name_a_longer_extension_pushes_past_the_limit_is_refitted() {
+    let (mut app, written, page) = hosted(true);
+    let long = format!("{}.svg", "a".repeat(260));
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    let first = app.session.documents()[0].uid;
+    app.session.document_mut(first).unwrap().path = Some(long.clone());
+    app.session.doc_mut().unwrap().path = Some(long);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    let suggested = dialog(&mut app).text("path").unwrap().to_string();
+    assert_eq!(suggested.chars().count(), 255);
+    set(&mut app, "format", json!("vectorcraft"));
+    frame(&mut app);
+    assert!(dialog(&mut app).text("path").unwrap().chars().count() > 255, "the extension made it longer");
+    ok(&mut app);
+    assert!(written.borrow().is_empty(), "nothing written under a name the page would cut");
+    let refitted = dialog(&mut app).text("path").unwrap().to_string();
+    assert_eq!(refitted.chars().count(), 255);
+    assert!(refitted.ends_with("-2.vectorcraft"), "{refitted}");
+}
+
+/// A file the page hands over with space around its name is read in the format of the name it
+/// saves back under: a `.ai` file without VectorCraft's document still asks on Save instead of
+/// sending a plain PDF back under that name.
+#[test]
+fn a_page_file_is_read_under_the_name_it_saves_back_under() {
+    let (mut app, written, page) = hosted(true);
+    let pdf = vectorcraft_testkit::pdf::pdf(&[vectorcraft_testkit::pdf::PdfPage::new(100.0, 80.0, "0 0 10 10 re f")], None);
+    host_opens(&mut app, &page, "logo.ai ", &pdf);
+    assert_eq!(app.session.active().unwrap().path, None, "{}", app.ui.status);
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "Save asks");
+    assert!(written.borrow().is_empty());
+}
+
+/// A page file whose name is longer than the page keeps opens in the format its whole name gives,
+/// untitled, so its first Save asks.
+#[test]
+fn a_page_file_with_a_name_over_the_host_limit_opens_without_a_save_path() {
+    let (mut app, _, page) = hosted(true);
+    let documents = app.session.documents().len();
+    let name = format!("{}.svg", "a".repeat(252));
+    host_opens(&mut app, &page, &name, HOSTED_SVG);
+    assert!(!app.ui.status.starts_with("Couldn't open"), "{}", app.ui.status);
+    assert_eq!(app.session.documents().len(), documents + 1, "opened as a document");
+    assert_eq!(app.session.active().unwrap().path, None, "opens untitled");
+    assert_eq!(open_dialogs(&mut app), 0);
+}
+
+/// A name typed over the suggestion is written as typed. After a canceled dialog, the next Save
+/// suggests again and writes the suggestion while no other document has it.
+#[test]
+fn a_typed_name_is_written_and_a_canceled_suggestion_is_offered_again() {
+    let (mut app, written, page) = hosted(true);
+    suggesting_figure_2(&mut app, &page);
+    set(&mut app, "path", json!("mine.svg"));
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("mine.svg"), "typed name written");
+
+    let (mut app, written, page) = hosted(true);
+    suggesting_figure_2(&mut app, &page);
+    let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+    host(&app, |h| h.cancel_by_id(&ctx, id));
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 0, "canceled");
+    assert!(written.borrow().is_empty(), "a canceled dialog writes nothing");
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-2.svg"), "suggested again");
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-2.svg"));
+}
+
 /// Save As asks before replacing a hosted EPS that opened with losses, even with a folder prefix or
 /// a trailing slash.
 #[test]
