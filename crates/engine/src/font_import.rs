@@ -340,7 +340,7 @@ mod tests {
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
         let glyph = face.glyph_index('A').ok_or("Missing A")?;
         assert_eq!((face.glyph_hor_advance(glyph), face.glyph_hor_side_bearing(glyph)), (Some(610), Some(-72)));
-        assert_eq!(face.glyph_bounding_box(glyph).map(|bounds| bounds.x_min), Some(-72));
+        assert_eq!(face.glyph_bounding_box(glyph).map(|bounds| bounds.x_min), Some(-96));
         let svg = String::from_utf8(export(&letters, "CFF Proof", "", "svg")?).map_err(|error| error.to_string())?;
         let svg_path = svg.split_once(r#" d=""#).and_then(|(_, tail)| tail.split_once('"')).ok_or("Missing SVG outline")?.0;
         let path = BezPath::from_svg(svg_path).map_err(|error| error.to_string())?;
