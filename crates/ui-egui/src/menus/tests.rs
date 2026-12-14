@@ -165,6 +165,47 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 #[test]
+fn the_type_menu_closes_a_submenu_when_its_row_scrolls_out_of_view() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const SUBMENU: &str = "Insert Break Character";
+    const CHILD: &str = "Forced Line Break";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let text = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.room(egui::vec2(800.0, 600.0)).frame();
+    menu.click("Type");
+
+    assert!(menu.seen_rect_role(SUBMENU, Role::MENU_ITEM).is_some(), "the Insert Break Character row starts visible");
+    menu.hover(SUBMENU);
+    menu.frame();
+    assert!(menu.count_named(CHILD) > 0, "hovering opens the real submenu");
+
+    let back = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).expect("the Type menu overflows");
+    let forward = menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_FORWARD).expect("the lower scrolling strip");
+    let scrolled_out = |menu: &Panel| menu.count_named(SUBMENU) == 0 || menu.rect_role(SUBMENU, Role::MENU_ITEM).bottom() <= back.bottom();
+    for _ in 0..80 {
+        menu.advance(0.1);
+        menu.frame_with(vec![egui::Event::PointerMoved(forward.center())]);
+        if scrolled_out(&menu) {
+            break;
+        }
+    }
+    assert!(scrolled_out(&menu), "the Type menu scrolled the opener outside its visible rows");
+    menu.frame();
+    assert!(menu.part_rect_role("Type", Role::MENU, craft::ui::contract::STRIP_BACK).is_some(), "the parent menu remains open");
+    assert_eq!(menu.count_named(CHILD), 0, "the submenu closes after its opener scrolls out");
+}
+
+#[test]
 fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
