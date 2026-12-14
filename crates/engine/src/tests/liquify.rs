@@ -88,10 +88,10 @@ fn a_crystallize_click_changes_only_the_nearby_part_of_a_long_path() {
     stroke(&mut s, &[(150.0, 100.0), (150.0, 100.0)], 1.0);
     let after = path(&s, id);
     let anchors = &after.subpaths[0].anchors;
-    assert!(anchors.len() > 3, "the brush subdivides the nearby part of the line");
+    let inserted: Vec<_> = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).collect();
+    assert!(inserted.len() > 1, "the brush subdivides the nearby part of the line");
     assert_eq!(anchors[0].p, Point::new(30.0, 100.0));
     assert_eq!(anchors.last().unwrap().p, Point::new(770.0, 100.0));
-    let inserted: Vec<_> = anchors.iter().skip(1).take(anchors.len() - 2).collect();
     assert!(inserted.iter().all(|anchor| (119.999..=180.001).contains(&anchor.p.x)), "{inserted:?}");
     let far = after.subpaths[0].segment(anchors.len() - 2);
     assert!((far.p3.y - far.p0.y).abs() < 1e-6 && (far.p3.y - far.p2.y).abs() < 1e-6, "{far:?}");
