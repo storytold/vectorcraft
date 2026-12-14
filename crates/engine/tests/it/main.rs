@@ -31,6 +31,7 @@ mod inline_text;
 mod interaction_paints;
 mod js_lexer_vs_scriptcheck;
 mod known_bugs;
+mod live_corner_targets;
 mod lossy_overwrite;
 mod model_based;
 mod param_keys;
