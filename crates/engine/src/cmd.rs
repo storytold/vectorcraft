@@ -7,6 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
+pub use assets::collects_art;
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
