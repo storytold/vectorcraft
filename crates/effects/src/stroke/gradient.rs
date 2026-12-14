@@ -523,6 +523,16 @@ fn mesh_marks(g: &Gradient) -> Vec<f64> {
 /// [`MAX_MESH_STOPS`], and a subpath whose mesh would hold more than [`MAX_MESH_POINTS`] points is
 /// split into meshes of fewer ribs ([`rib_pieces`]).
 pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient) -> Vec<GradientMesh> {
+    gradient_meshes_reserving(bp, rule, st, g, || true)
+}
+
+pub(crate) fn gradient_meshes_reserving(
+    bp: &BezPath,
+    rule: FillRule,
+    st: &StrokeLayer,
+    g: &Gradient,
+    mut reserve: impl FnMut() -> bool,
+) -> Vec<GradientMesh> {
     let fitted = g.fitted(MAX_MESH_STOPS);
     let across = st.gradient_mode == StrokeGradientMode::Across;
     // Along: a column at each stop (colours are linear between columns), close enough to look smooth.
@@ -542,11 +552,13 @@ pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradi
     // A mesh is a point for each row (and its two edges) on each rib: a strip with more ribs than
     // that leaves room for is split into meshes of fewer ribs.
     let per_mesh = MAX_MESH_POINTS / (us.len() + 2);
-    strips(bp, rule, st, SLICE_TOL, SLICE_MARGIN, &marks, max_dt)
-        .into_iter()
-        .filter(|ribs| ribs.len() > 1)
-        .flat_map(|ribs| rib_pieces(ribs.len(), per_mesh).into_iter().map(move |r| ribs.get(r).unwrap_or_default().to_vec()))
-        .map(|ribs| {
+    let mut meshes = Vec::new();
+    for strip in strips(bp, rule, st, SLICE_TOL, SLICE_MARGIN, &marks, max_dt).into_iter().filter(|ribs| ribs.len() > 1) {
+        for range in rib_pieces(strip.len(), per_mesh) {
+            if !reserve() {
+                return meshes;
+            }
+            let ribs = &strip[range];
             let (rows, cols) = (us.len() + 1, ribs.len() - 1);
             // Each level across: a point on each rib and the gradient position there.
             let level = |row: usize, rib: &Rib| -> (Point, f64) {
@@ -578,9 +590,10 @@ pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradi
                     points.push(MeshPoint::new(p, color, opacity, handles));
                 }
             }
-            GradientMesh { rows: rows as u32, cols: cols as u32, points }
-        })
-        .collect()
+            meshes.push(GradientMesh { rows: rows as u32, cols: cols as u32, points });
+        }
+    }
+    meshes
 }
 
 /// The ribs (index ranges of `n`, at least two) of each mesh [`gradient_meshes`] makes of a strip:

@@ -405,11 +405,26 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<crate::node::Scaling>) -> Vec<Node> {
-        let scaling = scaling.into();
-        let inv = paint_xf.inverse();
-        let pr = inv.transform_rect_bbox(region);
+        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+    }
+
+    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
+    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
+        self.place_tiles(paint_xf, region, false.into(), true)
+    }
+
+    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: crate::node::Scaling, bounded: bool) -> Option<Vec<Node>> {
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
+        if bounded
+            && !crate::live::reserve_placement_work(|| {
+                let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
+                offsets.len().saturating_mul(tile_size)
+            })
+        {
+            return None;
+        }
         let mut out = vec![];
-        for o in self.offsets_covering(pr) {
+        for o in offsets {
             let m = paint_xf * self.instance_xf(o);
             for a in &self.art {
                 let mut n = (**a).clone();
@@ -418,7 +433,7 @@ impl PatternDef {
                 out.push(n);
             }
         }
-        out
+        Some(out)
     }
 }
 

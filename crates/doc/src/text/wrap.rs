@@ -1,5 +1,6 @@
 //! Object → Text Wrap: area type flows around the wrap objects stacked above it in the same layer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{PathData, shapes};
@@ -137,9 +138,11 @@ fn work(doc: &Document, count_subpaths: bool) -> usize {
 /// Each area text object of `layer`, from the top down, with the wrap objects above it in the
 /// layer whose outlines aren't empty, topmost first, each with the shape its outline makes in
 /// document coordinates. Each wrap object's outline is made once.
-fn each_text<'a>(layer: &'a Node, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
+fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
     let mut items = vec![];
-    collect(layer, &mut items);
+    for root in roots {
+        collect(root, &mut items);
+    }
     let mut above: Vec<(&Node, WrapShape)> = vec![];
     // A wrap object below every area text object of the layer wraps none of them: its outline is
     // not made.
@@ -183,7 +186,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
 /// [`resolve_wrap`] works them out. The copying is [`wrap_work`].
 pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if let NodeKind::Text(t) = &n.kind
                 && !above.is_empty()
             {
@@ -197,7 +200,7 @@ pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a N
 /// objects whose outlines make them, bottom first. No shape is copied into text space.
 pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if matches!(n.kind, NodeKind::Text(_)) && !above.is_empty() {
                 f(n, above.iter().rev().map(|(s, _)| *s).collect());
             }
@@ -218,7 +221,7 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
         {
             continue;
         }
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if let NodeKind::Text(t) = &n.kind {
                 let shapes = shapes_of(t, above);
                 if shapes != t.wrap {
@@ -235,4 +238,45 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
         }
     }
     changed
+}
+
+/// Resolve Text Wrap in a symbol's own coordinate system. An editing layer for a group
+/// holds its members directly, so use those members as the wrap stack in that case.
+pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+    fn apply(node: &Arc<Node>, updates: &mut HashMap<NodeId, Vec<WrapShape>>, refresh: &impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+        if let Some(shapes) = updates.remove(&node.id)
+            && let NodeKind::Text(text) = &node.kind
+        {
+            let mut copy = (**node).clone();
+            let mut text = text.clone();
+            text.wrap = shapes;
+            refresh(&mut text);
+            copy.kind = NodeKind::Text(text);
+            return Some(Arc::new(copy));
+        }
+        let mut copy = None;
+        for (i, child) in node.children().into_iter().flatten().enumerate() {
+            if updates.is_empty() {
+                break;
+            }
+            if let Some(child) = apply(child, updates, refresh)
+                && let Some(children) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+        copy.map(Arc::new)
+    }
+
+    let roots = if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) };
+    let mut updates = HashMap::new();
+    each_text(roots.iter().map(Arc::as_ref), |n, above| {
+        if let NodeKind::Text(t) = &n.kind {
+            let shapes = shapes_of(t, above);
+            if shapes != t.wrap {
+                updates.insert(n.id, shapes);
+            }
+        }
+    });
+    if updates.is_empty() { None } else { apply(art, &mut updates, &refresh) }
 }

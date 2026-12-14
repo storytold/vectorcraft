@@ -969,6 +969,11 @@ pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// [`bake_appearance`], or with `outline_strokes` false [`bake_type_appearance`].
 fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    if !reserve_placement_work(|| 0) {
+        return None;
+    }
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Some(m);
     }
@@ -981,12 +986,18 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
     if crate::has_transform_art(n)
         && let Some(mut m) = reshape(doc, n, None)
     {
+        if !reserve_placement_work(|| 0) {
+            return None;
+        }
         bake_appearance_pieces(doc, &mut m, outline_strokes);
-        return Some(m);
+        return reserve_placement_work(|| 0).then_some(m);
     }
     let outlined = |i: &AppearanceItem| outline_strokes && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
     let geometric = has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
     if !geometric && !n.appearance.items.iter().any(outlined) {
+        return None;
+    }
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| paints(item)).count().saturating_add(1)) {
         return None;
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
@@ -1006,19 +1017,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
                 let outline = crate::stroke::outline_region(&ig, rule, st);
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => {
-                        let mut clip = Node::path(n.id, outline, Appearance::default());
-                        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                            *clipping = true;
-                        }
-                        let meshes = crate::stroke::gradient_meshes(&ig.to_bezpath(), rule, st, &g.gradient);
-                        let meshes = meshes.into_iter().map(|m| Node::new(n.id, NodeKind::Mesh(m)));
-                        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
-                        let mut group = Node::new(n.id, NodeKind::Group { children, clip: true });
-                        (group.opacity, group.blend) = (st.opacity, st.blend);
-                        group.appearance.effects = st.effects.clone();
-                        Arc::new(group)
-                    }
+                    Some(g) => Arc::new(bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline)?),
                     None => {
                         let effects = st.effects.clone();
                         let fill = FillLayer {
@@ -1041,6 +1040,36 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
     Some(m)
 }
 
+/// Gradient meshes clipped to the stroke outline. The clip group was reserved as a paint item.
+fn bake_gradient_stroke(
+    id: vectorcraft_doc::NodeId,
+    path: &PathData,
+    rule: FillRule,
+    stroke: &vectorcraft_doc::StrokeLayer,
+    gradient: &vectorcraft_doc::color::Gradient,
+    outline: PathData,
+) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    if !reserve_placement_work(|| 1) {
+        return None;
+    }
+    let mut clip = Node::path(id, outline, Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let meshes = crate::stroke::gradient_meshes_reserving(&path.to_bezpath(), rule, stroke, gradient, || reserve_placement_work(|| 1));
+    if !reserve_placement_work(|| 0) {
+        return None;
+    }
+    let meshes = meshes.into_iter().map(|mesh| Node::new(id, NodeKind::Mesh(mesh)));
+    let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
+    let mut group = Node::new(id, NodeKind::Group { children, clip: true });
+    (group.opacity, group.blend) = (stroke.opacity, stroke.blend);
+    group.appearance.effects = stroke.effects.clone();
+    Some(group)
+}
+
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline_strokes: bool) {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
@@ -1050,6 +1079,9 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline_strokes:
         return;
     }
     for c in n.children_mut().into_iter().flatten() {
+        if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
+            break;
+        }
         bake_appearance_pieces(doc, Arc::make_mut(c), outline_strokes);
     }
 }

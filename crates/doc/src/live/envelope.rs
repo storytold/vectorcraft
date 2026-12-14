@@ -1,4 +1,4 @@
-use super::expand::{Hooks, Outliner, Warper, map_node};
+use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use craft_geom::Homography;
@@ -837,7 +837,12 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
-    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return content.iter().map(|c| (**c).clone()).collect() };
+    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
+        if !reserve_placement_work(|| content.iter().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+            return vec![];
+        }
+        return content.iter().map(|c| (**c).clone()).collect();
+    };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
@@ -850,8 +855,9 @@ pub(super) fn expand_envelope(
         options,
         depth: 0,
         type_outlines: false,
+        prepaid: None,
     };
-    content.iter().map(|c| map_node(c, &w)).collect()
+    content.iter().map_while(|c| map_node(c, &w)).collect()
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

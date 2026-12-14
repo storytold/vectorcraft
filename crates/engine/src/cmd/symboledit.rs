@@ -11,13 +11,13 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
@@ -492,6 +492,150 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
 }
 
+/// Copy the layout passes' text changes into the existing symbol tree and resolve wrap against
+/// the shared artwork. The editing layer measures outlines and samples Repeater boundaries in
+/// its own coordinates.
+pub(crate) fn sync_text_layout(before: &Document, previous_art: &Document, d: &mut Document) -> bool {
+    fn updated(stored: &Arc<Node>, old: &Arc<Node>, edited: &Arc<Node>) -> Option<Arc<Node>> {
+        if Arc::ptr_eq(old, edited) {
+            return None;
+        }
+        let mut copy = None;
+        if let (NodeKind::Text(stored_text), NodeKind::Text(old_text), NodeKind::Text(text)) = (&stored.kind, &old.kind, &edited.kind)
+            && old_text != text
+        {
+            let mut text = text.clone();
+            text.xf = stored_text.xf;
+            if text.wrap != stored_text.wrap {
+                text.wrap.clone_from(&stored_text.wrap);
+                super::typecmd::refresh_bounds(&mut text);
+            }
+            if text != *stored_text {
+                let mut node = (**stored).clone();
+                node.kind = NodeKind::Text(text);
+                copy = Some(node);
+            }
+        }
+        if let (Some(stored_children), Some(old_children), Some(edited_children)) = (stored.children(), old.children(), edited.children()) {
+            for (i, ((child, old), edited)) in stored_children.iter().zip(old_children).zip(edited_children).enumerate() {
+                if let Some(child) = updated(child, old, edited)
+                    && let Some(children) = copy.get_or_insert_with(|| (**stored).clone()).children_mut()
+                {
+                    children[i] = child;
+                }
+            }
+        }
+        if let (Some(stored_mask), Some(old_mask), Some(edited_mask)) = (&stored.extras().mask, &old.extras().mask, &edited.extras().mask)
+            && let Some(art) = updated(&stored_mask.art, &old_mask.art, &edited_mask.art)
+            && let Some(mask) = copy.get_or_insert_with(|| (**stored).clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = art;
+        }
+        copy.map(Arc::new)
+    }
+
+    let Some(edit) = &d.symbol_edit else { return false };
+    let Some(index) = d.symbols.iter().position(|s| s.name == edit.symbol) else { return false };
+    let (Some(old), Some(edited)) = (before.node(edit.layer).and_then(Node::children), d.node(edit.layer).and_then(Node::children)) else {
+        return false;
+    };
+    let old = old.iter().filter(|n| !n.is_ruler_guide());
+    let edited = edited.iter().filter(|n| !n.is_ruler_guide());
+    let stored = &d.symbols[index].art;
+    let new = if edit.group {
+        let mut new = None;
+        for (i, ((child, old), edited)) in stored.children().into_iter().flatten().zip(old).zip(edited).enumerate() {
+            if let Some(child) = updated(child, old, edited)
+                && let Some(children) = new.get_or_insert_with(|| (**stored).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+        new.map(Arc::new)
+    } else {
+        old.zip(edited).next().and_then(|(old, edited)| updated(stored, old, edited))
+    };
+    let art_changed = new.is_some() || !previous_art.symbols.iter().any(|symbol| symbol.name == edit.symbol && Arc::ptr_eq(&symbol.art, stored));
+    if !art_changed {
+        return false;
+    }
+    let candidate = new.as_ref().unwrap_or(stored);
+    let wrapped = vectorcraft_doc::text::resolve_symbol_wrap(candidate, edit.group, super::typecmd::refresh_bounds);
+    let reflowed = reflow_definition_threads(d, wrapped.as_ref().unwrap_or(candidate));
+    let Some(new) = reflowed.or(wrapped).or(new) else { return false };
+    d.symbols[index].art = new;
+    if let Some(edit) = &mut d.symbol_edit {
+        edit.changed = true;
+    }
+    true
+}
+
+/// Use the editing layer's story when distributing text among definition frames. The two
+/// copies can use different wrap outlines, so copying individual slices can leave text overset.
+fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node>> {
+    if doc.text_threads.is_empty() {
+        return None;
+    }
+    let mut stored = HashMap::new();
+    art.walk(&mut |node| {
+        if let NodeKind::Text(t) = &node.kind
+            && !matches!(t.kind, TextKind::Point)
+        {
+            stored.insert(node.id, t.as_ref());
+        }
+    });
+    let mut updates = HashMap::new();
+    // A thread can cross the editing layer. Reflow each uninterrupted run of frames that the
+    // definition owns, using its existing continuation and keeping its text within those frames.
+    let spans = doc.text_threads.iter().flat_map(|ids| ids.split(|id| !stored.contains_key(id)));
+    for ids in spans.filter(|ids| ids.len() >= 2) {
+        let Some(source): Option<Vec<_>> = ids
+            .iter()
+            .map(|id| match &doc.node(*id)?.kind {
+                NodeKind::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect()
+        else {
+            continue;
+        };
+        let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        let fragment = TypeFragment {
+            runs: vectorcraft_text::thread::story(&source),
+            paras: vectorcraft_text::thread::story_paras(&source, &[]),
+            ruby: vectorcraft_text::thread::story_ruby(&source),
+        };
+        for ((id, frame), (part, lead)) in
+            ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
+        {
+            if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
+                updates.insert(*id, next);
+            }
+        }
+    }
+    replace_thread_frames(art, &mut updates)
+}
+
+fn replace_thread_frames(art: &Arc<Node>, updates: &mut HashMap<NodeId, TextObject>) -> Option<Arc<Node>> {
+    if updates.is_empty() {
+        return None;
+    }
+    if let Some(text) = updates.remove(&art.id) {
+        let mut node = (**art).clone();
+        node.kind = NodeKind::Text(Box::new(text));
+        return Some(Arc::new(node));
+    }
+    let mut copy = None;
+    for (i, child) in art.children().into_iter().flatten().enumerate() {
+        if let Some(child) = replace_thread_frames(child, updates)
+            && let Some(children) = copy.get_or_insert_with(|| (**art).clone()).children_mut()
+        {
+            children[i] = child;
+        }
+    }
+    copy.map(Arc::new)
+}
+
 /// Write the editing layer's art back into the symbol (called after every edit, with the document
 /// as it was before); each instance of a dynamic symbol keeps its appearance changes to the objects
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
@@ -566,9 +710,72 @@ pub(crate) fn sync(before: &Document, d: &mut Document) -> Result<()> {
             }
         }
     }
+    let art = &mut d.symbols[index].art;
+    if let Some(wrapped) = vectorcraft_doc::text::resolve_symbol_wrap(art, group, super::typecmd::refresh_bounds) {
+        *art = wrapped;
+    }
     if let Some(e) = d.symbol_edit.as_mut() {
         e.changed = true;
         e.group = group;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    #[test]
+    fn review_symbol_writeback_reflows_the_story_with_definition_wrap() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let story = "word ".repeat(14);
+        let first = doc.alloc_id();
+        let second = doc.alloc_id();
+        let frame = |id, text, x, height| {
+            let mut t = TextObject::point(Point::new(x, 0.0), text, Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let first_frame = frame(first, "", 0.0, 32.0);
+        let second_frame = frame(second, "", 170.0, 150.0);
+        let mut obstacle = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 105.0, 40.0)), Appearance::default_art());
+        obstacle.extras_mut().wrap = Some(Default::default());
+        let root = Node::group(doc.alloc_id(), vec![Arc::new(first_frame.clone()), Arc::new(second_frame.clone()), Arc::new(obstacle.clone())]);
+        doc.symbols.push(Symbol { name: "Threaded".into(), dynamic: false, art: Arc::new(root) });
+        let xf = Affine::rotate(0.35);
+        obstacle.transform(Affine::translate((0.0, 100.0)), false);
+        for mut part in [first_frame, second_frame, obstacle] {
+            part.transform(xf, false);
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.symbol_edit = Some(SymbolEdit {
+            symbol: "Threaded".into(),
+            layer,
+            instance: None,
+            xf,
+            group: true,
+            changed: false,
+            back_isolation: None,
+            back_layer: None,
+        });
+        doc.text_threads.push(vec![first, second]);
+        let before = doc.clone();
+        let Some(NodeKind::Text(t)) = doc.node_mut(first).map(|n| &mut n.kind) else { panic!("frame") };
+        t.runs = TextObject::point(Point::ZERO, &story, Default::default()).runs;
+        super::super::textwrap::refresh(&before, &mut doc);
+        super::super::threads::reflow(&before, &mut doc);
+        let plain = |node: &Node| match &node.kind {
+            NodeKind::Text(t) => t.plain_text(),
+            _ => panic!("text frame"),
+        };
+        assert!(!plain(doc.node(first).unwrap()).is_empty(), "the first editing frame has space");
+        assert!(sync_text_layout(&before, &before, &mut doc));
+        let stored = doc.symbols[0].art.children().unwrap();
+        assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
+        assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
+        assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
 }

@@ -21,15 +21,33 @@ pub(crate) fn previews_run() -> usize {
 
 /// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
 fn refresh_repeater_dependents(st: &mut crate::DocState, before: &Document) {
-    if !cmd::repeater::refresh_backdrops(before, Arc::make_mut(&mut st.doc)) {
-        return;
-    }
-    if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), before, Arc::make_mut(&mut st.doc)) {
-        st.inline_resolved = Some((st.doc.clone(), m));
-    }
-    cmd::textwrap::refresh(before, Arc::make_mut(&mut st.doc));
-    if !st.doc.text_threads.is_empty() {
-        cmd::threads::reflow(before, Arc::make_mut(&mut st.doc));
+    let same_symbol_editor = st.doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
+    let mut previous = None;
+    // Refreshed symbol and mask art can change other boundaries' paint. Settle the resulting
+    // samples and layouts in the same edit, with the draw-depth limit bounding feedback.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let baseline = previous.as_deref().unwrap_or(before);
+        let sampled = cmd::repeater::refresh_backdrops(baseline, Arc::make_mut(&mut st.doc));
+        if !sampled && previous.is_none() {
+            return;
+        }
+        let editing = (same_symbol_editor || st.doc.mask_edit.is_some()).then(|| st.doc.clone());
+        if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), baseline, Arc::make_mut(&mut st.doc)) {
+            st.inline_resolved = Some((st.doc.clone(), m));
+        }
+        let doc = Arc::make_mut(&mut st.doc);
+        cmd::textwrap::refresh(baseline, doc);
+        if !doc.text_threads.is_empty() {
+            cmd::threads::reflow(baseline, doc);
+        }
+        let Some(editing) = editing else { return };
+        let mask_changed = cmd::maskedit::sync(doc);
+        // Opening the editor can resample the placed copy. Only edits within that session write back.
+        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&editing, baseline, doc);
+        if !mask_changed && !symbol_changed {
+            return;
+        }
+        previous = Some(editing);
     }
 }
 
@@ -192,7 +210,7 @@ impl Session {
                     }
                     // Symbol editing: the symbol follows its art on the editing layer, before
                     // inline graphics follow their symbols.
-                    let mut symbol_synced =
+                    let symbol_synced =
                         if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(()) };
                     // Inline graphics in text follow their symbols.
                     let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), &before, Arc::make_mut(&mut st.doc));
@@ -202,40 +220,32 @@ impl Session {
                     let synced = st.doc.symbol_edit.is_some().then(|| st.doc.clone());
                     // Text Wrap: area type follows its wrap objects; then threads re-flow.
                     cmd::textwrap::refresh(&before, Arc::make_mut(&mut st.doc));
-                    // Type in no thread numbers its list paragraphs from 1 (before the mask copies
-                    // its editing layer's art).
+                    // Type in no thread numbers its list paragraphs from 1.
                     cmd::threads::restart_unthreaded_counts(&mut st.doc);
-                    // Opacity-mask editing: the mask follows its art on the editing layer.
-                    if st.doc.mask_edit.is_some() {
-                        cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
-                    }
                     // Threaded text re-flows when any of its frames changed.
                     if !st.doc.text_threads.is_empty() {
                         cmd::threads::reflow(&before, Arc::make_mut(&mut st.doc));
                     }
-                    // Symbol editing: the symbol also takes the text wrap, list numbering and
-                    // re-flow those passes gave its editing layer; when that changes the symbol, its
-                    // inline graphics follow it and the threads they are in re-flow.
+                    // Opacity-mask editing: the mask follows the final layout on its editing layer.
+                    if st.doc.mask_edit.is_some() {
+                        cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
+                    }
+                    // Write back list numbering and reflow using the shared symbol's wrap shapes.
+                    // When the definition changes, its inline graphics and their threads follow.
                     let editing = st.doc.symbol_edit.as_ref().map(|e| e.layer);
                     if let Some(synced) = &synced
                         && symbol_synced.is_ok()
                         && editing.is_some()
                         && before.symbol_edit.as_ref().map(|e| e.layer) == editing
+                        && cmd::symboledit::sync_text_layout(synced, &before, Arc::make_mut(&mut st.doc))
                     {
-                        let art =
-                            |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
-                        let old = art(&st.doc);
-                        symbol_synced = cmd::symboledit::sync(synced, Arc::make_mut(&mut st.doc));
-                        let new = art(&st.doc);
-                        if symbol_synced.is_ok() && !matches!((&old, &new), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
-                            let resynced = st.doc.clone();
-                            let last = resolved.as_ref().or(st.inline_resolved.as_ref());
-                            if let Some(m) = cmd::inline::refresh(last, synced, Arc::make_mut(&mut st.doc)) {
-                                resolved = Some((st.doc.clone(), m));
-                            }
-                            if !st.doc.text_threads.is_empty() {
-                                cmd::threads::reflow(&resynced, Arc::make_mut(&mut st.doc));
-                            }
+                        let resynced = st.doc.clone();
+                        let last = resolved.as_ref().or(st.inline_resolved.as_ref());
+                        if let Some(m) = cmd::inline::refresh(last, synced, Arc::make_mut(&mut st.doc)) {
+                            resolved = Some((st.doc.clone(), m));
+                        }
+                        if !st.doc.text_threads.is_empty() {
+                            cmd::threads::reflow(&resynced, Arc::make_mut(&mut st.doc));
                         }
                     }
                     // Asset Export: assets let go of deleted art.
@@ -247,8 +257,7 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
-                    refresh_repeater_dependents(st, &before);
-                    if let Err(e) = symbol_synced {
+                    if let Err(e) = symbol_synced.map(|()| refresh_repeater_dependents(st, &before)) {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.

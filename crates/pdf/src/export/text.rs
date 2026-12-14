@@ -1,6 +1,7 @@
 use craft_geom::Point;
 
-use super::exporter::{GlyphLine, MAX_INLINE_DEPTH, blend, in_range, norm, to_path, writable, xf};
+use super::MAX_INLINE_DEPTH;
+use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, ListMarker, Mark, Node,
@@ -14,9 +15,8 @@ impl Exporter<'_> {
     /// write no glyph.
     pub(super) fn text(&mut self, s: &mut Surface, n: &Node, t: &TextObject, page: Rect) {
         let doc = self.doc;
-        let resolved = doc.inline_resolved(t);
+        let (resolved, layout) = super::text_layout(doc, t);
         let t = &*resolved;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // The object's own fills and strokes paint the whole outline: those below the Characters
         // row under the characters, the others over them.

@@ -2332,7 +2332,7 @@ fn paragraph_indents_check_every_entry_and_skip_a_change_that_changes_nothing() 
 /// carries none. Flowing the story and opening a file both set it.
 #[test]
 fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
-    let leads = |texts: &[&str], continues: &[bool]| first_para_leads(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), continues);
+    let leads = |texts: &[&str], continues: &[bool]| first_para_leads(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), continues, None);
     assert_eq!(leads(&["時", "々す"], &[false, true]), [None, Some('時')]);
     assert_eq!(leads(&["時", "々", "々"], &[false, true, true]), [None, Some('時'), Some('時')]);
     assert_eq!(leads(&["時\nか\u{3099}", "ゝ"], &[false, true]), [None, Some('か')]);
@@ -2371,11 +2371,34 @@ fn continued_frame_leads_go_through_each_frame_once() {
     texts.extend(std::iter::repeat_n("々\u{2028}".to_string(), n - 1));
     let continues: Vec<bool> = (0..n).map(|k| k > 0).collect();
     let before = lead_scans();
-    let leads = first_para_leads(&texts, &continues);
+    let leads = first_para_leads(&texts, &continues, None);
     assert!(lead_scans() - before <= n, "{} frame texts gone through for {n} frames", lead_scans() - before);
     assert_eq!(leads.first(), Some(&None));
     assert!(leads.iter().skip(1).all(|l| *l == Some('時')));
     // A paragraph break stops the carry, and a frame that starts a paragraph carries nothing.
-    let leads = first_para_leads(&["時".into(), "々\nす".into(), "々".into(), "日".into(), "々".into()], &[false, true, true, false, true]);
+    let leads = first_para_leads(&["時".into(), "々\nす".into(), "々".into(), "日".into(), "々".into()], &[false, true, true, false, true], None);
     assert_eq!(leads, [None, Some('時'), Some('す'), None, Some('日')]);
+}
+
+#[test]
+fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
+    let (mut session, a, b) = setup();
+    session.execute("text.thread.create", &json!({})).unwrap();
+    let before = (*session.doc().unwrap().doc).clone();
+    let mut doc = before.clone();
+    let (a, b) = (NodeId(a), NodeId(b));
+    let layer = doc.default_layer().unwrap();
+    // A layout refresh can change a frame without changing what fits.
+    doc.node_mut(a).unwrap().name = Some("First frame".into());
+    let mask_art = super::super::maskedit::mask_group(doc.layers[0].children().unwrap().clone());
+    let object = doc.alloc_id();
+    let mut host = Node::group(object, vec![]);
+    host.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+    doc.layers.push(std::sync::Arc::new(host));
+    doc.mask_edit = Some(vectorcraft_doc::MaskEdit { object, layer });
+    let editing = doc.clone();
+    reflow(&before, &mut doc);
+    assert!(!super::super::maskedit::sync(&mut doc), "a settled thread must leave the stored mask art alone");
+    assert!(doc.mask_edit.is_some());
+    assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
 }

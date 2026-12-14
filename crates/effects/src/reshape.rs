@@ -2550,9 +2550,12 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     let guides = members.split_off(Node::guide_run_start(&members));
     let original = Node::group(art.id, members);
     let mut made = copy_cost(&original);
+    let mut nodes = original.count_with_masks();
+    if !vectorcraft_doc::live::reserve_placement_work(|| nodes) {
+        return made;
+    }
     let mut drawn = original.clone();
     without_guides(&mut drawn);
-    let mut nodes = original.count_with_masks();
     let one = drawn.count_with_masks();
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
@@ -2562,7 +2565,7 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
             break;
         }
         nodes = nodes.saturating_add(one);
-        if nodes > crate::distort::MAX_COPY_OBJECTS {
+        if nodes > crate::distort::MAX_COPY_OBJECTS || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
         let mut copy = drawn.clone();
@@ -2594,16 +2597,23 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
 /// each copy, before its cost is counted ([`keep_listed`]). Returns what the copies cost, the
 /// original included.
 fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, kept: Kept) -> Budget {
-    let mut made = Budget::of(path).plus(effects_cost(leaf, path));
+    let mut made = Budget::of(path);
+    if !vectorcraft_doc::live::reserve_placement_work(|| leaf.count_with_masks().saturating_add(1)) {
+        return made;
+    }
+    made = made.plus(effects_cost(leaf, path));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(leaf.clone())];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
         xf *= m;
-        // A copy scaled up is drawn with more lines.
-        let moved = path.transformed(xf);
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
+        if !vectorcraft_doc::live::reserve_placement_work(|| leaf.count_with_masks()) {
+            break;
+        }
+        // A copy scaled up is drawn with more lines.
+        let moved = path.transformed(xf);
         let mut copy = leaf.clone();
         copy.transform(xf, scaling);
         keep_listed(&mut copy, kept);
@@ -2650,6 +2660,9 @@ fn paint_leaf(
     let pieces = vectorcraft_plugins::effect::apply_painted(plugin, params, &path, bounds, rule, paints, doc)?;
     let mut made = pieces.iter().map(|p| piece_cost(&p.path)).fold(Budget { anchors: 0, lines: 0 }, Budget::plus);
     if !budget.fits(made) {
+        return None;
+    }
+    if !vectorcraft_doc::live::reserve_placement_work(|| pieces.len().saturating_add(1)) {
         return None;
     }
     let mut children = Vec::with_capacity(pieces.len());
@@ -2794,6 +2807,9 @@ fn paint_piece(
     if !budget.fits(made) {
         return None;
     }
+    if !vectorcraft_doc::live::reserve_placement_work(|| pieces.len().saturating_add(1)) {
+        return None;
+    }
     let mut children = vec![];
     for p in pieces.iter() {
         let gives = match item {
@@ -2910,12 +2926,17 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     // The pieces replace the leaf's own geometry (counted in `used`): each plain piece costs that
     // geometry again, and each transformed fill or stroke what its paths cost.
     let cost = Budget::of(&path);
-    *used = used.minus(cost);
     let mut pieces: Vec<Arc<Node>> = vec![];
     let mut plain: Vec<AppearanceItem> = vec![];
     // Which items become a transformed piece of their own; every other run of items is one plain piece.
     let transformed: Vec<bool> = original.appearance.items.iter().map(item_makes_piece).collect();
     // The number of pieces after item `i` in paint order: each costs at least the leaf's geometry.
+    if !vectorcraft_doc::live::reserve_placement_work(|| {
+        1 + (0..transformed.len()).filter(|&i| transformed[i] || i == 0 || transformed[i - 1]).count()
+    }) {
+        return;
+    }
+    *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
         let fx = item.effects();
@@ -4039,6 +4060,9 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             copy_placed(Arc::make_mut(c), m, copies, scaling, room);
             continue;
         }
+        if !vectorcraft_doc::live::reserve_placement_work(|| c.count_with_masks().saturating_add(usize::from(copies > 0))) {
+            return;
+        }
         let src = (**c).clone();
         let placed = |xf: Affine| {
             let mut one = src.clone();
@@ -4078,6 +4102,9 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(placed(Affine::IDENTITY))];
         let mut xf = Affine::IDENTITY;
         for _ in 0..copies.min(*room) {
+            if !vectorcraft_doc::live::reserve_placement_work(|| src.count_with_masks()) {
+                break;
+            }
             xf *= m;
             let copy = placed(xf);
             if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {

@@ -256,30 +256,39 @@ pub(crate) fn follow_history(st: &mut crate::DocState, was: Option<NodeId>) {
 }
 
 /// Write the editing layer's art into the object's mask (called after every edit). Leaves the
-/// mode when the object or the layer is gone (e.g. deleted).
-pub(crate) fn sync(d: &mut Document) {
-    let Some(me) = d.mask_edit else { return };
+/// mode when the object or the layer is gone (e.g. deleted). Returns whether mask art changed.
+pub(crate) fn sync(d: &mut Document) -> bool {
+    let Some(me) = d.mask_edit else { return false };
     // The layer's art: ruler guides on it are not part of the mask.
     let art: Option<Vec<Arc<Node>>> =
         d.node(me.layer).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect());
-    let (Some(art), true) = (art, d.node(me.object).is_some_and(|n| n.extras().mask.is_some())) else {
+    let stored = d.node(me.object).and_then(|n| n.extras().mask.as_deref());
+    let (Some(art), Some(stored)) = (art, stored) else {
         d.mask_edit = None;
         let _ = d.remove_edit_layer(me.layer);
-        return;
+        return false;
     };
     let new_art = match art.as_slice() {
+        [one] if Arc::ptr_eq(&stored.art, one) => return false,
         [one] => one.clone(),
         // Several objects (or none): a group, so the mask keeps one art node.
-        many => Arc::new(mask_group(many.to_vec())),
+        many => {
+            if is_mask_group(&stored.art)
+                && stored
+                    .art
+                    .children()
+                    .is_some_and(|children| children.len() == many.len() && children.iter().zip(many).all(|(a, b)| Arc::ptr_eq(a, b)))
+            {
+                return false;
+            }
+            Arc::new(mask_group(art))
+        }
     };
-    if let Some(m) = d.node(me.object).and_then(|n| n.extras().mask.as_ref())
-        && Arc::ptr_eq(&m.art, &new_art)
-    {
-        return;
-    }
     if let Some(m) = d.node_mut(me.object).and_then(|n| n.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = new_art;
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

@@ -1682,3 +1682,36 @@ fn review_separation_preserves_enclosing_repeat_layout() {
         }
     }
 }
+
+#[test]
+fn separation_uses_the_paint_of_a_symbol_inside_a_warp() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{NodeId, Symbol};
+
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let shape = Node::path(NodeId(10), shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0)), Appearance::basic(black, Paint::None, 0.0));
+    let ink = Symbol { name: "Ink".into(), dynamic: false, art: Arc::new(shape) };
+    for stain in [Paint::None, red] {
+        let mut stamp = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: ink.name.clone(), xf: kurbo::Affine::IDENTITY });
+        stamp.appearance.set_fill(stain.clone());
+        let warp = Node::new(
+            NodeId(12),
+            NodeKind::Envelope {
+                content: vec![Arc::new(stamp)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(kurbo::Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut d = over_cyan(vec![warp]);
+        d.symbols.push(ink.clone());
+        let options = PrintOptions { settings: settings(json!({"output":{"mode":"separations","overprintBlack":true}})), ..Default::default() };
+        let region = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cyan = render_region(&plan(&d, &options).unwrap().plates[0], region, 1.0);
+        assert!(cyan.over_white(5, 25)[0] < 100, "the backdrop keeps its cyan outside the warp");
+        assert_eq!(cyan.over_white(20, 25)[0] > 200, !stain.is_none(), "only the red symbol knocks out the cyan");
+    }
+}

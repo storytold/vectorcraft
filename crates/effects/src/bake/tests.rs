@@ -669,6 +669,45 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
 }
 
 #[test]
+fn review_envelope_reserves_transform_copies_before_baking() {
+    use vectorcraft_doc::live::Hooks;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let render = |budget| {
+        let art = transformed(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0, json!({"moveH": 10, "copies": 8, "strokes": true}));
+        let envelope = Node::new(
+            NodeId(51),
+            NodeKind::Envelope {
+                content: vec![Arc::new(art)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            },
+        );
+        let copies = std::cell::Cell::new(0);
+        let appearance = |n: &Node| {
+            let output = bake_appearance(None, n);
+            if n.id == NodeId(50) && crate::has_transform_art(n) {
+                copies.set(output.as_ref().map_or(0, |node| baked_paths(node).len()));
+            }
+            output
+        };
+        let mut left = budget;
+        let group =
+            vectorcraft_doc::live::expanded_group_charged(&envelope, Hooks { appearance: Some(&appearance), ..Default::default() }, &mut left);
+        (group, left, copies.get())
+    };
+    let (refused, left, copies) = render(8);
+    assert!(refused.is_none());
+    assert_eq!(copies, 0, "the hook must stop before returning unbudgeted transform copies");
+    assert!(left < 8, "work already performed is charged even when the hook refuses");
+    let (placed, _, copies) = render(100);
+    assert!(placed.is_some() && copies > 8, "the full transform appearance fits with enough capacity");
+}
+
+#[test]
 fn a_baked_transform_copy_keeps_its_moved_pattern() {
     let paint = Paint::Pattern { pattern: "p".into(), xf: craft_geom::Affine::IDENTITY };
     let n = transformed(paint, Paint::None, 0.0, json!({"moveH": 30, "copies": 1, "patterns": true}));

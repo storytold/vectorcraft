@@ -51,6 +51,16 @@ pub(crate) use nodes::{KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJE
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
 
+/// Layout against the document's current inline symbol dimensions.
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    (text, layout)
+}
+
+/// How deep inline graphics nest before they are left out.
+pub(crate) const MAX_INLINE_DEPTH: u32 = 4;
+
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it

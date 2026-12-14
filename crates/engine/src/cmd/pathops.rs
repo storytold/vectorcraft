@@ -729,6 +729,24 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
 }
 
+/// Normalizing a replaced contour or removing it from a different parent can change how an
+/// untouched contour contributes to a NonZero boundary.
+fn check_nonzero_members(d: &Document, roots: &[NodeId], destination: Option<NodeId>, label: &str) -> Result<()> {
+    let selected: BTreeSet<_> = roots.iter().copied().collect();
+    let parents: BTreeSet<_> = roots.iter().filter_map(|id| d.parent_of(*id)).collect();
+    for id in parents {
+        let Some(NodeKind::Compound { children, rule: FillRule::NonZero }) = d.node(id).map(|n| &n.kind) else { continue };
+        let boundary = d
+            .parent_of(id)
+            .and_then(|p| d.node(p))
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == id)));
+        if (Some(id) == destination || boundary) && children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
+            return Err(EngineError::Other(format!("{label}: select all paths in the compound boundary")));
+        }
+    }
+    Ok(())
+}
+
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let shape_mode =
         matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
@@ -743,17 +761,11 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let label = pf_label(op);
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     let (ids, no_area) = s.edit(label, |d, sel| {
-        let compound = roots.last().and_then(|id| d.parent_of(*id)).and_then(|id| d.node(id));
+        let parent = roots.last().and_then(|id| d.parent_of(*id));
+        let compound = parent.and_then(|id| d.node(id));
         let into_compound = shape_mode && compound.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
-        if shape_mode
-            && let Some(NodeKind::Compound { children, rule: FillRule::NonZero }) = compound.map(|n| &n.kind)
-        {
-            // Pathfinder normalizes winding for standalone shapes. The replacement could then
-            // change how an untouched contour contributes to this compound's NonZero fill.
-            let selected: BTreeSet<_> = roots.iter().copied().collect();
-            if children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
-                return Err(EngineError::Other(format!("{label}: select all paths in the compound boundary")));
-            }
+        if shape_mode {
+            check_nonzero_members(d, &roots, parent, label)?;
         }
         // Build the stack (back → front); names are separate from paint/style identity.
         let mut no_area = false;

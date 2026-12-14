@@ -508,8 +508,10 @@ mod tests {
         let h = RepeaterHandles::of(&d, &s).unwrap();
         // 5 points right moves the gap's middle by 5: the gap grows by 10.
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(5.0, -2.0)), json!({ "ids": [id.0], "spaceX": 20.0, "spaceY": 6.0 }));
-        // Far left, the step stops short of nothing.
-        assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(-100.0, 0.0))["spaceX"], json!(-9.99));
+        // Far left, the step stops at the smallest representable allowed pitch.
+        let space = h.options(RepeaterPart::Spacing, Vec2::new(-100.0, 0.0))["spaceX"].as_f64().unwrap();
+        let pitch = h.grid.extent_w + space;
+        assert!(pitch >= MIN_STEP && pitch - MIN_STEP <= h.grid.extent_w.next_up() - h.grid.extent_w);
         // Half a step across is a 50% shift.
         assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
         assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
