@@ -124,6 +124,8 @@ pub struct Prefs {
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Space pans with pointer motion alone instead of requiring a drag, off by default.
+    pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
     /// tool active before comes back; a quick press chooses the tool for good.
     pub hold_tool_keys: bool,
@@ -679,6 +681,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
+            pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,
             key_hold_delay: KEY_HOLD_DELAY,

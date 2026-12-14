@@ -268,6 +268,12 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
     w.automated |= app.automation_is_acting();
+    // Length fields parse bare numbers using this row. Keep it current unless it was edited here.
+    let key = "numbersWithoutUnitsArePoints";
+    let points = app.session.prefs.numbers_without_units_are_points;
+    if w.source.get::<bool>(key) != Some(points) {
+        w.read_external(key, &json!(points));
+    }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     let mut state = std::mem::take(&mut w.state);

@@ -382,6 +382,8 @@ The tests run on Linux, macOS and Windows. On Windows, paths are written with `\
 
 ## Tests
 
+Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
+
 - `cargo xtask test` runs the workspace's unit and integration tests with
   [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
   otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
