@@ -385,6 +385,24 @@ fn scatter_is_deterministic_and_randomised() {
     assert_ne!(stroke_pieces(&doc, &private, &p, &stroke(1.0)), a1);
     keep_stroke_seed_names(&mut doc, &std::collections::BTreeMap::from([(b.name, private.name.clone())]));
     assert_eq!(stroke_pieces(&doc, &private, &p, &stroke(1.0)), a1);
+    for (aliases, expected) in [
+        (serde_json::json!({ "Scatter": "original seed", "unrelated": 17 }), "original seed"),
+        (serde_json::json!({ "Scatter": 17 }), "Scatter"),
+        (serde_json::json!([]), "Scatter"),
+    ] {
+        let mut doc = Document::new(1.0, 1.0);
+        doc.unknown.insert(SEED_NAMES.into(), aliases.clone());
+        let mut source = private.clone();
+        source.name = "Scatter".into();
+        let before = stroke_pieces(&doc, &source, &p, &stroke(1.0));
+        keep_stroke_seed_names(&mut doc, &std::collections::BTreeMap::from([(source.name.clone(), private.name.clone())]));
+        assert_eq!(doc.unknown[SEED_NAMES][&private.name], expected);
+        for (key, value) in aliases.as_object().into_iter().flatten() {
+            assert_eq!(&doc.unknown[SEED_NAMES][key], value);
+        }
+        assert_eq!(stroke_pieces(&doc, &source, &p, &stroke(1.0)), before);
+        assert_eq!(stroke_pieces(&doc, &private, &p, &stroke(1.0)), before);
+    }
     let ys: Vec<f64> = a1.iter().map(|n| n.geometric_bounds().unwrap().center().y).collect();
     assert!(ys.iter().any(|y| y.abs() > 0.5), "scatter offsets copies: {ys:?}");
 }
@@ -3445,4 +3463,46 @@ fn expanding_applies_object_transparency_once_to_the_whole_replacement() {
             assert_eq!(n.appearance.fill().unwrap().visible, !hidden, "expansion leaves the source intact");
         }
     }
+}
+
+#[test]
+fn lookup_prepares_only_requested_mounted_brushes() {
+    use vectorcraft_doc::placed_document::{PageBox, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+    let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let mut doc = Document::new(20.0, 20.0);
+    let mut source = doc.clone();
+    let mut small = calli(0.0, 100.0, 10.0);
+    small.name = "Pen".into();
+    let mut large = calli(0.0, 100.0, 20.0);
+    large.name = "Pen".into();
+    let mut unrelated = calli(0.0, 100.0, 30.0);
+    unrelated.name = "Pen 2".into();
+    source.unknown.insert(DOC_KEY.into(), json!([small, large, unrelated]));
+    let placement = |key: &str| PlacedDocument {
+        link: LinkInfo::new("mounted-brushes.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let original = placement("lookup-source");
+    let alias = placement("lookup-mask");
+    let blob = ImageBlob::new("application/json", vec![4, 2]);
+    prime(&original, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![]), frame));
+    doc.images.insert(original.key.clone(), blob);
+    crate::scope_placed_brushes(&mut doc);
+    doc.mount_placed_resources([original.clone()]);
+    doc.mount_placed_aliases(&doc.clone(), [(original.key, alias)]);
+    let lookup = BrushLookup::default();
+    assert!(lookup.get(&doc, "3 pt. Round").is_some());
+    assert!(lookup.mounted.borrow().is_empty(), "a host brush leaves both mounted libraries untouched");
+    let name = "placed:lookup-mask/Pen 3";
+    let brush = lookup.get(&doc, name).unwrap();
+    assert_eq!(brush.kind, large.kind);
+    assert!(Arc::ptr_eq(&brush, &lookup.get(&doc, name).unwrap()));
+    assert_eq!(lookup.mounted.borrow().keys().collect::<Vec<_>>(), [name], "only the requested brush is retained");
 }

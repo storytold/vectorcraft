@@ -83,6 +83,7 @@ impl Deps {
 }
 
 struct TileEntry {
+    brush_plate: Option<vectorcraft_doc::BrushPlate>,
     art: Vec<Arc<Node>>,
     /// `None` for art that shows only itself.
     deps: Option<Deps>,
@@ -257,6 +258,7 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
         ink: f.ink,
         plates: f.plates,
         unseparated: f.unseparated,
+        brush_plate: f.brush_plate,
         neutral_marks: f.neutral_editor_marks,
         editor_reference: f.editor_reference,
         editor_probe: f.editor_probe,
@@ -272,6 +274,7 @@ struct TileDraw<'a> {
     ink: Ink,
     plates: Option<&'a crate::proof::PlateLut>,
     unseparated: Option<&'a Document>,
+    brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     neutral_marks: bool,
     editor_reference: u8,
     editor_probe: Option<u8>,
@@ -330,6 +333,7 @@ fn rasterize_as<T>(
             unseparated_art: None,
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
+            brush_plate: tile.brush_plate,
             blended_editor_marks: None,
             editor_probe: tile.editor_probe,
             blending_editor_marks: tile.blending_editor_marks,
@@ -425,7 +429,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             tiles
                 .get(key, t)
                 .filter(|e| {
-                    e.params == params
+                    e.brush_plate.as_ref() == f.brush_plate
+                        && e.params == params
                         && same_art(&e.art, &def.art)
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
@@ -500,6 +505,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 let tiles = &mut c.tiles[ink.index()];
                 let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + w as usize * h as usize * 4);
                 let entry = TileEntry {
+                    brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
                     deps,
                     cms: Arc::downgrade(&cms),

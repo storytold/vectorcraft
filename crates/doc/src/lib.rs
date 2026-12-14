@@ -180,8 +180,34 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The ink conversion applied to generated brush art in a prepared print plate.
+#[derive(Clone)]
+pub struct BrushPlate(Arc<dyn Fn(&mut Node) + Send + Sync>);
+
+impl BrushPlate {
+    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(convert))
+    }
+
+    pub fn convert(&self, piece: &mut Node) {
+        (self.0)(piece);
+    }
+}
+
+impl std::fmt::Debug for BrushPlate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrushPlate")
+    }
+}
+
+impl PartialEq for BrushPlate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -411,6 +437,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Placement reads retained by a prepared document while its mounted resources are in use.
+    #[serde(skip)]
+    placed_reads: placed_document::PlacedReads,
+    /// Ink conversion for brushes evaluated when drawing this print plate. Never saved.
+    #[serde(skip)]
+    pub brush_plate: Option<BrushPlate>,
 }
 
 fn ppi72() -> f64 {

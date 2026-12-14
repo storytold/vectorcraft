@@ -94,6 +94,11 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// The source stroke paints of this instance's overrides, in the same order, while drawing
+    /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
+    pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain when this instance's colors have been separated for a print plate.
+    pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
     /// As an envelope with margins in Edit Contents, the margins its strokes gave when Edit Contents
     /// began ([`crate::live::EnvelopeOptions::bounds_margin`]).
     pub envelope_edit_margin: Option<[f32; 4]>,
@@ -169,6 +174,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    plate_override_strokes: None,
+    plate_stain: None,
     envelope_edit_margin: None,
     pixel_aligned: false,
     color_mask: None,

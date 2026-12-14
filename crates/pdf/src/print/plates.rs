@@ -2,9 +2,12 @@
 //! colour (and image pixel) replaced by the grey of that ink's coverage. An image placed from a
 //! DCS file prints its own plates ([`vectorcraft_doc::separated`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use vectorcraft_brush::BrushLookup;
+use vectorcraft_brush::serde_json::{Value, to_value};
 use vectorcraft_color::cms::{self, Cms, Model, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
@@ -12,7 +15,11 @@ use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_ink
 use vectorcraft_doc::overprint::{
     DiscardWhite, colorized_shown_key, darken_overprints, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image, refuses_colorize,
 };
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind, PatternDef, SYMBOL_SIZES, Symbol, cancel};
+use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::{
+    AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, Symbol, cancel,
+};
 
 use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
 
@@ -97,56 +104,41 @@ fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
     }
 }
 
-/// Separates colours into inks as the job's colour options say.
-pub(crate) struct Separator<'a> {
-    pub doc: &'a Document,
+/// The color conversion shared by stored artwork and brush pieces generated while drawing.
+struct PlateColors {
     cms: Arc<Cms>,
-    set: &'a PrintSettings,
-    mask_brushes: MaskBrushes,
-    /// The inks whose own options convert them to process ([`InkSettings::convert_to_process`]).
-    converted: HashSet<&'a str>,
-    /// The plates are written as PostScript, which has no blending modes.
-    postscript: bool,
+    intent: cms::Intent,
+    preserve_numbers: bool,
+    spots_to_process: bool,
+    converted: HashSet<String>,
 }
 
-impl<'a> Separator<'a> {
-    pub fn new(doc: &'a Document, set: &'a PrintSettings, postscript: bool) -> Self {
-        let converted = ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name).collect();
-        Self { doc, cms: separation_cms(doc, set), set, converted, postscript, mask_brushes: MaskBrushes::new(doc) }
-    }
-
-    /// Whether colors linked to swatch `name` print as process inks: every swatch but
-    /// Registration with Convert All Spot Colors to Process, else the inks converted one by one.
-    /// A link to a process swatch separates as its color either way.
+impl PlateColors {
+    /// Registration always prints on every ink. Other spot colors can convert to process.
     fn converts(&self, name: &str) -> bool {
-        name != REGISTRATION && (self.set.output.spots_to_process || self.converted.contains(name))
+        name != REGISTRATION && (self.spots_to_process || self.converted.contains(name))
     }
 
     /// How much of ink `plate` colour `c` (with swatch link `link`) prints, 0..1.
-    fn ink(&self, plate: &str, c: &Color, link: Link) -> f32 {
-        let color = &self.set.color;
-        // Spot colors as process lose their link; Registration always keeps its.
+    fn ink(&self, doc: &Document, plate: &str, c: &Color, link: Link) -> f32 {
         let link = link.filter(|(name, _)| !self.converts(name));
         // Without Preserve Numbers, CMYK colours are separated again from their appearance.
         let lab;
-        let c = if !color.preserve_numbers && matches!(c, Color::Cmyk { .. }) {
-            lab = self.cms.convert(c, Model::Lab, color.intent);
+        let c = if !self.preserve_numbers && matches!(c, Color::Cmyk { .. }) {
+            lab = self.cms.convert(c, Model::Lab, self.intent);
             &lab
         } else {
             c
         };
-        inks(self.doc, &self.cms, c, link, color.intent).on_plate(plate)
+        inks(doc, &self.cms, c, link, self.intent).on_plate(plate)
     }
 
-    /// [`Self::ink`] of a colour that prints process plates `plates` with its spot tint
-    /// ([`stop_inks`]): the spot plate prints the tint and the process plates print `plates`. When
-    /// its spot ink prints as process, each process plate prints `plates` layered with the spot
-    /// tint's process equivalent, as a separated image's plates layer
-    /// ([`vectorcraft_doc::separated::Separated::coverage_as`]).
-    fn stop_ink(&self, plate: &str, c: &Color, link: Link, plates: StopPlates) -> f32 {
-        let own = stop_inks(self.doc, &self.cms, c, link, plates, self.set.color.intent);
+    /// A stop can print a spot tint alongside its own process plates. Converting that spot to
+    /// process layers its equivalent over the stop's process coverage.
+    fn stop_ink(&self, doc: &Document, plate: &str, c: &Color, link: Link, plates: StopPlates) -> f32 {
+        let own = stop_inks(doc, &self.cms, c, link, plates, self.intent);
         let (Some(_), Some((name, tint))) = (plates, own.spot.as_ref()) else {
-            return self.ink(plate, c, link);
+            return self.ink(doc, plate, c, link);
         };
         if !self.converts(name) {
             return own.on_plate(plate);
@@ -154,19 +146,61 @@ impl<'a> Separator<'a> {
         let Some(i) = cms::PROCESS_PLATES.iter().position(|p| *p == plate) else {
             return 0.0;
         };
-        let spot = spot_color(self.doc, name).map_or(0.0, |s| self.ink(plate, &s.tinted(*tint), None));
+        let spot = spot_color(doc, name).map_or(0.0, |s| self.ink(doc, plate, &s.tinted(*tint), None));
         1.0 - (1.0 - own.cmyk[i]) * (1.0 - spot)
     }
 
-    /// Recolour `n`'s subtree as plate `plate`: the grey of each colour's coverage, unlinked and
-    /// without process plates.
-    pub fn node(&self, plate: &str, n: &mut Node) {
+    /// Recolour the artwork to the gray of each color's coverage. Mask luminance stays in source colors.
+    fn node(&self, doc: &Document, plate: &str, n: &mut Node) {
         visit_node_colors(n, &mut |c, swatch, tint, plates| {
-            *c = Color::Gray { k: self.stop_ink(plate, c, swatch.as_deref().map(|s| (s, *tint)), *plates) };
+            *c = Color::Gray { k: self.stop_ink(doc, plate, c, swatch.as_deref().map(|s| (s, *tint)), *plates) };
             *swatch = None;
             *tint = 1.0;
             *plates = None;
         });
+    }
+}
+
+/// Separates colours into inks as the job's colour options say.
+pub(super) struct Separator<'a> {
+    pub doc: &'a Document,
+    colors: Arc<PlateColors>,
+    mask_brushes: std::cell::OnceCell<MaskBrushes>,
+    brush_swatches: std::cell::OnceCell<Arc<Document>>,
+    /// The plates are written as PostScript, which has no blending modes.
+    postscript: bool,
+}
+
+impl<'a> Separator<'a> {
+    pub fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Self {
+        let colors = PlateColors {
+            cms: separation_cms(doc, set),
+            intent: set.color.intent,
+            preserve_numbers: set.color.preserve_numbers,
+            spots_to_process: set.output.spots_to_process,
+            converted: ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name.to_owned()).collect(),
+        };
+        Self { doc, colors: Arc::new(colors), mask_brushes: Default::default(), brush_swatches: Default::default(), postscript }
+    }
+
+    pub(super) fn node(&self, plate: &str, n: &mut Node) {
+        self.colors.node(self.doc, plate, n);
+    }
+
+    fn brush_plate(&self, plate: &str) -> vectorcraft_doc::BrushPlate {
+        let colors = self.colors.clone();
+        let swatches = self
+            .brush_swatches
+            .get_or_init(|| {
+                let mut doc = Document::new(1.0, 1.0);
+                doc.swatches.clone_from(&self.doc.swatches);
+                doc.swatch_groups.clone_from(&self.doc.swatch_groups);
+                doc.spot_use_lab = self.doc.spot_use_lab;
+                Arc::new(doc)
+            })
+            .clone();
+        let plate = plate.to_owned();
+        vectorcraft_doc::BrushPlate::new(move |piece| colors.node(&swatches, &plate, piece))
     }
 
     /// Whether paint `p` puts none of ink `plate` down: a solid color, a gradient whose every stop
@@ -180,7 +214,7 @@ impl<'a> Separator<'a> {
     fn no_ink(&self, plate: &str, p: &Paint) -> bool {
         match p {
             Paint::Solid { color, swatch, tint } => {
-                self.none(color, self.process(swatch.as_deref()), self.ink(plate, color, swatch.as_deref().map(|s| (s, *tint))))
+                self.none(color, self.process(swatch.as_deref()), self.colors.ink(self.doc, plate, color, swatch.as_deref().map(|s| (s, *tint))))
             }
             Paint::Gradient(g) => match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
                 Some(f) => f.points.iter().all(|pt| self.point_none(plate, &pt.color)),
@@ -204,14 +238,14 @@ impl<'a> Separator<'a> {
 
     /// Whether gradient stop `s` puts none of ink `plate` down, as [`Self::no_ink`] says.
     fn stop_none(&self, plate: &str, s: &GradientStop) -> bool {
-        let ink = self.stop_ink(plate, &s.color, s.swatch.as_deref().map(|n| (n, s.tint)), s.plates);
+        let ink = self.colors.stop_ink(self.doc, plate, &s.color, s.swatch.as_deref().map(|n| (n, s.tint)), s.plates);
         self.none(&s.color, s.plates.is_none() && self.process(s.swatch.as_deref()), ink)
     }
 
     /// Whether a freeform gradient's point of color `c` puts none of ink `plate` down, as
     /// [`Self::no_ink`] says.
     fn point_none(&self, plate: &str, c: &Color) -> bool {
-        self.none(c, true, self.ink(plate, c, None))
+        self.none(c, true, self.colors.ink(self.doc, plate, c, None))
     }
 
     /// On a PostScript plate, make paper white the stops and points of overprinting gradient `p`
@@ -252,7 +286,7 @@ impl<'a> Separator<'a> {
     /// draws, the PostScript writer leaves out the image's paper-white pixels and draws the row.
     /// A colorized image that does not overprint as a whole, or whose pixels don't take its color
     /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate.
-    fn clear_inkless_overprints(&self, plate: &str, a: &mut Arc<Node>, discard_white: &DiscardWhite) {
+    fn clear_inkless_overprints(&self, plate: &str, a: &mut Arc<Node>, discard_white: &DiscardWhite, brushes: Option<(&Document, &BrushLookup)>) {
         let inkless = |overprint: bool, p: &Paint| overprint && !p.is_none() && !discard_white.discards(p) && self.no_ink(plate, p);
         let n = Arc::make_mut(a);
         let whole = image_overprints_whole(n, discard_white, &self.doc.images);
@@ -261,6 +295,14 @@ impl<'a> Separator<'a> {
         }
         let image = whole && n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p));
         for it in &mut n.appearance.items {
+            // The stroke paint alone cannot tell whether the generated brush lays down ink.
+            if let AppearanceItem::Stroke(st) = it
+                && st.overprint
+                && let Some(name) = st.brush.as_deref()
+                && brushes.is_some_and(|(doc, lookup)| lookup.get(doc, name).is_some())
+            {
+                continue;
+            }
             if it.overprint() && discard_white.discards(it.paint()) {
                 *it.overprint_mut() = false;
             }
@@ -294,13 +336,13 @@ impl<'a> Separator<'a> {
             }
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.clear_inkless_overprints(plate, c, discard_white);
+            self.clear_inkless_overprints(plate, c, discard_white, brushes);
         }
     }
 
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
-    /// ink's coverage. Overprinting fills and strokes darken, so where they have none of this
-    /// ink the plate below shows through instead of being knocked out.
+    /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
+    /// darken so the underlying plate shows through where they have none of this ink.
     pub fn plate(&self, plate: &str) -> Document {
         self.plate_inner(plate, false)
     }
@@ -314,16 +356,24 @@ impl<'a> Separator<'a> {
     }
 
     fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
-        let mut d = self.doc.clone();
-        let discard_white = DiscardWhite::printing(&d, |n| !self.converts(n));
+        let mask_brushes = self.mask_brushes.get_or_init(|| MaskBrushes::new(self.doc));
+        let source = mask_brushes.with_placed_art(self.doc);
+        let mut d = source.as_ref().clone();
+        let discard_white = DiscardWhite::printing(&d, |n| !self.colors.converts(n));
         let mut colorized = BTreeMap::new();
-        let mut masks = MaskArt::new(self.doc, &self.mask_brushes);
+        let mut masks = MaskArt::new(&source, mask_brushes);
+        let brushes = BrushLookup::default();
+        let deferred_brushes = (!self.postscript).then_some((source.as_ref(), &brushes));
         let nodes = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
         for n in nodes {
             keep_mask_pixels(n, &mut masks);
-            self.clear_inkless_overprints(plate, n, &discard_white);
+            self.clear_inkless_overprints(plate, n, &discard_white, deferred_brushes);
             darken_overprints(n, &discard_white, &d.images);
-            self.node(plate, Arc::make_mut(n));
+            let node = Arc::make_mut(n);
+            if deferred_brushes.is_some() {
+                keep_brush_paints(node);
+            }
+            self.node(plate, node);
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
         // A colorized image's pixels say where its color prints, on every plate, and a mask's say
@@ -337,14 +387,14 @@ impl<'a> Separator<'a> {
         }
         // A DCS file's image prints its own plates: a spot plate on its ink when the job prints
         // that ink as a spot ink, else as its process equivalent.
-        let spots: BTreeSet<String> = plates(self.doc).into_iter().filter(|p| p.spot && !self.converts(&p.name)).map(|p| p.name).collect();
+        let spots: BTreeSet<String> = plates(self.doc).into_iter().filter(|p| p.spot && !self.colors.converts(&p.name)).map(|p| p.name).collect();
         let own = |name: &str| spots.contains(name);
         // A spot plate printing as process prints as the document's swatch of its ink does, when
         // there is one; else as the process equivalent its file gives.
         let equivalent = |p: &vectorcraft_doc::separated::InkPlate| match self.doc.swatch(&p.name).and_then(|w| Some((w.paint.color()?, w.spot))) {
             Some((c, spot)) => {
                 let c = self.doc.linked_color(c, spot);
-                cms::PROCESS_PLATES.map(|q| self.ink(q, &c, None))
+                cms::PROCESS_PLATES.map(|q| self.colors.ink(self.doc, q, &c, None))
             }
             None => p.cmyk,
         };
@@ -366,7 +416,7 @@ impl<'a> Separator<'a> {
             }
             let gray = blob.map_rgb(|[r, g, b]| {
                 let rgb = |v: u8| v as f32 / 255.0;
-                let v = (255.0 * (1.0 - self.ink(plate, &Color::rgb(rgb(r), rgb(g), rgb(b)), None))).round() as u8;
+                let v = (255.0 * (1.0 - self.colors.ink(self.doc, plate, &Color::rgb(rgb(r), rgb(g), rgb(b)), None))).round() as u8;
                 [v; 3]
             });
             if let Some(gray) = gray {
@@ -375,17 +425,44 @@ impl<'a> Separator<'a> {
         }
         d.images.extend(kept);
         masks.finish(&mut d);
-        // Every colour is a grey now: nothing to separate on the way out.
+        // The separated artwork uses RGB gray values. Masks retain their source colors.
         d.color_mode = ColorMode::Rgb;
+        d.brush_plate = (!self.postscript).then(|| self.brush_plate(plate));
         d
+    }
+}
+
+/// Retain inputs to brush colorization before the plate converts them.
+fn keep_brush_paints(node: &mut Node) {
+    if node.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())) {
+        for item in &mut node.appearance.items {
+            if let AppearanceItem::Stroke(st) = item
+                && st.brush.is_some()
+                && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
+            {
+                st.plate_source = Some(Box::new(st.paint.clone()));
+            }
+        }
+    }
+    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+        let overrides = &node.extras().symbol_overrides;
+        if overrides.iter().any(|o| o.stroke.is_some()) {
+            let strokes = overrides.iter().map(|o| o.stroke.clone()).collect();
+            node.extras_mut().plate_override_strokes = Some(strokes);
+        }
+        if vectorcraft_doc::symbol_overrides::stain(node).is_some() {
+            node.extras_mut().plate_stain = Some(Box::new(node.appearance.fill_paint()));
+        }
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        keep_brush_paints(Arc::make_mut(child));
     }
 }
 
 /// Point the colorized images in `n`'s subtree at private keys, collecting the mapping in
 /// `keys`. A colorized image with a color mask is separated as it shows: its masked pixels
-/// ([`Document::shown_image`]). An image whose pixels it shows in `images` don't take its colorize
-/// paint ([`ImageBlob::takes_colorize`]) loses the paint instead, and is separated as the image it
-/// shows.
+/// ([`Document::shown_image`]). When the displayed pixels cannot take colorization
+/// ([`ImageBlob::takes_colorize`]), the displayed image is separated without the paint.
 /// Those in an opacity mask's art ([`keep_mask_pixels`]) are kept too.
 fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, keys: &mut BTreeMap<String, String>, taken: &mut BTreeSet<String>) {
     if !is_colorized_image(n) && n.children().is_none_or(|ch| ch.is_empty()) {
@@ -427,21 +504,25 @@ fn keep_mask_pixels(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     }
 }
 
-/// Copies referenced definitions once, preserving sharing and cycles without expanding art.
+const SYMBOL_METADATA: [&str; 5] = [SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_SIZES];
+
+/// Copies named definitions once per plate, preserving sharing and cycles.
 struct MaskArt<'a> {
     doc: &'a Document,
     taken: BTreeSet<String>,
     symbol_defs: BTreeMap<&'a str, &'a Symbol>,
     pattern_defs: BTreeMap<&'a str, &'a PatternDef>,
     brush_resources: &'a MaskBrushes,
+    copy_ids: Option<CopiedArtIds>,
     images: BTreeMap<String, ImageBlob>,
     image_keys: BTreeMap<String, String>,
     symbols: BTreeMap<String, String>,
-    pending: Vec<String>,
+    pending: Vec<(String, Symbol)>,
     patterns: BTreeMap<String, String>,
-    pending_patterns: Vec<String>,
+    pending_patterns: Vec<PatternDef>,
     brushes: BTreeMap<String, String>,
-    pending_brushes: Vec<String>,
+    pending_brushes: Vec<(usize, vectorcraft_brush::Brush)>,
+    placements: BTreeMap<String, PlacedDocument>,
 }
 
 struct MaskBrushes {
@@ -469,6 +550,28 @@ impl MaskBrushes {
         }
         Self { definitions, stored_slots, indices, masked }
     }
+
+    /// Include placements kept in raw brush art in the same resource preparation as layer art.
+    fn with_placed_art<'a>(&self, doc: &'a Document) -> Cow<'a, Document> {
+        let mut placements = Vec::new();
+        let mut seen = BTreeSet::new();
+        for art in self.definitions.iter().flat_map(|brush| brush.art()) {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+                if let NodeKind::PlacedDocument(placed) = &node.kind
+                    && doc.mounted_placement(placed).is_none()
+                    && seen.insert(placed.key.as_str())
+                {
+                    placements.push(placed.as_ref().clone());
+                }
+            });
+        }
+        if placements.is_empty() {
+            return Cow::Borrowed(doc);
+        }
+        let mut prepared = doc.clone();
+        prepared.mount_placed_resources(placements);
+        Cow::Owned(prepared)
+    }
 }
 
 impl<'a> MaskArt<'a> {
@@ -485,11 +588,16 @@ impl<'a> MaskArt<'a> {
         // would silently make it resolve to unrelated art in the returned document.
         let mut taken: BTreeSet<String> =
             doc.images.keys().cloned().chain(doc.symbols.iter().map(|s| s.name.clone())).chain(doc.patterns.iter().map(|p| p.name.clone())).collect();
-        if let Some(sizes) = doc.unknown.get(SYMBOL_SIZES).and_then(|value| value.as_object()) {
-            taken.extend(sizes.keys().cloned());
+        for field in SYMBOL_METADATA.into_iter().chain([vectorcraft_brush::SEED_NAMES]) {
+            if let Some(entries) = doc.unknown.get(field).and_then(Value::as_object) {
+                taken.extend(entries.keys().cloned());
+            }
         }
         let brushes = &brush_resources.definitions;
         taken.extend(brushes.iter().map(|brush| brush.name.clone()));
+        if let Some(entries) = doc.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array) {
+            taken.extend(entries.iter().filter_map(|entry| entry.get("name")?.as_str()).map(str::to_owned));
+        }
         let roots = doc
             .layers
             .iter()
@@ -500,38 +608,7 @@ impl<'a> MaskArt<'a> {
             .map(Arc::as_ref)
             .chain(brushes.iter().flat_map(|brush| brush.art()));
         for root in roots {
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
-                match &node.kind {
-                    NodeKind::Image(image) => {
-                        taken.insert(image.key.clone());
-                    }
-                    NodeKind::PlacedDocument(placed) => {
-                        taken.insert(placed.key.clone());
-                    }
-                    NodeKind::SymbolInstance { symbol, .. } => {
-                        taken.insert(symbol.clone());
-                    }
-                    NodeKind::Text(text) => {
-                        taken.extend(text.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
-                    }
-                    _ => {}
-                }
-                if let Some(mask) = &node.extras().color_mask {
-                    taken.insert(mask.key.clone());
-                }
-                for item in &node.appearance.items {
-                    if let AppearanceItem::Stroke(stroke) = item
-                        && let Some(brush) = &stroke.brush
-                    {
-                        taken.insert(brush.clone());
-                    }
-                }
-                for paint in vectorcraft_doc::swatches::node_paints(node).chain(vectorcraft_doc::swatches::override_paints(node)) {
-                    if let Paint::Pattern { pattern, .. } = paint {
-                        taken.insert(pattern.clone());
-                    }
-                }
-            });
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| reserve_node_names(node, &mut taken));
         }
         Self {
             doc,
@@ -539,6 +616,7 @@ impl<'a> MaskArt<'a> {
             symbol_defs,
             pattern_defs,
             brush_resources,
+            copy_ids: None,
             images: BTreeMap::new(),
             image_keys: BTreeMap::new(),
             symbols: BTreeMap::new(),
@@ -547,114 +625,225 @@ impl<'a> MaskArt<'a> {
             pending_patterns: vec![],
             brushes: BTreeMap::new(),
             pending_brushes: vec![],
+            placements: BTreeMap::new(),
         }
     }
 
     fn symbol(&mut self, name: &mut String) {
-        if !self.symbol_defs.contains_key(name.as_str()) {
-            return;
+        if let Some(private) = self.symbols.get(name) {
+            name.clone_from(private);
+        } else if let Some(source) = self.symbol_defs.get(name.as_str()) {
+            let mut symbol = (*source).clone();
+            if self.number_copy(std::slice::from_mut(&mut symbol.art)) {
+                symbol.name = self.private_name(name);
+                self.symbols.insert(name.clone(), symbol.name.clone());
+                let source = std::mem::replace(name, symbol.name.clone());
+                self.pending.push((source, symbol));
+            }
         }
-        if !self.symbols.contains_key(name) {
-            let key = private_key(name, "opacity-mask", |n| self.taken.contains(n));
-            self.taken.insert(key.clone());
-            self.symbols.insert(name.clone(), key);
-            self.pending.push(name.clone());
-        }
-        *name = self.symbols[name].clone();
     }
 
     fn paint(&mut self, paint: &mut Paint) {
-        let Paint::Pattern { pattern, .. } = paint else { return };
-        if !self.pattern_defs.contains_key(pattern.as_str()) {
+        let Paint::Pattern { pattern, .. } = paint else {
             return;
+        };
+        if let Some(private) = self.patterns.get(pattern) {
+            pattern.clone_from(private);
+        } else if let Some(source) = self.pattern_defs.get(pattern.as_str()) {
+            let mut tile = (*source).clone();
+            if self.number_copy(&mut tile.art) {
+                tile.name = self.private_name(pattern);
+                self.patterns.insert(pattern.clone(), tile.name.clone());
+                pattern.clone_from(&tile.name);
+                self.pending_patterns.push(tile);
+            }
         }
-        if !self.patterns.contains_key(pattern) {
-            let key = private_key(pattern, "opacity-mask", |n| self.taken.contains(n));
-            self.taken.insert(key.clone());
-            self.patterns.insert(pattern.clone(), key);
-            self.pending_patterns.push(pattern.clone());
-        }
-        *pattern = self.patterns[pattern].clone();
     }
 
     fn brush(&mut self, name: &mut String) {
-        let Some(&index) = self.brush_resources.indices.get(name.as_str()) else { return };
-        if self.brush_resources.definitions[index].art().is_empty() {
+        if let Some(private) = self.brushes.get(name) {
+            name.clone_from(private);
             return;
         }
-        let private = self.brushes.entry(name.clone()).or_insert_with(|| {
-            let key = private_key(name, "opacity-mask", |key| self.taken.contains(key));
+        let Some(&index) = self.brush_resources.indices.get(name.as_str()) else {
+            return;
+        };
+        let original = &self.brush_resources.definitions[index];
+        let mut roots: Vec<_> = original.art().into_iter().cloned().map(Arc::new).collect();
+        if !roots.is_empty() && self.number_copy(&mut roots) {
+            let mut brush = original.clone();
+            for (node, art) in brush.art_mut().into_iter().zip(roots) {
+                *node = Arc::unwrap_or_clone(art);
+            }
+            brush.name = self.private_name(name);
+            self.brushes.insert(name.clone(), brush.name.clone());
+            name.clone_from(&brush.name);
+            self.pending_brushes.push((index, brush));
+        }
+    }
+
+    fn private_name(&mut self, source: &str) -> String {
+        let key = private_key(source, "opacity-mask", |n| self.taken.contains(n));
+        self.taken.insert(key.clone());
+        key
+    }
+
+    /// Keep the placement intact so drawing uses the linked document's own resources. The
+    /// writers expand it on demand under this private key, where its pixels are still original.
+    fn placed(&mut self, placed: &mut PlacedDocument) {
+        if !self.doc.images.contains_key(&placed.key) {
+            return;
+        }
+        let private = self.placements.entry(placed.key.clone()).or_insert_with(|| {
+            let key = private_key(&placed.key, "opacity-mask", |key| {
+                let prefix = format!("{RESOURCE_PREFIX}{key}/");
+                self.taken.contains(key) || self.taken.range(prefix.clone()..).next().is_some_and(|name| name.starts_with(&prefix))
+            });
             self.taken.insert(key.clone());
-            self.pending_brushes.push(name.clone());
-            key
+            PlacedDocument { key, ..placed.clone() }
         });
-        name.clone_from(private);
+        placed.key.clone_from(&private.key);
     }
 
     fn finish(mut self, d: &mut Document) {
-        let mut updated_brushes = BTreeMap::new();
+        let mut updated_brushes = vec![];
         for &index in &self.brush_resources.masked {
-            let mut brush = self.brush_resources.definitions[index].clone();
+            let original = &self.brush_resources.definitions[index];
+            let mut brush = original.clone();
             for node in brush.art_mut() {
                 let mut art = Arc::new(node.clone());
                 keep_mask_pixels(&mut art, &mut self);
                 *node = Arc::unwrap_or_clone(art);
             }
-            updated_brushes.insert(index, brush);
+            if brush != *original {
+                updated_brushes.push((index, brush));
+            }
         }
+        let private_brushes = self.copy_pending(d);
+        if let Some(entries) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+            // Copy the source slot before updating it for ordinary artwork. Its mask references
+            // may differ from those in the private brush.
+            for (index, brush) in private_brushes {
+                let mut raw = entries[self.brush_resources.stored_slots[index]].clone();
+                if patch_brush(&mut raw, &self.brush_resources.definitions[index], &brush) {
+                    entries.push(raw);
+                }
+            }
+            for (index, brush) in updated_brushes {
+                let raw = &mut entries[self.brush_resources.stored_slots[index]];
+                patch_brush(raw, &self.brush_resources.definitions[index], &brush);
+            }
+        }
+        vectorcraft_brush::keep_stroke_seed_names(d, &self.brushes);
+        d.images.extend(self.images);
+        if let Some(ids) = self.copy_ids {
+            ids.finish(d);
+        }
+        d.mount_placed_aliases(self.doc, self.placements);
+    }
+
+    fn copy_pending(&mut self, d: &mut Document) -> Vec<(usize, vectorcraft_brush::Brush)> {
         let mut private_brushes = vec![];
         while !self.pending.is_empty() || !self.pending_patterns.is_empty() || !self.pending_brushes.is_empty() {
-            if let Some(source) = self.pending.pop()
-                && let Some(&original) = self.symbol_defs.get(source.as_str())
-            {
-                let mut symbol = original.clone();
-                symbol.name = self.symbols[&source].clone();
-                keep_mask_art(&mut symbol.art, &mut self);
-                // Keep the original 9-slice guides and instance settings.
-                d.set_symbol_registration(&symbol.name, self.doc.symbol_registration(&source));
-                d.set_symbol_export_type(&symbol.name, self.doc.symbol_export_type(&source));
-                d.set_symbol_nine_slice(&symbol.name, self.doc.symbol_nine_slice(&source));
-                d.set_symbol_pixel_aligned(&symbol.name, self.doc.symbol_pixel_aligned(&source));
-                if let Some(sizes) = d.unknown.get_mut(SYMBOL_SIZES).and_then(|value| value.as_object_mut())
-                    && let Some(size) = sizes.get(&source).cloned()
-                {
-                    sizes.insert(symbol.name.clone(), size);
+            if let Some((source, mut symbol)) = self.pending.pop() {
+                keep_mask_art(&mut symbol.art, self);
+                for field in SYMBOL_METADATA {
+                    if let Some(entries) = d.unknown.get_mut(field).and_then(Value::as_object_mut)
+                        && let Some(value) = entries.get(&source).cloned()
+                    {
+                        entries.insert(symbol.name.clone(), value);
+                    }
                 }
                 d.symbols.push(symbol);
-            } else if let Some(source) = self.pending_patterns.pop()
-                && let Some(&original) = self.pattern_defs.get(source.as_str())
-            {
-                let mut pattern = original.clone();
-                pattern.name = self.patterns[&source].clone();
+            } else if let Some(mut pattern) = self.pending_patterns.pop() {
                 for art in &mut pattern.art {
-                    keep_mask_art(art, &mut self);
+                    keep_mask_art(art, self);
                 }
                 d.patterns.push(pattern);
-            } else if let Some(source) = self.pending_brushes.pop() {
-                let mut brush = self.brush_resources.definitions[self.brush_resources.indices[&source]].clone();
-                brush.name.clone_from(&self.brushes[&source]);
+            } else if let Some((index, mut brush)) = self.pending_brushes.pop() {
                 for node in brush.art_mut() {
                     let mut art = Arc::new(node.clone());
-                    keep_mask_art(&mut art, &mut self);
+                    keep_mask_art(&mut art, self);
                     *node = Arc::unwrap_or_clone(art);
                 }
-                private_brushes.push(brush);
+                private_brushes.push((index, brush));
             }
         }
-        if (!updated_brushes.is_empty() || !private_brushes.is_empty())
-            && let Some(entries) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(|value| value.as_array_mut())
-        {
-            use vectorcraft_brush::serde_json::to_value;
-            for (index, brush) in updated_brushes {
-                if let (Some(entry), Ok(value)) = (entries.get_mut(self.brush_resources.stored_slots[index]), to_value(&brush)) {
-                    *entry = value;
+        private_brushes
+    }
+
+    fn number_copy(&mut self, art: &mut [Arc<Node>]) -> bool {
+        let unmounted = || self.brush_resources.definitions.iter().flat_map(|brush| brush.art());
+        self.copy_ids.get_or_insert_with(|| CopiedArtIds::new(self.doc, unmounted())).number_with_gaps(art, self.doc, unmounted())
+    }
+}
+
+/// Apply only the changes made during mask preparation. Brush parsing normalizes known fields
+/// and discards unknown ones, so writing the parsed brush would change unrelated data.
+fn patch_brush(raw: &mut Value, original: &vectorcraft_brush::Brush, updated: &vectorcraft_brush::Brush) -> bool {
+    let (Ok(before), Ok(after)) = (to_value(original), to_value(updated)) else {
+        return false;
+    };
+    patch_value(raw, &before, after);
+    true
+}
+
+fn patch_value(raw: &mut Value, before: &Value, after: Value) {
+    if *before == after {
+        return;
+    }
+    match (raw, before, after) {
+        (Value::Object(raw), Value::Object(before), Value::Object(after)) => {
+            raw.retain(|key, _| !before.contains_key(key) || after.contains_key(key));
+            for (key, value) in after {
+                if let Some(old) = before.get(&key) {
+                    if *old != value {
+                        patch_value(raw.entry(key).or_insert(Value::Null), old, value);
+                    }
+                } else {
+                    raw.insert(key, value);
                 }
             }
-            entries.extend(private_brushes.into_iter().filter_map(|brush| to_value(brush).ok()));
-            vectorcraft_brush::stored_art::StoredArt::persist_ids(d);
-            vectorcraft_brush::keep_stroke_seed_names(d, &self.brushes);
         }
-        d.images.extend(self.images);
+        (Value::Array(raw), Value::Array(before), Value::Array(after)) if raw.len() == before.len() && before.len() == after.len() => {
+            for ((raw, before), after) in raw.iter_mut().zip(before).zip(after) {
+                patch_value(raw, before, after);
+            }
+        }
+        (raw, _, after) => *raw = after,
+    }
+}
+
+fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
+    match &node.kind {
+        NodeKind::Image(image) => {
+            taken.insert(image.key.clone());
+        }
+        NodeKind::PlacedDocument(placed) => {
+            taken.insert(placed.key.clone());
+        }
+        NodeKind::SymbolInstance { symbol, .. } => {
+            taken.insert(symbol.clone());
+        }
+        NodeKind::Text(text) => {
+            taken.extend(text.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
+        }
+        _ => {}
+    }
+    if let Some(mask) = &node.extras().color_mask {
+        taken.insert(mask.key.clone());
+    }
+    for item in &node.appearance.items {
+        if let AppearanceItem::Stroke(stroke) = item
+            && let Some(brush) = &stroke.brush
+        {
+            taken.insert(brush.clone());
+        }
+    }
+    for paint in vectorcraft_doc::swatches::node_paints(node).chain(vectorcraft_doc::swatches::override_paints(node)) {
+        if let Paint::Pattern { pattern, .. } = paint {
+            taken.insert(pattern.clone());
+        }
     }
 }
 
@@ -712,6 +901,7 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
         }
     }
     match &mut node.kind {
+        NodeKind::PlacedDocument(placed) => masks.placed(placed),
         NodeKind::SymbolInstance { symbol, .. } => masks.symbol(symbol),
         NodeKind::Text(text) => {
             for inline in text.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
@@ -757,11 +947,16 @@ mod mask_tests {
             }
             let mut art = Node::group(NodeId(1), vec![]);
             if scenario != "untouched" {
-                art.extras_mut().mask = Some(Box::new(OpacityMask::new(image, true)));
+                let art_with_image = Node::group(NodeId(2), vec![Arc::new(image)]);
+                art.extras_mut().mask = Some(Box::new(OpacityMask::new(art_with_image, true)));
             }
-            let brush = Brush { name: "Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
-            let other = serde_json::json!({"type": "future", "name": "Unrecognized", "data": [1, 2, 3]});
-            let mut untouched = serde_json::to_value(Brush {
+            let mut brush = to_value(Brush { name: "Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }).unwrap();
+            brush["futureField"] = serde_json::json!({"keep": true});
+            if scenario != "untouched" {
+                brush["art"]["mask"]["art"]["kind"]["children"][0]["futureNodeField"] = serde_json::json!([1, 2]);
+            }
+            let other = serde_json::json!({"type": "future", "name": "Mask.opacity-mask", "data": [1, 2, 3]});
+            let mut untouched = to_value(Brush {
                 name: "Plain".into(),
                 kind: BrushKind::Scatter(Scatter { art: Node::group(NodeId(3), vec![]), ..Default::default() }),
             })
@@ -770,19 +965,8 @@ mod mask_tests {
             let raw = serde_json::json!([other, untouched, null, brush, other]);
             d.unknown.insert(DOC_KEY.into(), raw.clone());
             if scenario == "copied" {
-                let mut mask_art = Node::path(
-                    d.alloc_id(),
-                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
-                    vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
-                );
-                for item in &mut mask_art.appearance.items {
-                    if let AppearanceItem::Stroke(stroke) = item {
-                        stroke.brush = Some("Mask".into());
-                    }
-                }
-                let mut owner = Node::group(d.alloc_id(), vec![]);
-                owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_art, true)));
-                d.insert(d.default_layer(), 0, owner).unwrap();
+                d.unknown.insert(vectorcraft_brush::SEED_NAMES.into(), serde_json::json!({"Mask.opacity-mask.2": 17}));
+                insert_brush_mask(&mut d);
             }
             let settings = PrintSettings::default();
             let plate = Separator::new(&d, &settings, false).plate("SpotRed");
@@ -794,22 +978,709 @@ mod mask_tests {
             let brushes = vectorcraft_brush::library(&plate);
             assert_eq!(brushes[1].name, "Mask", "updated brush keeps its slot");
             assert_eq!(entries.len(), if scenario == "copied" { 6 } else { 5 });
+            if matches!(scenario, "untouched" | "missing-image") {
+                assert_eq!(plate.unknown[DOC_KEY], raw, "{scenario}");
+            }
             if scenario == "untouched" {
-                assert_eq!(plate.unknown[DOC_KEY], raw);
+                assert!(!plate.unknown.contains_key(vectorcraft_brush::SEED_NAMES));
                 continue;
             }
-            for brush in &brushes[1..] {
-                let mask = brush.art()[0].extras().mask.as_ref().unwrap();
-                let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
-                if scenario == "missing-image" {
-                    assert_eq!(im.key, source_key);
-                    assert!(!plate.images.contains_key(&im.key));
-                } else {
-                    assert_ne!(im.key, source_key);
-                    assert_eq!(plate.images[&im.key], original);
+            for entry in entries[3..].iter().filter(|entry| entry["type"] == "scatter") {
+                assert_eq!(entry["futureField"], raw[3]["futureField"]);
+                assert_eq!(
+                    entry["art"]["mask"]["art"]["kind"]["children"][0]["futureNodeField"],
+                    raw[3]["art"]["mask"]["art"]["kind"]["children"][0]["futureNodeField"]
+                );
+            }
+            if scenario == "copied" {
+                assert_ne!(brushes[2].name, "Mask.opacity-mask");
+                assert_ne!(brushes[2].name, "Mask.opacity-mask.2");
+                assert_eq!(plate.unknown[vectorcraft_brush::SEED_NAMES]["Mask.opacity-mask.2"], 17);
+                let first = brushes[1].art()[0];
+                let copy = brushes[2].art()[0];
+                assert_ne!(copy.id, first.id);
+                assert_ne!(copy.extras().mask.as_ref().unwrap().art.id, first.extras().mask.as_ref().unwrap().art.id);
+            }
+            assert_brush_mask_pixels(&plate, &brushes[1..], &source_key, &original, scenario == "missing-image");
+        }
+    }
+
+    fn assert_brush_mask_pixels(plate: &Document, brushes: &[vectorcraft_brush::Brush], source_key: &str, original: &ImageBlob, missing: bool) {
+        for brush in brushes {
+            let mask = brush.art()[0].extras().mask.as_ref().unwrap();
+            let NodeKind::Image(im) = &mask.art.children().unwrap()[0].kind else { panic!("image mask") };
+            if missing {
+                assert_eq!(im.key, source_key);
+                assert!(!plate.images.contains_key(&im.key));
+            } else {
+                assert_ne!(im.key, source_key);
+                assert_eq!(&plate.images[&im.key], original);
+            }
+        }
+    }
+
+    fn insert_brush_mask(d: &mut Document) {
+        use vectorcraft_doc::OpacityMask;
+
+        let mut mask_art = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        for item in &mut mask_art.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item {
+                stroke.brush = Some("Mask".into());
+            }
+        }
+        let mut owner = Node::group(d.alloc_id(), vec![]);
+        owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_art, true)));
+        d.insert(d.default_layer(), 0, owner).unwrap();
+    }
+
+    #[test]
+    fn preparing_a_brush_mask_leaves_other_brush_image_ids_alone() {
+        use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let mut doc = separation_report("/DeviceGray", 2, 8, "", "0080", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+        let mut image = None;
+        doc.walk(|node| {
+            if matches!(node.kind, NodeKind::Image(_)) {
+                image = Some(node.clone());
+            }
+        });
+        let mut image = image.unwrap();
+        image.id = NodeId(0);
+        let source = image.clone();
+        let masked = Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(OpacityMask::new(image, true))));
+        let scatter = |name: &str, art| Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let mut plain = to_value(scatter("Plain", source)).unwrap();
+        plain["futureField"] = serde_json::json!({"keep": true});
+        let raw = serde_json::json!([plain, scatter("Masked", masked)]);
+        doc.unknown.insert(DOC_KEY.into(), raw.clone());
+        let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Black");
+        assert_ne!(plate.unknown[DOC_KEY][1], raw[1], "the masked brush was prepared");
+        assert_eq!(plate.unknown[DOC_KEY][0], raw[0], "the other brush is unchanged");
+    }
+
+    #[test]
+    fn opacity_mask_symbol_copies_reserve_all_metadata_keys() {
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        for (field, value) in [
+            (SYMBOL_REGISTRATION, serde_json::json!([0, 0])),
+            (SYMBOL_EXPORT_TYPE, serde_json::json!("graphic")),
+            (SYMBOL_NINE_SLICE, serde_json::json!({"future": true})),
+            (SYMBOL_PIXEL_ALIGNED, serde_json::json!(true)),
+            (SYMBOL_SIZES, serde_json::json!([22, 33])),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let original_id = doc.alloc_id();
+            doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(Node::group(original_id, vec![])), dynamic: false });
+            let metadata = serde_json::json!({"Mark.opacity-mask": value, "Mark": value});
+            doc.unknown.insert(field.into(), metadata.clone());
+            let mut owner = Node::group(doc.alloc_id(), vec![]);
+            let mask = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            doc.insert(doc.default_layer(), 0, owner).unwrap();
+            let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Black");
+            let copy = &plate.symbols[1];
+            assert_ne!(copy.name, "Mark.opacity-mask", "{field}");
+            assert_eq!(plate.unknown[field]["Mark.opacity-mask"], metadata["Mark.opacity-mask"]);
+            assert_eq!(plate.unknown[field][&copy.name], metadata["Mark"]);
+        }
+    }
+
+    #[test]
+    fn opacity_mask_resources_keep_source_art_at_the_id_ceiling() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+
+        for next in [(1 << 62) - 1, 1 << 62] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            let symbol_child = Arc::new(Node::path(doc.alloc_id(), shape.clone(), Appearance::basic(red.clone(), Paint::None, 0.0)));
+            let symbol_art = Arc::new(Node::group(doc.alloc_id(), vec![symbol_child]));
+            doc.symbols.push(Symbol { name: "Mark".into(), art: symbol_art, dynamic: false });
+            let tile = Arc::new(Node::path(doc.alloc_id(), shape.clone(), Appearance::basic(red.clone(), Paint::None, 0.0)));
+            doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+            let brush_art = Node::path(doc.alloc_id(), shape.clone(), Appearance::basic(red.clone(), Paint::None, 0.0));
+            vectorcraft_brush::store(
+                &mut doc,
+                &[Brush { name: "Stroke".into(), kind: BrushKind::Art(ArtBrush { art: brush_art, ..Default::default() }) }],
+            );
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut traced = Node::path(doc.alloc_id(), shape, Appearance::basic(paint, red.clone(), 1.0));
+            for item in &mut traced.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some("Stroke".into());
+                }
+            }
+            let mask = Node::group(NodeId(0), vec![Arc::new(instance), Arc::new(traced)]);
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, Node::group(id, vec![]).with_mask(Some(Box::new(OpacityMask::new(mask, true))))).unwrap();
+            doc.raise_next_id(next);
+            let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Cyan");
+            let mask = &plate.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+            let children = mask.children().unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &children[0].kind else { panic!("symbol mask") };
+            let Paint::Pattern { pattern, .. } = children[1].appearance.fill_paint() else { panic!("pattern mask") };
+            let brush = children[1]
+                .appearance
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    AppearanceItem::Stroke(stroke) => stroke.brush.as_deref(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_ne!(symbol, "Mark");
+            assert_ne!(pattern, "Tile");
+            assert_ne!(brush, "Stroke");
+            let symbol = plate.symbols.iter().find(|definition| definition.name == *symbol).unwrap();
+            let tile = &plate.pattern(&pattern).unwrap().art[0];
+            let brush = vectorcraft_brush::find(&plate, brush).unwrap();
+            assert_eq!(symbol.art.children().unwrap()[0].appearance.fill_paint(), red);
+            assert_eq!(tile.appearance.fill_paint(), red);
+            assert_eq!(brush.art()[0].appearance.fill_paint(), red);
+            let mut ids = BTreeSet::new();
+            plate.visit_stored(|node, _| assert!(ids.insert(node.id), "copied art needs a distinct ID"));
+            for brush in vectorcraft_brush::library(&plate) {
+                for art in brush.art() {
+                    assert!(ids.insert(art.id), "copied brush art needs a distinct ID");
                 }
             }
         }
+    }
+
+    #[test]
+    fn opacity_mask_placed_art_keeps_source_pixels() {
+        use vectorcraft_doc::placed_document::{PageBox, RESOURCE_PREFIX, prime};
+        use vectorcraft_doc::{LinkInfo, NodeId, OpacityMask, PlacedDocument};
+
+        for scenario in ["readable", "missing", "unreadable", "unmounted-brush"] {
+            let mut doc = Document::new(100.0, 100.0);
+            let source = separation_report("/DeviceRGB", 2, 8, "", "FF00000000FF", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+            let mut image = None;
+            source.walk(|node| {
+                if let NodeKind::Image(im) = &node.kind {
+                    image = Some(im.key.clone());
+                }
+            });
+            let image = image.unwrap();
+            let blob = source.images[&image].clone();
+            let key = format!("print-placed-mask-{scenario}");
+            let placed = PlacedDocument {
+                link: LinkInfo::new("print-placed-mask.pdf"),
+                key: key.clone(),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 100.0,
+                height: 100.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let placement = |id| Node::new(id, NodeKind::PlacedDocument(Box::new(placed.clone())));
+            if scenario != "missing" {
+                let file = ImageBlob::new("application/pdf", vec![1, 2, 3]);
+                if matches!(scenario, "readable" | "unmounted-brush") {
+                    let art = Node::group(NodeId(0), source.layers.clone());
+                    prime(&placed, file.bytes.clone(), (source, art, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)));
+                }
+                doc.images.insert(key.clone(), file);
+            }
+            let shared = format!("{RESOURCE_PREFIX}{key}/{image}");
+            let taken = format!("{RESOURCE_PREFIX}{key}.opacity-mask/{image}");
+            let unrelated = ImageBlob::new("application/json", vec![9, 8, 7]);
+            doc.images.insert(taken.clone(), unrelated.clone());
+            if scenario == "unmounted-brush" {
+                use vectorcraft_brush::{Brush, BrushKind, Scatter};
+                let art = Node::group(NodeId(0), vec![]).with_mask(Some(Box::new(OpacityMask::new(placement(NodeId(0)), true))));
+                let brush = Brush { name: "Placed Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+                vectorcraft_brush::store(&mut doc, &[brush]);
+                let plate = super::super::plate_document(&doc, &PrintSettings::default(), "SpotRed");
+                assert!(plate.mounted_art.is_empty());
+                assert_eq!(plate.images[&taken], unrelated);
+                let brushes = vectorcraft_brush::library(&plate);
+                let mask = &brushes[0].art()[0].extras().mask.as_ref().unwrap().art;
+                assert_placed_mask_samples(&plate, mask, &shared, &blob);
+                continue;
+            }
+            let artwork = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, placement(artwork)).unwrap();
+            let owner_id = doc.alloc_id();
+            let owner = Node::group(owner_id, vec![]).with_mask(Some(Box::new(OpacityMask::new(placement(NodeId(0)), true))));
+            doc.insert(doc.default_layer(), 0, owner).unwrap();
+            let plate = super::super::plate_document(&doc, &PrintSettings::default(), "SpotRed");
+            assert!(matches!(plate.node(artwork).unwrap().kind, NodeKind::PlacedDocument(_)));
+            assert_eq!(plate.images[&taken], unrelated);
+            let mask = &plate.node(owner_id).unwrap().extras().mask.as_ref().unwrap().art;
+            if scenario == "readable" {
+                assert_placed_mask_samples(&plate, mask, &shared, &blob);
+            } else {
+                assert!(matches!(mask.kind, NodeKind::PlacedDocument(_)));
+            }
+        }
+    }
+
+    fn assert_placed_mask_samples(plate: &Document, mask: &Node, shared: &str, blob: &ImageBlob) {
+        assert_ne!(&plate.images[shared], blob);
+        let mut preserved = vec![];
+        let NodeKind::PlacedDocument(placed) = &mask.kind else { panic!("the mask keeps its linked document") };
+        for art in placed.art_in(mask, Some(plate)) {
+            art.walk(&mut |node| {
+                if let NodeKind::Image(im) = &node.kind {
+                    preserved.push(&plate.images[&im.key]);
+                }
+            });
+        }
+        assert_eq!(preserved, [blob]);
+    }
+
+    #[test]
+    fn repeated_placed_masks_share_the_link_and_its_own_brush_library_across_plates() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{LinkInfo, NodeId, OpacityMask, PlacedDocument};
+
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let rect = |id, color| {
+            Node::path(id, craft_geom::shapes::rectangle(bounds), vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+        };
+        let brush = |color| Brush {
+            name: "Custom".into(),
+            kind: BrushKind::Art(ArtBrush {
+                art: Node::path(
+                    NodeId(0),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0)),
+                    vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+                ),
+                colorization: Colorization::None,
+                ..Default::default()
+            }),
+        };
+        let mut linked = Document::new(100.0, 100.0);
+        vectorcraft_brush::store(&mut linked, &[brush(Color::WHITE)]);
+        let mut stroke = Node::path(
+            linked.alloc_id(),
+            craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 50.0).into(), (90.0, 50.0).into()], false)]),
+            vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 22.0),
+        );
+        for item in &mut stroke.appearance.items {
+            if let AppearanceItem::Stroke(style) = item {
+                style.brush = Some("Custom".into());
+            }
+        }
+        let linked_art = Node::group(NodeId(0), vec![Arc::new(stroke)]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("placed-with-brush.vectorcraft"),
+            key: "repeated-placed-mask-brush".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 100.0,
+            height: 100.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        vectorcraft_brush::store(&mut doc, &[brush(Color::BLACK)]);
+        let blob = ImageBlob::new("application/json", vec![1, 2, 3]);
+        prime(&placed, blob.bytes.clone(), (linked, linked_art, bounds));
+        doc.images.insert(placed.key.clone(), blob);
+        let owner_ids: Vec<_> = (0..32)
+            .map(|i| {
+                let id = doc.alloc_id();
+                let art = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed.clone())));
+                let owner = rect(id, Color::cmyk(0.0, 0.0, 0.0, 1.0)).with_mask(Some(Box::new(OpacityMask::new(art, true))));
+                doc.insert(doc.default_layer(), i, owner).unwrap();
+                id
+            })
+            .collect();
+        let settings = PrintSettings::default();
+        let prepared = super::super::printed_document(&doc, &settings);
+        let source = prepared.mounted_placement(&placed).unwrap();
+        let separator = Separator::new(&prepared, &settings, false);
+        let mut seen_keys = BTreeSet::new();
+        for ink in ["Cyan", "Black"] {
+            let plate = separator.plate(ink);
+            if ink == "Black" {
+                let pixels = vectorcraft_testkit::raster::render_region(&plate, bounds, 1.0);
+                assert!(pixels.over_white(50, 50)[0] < pixels.over_white(50, 10)[0], "the linked white brush reveals the center of the black plate");
+            }
+            for id in &owner_ids {
+                let mask = &plate.node(*id).unwrap().extras().mask.as_ref().unwrap().art;
+                let NodeKind::PlacedDocument(mask_link) = &mask.kind else { panic!("mask art was copied into the plate") };
+                seen_keys.insert(mask_link.key.clone());
+                let read = plate.mounted_placement(mask_link).unwrap();
+                assert!(Arc::ptr_eq(source, read), "placements reuse the linked artwork and resource scope");
+            }
+        }
+        assert_eq!(seen_keys.len(), 1, "one private link for all the occurrences and plates");
+
+        let settings = black_plate_settings();
+        let report = crate::print(&doc, &crate::PrintOptions { settings, ..Default::default() }).unwrap();
+        let imported = crate::import(&report.bytes).unwrap();
+        let pixels = vectorcraft_testkit::raster::render_region(&imported, bounds, 1.0);
+        assert!(pixels.over_white(50, 50)[0] < pixels.over_white(50, 10)[0], "the exported Black plate uses the linked white brush");
+    }
+
+    fn black_plate_settings() -> PrintSettings {
+        serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"},
+            "autoRotate": false,
+            "output": {
+                "mode": "separations",
+                "inks": [
+                    {"name": "Cyan", "print": false},
+                    {"name": "Magenta", "print": false},
+                    {"name": "Yellow", "print": false}
+                ]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn linked_brush_art(brush: vectorcraft_brush::Brush, in_symbol: bool) -> (Document, Node, craft_geom::Rect) {
+        use vectorcraft_doc::{Appearance, NodeId, StrokeLayer};
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut linked = Document::new(100.0, 100.0);
+        vectorcraft_brush::store(&mut linked, std::slice::from_ref(&brush));
+        let mut style = StrokeLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+        style.brush = Some(brush.name);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(style)], ..Default::default() };
+        let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 50.0).into(), (90.0, 50.0).into()], false)]);
+        let stroke = Node::path(linked.alloc_id(), path, appearance);
+        let art = if in_symbol {
+            linked.symbols.push(Symbol { name: "Line".into(), art: Arc::new(stroke), dynamic: false });
+            Node::new(linked.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: craft_geom::Affine::IDENTITY })
+        } else {
+            stroke
+        };
+        (linked, Node::group(NodeId(0), vec![Arc::new(art)]), bounds)
+    }
+
+    fn place_brush_file(doc: &mut Document, key: &str, transform: craft_geom::Affine, source: (Document, Node, craft_geom::Rect)) -> Node {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("brush.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: source.2.width(),
+            height: source.2.height(),
+            xf: transform,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), source);
+        doc.images.insert(key.into(), blob);
+        Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+
+    #[test]
+    fn placed_brush_artwork_prints_only_its_own_ink() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::{Appearance, NodeId};
+        let mut doc = Document::new(100.0, 100.0);
+        let bounds = doc.artboards[0].rect;
+        for (i, in_symbol) in [false, true].into_iter().enumerate() {
+            let brush = Brush {
+                name: "Magenta".into(),
+                kind: BrushKind::Art(ArtBrush {
+                    art: Node::path(
+                        NodeId(0),
+                        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 2.0, 8.0)),
+                        Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+                    ),
+                    colorization: Colorization::None,
+                    ..Default::default()
+                }),
+            };
+            let key = if in_symbol { "plate-symbol-brush" } else { "plate-direct-brush" };
+            let placed =
+                place_brush_file(&mut doc, key, craft_geom::Affine::translate((0.0, 20.0 * i as f64 - 10.0)), linked_brush_art(brush, in_symbol));
+            if in_symbol {
+                let mut mask = placed.clone();
+                mask.id = NodeId(0);
+                mask.transform(craft_geom::Affine::translate((0.0, 25.0)), true);
+                let patch = Node::path(
+                    doc.alloc_id(),
+                    craft_geom::shapes::rectangle(bounds),
+                    Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+                )
+                .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+                doc.insert(doc.default_layer(), i, patch).unwrap();
+            }
+            doc.insert(doc.default_layer(), i, placed).unwrap();
+        }
+        let reference = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(2.0, 35.0, 8.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        doc.insert(doc.default_layer(), 0, reference).unwrap();
+        for (ink_off, ink_on) in [("Magenta", "Black"), ("Black", "Magenta")] {
+            let settings = serde_json::from_value(serde_json::json!({
+                "placement": {"origin": "topLeft"}, "autoRotate": false, "color": {"preserveNumbers": true},
+                "output": {"mode": "separations", "overprintBlack": true, "inks": [
+                    {"name": "Cyan", "print": false}, {"name": "Yellow", "print": false}, {"name": ink_off, "print": false}
+                ]}
+            }))
+            .unwrap();
+            let report = crate::print(&doc, &crate::PrintOptions { settings, ..Default::default() }).unwrap();
+            let imported = crate::import(&report.bytes).unwrap();
+            let pixels = vectorcraft_testkit::raster::render_artboard(&imported);
+            if ink_on == "Magenta" {
+                let mask = pixels.over_white(50, 85)[0];
+                assert!(mask.saturating_sub(pixels.over_white(50, 60)[0]) > 32 && mask < 250, "the original brush color shapes the mask: {mask}");
+            }
+            for y in [40, 60] {
+                let sample = pixels.over_white(50, y);
+                assert_eq!(sample, pixels.over_white(5, 40), "{ink_on} plate matches native artwork with the same ink at y={y}");
+                assert_eq!(sample[0] > 192, ink_on == "Black", "{ink_on} plate at y={y}: {sample:?}");
+            }
+        }
+    }
+
+    fn process_plate(ink: &str) -> PrintSettings {
+        let others: Vec<_> =
+            cms::PROCESS_PLATES.iter().filter(|name| **name != ink).map(|name| serde_json::json!({"name": name, "print": false})).collect();
+        serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false,
+            "color": {"preserveNumbers": true},
+            "output": {"mode": "separations", "overprintBlack": false, "inks": others}
+        }))
+        .unwrap()
+    }
+
+    fn printed_plate(doc: &Document, settings: PrintSettings) -> Document {
+        let bytes = crate::print(doc, &crate::PrintOptions { settings, ..Default::default() }).unwrap().bytes;
+        crate::import(&bytes).unwrap()
+    }
+
+    fn brush_line(id: vectorcraft_doc::NodeId, paint: Paint, brush: &str) -> Node {
+        let mut appearance = vectorcraft_doc::Appearance::basic(Paint::None, paint, 4.0);
+        appearance.stroke_mut().unwrap().brush = Some(brush.into());
+        let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 30.0).into(), (90.0, 30.0).into()], false)]);
+        Node::path(id, path, appearance)
+    }
+
+    #[test]
+    fn a_gradient_brush_retains_its_process_ink() {
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut doc = Document::new(100.0, 100.0);
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let line = brush_line(doc.alloc_id(), paint, "3 pt. Round");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+
+        let pixels = render_artboard(&printed_plate(&doc, process_plate("Magenta")));
+        assert!(pixels.over_white(22, 30)[0].saturating_sub(pixels.over_white(78, 30)[0]) > 80, "the stroke prints its gradient coverage");
+    }
+
+    #[test]
+    fn repainted_symbol_brushes_print_with_the_instances_ink() {
+        use craft_geom::Affine;
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut doc = Document::new(100.0, 100.0);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let line = brush_line(doc.alloc_id(), cyan, "3 pt. Round");
+        doc.symbols.push(Symbol { name: "Line".into(), art: Arc::new(line), dynamic: true });
+        for (slot, y) in [0.0, 30.0].into_iter().enumerate() {
+            let mut inst = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::translate((0.0, y)) });
+            if slot == 0 {
+                inst.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: Some(magenta.clone()), ..Default::default() });
+            } else {
+                inst.appearance.set_fill(magenta.clone());
+            }
+            doc.insert(doc.default_layer(), slot, inst).unwrap();
+        }
+        let cyan = render_artboard(&printed_plate(&doc, process_plate("Cyan")));
+        let magenta = render_artboard(&printed_plate(&doc, process_plate("Magenta")));
+        for y in [30, 60] {
+            assert!(cyan.over_white(50, y)[0].saturating_sub(magenta.over_white(50, y)[0]) > 192, "only the instance's Magenta prints at y={y}");
+        }
+    }
+
+    #[test]
+    fn preview_separates_the_ink_of_generated_brush_art() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 4.0, 8.0)),
+            vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        vectorcraft_brush::store(
+            &mut doc,
+            &[Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) }],
+        );
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Ribbon");
+        let tile = doc.artboards[0].rect;
+        let mut pattern = PatternDef::new("Ribbon tile", vec![Arc::new(line.clone())]);
+        pattern.tile = tile;
+        doc.patterns.push(pattern);
+        let pattern = Paint::Pattern { pattern: "Ribbon tile".into(), xf: craft_geom::Affine::translate((0.0, 40.0)) };
+        let fill = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 50.0, 100.0, 90.0)),
+            vectorcraft_doc::Appearance::basic(pattern, Paint::None, 0.0),
+        );
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        doc.insert(doc.default_layer(), 1, fill).unwrap();
+
+        for (ink, paints) in [("Black", false), ("Magenta", true)] {
+            let settings = process_plate(ink);
+            let preview = render_artboard(&crate::plate_document(&doc, &settings, ink));
+            let printed = render_artboard(&printed_plate(&doc, settings));
+            for y in [30, 70] {
+                let sample = preview.over_white(50, y);
+                assert_eq!(sample, printed.over_white(50, y), "preview matches the printed ink at y={y}");
+                assert_eq!(sample[0] < 64, paints, "coverage on the {ink} plate at y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_used_only_by_a_linked_scatter_brush_exports() {
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_testkit::raster::render_artboard;
+        fn tip_art() -> (Document, Node, Rect) {
+            let mut tile = Document::new(8.0, 8.0);
+            let frame = tile.artboards[0].rect;
+            let square = Node::path(
+                tile.alloc_id(),
+                craft_geom::shapes::rectangle(frame),
+                vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            (tile, square, frame)
+        }
+        // The nested read uses a qualified key. Teach the loader about the fixture bytes so the
+        // export can read them under that key instead of relying on the locally primed read.
+        vectorcraft_doc::placed_document::set_loader(|_, bytes| (bytes == b"scatter-tip").then(tip_art));
+        let mut linked = Document::new(100.0, 100.0);
+        let tip = place_brush_file(&mut linked, "scatter-tip", Affine::IDENTITY, tip_art());
+        let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art: tip, spacing: (160.0, 160.0), ..Default::default() }) };
+        vectorcraft_brush::store(&mut linked, &[brush]);
+        let line = brush_line(linked.alloc_id(), Paint::solid(Color::BLACK), "Stamps");
+        let mut host = Document::new(100.0, 100.0);
+        let art = place_brush_file(&mut host, "scatter-source", Affine::IDENTITY, (linked, line, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        host.insert(host.default_layer(), 0, art).unwrap();
+
+        let pdf = crate::export(&host, &Default::default()).unwrap();
+        let pixels = render_artboard(&crate::import(&pdf).unwrap());
+        assert!((15..85).any(|x| pixels.over_white(x, 22)[0] < 64), "the nested link draws beyond the unbrushed stroke");
+    }
+
+    #[test]
+    fn sibling_repeats_in_mounted_art_share_the_pdf_generation_budget() {
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec};
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut linked = Document::new(100.0, 100.0);
+        let frame = linked.artboards[0].rect;
+        let mut children = Vec::new();
+        for y in [20.0, 60.0] {
+            let square = Node::path(
+                linked.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(10.0, y, 15.0, y + 5.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            let kind = RepeatKind::Grid {
+                h_spacing: 2.0,
+                v_spacing: 0.0,
+                rows: 1,
+                cols: 8,
+                grid_type: Default::default(),
+                flip_rows: false,
+                flip_cols: false,
+            };
+            children.push(Arc::new(Node::new(linked.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(square)] }))));
+        }
+        let group = Node::group(linked.alloc_id(), children);
+        let mut host = Document::new(100.0, 100.0);
+        let art = place_brush_file(&mut host, "budget-source", Affine::IDENTITY, (linked, group, frame));
+        host.insert(host.default_layer(), 0, art).unwrap();
+
+        let draw = || render_artboard(&crate::import(&crate::export(&host, &Default::default()).unwrap()).unwrap());
+        let ordinary = draw();
+        assert!(ordinary.over_white(12, 22)[0] < 64 && ordinary.over_white(12, 62)[0] < 64);
+        // There is room for the mounted group and one expanded repeat.
+        let limited = crate::export::GENERATION_LIMIT.replace(25);
+        let cropped = draw();
+        crate::export::GENERATION_LIMIT.set(limited);
+        assert!(cropped.over_white(12, 22)[0] < 64 && cropped.over_white(12, 62)[0] > 192, "only the first repeat fits the shared budget");
+    }
+
+    #[test]
+    fn translated_placed_scatter_masks_match_preview_and_export() {
+        assert_placed_scatter_mask(false);
+    }
+
+    #[test]
+    fn repeated_placed_scatter_masks_match_preview_and_export() {
+        assert_placed_scatter_mask(true);
+    }
+
+    fn assert_placed_scatter_mask(repeated: bool) {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+        use vectorcraft_testkit::raster::{perceptual_diff, render_region};
+        let mut doc = Document::new(if repeated { 270.0 } else { 160.0 }, 120.0);
+        let bounds = doc.artboards[0].rect;
+        let brush = Brush {
+            name: "Random dashes".into(),
+            kind: BrushKind::Scatter(Scatter {
+                art: Node::path(
+                    NodeId(0),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0)),
+                    Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+                ),
+                size: (60.0, 140.0),
+                scatter: (-180.0, 180.0),
+                rotation: (-45.0, 45.0),
+                ..Default::default()
+            }),
+        };
+        let placed =
+            place_brush_file(&mut doc, "translated-scatter-mask", craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
+        let mask = if repeated {
+            let grid = vectorcraft_doc::RepeatKind::Grid {
+                h_spacing: 10.0,
+                v_spacing: 0.0,
+                rows: 1,
+                cols: 2,
+                grid_type: Default::default(),
+                flip_rows: false,
+                flip_cols: false,
+            };
+            let repeat = vectorcraft_doc::RepeatSpec { kind: grid, source: vec![Arc::new(placed)] };
+            Node::new(doc.alloc_id(), NodeKind::Repeat(repeat))
+        } else {
+            placed
+        };
+        let owner = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(bounds),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        )
+        .with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 0, owner).unwrap();
+        let settings = black_plate_settings();
+        let plate = crate::plate_document(&doc, &settings, "Black");
+        let preview = render_region(&plate, bounds, 2.0);
+        let report = crate::print(&doc, &crate::PrintOptions { settings, ..Default::default() }).unwrap();
+        let imported = crate::import(&report.bytes).unwrap();
+        let printed = render_region(&imported, bounds, 2.0);
+        assert!((70..240).any(|x| (95..155).any(|y| preview.over_white(x, y)[0] < 64)), "the scatter mask reveals ink");
+        let difference = perceptual_diff(&preview, &printed, 24.0);
+        assert!(difference.bad_pixels < 100, "{difference:?}");
     }
 
     /// The imported images' blobs, in paint order.
@@ -941,6 +1812,18 @@ mod mask_tests {
                 d.symbols.push(Symbol { name: "Pixels".into(), art: Arc::new(source.clone()), dynamic: false });
                 d.patterns.push(PatternDef::new("Tile", vec![Arc::new(source)]));
             }
+            if !missing {
+                use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+                let path = Node::group(d.alloc_id(), vec![]);
+                let member = Node::group(d.alloc_id(), vec![]);
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(path.clone()), Arc::new(member.clone())]);
+                group.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath::new(path.id, &[&member], CENTER, 0.0)));
+                group.extras_mut().trace = Some(Box::new(serde_json::json!({})));
+                group.set_trace_made(&vectorcraft_doc::TraceMade::of([member.id]));
+                let mask_id = d.alloc_id();
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(mask_id, vec![]), true)));
+                d.patterns[0].art.push(Arc::new(group));
+            }
             let pattern = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
             let rectangle = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
             let tile = Node::path(NodeId(0), rectangle, Appearance::basic(pattern.clone(), Paint::None, 0.0));
@@ -980,13 +1863,28 @@ mod mask_tests {
                         assert_ne!(pattern, "Tile");
                         assert_ne!(symbol, "Pixels");
                         let private = plate.pattern(&pattern).unwrap();
-                        let Paint::Pattern { pattern: recursive, .. } = private.art[1].appearance.fill_paint() else { panic!("recursive tile") };
+                        let original_tile = plate.pattern("Tile").unwrap();
+                        let copied_group = &private.art[1];
+                        let copied_record = copied_group.extras().objects_on_path.as_ref().unwrap();
+                        let copied_mask = &copied_group.extras().mask.as_ref().unwrap().art;
+                        assert_ne!(copied_group.id, original_tile.art[1].id);
+                        assert_ne!(copied_mask.id, original_tile.art[1].extras().mask.as_ref().unwrap().art.id);
+                        assert_eq!(copied_record.path, copied_group.children().unwrap()[0].id);
+                        assert_eq!(copied_record.members[0].id, copied_group.children().unwrap()[1].id);
+                        let copied_trace = copied_group.trace_made().unwrap();
+                        assert!(copied_trace.contains(copied_record.members[0].id));
+                        assert!(!copied_trace.contains(copied_record.path));
+                        assert!(!copied_trace.contains(original_tile.art[1].children().unwrap()[1].id));
+                        assert!(Arc::ptr_eq(plate.stored_node(copied_mask.id).unwrap().0, copied_mask));
+                        let Paint::Pattern { pattern: recursive, .. } = private.art[2].appearance.fill_paint() else { panic!("recursive tile") };
                         assert_eq!(&recursive, &private.name, "pattern cycles stay within the private definitions");
                         let NodeKind::Image(image) = &private.art[0].kind else { panic!("tile image") };
                         let tile_image = image.key.clone();
                         assert_eq!(plate.images[&image.key], original);
                         let private = plate.symbols.iter().find(|s| s.name == *symbol).unwrap();
                         let NodeKind::Image(image) = &private.art.kind else { panic!("inline image") };
+                        assert_ne!(private.art.id, plate.symbols[0].art.id);
+                        assert!(Arc::ptr_eq(plate.stored_node(private.art.id).unwrap().0, &private.art));
                         assert_eq!(image.key, tile_image, "mask resources share preserved image bytes");
                         assert_eq!(plate.images[&image.key], original);
                     }

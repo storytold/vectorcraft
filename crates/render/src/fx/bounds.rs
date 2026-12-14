@@ -906,7 +906,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             // Placed files can repeat nested placements as symbol definitions can.
             let Some(left) = work.remaining.get().checked_sub(1) else { return cull_bounds_in(symbols, n, after_reshape, brush, false, work) };
             work.remaining.set(left);
-            let source = p.art(n);
+            let source = p.art_in(n, Some(symbols.document()));
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {

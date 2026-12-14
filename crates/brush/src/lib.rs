@@ -34,7 +34,8 @@ pub use serde_json;
 pub const DOC_KEY: &str = "brushes";
 /// Key of the current brush name (used by the Paintbrush tool) in `Document::unknown`.
 pub const CURRENT_KEY: &str = "currentBrush";
-const SEED_NAMES: &str = "brushSeedNames";
+/// Key of the Scatter seed aliases in `Document::unknown`.
+pub const SEED_NAMES: &str = "brushSeedNames";
 
 /// A named brush.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1089,6 +1090,132 @@ impl Brush {
 
 /// The brush library of `doc`: its stored brushes, or the defaults when it has none.
 pub fn library(doc: &Document) -> Vec<Brush> {
+    let mut brushes = stored_library(doc);
+    for (key, source) in doc.placed_resource_documents() {
+        brushes.extend(placement_library(source, key));
+    }
+    brushes
+}
+
+/// The file's brushes as used by its expanded placement, with mounted resource names.
+fn placement_library(source: &Document, key: &str) -> Vec<Brush> {
+    let prefix = format!("{}{key}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX);
+    let mut brushes = stored_library(source);
+    for brush in &mut brushes {
+        scope_brush(brush, &prefix);
+    }
+    brushes
+}
+
+fn scope_brush(brush: &mut Brush, prefix: &str) {
+    brush.name.insert_str(0, prefix);
+    for art in brush.art_mut() {
+        vectorcraft_doc::placed_document::rename_with_brushes(art, prefix);
+    }
+}
+
+/// Resolves a writer's strokes against its document and only the mounted brushes they name.
+#[derive(Default)]
+pub struct BrushLookup {
+    local: std::cell::OnceCell<Vec<Arc<Brush>>>,
+    mounted: std::cell::RefCell<HashMap<String, Option<Arc<Brush>>>>,
+}
+
+impl BrushLookup {
+    /// Look up a brush in the same document for the lifetime of this lookup.
+    pub fn get(&self, doc: &Document, name: &str) -> Option<Arc<Brush>> {
+        let local = self.local.get_or_init(|| stored_library(doc).into_iter().map(Arc::new).collect());
+        if let Some(brush) = local.iter().find(|brush| brush.name == name) {
+            return Some(brush.clone());
+        }
+        let (source, local_name) = doc.placed_resource_owner(name)?;
+        self.mounted
+            .borrow_mut()
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                let mut brush = stored_brush(source, local_name)?;
+                scope_brush(&mut brush, &name[..name.len() - local_name.len()]);
+                Some(Arc::new(brush))
+            })
+            .clone()
+    }
+}
+
+/// Give placed brushes the file's resource namespace and mount the links used by those brushes.
+pub fn scope_placed_brushes(doc: &mut Document) {
+    doc.scope_placed_brushes(brush_dependencies);
+}
+
+fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+    // The built-in brushes carry no placed artwork.
+    if !doc.unknown.contains_key(DOC_KEY) {
+        return Vec::new();
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for root in art {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+            for item in &node.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item
+                    && let Some(name) = stroke.brush.as_deref()
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        });
+    }
+    let mut placements = Vec::new();
+    for brush in names.iter().filter_map(|name| stored_brush(doc, name)) {
+        for root in brush.art() {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                if let NodeKind::PlacedDocument(placed) = &node.kind {
+                    placements.push(placed.as_ref().clone());
+                }
+            });
+        }
+    }
+    placements
+}
+
+fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
+    let Some(raw) = doc.unknown.get(DOC_KEY) else { return defaults().iter().find(|b| b.name == name).cloned() };
+    let entries = raw.as_array()?;
+    fn named<'a>(entries: &'a [serde_json::Value], name: &'a str) -> impl Iterator<Item = &'a serde_json::Value> {
+        entries.iter().filter(move |entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
+    }
+    if let Some(brush) = named(entries, name).find_map(|entry| Brush::from_json(entry.clone()).ok()) {
+        return Some(brush);
+    }
+    // Only duplicate names can resolve to a name absent from the stored entries.
+    let (base, suffix) = name.rsplit_once(' ')?;
+    let number = suffix.parse::<u64>().ok()?;
+    if number < 2 || suffix != number.to_string() {
+        return None;
+    }
+    let mut reserved = std::collections::HashSet::new();
+    for entry in entries {
+        let Some(suffix) = entry.get("name").and_then(serde_json::Value::as_str).and_then(|name| name.strip_prefix(base)?.strip_prefix(' ')) else {
+            continue;
+        };
+        if let Ok(n) = suffix.parse::<u64>()
+            && (2..=number).contains(&n)
+            && suffix == n.to_string()
+            && !reserved.contains(&n)
+            && Brush::from_json(entry.clone()).is_ok()
+        {
+            reserved.insert(n);
+        }
+    }
+    let mut duplicates = named(entries, base).filter_map(|entry| Brush::from_json(entry.clone()).ok()).skip(1);
+    for n in (2..=number).filter(|n| !reserved.contains(n)) {
+        let brush = duplicates.next()?;
+        if n == number {
+            return Some(Brush { name: name.to_owned(), ..brush });
+        }
+    }
+    None
+}
+
+fn stored_library(doc: &Document) -> Vec<Brush> {
     match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
@@ -1156,16 +1283,30 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
 
 /// Preserve the random stroke placements of brushes copied under private resource names.
 pub fn keep_stroke_seed_names(doc: &mut Document, names: &std::collections::BTreeMap<String, String>) {
-    let mut aliases: std::collections::BTreeMap<String, String> =
-        doc.unknown.get(SEED_NAMES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
-    let added: Vec<_> = names.iter().map(|(original, private)| (private.clone(), aliases.get(original).unwrap_or(original).clone())).collect();
-    aliases.extend(added);
-    doc.unknown.insert(SEED_NAMES.into(), serde_json::to_value(aliases).unwrap_or_default());
+    if names.is_empty() {
+        return;
+    }
+    let aliases = doc.unknown.entry(SEED_NAMES).or_insert_with(|| serde_json::json!({}));
+    if !aliases.is_object() {
+        *aliases = serde_json::json!({});
+    }
+    if let Some(aliases) = aliases.as_object_mut() {
+        let added: Vec<_> = names
+            .iter()
+            .map(|(original, private)| {
+                let seed = aliases.get(original).and_then(serde_json::Value::as_str).unwrap_or(original);
+                (private.clone(), serde_json::Value::String(seed.to_owned()))
+            })
+            .collect();
+        for (name, seed) in added {
+            aliases.entry(name).or_insert(seed);
+        }
+    }
 }
 
 /// Find a brush by name.
 pub fn find(doc: &Document, name: &str) -> Option<Brush> {
-    library(doc).into_iter().find(|b| b.name == name)
+    BrushLookup::default().get(doc, name).map(Arc::unwrap_or_clone)
 }
 
 /// The current brush name (Paintbrush tool, Brushes panel highlight).
@@ -1191,6 +1332,24 @@ fn tolerance(scale: f64) -> f64 {
     (0.02 * scale).clamp(0.01, 0.25)
 }
 
+/// Evaluate a stroke for drawing. A print plate converts the generated colors after colorization.
+pub fn drawing_pieces(doc: &Document, brush: &Brush, path: &BezPath, stroke: &StrokeLayer, plate: Option<&vectorcraft_doc::BrushPlate>) -> Vec<Node> {
+    let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
+    let mut pieces = stroke_pieces(doc, brush, path, source.as_ref().unwrap_or(stroke));
+    if let Some(plate) = plate {
+        for piece in &mut pieces {
+            plate.convert(piece);
+        }
+    }
+    pieces
+}
+
+/// Plate coverage overprints by keeping the darker ink at each overlapping point.
+pub fn drawing_blend(stroke: &StrokeLayer, plate: Option<&vectorcraft_doc::BrushPlate>) -> vectorcraft_color::BlendMode {
+    use vectorcraft_color::BlendMode;
+    if plate.is_some() && stroke.overprint && stroke.blend == BlendMode::Normal { BlendMode::Darken } else { stroke.blend }
+}
+
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
 /// 0, and never draw a brushed stroke (so they never recurse): their own strokes carry no brush,
 /// and what they draw by name that would draw one is left out ([`leave_out_brushed`]).
@@ -1211,10 +1370,11 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         }
     };
     let w = if stroke.width > 0.0 { stroke.width } else { 1.0 };
-    let seed_name = doc.unknown.get(SEED_NAMES).and_then(|names| names.get(&brush.name)).and_then(serde_json::Value::as_str).unwrap_or(&brush.name);
+    let (owner, name) = doc.placed_resource_owner(&brush.name).unwrap_or((doc, &brush.name));
+    let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, &brush.name),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, &brush.name),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, name),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, name),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, seed_name),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
@@ -1306,10 +1466,12 @@ fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
     // Without recursion, each one looked at once: they may use one another without end.
     let (mut seen, mut stack) = (std::collections::HashSet::from([key.clone()]), art(def));
     // A brush name the library lacks draws a plain stroke ([`node_pieces`]), which runs no brush.
-    let mut names: Option<std::collections::HashSet<String>> = None;
-    let mut resolves = |n: &Node| {
-        let names = names.get_or_insert_with(|| library(doc).into_iter().map(|b| b.name).collect());
-        n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.as_ref().is_some_and(|b| names.contains(b))))
+    let brushes = BrushLookup::default();
+    let resolves = |n: &Node| {
+        n.appearance
+            .items
+            .iter()
+            .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.as_deref().is_some_and(|b| brushes.get(doc, b).is_some())))
     };
     let mut answer = false;
     while let Some(n) = stack.pop() {
@@ -1376,18 +1538,18 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())) {
         return None;
     }
-    let lib = library(doc);
+    let brushes = BrushLookup::default();
     let mut out = vec![];
     let mut any = false;
     for item in &n.appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
-        let Some(b) = st.brush.as_deref().and_then(|name| lib.iter().find(|x| x.name == name)) else { continue };
+        let Some(b) = st.brush.as_deref().and_then(|name| brushes.get(doc, name)) else { continue };
         if !st.visible || st.paint.is_none() {
             any = true;
             continue;
         }
         any = true;
-        let pieces = stroke_pieces(doc, b, &bp, st);
+        let pieces = stroke_pieces(doc, &b, &bp, st);
         if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
             let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
             row.opacity = st.opacity;
@@ -1471,8 +1633,10 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     pieces.extend(strokes.flatten());
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
-    let lib = library(doc);
-    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
+    let brushes = BrushLookup::default();
+    base.appearance
+        .items
+        .retain(|i| !matches!(i, AppearanceItem::Stroke(s) if s.brush.as_deref().is_some_and(|name| brushes.get(doc, name).is_some())));
     // Visibility belongs to the replacement so showing it later also shows the editable base.
     base.visible = true;
     // Hidden paint still belongs to the editable base, even though it does not affect paint order.

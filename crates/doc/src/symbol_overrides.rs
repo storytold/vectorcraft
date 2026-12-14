@@ -43,7 +43,7 @@ impl SymbolOverride {
     }
 
     /// Put this override's changes on object `n`.
-    fn apply(&self, n: &mut Node) {
+    fn apply(&self, n: &mut Node, plate_stroke: Option<&Paint>) {
         if let NodeKind::Text(t) = &mut n.kind {
             for r in &mut t.runs {
                 if let Some(p) = &self.fill {
@@ -71,6 +71,9 @@ impl SymbolOverride {
                     s.width = 1.0;
                 }
                 n.appearance.set_stroke(p.clone());
+                if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
+                    stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                }
             }
         }
         if let Some(o) = self.opacity.filter(|o| o.is_finite()) {
@@ -137,9 +140,13 @@ fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
 
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
-    for o in overrides.iter().filter(|o| o.path.len() <= MAX_PATH_DEPTH) {
+    apply_with_plate_strokes(art, overrides, &[]);
+}
+
+fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
+    for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
-            o.apply(n);
+            o.apply(n, plate_strokes.get(i).and_then(Option::as_ref));
         }
     }
 }
@@ -147,7 +154,8 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 /// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
-    apply(&mut a, &inst.extras().symbol_overrides);
+    let extras = inst.extras();
+    apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
     a
 }
 
@@ -213,10 +221,10 @@ fn mixed_sources(
 
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
-    tint_node_paint(n, &Paint::solid(*color), &None, amount);
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None);
 }
 
-fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32) {
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<Color>) {
     let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
@@ -229,7 +237,14 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     for it in &mut n.appearance.items {
         match it {
             AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
-            AppearanceItem::Stroke(s) => mix(&mut s.paint, &mut s.source_inks),
+            AppearanceItem::Stroke(s) => {
+                if let Some(stain) = plate_stain
+                    && let Some(color) = s.plate_source.as_deref().and_then(Paint::color)
+                {
+                    s.plate_source = Some(Box::new(Paint::solid(color.lerp(&stain, amount))));
+                }
+                mix(&mut s.paint, &mut s.source_inks);
+            }
         }
     }
     if let NodeKind::Text(t) = &mut n.kind {
@@ -240,7 +255,7 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount);
+            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain);
         }
     }
 }
@@ -257,10 +272,11 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
-    if let Some((_, amount)) = stain(inst)
+    if let Some((stain, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
-        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount);
+        let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
     }
     a
 }

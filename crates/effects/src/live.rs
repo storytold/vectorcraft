@@ -71,3 +71,8 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
+
+/// Evaluate live objects for a writer that draws mounted placements in local space.
+pub fn expand_live_deep_mounted(doc: &Document, n: &Node) -> Node {
+    with_hooks(Some(doc), |h| live::expand_deep_mounted_hooks(n, h))
+}

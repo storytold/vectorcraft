@@ -934,6 +934,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
             let StrokeLayer {
                 source_inks: _,
+                plate_source: _,
                 paint,
                 width,
                 cap,

@@ -533,6 +533,8 @@ impl From<NodeWire> for Node {
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
+            plate_override_strokes: None,
+            plate_stain: None,
             envelope_edit_margin: w.envelope_edit_margin,
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,

@@ -221,25 +221,31 @@ impl Renderer {
         let idx = n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(s) if std::ptr::eq(s, st))).unwrap_or(usize::MAX);
         let key = (n.id.0, idx, path_key(bp));
         let stamp = self.stamp;
-        let (pieces, kept) = match self.brushes.entries.get(&key, stamp) {
-            Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true),
-            _ => {
-                #[cfg(test)]
-                {
-                    self.brushes.made += 1;
+        let (pieces, kept) = if let Some(plate) = f.brush_plate {
+            let pieces = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
+            (Arc::new(pieces.into_iter().map(Arc::new).collect()), false)
+        } else {
+            match self.brushes.entries.get(&key, stamp) {
+                Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true),
+                _ => {
+                    #[cfg(test)]
+                    {
+                        self.brushes.made += 1;
+                    }
+                    let pieces: Arc<Vec<Arc<Node>>> =
+                        Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+                    let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+                    let definitions = shows_definitions(&brush, st);
+                    let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+                    let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
+                    (pieces, kept)
                 }
-                let pieces: Arc<Vec<Arc<Node>>> =
-                    Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-                let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-                let definitions = shows_definitions(&brush, st);
-                let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
-                let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
-                (pieces, kept)
             }
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
-        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
-            self.group(ctx, f, crate::group::Composite { blend: st.blend, opacity: st.opacity, ..Default::default() }, &mut draw);
+        let blend = vectorcraft_brush::drawing_blend(st, f.brush_plate);
+        if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
+            self.group(ctx, f, crate::group::Composite { blend, opacity: st.opacity, ..Default::default() }, &mut draw);
         } else {
             draw(self, ctx, f);
         }
