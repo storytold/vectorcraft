@@ -759,11 +759,19 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut brush: Option<f64> = None;
     let mut sliced = false;
     art.walk(&mut |n| {
-        let mut own = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects().iter()));
-        effects |= own.any(|e| e.visible);
-        let strokes = || n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
-        if strokes().any(|s| s.visible && s.brush.is_some()) {
-            brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
+        // The object's own fills, strokes and effects, and those of the type path that type
+        // outside perspective draws behind its characters.
+        let type_path = match &n.kind {
+            NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+            _ => None,
+        };
+        for ap in std::iter::once(&*n.appearance).chain(type_path) {
+            let mut own = ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects().iter()));
+            effects |= own.any(|e| e.visible);
+            let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
+            if strokes().any(|s| s.visible && s.brush.is_some()) {
+                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
+            }
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             effects |= symbols.has_effects(symbol);
@@ -809,6 +817,27 @@ mod tests {
     fn symbol(d: &mut Document, name: &str, art: Vec<Node>) {
         let group = Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect());
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(group) });
+    }
+
+    /// An effect on the type path of area type in a symbol's art counts as the art's effect, and
+    /// not once the type is in perspective, where the type path doesn't draw.
+    #[test]
+    fn a_type_path_effect_counts_as_an_effect_of_the_symbols_art() {
+        for perspective in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", Default::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            ap.effects.push(crate::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            t.type_path_paint = Some(Box::new(ap));
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            if perspective {
+                n.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 0.0)));
+            }
+            assert!(n.appearance.effects.is_empty());
+            symbol(&mut d, "Framed", vec![n]);
+            assert_eq!(d.symbol_boxes().has_effects("Framed"), !perspective, "perspective: {perspective}");
+        }
     }
 
     #[test]
