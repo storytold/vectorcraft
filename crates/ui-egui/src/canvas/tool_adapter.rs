@@ -36,6 +36,15 @@ const BRACKETS_CURLY: &[Chord] = &[
     Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
     Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
 ];
+const BRACKETS_CURLY_C: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
+    Chord::plain(Key::C),
+];
 const BRACKETS_C: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key::CloseBracket), Chord::plain(Key::C)];
 const CLOSE_BRACKET: &[Chord] = &[Chord::plain(Key::CloseBracket)];
 const PLANES: &[Chord] =
@@ -293,6 +302,10 @@ impl<'a> SessionTool<'a> {
         if !busy_tool(&app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
             return false;
         }
+        // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
+        if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
+            return true;
+        }
         let r = app.session.tool_key(key, Mods::default(), self.view);
         apply_requests(&mut app, r);
         true
@@ -536,7 +549,8 @@ impl CanvasTool for SessionTool<'_> {
             (claim(&mut app, EngineKey::BracketLeft), claim(&mut app, EngineKey::BracketRight), claim(&mut app, EngineKey::Letter('c')));
         // shortcut: the sets are the combinations the tools have; a tool with another mix needs its own slice.
         let keys = match (left, right, curly, c) {
-            (true, true, true, _) => BRACKETS_CURLY,
+            (true, true, true, true) => BRACKETS_CURLY_C,
+            (true, true, true, false) => BRACKETS_CURLY,
             (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
@@ -588,10 +602,22 @@ impl CanvasTool for SessionTool<'_> {
                     (false, _, true) => (EngineKey::Up, Key::Up),
                     (false, _, false) => (EngineKey::Down, Key::Down),
                 };
+                let patterns_only = with.contains(&Key::Backtick);
+                let quick_pen_vertical =
+                    matches!(k, EngineKey::Up | EngineKey::Down) && self.app().session.tool_id() == vectorcraft_tools::quickpen::ID;
+                if quick_pen_vertical && fire_arrow_shortcut(&self.app(), *mods, arrow) {
+                    return true;
+                }
+                if quick_pen_vertical && patterns_only {
+                    if !self.busy_key(k) {
+                        crate::shortcuts::nudge(&mut self.app(), *direction, *mods, true);
+                    }
+                    return true;
+                }
                 if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
                     return true;
                 }
-                canvas_arrow(&mut self.app(), *direction, *mods, arrow, with.contains(&Key::Backtick));
+                canvas_arrow(&mut self.app(), *direction, *mods, arrow, patterns_only);
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -630,6 +656,13 @@ impl CanvasTool for SessionTool<'_> {
                 true
             }
             ToolKey::Kept(chord) => {
+                // A busy tool receives plain arrows as kept chords, without the nudge's held-key list.
+                if self.app().session.tool_id() == vectorcraft_tools::quickpen::ID
+                    && matches!(chord.key, Key::Up | Key::Down)
+                    && cx.held(Key::Backtick)
+                {
+                    return true;
+                }
                 engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
@@ -715,6 +748,13 @@ fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
 /// moves the selection, with Backtick held (`patterns_only`) only its pattern paint. A panel's own arrows (a page
 /// preview's) are not the canvas's.
 fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
+    if !fire_arrow_shortcut(app, mods, arrow) {
+        crate::shortcuts::nudge(app, direction, mods, patterns_only);
+    }
+}
+
+/// Run the application's binding for a canvas arrow, if there is one.
+fn fire_arrow_shortcut(app: &VectorcraftApp, mods: craft::keymap::Mods, arrow: Key) -> bool {
     let chord = Chord::new(mods, arrow);
     let ctx = app.ui_ctx.clone();
     let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
@@ -728,12 +768,9 @@ fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::ke
             _ => None,
         }
     });
-    match ctx.zip(bound) {
-        Some((ctx, command)) => {
-            craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
-        }
-        None => crate::shortcuts::nudge(app, direction, mods, patterns_only),
-    }
+    let Some((ctx, command)) = ctx.zip(bound) else { return false };
+    craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
+    true
 }
 
 /// The selected Rotate View tool: the framework's [`craft::ui::canvas::RotateViewTool`] turns the view under a drag,
@@ -981,13 +1018,19 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     apply_requests(app, r);
 }
 
-/// Plain Space moves the view with the hovered pointer. Pressed buttons still belong to the tool host.
+/// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.
 fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut ToolHostResponse) {
     let id = pass.id.with("space-pan-anchor");
     let frame = ui.ctx().cumulative_frame_nr();
     let hand = app.canvas.momentary.as_ref().and_then(Momentary::held) == Some(MomentaryCommands::Hand);
     let canvas_keys = ui.memory(|m| m.focused()).is_none_or(|focus| focus == pass.id);
-    let position = if hand && canvas_keys && matches!(pass.press.phase, PressPhase::Hover) && !busy_tool(app) && !app.session.tool_wants_text() {
+    let position = if app.session.prefs.pan_with_space_without_click
+        && hand
+        && canvas_keys
+        && matches!(pass.press.phase, PressPhase::Hover)
+        && !busy_tool(app)
+        && !app.session.tool_wants_text()
+    {
         ui.input(|i| {
             i.pointer
                 .hover_pos()
