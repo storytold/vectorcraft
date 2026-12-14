@@ -1511,6 +1511,33 @@ mod tests {
     }
 
     #[test]
+    fn repeater_measurement_keeps_a_nested_envelopes_frame_reset() {
+        let angle = std::f64::consts::FRAC_PI_2;
+        let envelope = |id, content, bend, frame| {
+            Arc::new(Node::new(
+                NodeId(id),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                    frame: Box::new(frame),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            ))
+        };
+        let inner = envelope(30, vec![sq(0.0, 0.0, 100.0)], 100.0, Affine::rotate(-angle) * Affine::scale_non_uniform(2.0, 1.0));
+        let outer = envelope(31, vec![inner], 0.0, Affine::rotate(angle));
+        let to = Affine::rotate(angle);
+        let mut transformed = (*outer).clone();
+        transformed.transform(to, true);
+        let expected = transformed.geometric_bounds().unwrap();
+        let measured = measured_node_bounds(&outer, to, &NestedCount::new(None), None).unwrap();
+        assert!((expected.width() - measured.width()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+        assert!((expected.height() - measured.height()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+    }
+
+    #[test]
     fn review_warp_empty_and_invalid_measurements_remain_cached() {
         for invalid in [false, true] {
             let mut inner = repeater(false);

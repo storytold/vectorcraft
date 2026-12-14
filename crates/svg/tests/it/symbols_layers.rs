@@ -69,6 +69,19 @@ fn three_instances_give_one_symbol_and_three_uses() {
     assert!(boxes.iter().any(|b| (b.x0 - 90.0).abs() < 1e-3 && (b.y0 - 30.0).abs() < 1e-3), "{boxes:?}");
 }
 
+#[test]
+fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
+    let mut d = symbol_doc(1.0, &[]);
+    for (x, color) in [(30.0, Color::lab(30.0, 12.0, -6.0)), (80.0, Color::lab(30.0, 12.0, -6.0)), (130.0, Color::lab(70.0, 5.0, 6.0))] {
+        let node = instance(&mut d, "My Mark", Affine::translate((x, 60.0)));
+        d.node_mut(node.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(color)));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
+    assert_eq!(svg.matches("<use ").count(), 3, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square with a black stroke, then a blue one) and
 /// "Holder", holding an instance of "Mark". Instances: "Mark" moved, "Mark" stretched (written as
 /// its own art) and "Holder". With `second` the blue square's symbol is named that instead.
