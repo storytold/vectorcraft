@@ -118,8 +118,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
         app.ui.home = None;
     }
-    // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
+    // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
+        app.canvas.selection_marks = None;
         marks::release_text_marks(app);
     }
     let full = ui.available_rect_before_wrap();

@@ -94,6 +94,7 @@ impl Renderer {
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             threads: default_threads(),
             geom: PtrMap::default(),
+            flat_layer_bounds: None,
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
