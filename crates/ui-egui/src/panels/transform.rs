@@ -436,6 +436,7 @@ fn set_size_live(app: &mut VectorcraftApp, reference: PanelReference, key: &str,
     };
     let mut params = size_params(&reference, key, value, intent.proportional);
     params["copy"] = json!(intent.copy);
+    params["clampPreview"] = json!(false);
     live_transform(app, "object.setBounds", params, live);
     app.ui.transform_panel.gesture_reference = size_preview_key(app).filter(|_| live == Live::Dragging).map(|of| (of, reference));
 }

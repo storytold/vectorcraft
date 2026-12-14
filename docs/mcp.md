@@ -11495,6 +11495,7 @@ selection square to the page, also after a rotation: a 100 × 50 pt rectangle tu
 turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
+Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
 When an object edit moves directly selected anchors without copying, it uses the page-aligned bounds of those anchors
 and any whole objects regardless of the requested basis.
@@ -11702,9 +11703,9 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   count toward how near a size is, though the snap can still change its size. With `proportional`, only the leading
   side counts toward how near a size is. The retry adjusts both requested dimensions by the same factor. For example,
   a 3 × 20 pt path given a width of 5.67 pt becomes 6 × 40 pt. The size measured includes the snap
-  of pixel-aligned symbols' instances left at their natural size. When a width and height given are in the proportion
-  the objects have, the second size keeps that proportion and only the side the snap leaves further off counts; the
-  snap after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
+  of pixel-aligned symbols' instances left at their natural size. Without `proportional`, when the requested width and
+  height are in the objects' proportion, the retry keeps that proportion and uses only the side further off. The snap
+  after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
   snapped itself, but a curve there moves with an anchor it shares with a snapped segment, so its size can differ from
   the size given.
 - A live rectangle, polygon, line or pie is moved and scaled as a whole to the snapped bounds, and stays live. A full

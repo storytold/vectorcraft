@@ -31,8 +31,8 @@ enum Bounds {
 /// transform [`bounds_transform`] finds for it, so the interaction commits that transform (Transform
 /// Again repeats it, and the journal holds it). A bounding-box handle drag with Use Preview Bounds
 /// previews `object.setBounds`. The objects are those `object.transform` transforms (a path of a
-/// compound path selected on its own is one), and the art keeps at least 1e-4 of its width and
-/// height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. `None` with anchors selected with
+/// compound path selected on its own is one). Unless `clampPreview` is false, the art keeps at least
+/// 1e-4 of its width and height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. `None` with anchors selected with
 /// Direct Selection and when the values are not valid. The optional warning belongs to the
 /// preview reply, since the rewritten command has no bounds reference.
 pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(String, Value, bool)> {
@@ -43,9 +43,10 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(
     if !s.replaying() {
         s.check_params(cmd, params).ok()?;
     }
-    let Ok(Bounds::Objects(_, xf)) = bounds_transform(s, params, selected_roots_to_transform(s).ok()?, 1e-4, true) else { return None };
+    let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
+    let Ok(Bounds::Objects(_, xf)) = bounds_transform(s, params, selected_roots_to_transform(s).ok()?, least, true) else { return None };
     let mut p = params.as_object().cloned().unwrap_or_default();
-    for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin"] {
+    for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin", "clampPreview"] {
         p.remove(k);
     }
     p.insert("matrix".into(), json!(xf.as_coeffs()));
@@ -129,7 +130,8 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     if size == [w, h] {
         return Ok(first);
     }
-    let second = bounds_transform_sized(s, p, ids.clone(), least, anchors, Some(size))?;
+    // A rounded alternative can put an area frame out of range even when the first fit is valid.
+    let Ok(second) = bounds_transform_sized(s, p, ids.clone(), least, anchors, Some(size)) else { return Ok(first) };
     let miss = |b: Rect| counts[0] * (b.width() - w).abs() + counts[1] * (b.height() - h).abs();
     match &second {
         Bounds::Objects(_, again) if snapped(*again).is_some_and(|nearer| miss(nearer) < miss(b)) => Ok(second),
@@ -204,7 +206,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");
@@ -265,8 +267,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     // Only directly transformed area type outside perspective can reflow in apply_transform.
     // A normal transform models every other root, including groups containing area type.
     let resize_areas = transforms_objects(p) && bool_or(p, "typeAreas", false);
-    let areas = || roots().filter(|n| n.extras().perspective.is_none()).filter_map(|n| crate::cmd::typecmd::area_text(Some(n)));
+    let areas = || roots().filter_map(area_text);
     let reflows_area = resize_areas && areas().next().is_some();
+    let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
     let rebuilds_corners = |only_legacy| page && roots().any(|n| has_live_corners(n, only_legacy));
     let drawn = || {
         by_glyphs
@@ -279,15 +282,20 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let measure = |sx: f64, sy: f64| {
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
-        let xf = frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy)));
+        let xf = keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))));
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
-        roots().fold(None, |acc, n| {
-            let mut n = n.clone();
+        let mut bounds = None;
+        for root in roots() {
+            let mut n = root.clone();
             if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns)) {
+                if origin.is_some() && resize_areas && area_text(root).is_some() {
+                    return None;
+                }
                 n.transform(xf, sc);
             }
-            craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, how))
-        })
+            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(&symbols, &n, to_local, how));
+        }
+        bounds
     };
     let proportional = bool_or(p, "proportional", false);
     let keys = ["width", "height"];
@@ -446,8 +454,22 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     };
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
     // `origin` stays where it is instead of the reference point.
-    let xf = origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
+    let xf = keep_origin(xf);
+    if origin.is_some()
+        && resize_areas
+        && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns))
+    {
+        return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
+    }
     Ok(Bounds::Objects(ids, xf))
+}
+
+/// The area text that a direct transform can reshape.
+fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
+    if node.extras().perspective.is_some() {
+        return None;
+    }
+    crate::cmd::typecmd::area_text(Some(node))
 }
 
 /// A lone anchor can extend the geometric box without drawing anything. That difference follows

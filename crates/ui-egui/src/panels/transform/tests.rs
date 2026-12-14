@@ -1202,6 +1202,19 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
 }
 
 #[test]
+fn a_typed_width_can_be_smaller_than_the_bounding_box_drag_floor() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 20000})).unwrap();
+    set_pref(&mut app, "usePreviewBounds", false);
+    set_pref(&mut app, "constrainProportions", false);
+    app.run("object.rotate", json!({"angle": 90})).unwrap();
+    let mut p = panel(app);
+    p.type_into("Width", "1");
+    let after = p.app().selection_page_box().unwrap().rect;
+    assert!((after.width() - 1.0).abs() < 1e-6 && (after.height() - 100.0).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
 fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
     let mut app = new_app();
     app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap();

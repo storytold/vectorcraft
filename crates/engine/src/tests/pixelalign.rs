@@ -351,6 +351,30 @@ fn set_bounds_with_type_areas_reshapes_area_type_beside_a_pixel_aligned_path() {
     }
 }
 
+/// The frame stays area type about a valid origin. An out-of-range origin rejects the edit
+/// instead of scaling the text.
+#[test]
+fn set_bounds_checks_area_type_at_the_requested_origin() {
+    let mut s = new_doc();
+    s.prefs.use_preview_bounds = false;
+    let area = json!({"x": 15, "y": 20, "size": 12, "area": {"width": 80, "height": 20}, "text": "Area type"});
+    let id = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    let bounds = |s: &Session| s.transform_box(&[id]).unwrap().rect;
+    let before = bounds(&s);
+    let invalid = json!({"width": 40, "origin": [10_000_000, 20], "basis": "page", "typeAreas": true});
+    assert!(s.execute("object.setBounds", &invalid).unwrap_err().to_string().contains("area type frame"));
+    assert_eq!(bounds(&s), before);
+    s.begin_interaction("Set Bounds").unwrap();
+    assert!(s.preview("object.setBounds", &invalid).unwrap_err().to_string().contains("area type frame"));
+    s.cancel_interaction().unwrap();
+    assert_eq!(bounds(&s), before);
+    s.execute("object.setBounds", &json!({"width": 40, "origin": [50, 20], "basis": "page", "typeAreas": true})).unwrap();
+    let after = bounds(&s);
+    assert!((after.width() - 40.0).abs() < 1e-6 && (after.x0 - (before.x0 + 50.0) / 2.0).abs() < 1e-6, "{after:?}");
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+    assert_eq!(t.xf.as_coeffs()[..4], [1.0, 0.0, 0.0, 1.0]);
+}
+
 /// A path of a pixel-aligned compound path given a width on its own (Group Selection) snaps with
 /// the compound path, and `object.setBounds` measures it after that snap: 3 pt asked for 5.67 pt
 /// comes out 6 pt wide, not the 5 pt that snapping each edge gives.
