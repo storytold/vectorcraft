@@ -48,7 +48,8 @@ commands:
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer and patched Krilla sources
   layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
+                  a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
@@ -274,17 +275,24 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 }
 
 /// One `cargo check` over the whole wasm set: the crates share one build, and `--keep-going`
-/// reports every crate that fails rather than only the first.
+/// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
+/// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
+/// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
+/// apply.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     let mut c = cargo();
-    c.args(["check", "--target", "wasm32-unknown-unknown", "--keep-going"]);
+    c.args(WASM_CHECK);
     for (_, id) in &set {
         c.args(["-p", id]);
     }
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    cache_units::run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going ({} crates: {})", set.len(), names.join(", ")))
+    let [args @ .., config] = WASM_CHECK;
+    cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
 }
+
+/// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
+const WASM_CHECK: [&str; 6] = ["check", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
 
 /// Whether `cargo nextest` is installed.
 fn has_nextest() -> bool {
