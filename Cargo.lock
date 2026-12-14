@@ -8565,6 +8565,7 @@ dependencies = [
  "craft-geom",
  "craft-i18n",
  "craft-image-codecs",
+ "craft-pathops",
  "craft-stream-codecs",
  "flate2",
  "image",

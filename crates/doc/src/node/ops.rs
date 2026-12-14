@@ -434,7 +434,10 @@ impl Node {
             NodeKind::Mesh(m) => m.bounds(),
             // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
             // copies out by the source's bounds measured without the document.
-            NodeKind::Repeat(r) => r.copies_bounds(union(&r.source)?, symbols.map(|s| s.document())),
+            NodeKind::Repeat(r) => match symbols {
+                None => r.bounds(None),
+                Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
+            },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.
             NodeKind::Intertwine { children } => union(children),
@@ -587,8 +590,12 @@ impl Node {
                 let o = crate::live::max_outset(children, symbols);
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
+            NodeKind::Envelope { content, .. } => {
                 let o = crate::live::max_outset(content, symbols);
+                self.geometric(symbols).map(|b| b.inflate(o, o))
+            }
+            NodeKind::Repeat(r) => {
+                let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
@@ -814,6 +821,18 @@ impl Node {
             for c in ch {
                 c.walk(f);
             }
+        }
+    }
+
+    /// Visit source art, excluding the boundary of every nested Repeater.
+    pub fn walk_art<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
+        f(self);
+        let children = match &self.kind {
+            NodeKind::Repeat(r) => r.repeated(),
+            _ => self.children().map_or(&[][..], |c| c.as_slice()),
+        };
+        for child in children {
+            child.walk_art(f);
         }
     }
 
