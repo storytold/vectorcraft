@@ -521,9 +521,10 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };
     let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { return 0 };
-    let dynamic = !inst.extras().symbol_overrides.is_empty();
+    let extras = inst.extras();
+    let dynamic = !extras.symbol_overrides.is_empty();
     let most = match d.symbol_slice_map(symbol, *xf) {
-        Some(m) if dynamic => m.most_placed(&vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), d),
+        Some(m) if dynamic || extras.repeater_color.is_some() => m.most_placed(&vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst), d),
         Some(m) => m.most_placed(&sym.art, d),
         None if dynamic => vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst).count_with_masks() as u64,
         None => sym.art.count_with_masks() as u64,

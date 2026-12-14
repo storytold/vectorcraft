@@ -21,6 +21,15 @@ pub(super) struct SymbolDef {
     nodes: u64,
 }
 
+/// The exact Lab components used by a generated Repeater color. Other stored paints
+/// can require placement-specific work and stay in the existing per-instance path.
+fn sampled_symbol_ink(node: &Node) -> Option<[u32; 3]> {
+    let Paint::Solid { color: vectorcraft_color::Color::Lab { l, a, b }, swatch: None, tint } = node.extras().repeater_color.as_deref()? else {
+        return None;
+    };
+    (*tint == 1.0 && [*l, *a, *b].iter().all(|value| value.is_finite())).then(|| [l.to_bits(), a.to_bits(), b.to_bits()])
+}
+
 /// Which instance transforms paint a symbol's art exactly as the def under that transform (the
 /// canvas transforms the art's geometry alone: stroke weights, effects, patterns and unlinked
 /// masks stay put).
@@ -496,14 +505,20 @@ impl Writer<'_> {
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// symbol's art once, and at each instance's overridden art once.
     fn holds_raster(&self, n: &Node) -> bool {
-        let mut stack: Vec<std::sync::Arc<Node>> = vec![];
-        let mut symbols: std::collections::HashSet<(String, Option<vectorcraft_doc::NodeId>)> = std::collections::HashSet::new();
+        #[derive(PartialEq, Eq, Hash)]
+        enum AppearanceKey {
+            Shared,
+            Authored(vectorcraft_doc::NodeId),
+            Sampled([u32; 3]),
+        }
+        let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
+        let mut symbols = HashMap::new();
         let paints = |i: &AppearanceItem| match i {
             AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
             AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
         };
         // Whether `n` itself has one; else its members, symbol art or expanded art go on the stack.
-        let mut visit = |n: &Node, stack: &mut Vec<std::sync::Arc<Node>>| {
+        let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
             if !(n.visible || self.opts.hidden_layers) {
                 return false;
             }
@@ -515,26 +530,48 @@ impl Writer<'_> {
             if vectorcraft_doc::live::is_live(n) {
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 if !vectorcraft_doc::live::is_live(&g) {
-                    stack.push(std::sync::Arc::new(g));
+                    stack.push((std::sync::Arc::new(g), nesting));
                     return false;
                 }
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                let custom = !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
-                if symbols.insert((symbol.clone(), custom.then_some(n.id)))
+                let extras = n.extras();
+                let custom = !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some();
+                if nesting < MAX_SYMBOL_NEST
                     && let Some(s) = self.symbol_lookup.symbol(symbol)
                 {
-                    stack.push(if custom { std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n)) } else { s.art.clone() });
+                    let key = if !custom {
+                        Some(AppearanceKey::Shared)
+                    } else if n.id.0 != 0 {
+                        Some(AppearanceKey::Authored(n.id))
+                    } else if extras.symbol_overrides.is_empty() && vectorcraft_brush::stain(n).is_none() {
+                        sampled_symbol_ink(n).map(AppearanceKey::Sampled)
+                    } else {
+                        None
+                    };
+                    // Generated overrides have no unique node ID. Use depth, rather than ID,
+                    // to bound their symbol traversal when their effective art cannot be shared.
+                    if key.is_none_or(|key| {
+                        let shallowest = symbols.entry((symbol.clone(), key)).or_insert(u32::MAX);
+                        if nesting >= *shallowest {
+                            return false;
+                        }
+                        *shallowest = nesting;
+                        true
+                    }) {
+                        let art = if custom { std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n)) } else { s.art.clone() };
+                        stack.push((art, nesting + 1));
+                    }
                 }
             }
-            stack.extend(n.children().into_iter().flatten().cloned());
+            stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
             false
         };
-        if visit(n, &mut stack) {
+        if visit(n, 0, &mut stack) {
             return true;
         }
-        while let Some(c) = stack.pop() {
-            if visit(&c, &mut stack) {
+        while let Some((c, nesting)) = stack.pop() {
+            if visit(&c, nesting, &mut stack) {
                 return true;
             }
         }
@@ -1187,26 +1224,23 @@ impl Writer<'_> {
         }
     }
 
-    /// The id of the `<symbol>` def instance `inst` can `<use>` with transform `xf` (the `<use>`'s
-    /// own: the instance's transform after those of the instances it sits in), written on first
-    /// use. `None` when the instance needs its own copy of the art: stained by its fill, colored
-    /// by a generated Repeater color, or moved
-    /// by a transform under which the def would not look as the canvas paints it ([`Reuse`]).
+    /// The reusable SVG definition for this symbol's base art or sampled Lab appearance.
+    /// Stains and overrides still use the per-instance path, as do transforms that cannot
+    /// reproduce the same appearance with a reference.
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine) -> Option<String> {
-        // SVG Tiny has no `<symbol>`.
-        if self.tiny()
-            || vectorcraft_brush::stain(inst).is_some()
-            || !inst.extras().symbol_overrides.is_empty()
-            || inst.extras().repeater_color.is_some()
-        {
+        if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
             return None;
         }
-        if !self.symbols.contains_key(&sym.name) {
+        let ink = if inst.extras().repeater_color.is_some() { Some(sampled_symbol_ink(inst)?) } else { None };
+        let key = (sym.name.clone(), ink);
+        let mut painted = None;
+        if !self.symbols.contains_key(&key) {
+            painted = ink.map(|_| vectorcraft_brush::instance_art(&sym.art, inst));
             let lookup = &self.symbol_lookup;
-            let reuse = Reuse::of(self.doc, &|name| lookup.symbol(name), &sym.art);
-            self.symbols.insert(sym.name.clone(), SymbolDef { id: None, reuse, nodes: 0 });
+            let reuse = Reuse::of(self.doc, &|name| lookup.symbol(name), painted.as_ref().unwrap_or(&sym.art));
+            self.symbols.insert(key.clone(), SymbolDef { id: None, reuse, nodes: 0 });
         }
-        let def = self.symbols.get(&sym.name)?;
+        let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
             return None;
         }
@@ -1221,17 +1255,22 @@ impl Writer<'_> {
         }
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
         // (every instance shows it).
-        let id = self.unique_id(&sanitize_id(&sym.name));
+        let mut suggested_id = sanitize_id(&sym.name);
+        if ink.is_some() {
+            suggested_id.push_str("-repeater");
+        }
+        let id = self.unique_id(&suggested_id);
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
-        let art = self.detached(3, |w| w.node(&sym.art));
+        let painted = painted.or_else(|| ink.map(|_| vectorcraft_brush::instance_art(&sym.art, inst)));
+        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&sym.art)));
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         // The symbol's name, when the id had to differ from it, comes back on import.
-        let name = if id == sym.name {
+        let name = if ink.is_some() || id == sym.name {
             String::new()
         } else if valid_xml_value(&sym.name) {
             format!(" data-name=\"{}\"", xml_attr_escape(&sym.name))
@@ -1242,7 +1281,7 @@ impl Writer<'_> {
         self.def(1, &format!("<symbol id=\"{id}\"{name} overflow=\"visible\">"));
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
-        if let Some(def) = self.symbols.get_mut(&sym.name) {
+        if let Some(def) = self.symbols.get_mut(&key) {
             (def.id, def.nodes) = (Some(id.clone()), nodes);
         }
         Some(id)

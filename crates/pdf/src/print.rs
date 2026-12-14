@@ -321,6 +321,10 @@ fn colors_repeater_copies(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.backdrop.colorizer == vectorcraft_doc::repeater::BackdropMode::BackdropContent))
 }
 
+fn repeat_holds_repaint(doc: &Document, n: &Node, repeat: &vectorcraft_doc::RepeatSpec, holders: &HashSet<String>, overprint_black: bool) -> bool {
+    colors_repeater_copies(n) || repeat.repeated().iter().any(|child| holds_repaint(doc, child, holders, overprint_black))
+}
+
 fn shown_for_placement(n: &Node, force: bool) -> bool {
     (n.visible || force) && !matches!(n.kind, NodeKind::Layer { template: true, .. })
 }
@@ -336,8 +340,7 @@ fn holds_repaint_in(doc: &Document, n: &Node, holders: &HashSet<String>, overpri
         return false;
     }
     if let NodeKind::Repeat(repeat) = &n.kind {
-        return (colors_repeater_copies(n) || repeat.repeated().iter().any(|child| holds_repaint(doc, child, holders, overprint_black)))
-            && repeat_draws_copies(doc, repeat);
+        return repeat_holds_repaint(doc, n, repeat, holders, overprint_black) && repeat_draws_copies(doc, repeat);
     }
     repaints(n, overprint_black) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol)) || {
         // Generated Blend steps make their keys and interpolated group members visible.
@@ -530,7 +533,9 @@ impl Placing {
     }
 
     fn stage_symbol_children(&mut self, doc: &Document, root: DefinitionRoot, path: &[usize], replacements: &[(usize, Arc<Node>)]) -> Option<bool> {
-        let DefinitionRoot::InlineSymbol(_) = root else { return None };
+        if !self.heights.has_symbol_layout_users(root) {
+            return None;
+        }
         let mut candidate = root.art(doc).clone();
         let children = Arc::make_mut(Self::definition_branch_mut(&mut candidate, path)?).children_mut()?;
         for (i, child) in replacements {
@@ -561,9 +566,19 @@ impl Placing {
         if !shown_for_placement(n, false) {
             return None;
         }
-        if matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. })
-            && holds_repaint(doc, n, &self.holders, self.overprint_black)
-        {
+        let arrange = match &n.kind {
+            NodeKind::Repeat(repeat) => {
+                if !repeat_draws_copies(doc, repeat) {
+                    return None;
+                }
+                repeat_holds_repaint(doc, n, repeat, &self.holders, self.overprint_black)
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. } => {
+                holds_repaint(doc, n, &self.holders, self.overprint_black)
+            }
+            _ => false,
+        };
+        if arrange {
             return self.arrangement(doc, n, level).map(Arc::new);
         }
         if let Some(g) = self.instance(doc, n, level) {

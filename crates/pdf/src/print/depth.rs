@@ -310,7 +310,7 @@ impl PlacementDepth {
                 }
             }
         }
-        for paint in drawn_paints(node) {
+        for paint in drawn_paints(doc, node) {
             if let Paint::Pattern { pattern, .. } = paint
                 && let Some(&target) = self.patterns.get(pattern)
             {
@@ -496,6 +496,13 @@ impl PlacementDepth {
         }
         self.set_summary(id, old_summary);
         false
+    }
+
+    pub(super) fn has_symbol_layout_users(&self, root: DefinitionRoot) -> bool {
+        let DefinitionRoot::InlineSymbol(_) = root else { return false };
+        let replaced = self.definition_id(root);
+        self.art[replaced].users.iter().any(|&(_, kind)| kind == ReferenceKind::Overridden)
+            || self.art.iter().any(|entry| !entry.summary.slots.is_empty())
     }
 
     /// Stage the new symbol before measuring placed overrides and text layout. The symbol's
@@ -802,17 +809,36 @@ impl DepthCounts {
 }
 
 /// Paints the writer reads from shapes, characters, and type paths.
-fn drawn_paints(node: &Node) -> impl Iterator<Item = &Paint> {
+fn drawn_paints<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a Paint> + use<'a> {
     let items = match &node.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => node.appearance.items.as_slice(),
         _ => &[],
     };
-    let (runs, type_path) = match &node.kind {
+    let (runs, drawn_runs, type_path) = match &node.kind {
         NodeKind::Text(text) => {
             let path = if node.extras().perspective.is_none() { text.type_path_appearance() } else { None };
-            (text.runs.as_slice(), path.map_or(&[][..], |a| a.items.as_slice()))
+            let has_pattern = text
+                .runs
+                .iter()
+                .any(|r| matches!(r.style.fill, Paint::Pattern { .. }) || (r.style.has_stroke() && matches!(r.style.stroke, Paint::Pattern { .. })));
+            let drawn = has_pattern.then(|| {
+                let (resolved, layout) = crate::export::text_layout(doc, text);
+                let mut drawn = vec![false; text.runs.len()];
+                for glyph in layout.glyphs.iter().chain(&layout.ruby).filter(|glyph| !glyph.outline.is_empty()) {
+                    if let Some(visible) = drawn.get_mut(glyph.run) {
+                        *visible = true;
+                    }
+                }
+                for (run, _) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), &resolved) {
+                    if let Some(visible) = drawn.get_mut(run) {
+                        *visible = true;
+                    }
+                }
+                drawn
+            });
+            (text.runs.as_slice(), drawn, path.map_or(&[][..], |a| a.items.as_slice()))
         }
-        _ => (&[][..], &[][..]),
+        _ => (&[][..], None, &[][..]),
     };
     items
         .iter()
@@ -822,7 +848,12 @@ fn drawn_paints(node: &Node) -> impl Iterator<Item = &Paint> {
             AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 => Some(&stroke.paint),
             _ => None,
         })
-        .chain(runs.iter().flat_map(|run| [Some(&run.style.fill), run.style.has_stroke().then_some(&run.style.stroke)].into_iter().flatten()))
+        .chain(
+            runs.iter()
+                .enumerate()
+                .filter(move |(i, _)| drawn_runs.as_ref().is_some_and(|drawn| drawn[*i]))
+                .flat_map(|(_, run)| [Some(&run.style.fill), run.style.has_stroke().then_some(&run.style.stroke)].into_iter().flatten()),
+        )
 }
 
 /// Inline symbols that survive layout, including the area frame's overset cutoff.

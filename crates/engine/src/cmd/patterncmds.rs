@@ -1102,6 +1102,9 @@ fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
             fix_ids(d, Arc::make_mut(c), placed);
         }
     }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        fix_ids(d, Arc::make_mut(&mut mask.art), placed);
+    }
 }
 
 fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {

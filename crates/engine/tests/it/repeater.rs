@@ -3,7 +3,7 @@
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -197,17 +197,35 @@ fn nested_options_are_atomic() {
     assert_eq!(undo_steps(&s), steps);
     s.execute("object.repeater.options", &json!({"ids":[outer.0,inner.0],"content":50})).unwrap();
     assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.doc().unwrap().doc;
+    for id in [outer, inner] {
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("expected a Repeater at {id:?}") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("expected a Repeater grid at {id:?}") };
+        assert_eq!(grid.content, 50.0, "{id:?}");
+    }
 }
 
 #[test]
 fn footer_targets_one_repeat() {
     for command in ["object.repeat.expand", "object.repeat.release"] {
         let mut s = session();
-        shapes(&mut s);
+        let (boundary_a, source_a) = shapes(&mut s);
         let a = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
-        shapes(&mut s);
+        let (boundary_b, source_b) = shapes(&mut s);
         let b = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
         select(&mut s, &[a, b]);
+        let parent = s.doc().unwrap().doc.position(a).unwrap().0;
+        let assert_art = |s: &Session, repeat, boundary, source| {
+            let doc = &s.doc().unwrap().doc;
+            if command == "object.repeat.expand" {
+                assert!(matches!(&doc.node(repeat).unwrap().kind, NodeKind::Group { children, .. } if !children.is_empty()));
+            } else {
+                for id in [boundary, source] {
+                    assert_eq!(doc.position(id).unwrap().0, parent);
+                }
+                assert!(doc.node(repeat).is_none());
+            }
+        };
         let steps = undo_steps(&s);
         assert!(s.execute(command, &json!({"ids":[]})).is_err());
         assert_eq!(undo_steps(&s), steps);
@@ -221,13 +239,12 @@ fn footer_targets_one_repeat() {
         assert_eq!(s.doc().unwrap().doc, before);
         s.execute(command, &json!({"ids":[a.0, a.0]})).unwrap();
         assert_eq!(s.doc().unwrap().doc.node(b), Some(&before_b));
-        assert!(!s.doc().unwrap().doc.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))));
+        assert_art(&s, a, boundary_a, source_a);
         s.execute("edit.undo", &json!({})).unwrap();
         select(&mut s, &[a, b]);
         s.execute(command, &json!({})).unwrap();
-        for id in [a, b] {
-            assert!(!s.doc().unwrap().doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))));
-        }
+        assert_art(&s, a, boundary_a, source_a);
+        assert_art(&s, b, boundary_b, source_b);
     }
     let mut s = session();
     shapes(&mut s);

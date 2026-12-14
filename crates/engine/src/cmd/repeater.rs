@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
 
 use super::textwrap::WrapRefreshBudget;
 
@@ -91,37 +92,63 @@ fn backdrop_mode(p: &Value, key: &str, current: BackdropMode, cmd: &str) -> Resu
     }
 }
 
-fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
-    let region = boundary.geometric_bounds()?;
-    let side = region.width().max(region.height());
-    if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
-        return None;
+struct BackdropSampler<'a> {
+    source: &'a Document,
+    // Build the rendering document only when a boundary actually needs a sample.
+    isolated: Option<Document>,
+}
+
+impl<'a> BackdropSampler<'a> {
+    fn new(source: &'a Document) -> Self {
+        Self { source, isolated: None }
     }
-    let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
-    let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
-    let h = (region.height() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
-    // Map the entire boundary to the rounded raster, including its fractional last row.
-    let view =
-        Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
-    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
-    let mut sampled_doc = doc.clone();
-    let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
-    layer.children_mut()?.push(Arc::new(boundary.clone()));
-    sampled_doc.layers = vec![Arc::new(layer)];
-    let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
-        vectorcraft_render::Renderer::new().render(&sampled_doc, u32::from(w), u32::from(h), view, &opts)
-    });
-    let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-    BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
+
+    fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
+        let region = boundary.geometric_bounds()?;
+        let side = region.width().max(region.height());
+        if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
+            return None;
+        }
+        let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
+        let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+        let h = (region.height() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+        // Map the entire boundary to the rounded raster, including its fractional last row.
+        let view =
+            Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
+        let sampled_doc = self.isolated.get_or_insert_with(|| self.source.clone());
+        let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut()?.push(Arc::new(boundary.clone()));
+        sampled_doc.layers = vec![Arc::new(layer)];
+        let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
+            vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
+        });
+        let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+        BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
+    }
+}
+
+fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
+    BackdropSampler::new(doc).sample(boundary)
+}
+
+fn backdrop_uses_resources(node: &Node) -> bool {
+    let appearance = &node.appearance;
+    node.extras().mask.is_some()
+        || !matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || !appearance.effects.is_empty()
+        || appearance.items.iter().any(|item| {
+            !item.effects().is_empty()
+                || !matches!(item.paint(), Paint::None | Paint::Solid { swatch: None, .. })
+                || matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some())
+        })
+        || node.children().is_some_and(|children| children.iter().any(|child| backdrop_uses_resources(child)))
 }
 
 /// Whether the boundary may paint differently through a definition it references, even when the
 /// boundary node itself is unchanged. Compare shared art roots by identity and rendering metadata by value.
 fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
-    old.color_mode != doc.color_mode
-        || old.color_profiles != doc.color_profiles
-        || old.raster_effects_ppi != doc.raster_effects_ppi
-        || !Shared::ptr_eq(&old.swatches, &doc.swatches)
+    !Shared::ptr_eq(&old.swatches, &doc.swatches)
         || old.patterns.len() != doc.patterns.len()
         || old.patterns.iter().zip(&doc.patterns).any(|(a, b)| {
             a.name != b.name
@@ -149,15 +176,17 @@ pub(crate) fn refresh_backdrops(
 ) -> Result<Option<Arc<Document>>> {
     let mut laid_out = None;
     let mut resources = backdrop_resources_changed(before, doc);
+    let rendering_changed =
+        before.color_mode != doc.color_mode || before.color_profiles != doc.color_profiles || before.raster_effects_ppi != doc.raster_effects_ppi;
     // Stored art must settle before layers sample it. A pass can change a definition used by
     // another definition (or a nested boundary), so propagate until samples stop changing.
     // Use the drawing nesting limit to bound work even for cyclic definitions.
     for stored in [true, false] {
         for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             let refreshed = if stored {
-                refresh_stored_backdrops(before, doc, resources, placed, wrap, &mut laid_out)?
+                refresh_stored_backdrops(before, doc, (resources, rendering_changed), placed, wrap, &mut laid_out)?
             } else {
-                refresh_layer_backdrops(before, doc, resources, placed, wrap, &mut laid_out)?
+                refresh_layer_backdrops(before, doc, (resources, rendering_changed), placed, wrap, &mut laid_out)?
             };
             if !refreshed {
                 break;
@@ -173,16 +202,17 @@ pub(crate) fn refresh_backdrops(
 fn refresh_layer_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
-    resources: bool,
+    changes: (bool, bool),
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
     laid_out: &mut Option<Arc<Document>>,
 ) -> Result<bool> {
+    let mut sampler = BackdropSampler::new(doc);
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
         let old = matching_art(&before.layers, i, root.id, &mut old_layers_by_id);
-        if let Some(new) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+        if let Some(new) = refreshed_backdrop(&mut sampler, root, old, changes, placed, wrap)? {
             updates.push((i, new));
         }
     }
@@ -208,16 +238,17 @@ fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
 fn refresh_stored_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
-    resources: bool,
+    changes: (bool, bool),
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
     laid_out: &mut Option<Arc<Document>>,
 ) -> Result<bool> {
     // All samples in this pass read the same document. Apply the staged results together.
+    let mut sampler = BackdropSampler::new(doc);
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
-        if let Some(art) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+        if let Some(art) = refreshed_backdrop(&mut sampler, root, old, changes, placed, wrap)? {
             roots.push((i, refresh_stored_wrap(art, wrap)?));
         }
     }
@@ -225,7 +256,7 @@ fn refresh_stored_backdrops(
     let previous = stored_patterns(before).map(Some).chain(std::iter::repeat(None));
     for (i, (tile, old)) in stored_patterns(doc).zip(previous).enumerate() {
         let old = old.filter(|old| old.name == tile.name).map_or(&[][..], |old| old.art.as_slice());
-        if let Some(art) = refresh_tile_backdrops(doc, &tile.art, old, resources, placed, wrap)? {
+        if let Some(art) = refresh_tile_backdrops(&mut sampler, &tile.art, old, changes, placed, wrap)? {
             tiles.push((i, art));
         }
     }
@@ -256,10 +287,10 @@ fn apply_backdrop_updates<'a, T: 'a>(roots: impl Iterator<Item = &'a mut T>, upd
 }
 
 fn refresh_tile_backdrops(
-    doc: &Document,
+    sampler: &mut BackdropSampler<'_>,
     tile: &[Arc<Node>],
     before: &[Arc<Node>],
-    resources: bool,
+    changes: (bool, bool),
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
 ) -> Result<Option<Vec<Arc<Node>>>> {
@@ -267,7 +298,7 @@ fn refresh_tile_backdrops(
     let mut by_id = None;
     for (i, root) in tile.iter().enumerate() {
         let old = matching_art(before, i, root.id, &mut by_id);
-        if let Some(art) = refreshed_backdrop(doc, root, old, resources, placed, wrap)? {
+        if let Some(art) = refreshed_backdrop(sampler, root, old, changes, placed, wrap)? {
             changed.get_or_insert_with(|| tile.to_vec())[i] = art;
         }
     }
@@ -294,15 +325,16 @@ fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &m
 
 /// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
 fn refreshed_backdrop(
-    doc: &Document,
+    sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
     old: Option<&Arc<Node>>,
-    resources: bool,
+    changes: (bool, bool),
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
 ) -> Result<Option<Arc<Node>>> {
+    let (resources, rendering_changed) = changes;
     let old = old.filter(|n| n.id == root.id);
-    if !resources && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
+    if !resources && !rendering_changed && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
         return Ok(None);
     }
     let mut result = None;
@@ -320,8 +352,8 @@ fn refreshed_backdrop(
             Some(NodeKind::Repeat(was)) => was.boundary().is_none_or(|node| !Arc::ptr_eq(node, boundary)),
             _ => true,
         };
-        if resources || boundary_changed || grid.backdrop.sample.is_none() {
-            let sample = sample_backdrop(doc, boundary).map(Arc::new);
+        if rendering_changed || (resources && backdrop_uses_resources(boundary)) || boundary_changed || grid.backdrop.sample.is_none() {
+            let sample = sampler.sample(boundary).map(Arc::new);
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();
                 if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut new.kind {
@@ -332,7 +364,7 @@ fn refreshed_backdrop(
         }
     }
     if let Some(mask) = &root.extras().mask
-        && let Some(art) = refreshed_backdrop(doc, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), resources, placed, wrap)?
+        && let Some(art) = refreshed_backdrop(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
         && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
     {
         mask.art = refresh_stored_wrap(art, wrap)?;
@@ -342,7 +374,7 @@ fn refreshed_backdrop(
         let mut old_children_by_id = None;
         for (i, child) in children.iter().enumerate() {
             let old = matching_art(before, i, child.id, &mut old_children_by_id);
-            if let Some(new) = refreshed_backdrop(doc, child, old, resources, placed, wrap)?
+            if let Some(new) = refreshed_backdrop(sampler, child, old, changes, placed, wrap)?
                 && let Some(children) = result.get_or_insert_with(|| (**root).clone()).children_mut()
             {
                 children[i] = new;

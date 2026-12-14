@@ -351,8 +351,8 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,
-    /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
-    symbols: HashMap<String, SymbolDef>,
+    /// What each symbol's instances can share, by name and sampled Lab paint.
+    symbols: HashMap<(String, Option<[u32; 3]>), SymbolDef>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.
     symbol_lookup: vectorcraft_doc::SymbolBoxes<'a>,

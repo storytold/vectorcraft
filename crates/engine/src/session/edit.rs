@@ -46,6 +46,7 @@ fn refresh_repeater_dependents(
             st.inline_resolved = Some((st.doc.clone(), m));
         }
         let doc = Arc::make_mut(&mut st.doc);
+        cmd::maskedit::discard_invalid_editor(doc);
         wrap.refresh_layers(&laid_out, doc)?;
         if !doc.text_threads.is_empty() {
             cmd::threads::reflow(&laid_out, doc);
@@ -108,6 +109,11 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
 }
 
 fn refresh_edit_text_layout(st: &mut crate::DocState, before: &Document, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<()> {
+    // Thread reflow needs the old frame contents before an invalid editing layer can disappear
+    // from both snapshots. A valid editor still writes its mask art back after layout.
+    if st.doc.mask_edit.is_some() {
+        cmd::maskedit::discard_invalid_editor(Arc::make_mut(&mut st.doc));
+    }
     // Symbol editing: the symbol follows its art on the editing layer, before
     // inline graphics follow their symbols.
     if st.doc.symbol_edit.is_some() {

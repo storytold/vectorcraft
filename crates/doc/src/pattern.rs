@@ -519,6 +519,9 @@ fn zero_ids(n: &mut Node) {
             zero_ids(Arc::make_mut(c));
         }
     }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        zero_ids(Arc::make_mut(&mut mask.art));
+    }
 }
 
 /// Pattern editing mode state (lives in the document so undo and the renderer see it).
@@ -910,6 +913,18 @@ struct RepeatLayout {
     frame_to_doc: Affine,
 }
 
+fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
+    content.iter().any(|child| {
+        if let NodeKind::Envelope { frame, .. } = &child.kind {
+            let moved = transform * **frame;
+            if crate::live::envelope_frame(moved) != moved {
+                return true;
+            }
+        }
+        child.children().is_some_and(|children| resets_envelope_frame(children, transform))
+    })
+}
+
 /// Share nested layout measurements across source bounds and copy budgeting.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>) -> Option<Rect> {
     match &n.kind {
@@ -929,6 +944,12 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         NodeKind::Repeat(r) => {
             let layout = r.measured_layout(count);
             if m == Affine::IDENTITY { layout.bounds } else { layout.frame_bounds.map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b)) }
+        }
+        NodeKind::Envelope { content, kind, .. }
+            if m != Affine::IDENTITY && matches!(&**kind, crate::live::EnvelopeKind::Warp { .. }) && resets_envelope_frame(content, m) =>
+        {
+            // Measuring original art in transformed axes misses normalized descendant frames.
+            count.warp_bounds(n, m)
         }
         NodeKind::Envelope { content, kind, frame, options, .. } => {
             crate::live::envelope_bounds_with(content, kind, **frame, *options, m, |content, to| {

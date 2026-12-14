@@ -564,7 +564,12 @@ pub(crate) fn sync_text_layout(
         return Ok(false);
     }
     let candidate = new.as_ref().unwrap_or(stored);
-    let wrapped = wrap.resolve(candidate, edit.group)?;
+    // The first symbol sync already resolved this definition. A fresh wrap pass is needed
+    // only when the editing-layer layout supplied additional changes to its text.
+    let wrapped = match &new {
+        Some(new) => wrap.resolve(new, edit.group)?,
+        None => None,
+    };
     let reflowed = reflow_definition_threads(d, wrapped.as_ref().unwrap_or(candidate));
     let Some(new) = reflowed.or(wrapped).or(new) else { return Ok(false) };
     d.symbols[index].art = new;
