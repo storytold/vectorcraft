@@ -202,15 +202,39 @@ fn print_scale(set: &PrintSettings, marks: &PrinterMarks, bleed: [f64; 4], image
     match set.scaling {
         PrintScaling::None => Some((1.0, 1.0)),
         PrintScaling::Fit => {
-            // The largest scale whose artboard with its bleed and marks fits: the marks reach
-            // further when a larger scale grows the bleed.
-            let fit = |s: f64| {
-                let (_, most) = reach_around(marks, bleed, (s, s));
-                ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
+            // Bleed scales with the art. Fitting their combined size gives an upper bound;
+            // the marks can only make the printed area larger.
+            let width = imageable.width();
+            let height = imageable.height();
+            let mut high = (width / (r.width() + bleed[2] + bleed[3])).min(height / (r.height() + bleed[0] + bleed[1]));
+            if !(high.is_finite() && high > 0.0) {
+                return None;
+            }
+            if !marks.any() {
+                return Some((high, high));
+            }
+            let fits = |s: f64| {
+                let (_, reach) = reach_around(marks, bleed, (s, s));
+                r.width() * s + reach[2] + reach[3] <= width && r.height() * s + reach[0] + reach[1] <= height
             };
-            let first = fit(1.0);
-            let s = if first <= 1.0 { first } else { fit(first) };
-            (s.is_finite() && s > 0.0).then_some((s, s))
+            if fits(high) {
+                return Some((high, high));
+            }
+            // At positive scales the marks' reach cannot shrink as the bleed grows. Keep the
+            // best feasible scale so a fit never crops the art or leaves room it could use.
+            let mut low = 0.0_f64;
+            for _ in 0..64 {
+                let candidate = low.midpoint(high);
+                if candidate <= low || candidate >= high {
+                    break;
+                }
+                if fits(candidate) {
+                    low = candidate;
+                } else {
+                    high = candidate;
+                }
+            }
+            (low > 0.0).then_some((low, low))
         }
         _ => Some((set.scale.width / 100.0, set.scale.height / 100.0)),
     }
