@@ -118,8 +118,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
         app.ui.home = None;
     }
-    // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
+    // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
+        app.canvas.selection_marks = None;
         marks::release_text_marks(app);
     }
     let full = ui.available_rect_before_wrap();
@@ -588,7 +589,7 @@ fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
 pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     let (m, space) = ctx.input(|i| (i.modifiers, i.key_down(egui::Key::Space)));
-    mods(m, space)
+    tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool

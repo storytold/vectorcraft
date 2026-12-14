@@ -290,7 +290,7 @@ fn apply_transform_moving_guides(
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
             for id in &targets {
                 if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
-                    && !(objects && areas && resize_type_area(n, xf))
+                    && !(objects && areas && resize_type_area(n, xf, sc.patterns))
                 {
                     transform_node(n, xf, sc, objects);
                 }
@@ -432,13 +432,34 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
-/// usual.
-pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
+/// usual. Gradients follow the frame without scaling stroke weights or characters; pattern
+/// tiles follow it only when `patterns` is true.
+pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: bool) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
     let NodeKind::Text(t) = &mut n.kind else { return false };
-    crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf))
+    let paint = t.type_path_paint.clone();
+    let original = t.kind.clone();
+    if crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf)) {
+        t.type_path_paint = paint.clone();
+        let changed = std::mem::replace(&mut t.kind, original);
+        t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+        if patterns
+            && paint.is_some()
+            && let Some(mut shape) = super::super::typepath::shape_of(n)
+        {
+            vectorcraft_doc::pattern::transform_pattern_paints(&mut shape, xf);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = Some(Box::new((*shape.appearance).clone()));
+            }
+        }
+        true
+    } else {
+        t.type_path_paint = paint;
+        false
+    }
 }
 
 pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
@@ -745,5 +766,27 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             apply_transform(s, "Transform Again", ids, m, &merge(options), true)
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
+    }
+}
+
+#[cfg(test)]
+mod type_path_review_tests {
+    use super::*;
+
+    /// A rejected frame reshape restores paint that was pinned before geometry validation.
+    #[test]
+    fn type_path_review_failed_area_resize_restores_paint() {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        use vectorcraft_doc::{Appearance, CharStyle, TextKind, TextObject};
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)) };
+        text.type_path_paint =
+            Some(Box::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let before = node.clone();
+        assert!(!resize_type_area(&mut node, Affine::translate((crate::MAX_COORD * 2.0, 0.0)), true));
+        assert_eq!(node, before);
+        assert!(resize_type_area(&mut node, Affine::scale_non_uniform(2.0, 1.0), true));
+        assert_ne!(node, before);
     }
 }
