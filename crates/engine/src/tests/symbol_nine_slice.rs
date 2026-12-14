@@ -403,3 +403,75 @@ fn break_link_turns_the_cells_of_a_sliced_instance_with_its_box() {
         assert!(angles.iter().all(|a| (a - want).abs() < 1e-6), "reset {reset}: {angles:?}");
     }
 }
+
+#[test]
+fn cx_expansion_detaches_split_targets_and_keeps_one_to_one_targets() {
+    use std::sync::Arc;
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+    for cmd in ["symbol.breakLink", "object.expand"] {
+        let (mut s, inst) = turned_gradient_panel();
+        let (placed, wire_id, frame_id) = {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let wire_id = doc.alloc_id();
+            let symbol = doc.symbols.iter_mut().find(|sym| sym.name == "Panel").unwrap();
+            let children = Arc::make_mut(&mut symbol.art).children_mut().unwrap();
+            Arc::make_mut(&mut children[1]).name = Some("Corner".into());
+            let frame = &children[0];
+            let corner = &children[1];
+            let right = |node: &Node| {
+                let bounds = node.geometric_bounds().unwrap();
+                Point::new(bounds.max_x(), bounds.center().y)
+            };
+            let mut wire = Node::path(
+                wire_id,
+                Route::Straight.path(right(corner), right(frame), craft_geom::Vec2::ZERO, craft_geom::Vec2::ZERO),
+                vectorcraft_doc::Appearance::basic(
+                    vectorcraft_color::Paint::None,
+                    vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                    1.0,
+                ),
+            );
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: corner.id, port: Port::Right }),
+                end: Some(Binding { object: frame.id, port: Port::Right }),
+                keep_copied_route: false,
+            });
+            let frame_id = frame.id;
+            children.push(Arc::new(wire));
+            let instance = doc.node(inst).unwrap();
+            let NodeKind::SymbolInstance { symbol, xf } = &instance.kind else { panic!("expected an instance") };
+            let art = &doc.symbols.iter().find(|sym| sym.name == *symbol).unwrap().art;
+            (doc.place_symbol_art(symbol, art, *xf).unwrap(), wire_id, frame_id)
+        };
+        let mut placed_end = None;
+        let mut frame_copies = 0;
+        placed.walk(&mut |node| {
+            frame_copies += usize::from(node.id == frame_id);
+            if node.id == wire_id {
+                placed_end = node.path_data().unwrap().subpaths[0].anchors.last().map(|anchor| anchor.p);
+            }
+        });
+        assert!(frame_copies > 2, "the gradient frame spans multiple clipped cells");
+        let art = if cmd == "object.expand" {
+            s.execute(cmd, &json!({"object": true, "fill": false, "stroke": false})).unwrap();
+            inst
+        } else {
+            let result = s.execute(cmd, &json!({"ids": [inst]})).unwrap();
+            NodeId(result["ids"][0].as_u64().unwrap())
+        };
+        let doc = &s.doc().unwrap().doc;
+        let mut found = None;
+        doc.node(art).unwrap().walk(&mut |node| {
+            if let Some(connector) = node.extras().connector {
+                found = Some((connector, node.path_data().unwrap().clone()));
+            }
+        });
+        let (connector, path) = found.expect("the one-to-one connector survives");
+        assert!(connector.end.is_none(), "{cmd} must detach a split target");
+        let start = connector.start.expect("the one-to-one corner remains bound");
+        assert_eq!(doc.node(start.object).unwrap().name.as_deref(), Some("Corner"));
+        assert_eq!(path.subpaths[0].anchors.last().map(|anchor| anchor.p), placed_end);
+    }
+}

@@ -1,7 +1,7 @@
 use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::connector::{Binding, Route};
-use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides};
+use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -18,7 +18,11 @@ struct End {
 impl End {
     fn current(self, cx: &ToolContext) -> Option<Self> {
         let Some(binding) = self.binding else { return Some(self) };
-        if !cx.doc.is_editable(binding.object) {
+        let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
+        if !cx.doc.is_editable(binding.object)
+            || scope.is_some_and(|id| cx.doc.ancestry(binding.object).is_none_or(|ancestors| !ancestors.contains(&id)))
+            || shaper_hides_object(cx.doc, binding.object, cx.isolation)
+        {
             return None;
         }
         let (at, direction) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
@@ -255,6 +259,59 @@ mod tests {
         // Free starts survive document revisions.
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 20.0, 20.0));
         assert_eq!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 40.0, 40.0)).len(), 1);
+    }
+
+    #[test]
+    fn cx_shaper_source_gesture_survives_only_while_the_source_is_shown() {
+        use std::sync::Arc;
+
+        let (mut doc, object) = doc_with_live_rect();
+        let source = doc.remove(object).unwrap();
+        let originals = doc.alloc_id();
+        let shaper = doc.alloc_id();
+        let mut group = Node::group(shaper, vec![Arc::new(Node::group(originals, vec![source]))]);
+        group.extras_mut().shaper = Some(Box::default());
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let selection = Selection::default();
+        let paint = paint();
+        let normal = cx(&doc, &selection, &paint);
+        let construction = ToolContext { isolation: Some(originals), ..cx(&doc, &selection, &paint) };
+        let down = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
+        let up = PointerEvent::new(PointerKind::Up, 300.0, 300.0);
+        let mut tool = ConnectorTool::default();
+        assert!(tool.snap(&normal, down.pos).binding.is_none());
+        tool.pointer(&construction, &down);
+        assert_eq!(tool.start.unwrap().binding, Some(Binding { object, port: Port::Center }));
+        assert_eq!(tool.pointer(&construction, &up).len(), 1);
+        tool.pointer(&construction, &down);
+        assert!(tool.overlays(&normal).is_empty());
+        assert!(tool.pointer(&normal, &up).is_empty());
+
+        let isolated = ToolContext { isolation: Some(object), ..normal };
+        tool.pointer(&isolated, &down);
+        let actions = tool.pointer(&isolated, &up);
+        let [Action::Exec(command, params)] = actions.as_slice() else { panic!("expected a connector creation command") };
+        assert_eq!(command, "connector.create");
+        assert_eq!(params["start"], json!(Binding { object, port: Port::Center }));
+    }
+
+    #[test]
+    fn cx_retained_start_must_still_be_in_the_view_scope() {
+        let (mut doc, object) = doc_with_live_rect();
+        let group = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::group(group, vec![])).unwrap();
+        let selection = Selection::default();
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let down = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
+        let up = PointerEvent::new(PointerKind::Up, 300.0, 300.0);
+        let mut tool = ConnectorTool::default();
+        tool.pointer(&ctx, &down);
+        let same_scope = ToolContext { isolation: Some(object), ..cx(&doc, &selection, &paint) };
+        assert_eq!(tool.pointer(&same_scope, &up).len(), 1);
+        tool.pointer(&ctx, &down);
+        let other_scope = ToolContext { isolation: Some(group), ..cx(&doc, &selection, &paint) };
+        assert!(tool.pointer(&other_scope, &up).is_empty());
     }
 
     #[test]

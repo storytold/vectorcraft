@@ -1235,10 +1235,14 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
             if flip.first() == Some(&true)
-                && let Some(mut connector) = n.extras().connector
+                && let Some(extras) = n.extras_if_any()
             {
-                std::mem::swap(&mut connector.start, &mut connector.end);
-                n.extras_mut().connector = Some(connector);
+                if let Some(connector) = &mut extras.connector {
+                    std::mem::swap(&mut connector.start, &mut connector.end);
+                }
+                if let Some(delta) = &mut extras.port_segment_delta {
+                    *delta = -*delta;
+                }
             }
         }
         let path = path_mut(&mut d, *id)?;

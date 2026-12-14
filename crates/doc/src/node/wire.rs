@@ -49,6 +49,7 @@ impl Serialize for Node {
             e.dimension.is_none(),
             e.connector.is_none(),
             e.port_frame.is_none(),
+            e.port_segment_delta.is_none(),
             e.flare.is_none(),
             e.intertwine.is_none(),
             e.intertwine_tiers.is_empty(),
@@ -117,6 +118,7 @@ impl Serialize for Node {
         field!("dimension", &e.dimension);
         field!("connector", &e.connector);
         field!("port_frame", &e.port_frame);
+        field!("port_segment_delta", &e.port_segment_delta);
         field!("flare", &e.flare);
         field!("intertwine", &e.intertwine);
         field!("intertwine_tiers", &e.intertwine_tiers);
@@ -267,6 +269,8 @@ pub(super) struct NodeWire {
     connector: Option<crate::connector::Connector>,
     #[serde(default)]
     port_frame: Option<craft_geom::Affine>,
+    #[serde(default)]
+    port_segment_delta: Option<craft_geom::Vec2>,
     #[serde(default)]
     flare: Option<Box<crate::flare::FlareSpec>>,
     #[serde(default)]
@@ -532,6 +536,7 @@ impl From<NodeWire> for Node {
             dimension: w.dimension,
             connector: w.connector,
             port_frame: w.port_frame,
+            port_segment_delta: w.port_segment_delta,
             flare: w.flare,
             intertwine: w.intertwine,
             intertwine_tiers: w.intertwine_tiers,

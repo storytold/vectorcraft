@@ -805,41 +805,42 @@ impl Document {
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
         let mut renamed = std::collections::HashMap::new();
-        let mut connectors = std::collections::HashMap::new();
         let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
         while let Some((source, copy)) = pairs.pop() {
-            renamed.insert(source.id, copy.id);
-            if let Some(connector) = source.extras().connector {
-                connectors.insert(copy.id, connector);
-            }
+            // Placement can repeat a source ID on clipped pieces. Only a unique copy
+            // represents an entire source object.
+            renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
             if let (Some(a), Some(b)) = (source.children(), copy.children()) {
                 pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
             }
         }
-        fn restore(
-            node: &mut Node,
-            renamed: &std::collections::HashMap<NodeId, NodeId>,
-            connectors: &std::collections::HashMap<NodeId, crate::connector::Connector>,
-        ) {
-            if let Some(mut connector) = connectors.get(&node.id).copied() {
+        fn restore(source: &Node, node: &mut Node, renamed: &std::collections::HashMap<NodeId, Option<NodeId>>) -> bool {
+            let mut found = false;
+            if renamed.get(&source.id) == Some(&Some(node.id))
+                && let Some(mut connector) = source.extras().connector
+            {
+                let was_fully_bound = connector.start.is_some() && connector.end.is_some();
                 for binding in [&mut connector.start, &mut connector.end] {
                     *binding = binding.and_then(|mut b| {
-                        b.object = *renamed.get(&b.object)?;
+                        b.object = renamed.get(&b.object).copied().flatten()?;
                         Some(b)
                     });
                 }
+                connector.keep_copied_route =
+                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
                 node.extras_mut().connector = Some(connector);
+                found = true;
             }
-            if let Some(children) = node.children_mut() {
-                for child in children {
-                    restore(Arc::make_mut(child), renamed, connectors);
+            if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
+                for (source, copy) in a.iter().zip(b) {
+                    found |= restore(source, Arc::make_mut(copy), renamed);
                 }
             }
+            found
         }
-        for copy in &mut copies {
-            restore(copy, &renamed, &connectors);
+        for (source, copy) in parts.iter().zip(&mut copies) {
+            self.connectors |= restore(source, copy, &renamed);
         }
-        self.connectors |= !connectors.is_empty();
         copies
     }
 

@@ -49,7 +49,7 @@ fn ends(path: &PathData) -> Option<[Point; 2]> {
     Some([part.anchors.first()?.p, part.anchors.last()?.p])
 }
 
-fn endpoint(doc: &Document, p: &Value, key: &str) -> Result<(Option<Binding>, Point, Vec2)> {
+fn endpoint(doc: &Document, scope: Option<NodeId>, p: &Value, key: &str) -> Result<(Option<Binding>, Point, Vec2)> {
     let value = p.get(key).ok_or_else(|| bad(CREATE, format!("Missing `{key}` endpoint")))?;
     if let Some(coords) = value.as_array() {
         let [x, y] = coords.as_slice() else { return Err(bad(CREATE, "A free endpoint takes two coordinates")) };
@@ -57,7 +57,7 @@ fn endpoint(doc: &Document, p: &Value, key: &str) -> Result<(Option<Binding>, Po
         return point.map(|point| (None, point, Vec2::ZERO)).ok_or_else(|| bad(CREATE, "Endpoint coordinates must be finite numbers"));
     }
     let bind: Binding = serde_json::from_value(value.clone()).map_err(|e| bad(CREATE, format!("Invalid `{key}` endpoint: {e}")))?;
-    if !doc.is_editable(bind.object) {
+    if !doc.is_editable(bind.object) || vectorcraft_doc::hit::shaper_hides_object(doc, bind.object, scope) {
         return Err(bad(CREATE, "An endpoint needs an editable shape or symbol"));
     }
     let (point, direction) = bind.resolve(doc, &doc.symbol_boxes()).ok_or_else(|| bad(CREATE, "The selected artwork has no connector ports"))?;
@@ -66,8 +66,8 @@ fn endpoint(doc: &Document, p: &Value, key: &str) -> Result<(Option<Binding>, Po
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let (start, a, a_dir) = endpoint(&st.doc, p, "start")?;
-    let (end, b, b_dir) = endpoint(&st.doc, p, "end")?;
+    let (start, a, a_dir) = endpoint(&st.doc, st.isolation, p, "start")?;
+    let (end, b, b_dir) = endpoint(&st.doc, st.isolation, p, "end")?;
     if a == b {
         return Err(bad(CREATE, "The endpoints must be at different positions"));
     }
@@ -86,7 +86,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
         let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), appearance);
-        node.extras_mut().connector = Some(Connector { route, start, end });
+        node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
         Ok(id)
@@ -190,9 +190,11 @@ impl PreparedRoute {
         {
             if a != old_a && anchors.contains(&(0, 0)) {
                 connector.start = None;
+                connector.keep_copied_route = false;
             }
             if b != old_b && anchors.contains(&(0, old_path.subpaths[0].anchors.len() - 1)) {
                 connector.end = None;
+                connector.keep_copied_route = false;
             }
         }
         Self { id: node.id, connector: Some(connector) }
@@ -202,16 +204,18 @@ impl PreparedRoute {
         let Some(mut connector) = self.connector else { return Some(RouteChange { connector: None, path: None }) };
         let path = node.path_data()?;
         let [a, b] = ends(path)?;
-        let start = connector.start.and_then(|b| b.resolve(doc, boxes));
-        let end = connector.end.and_then(|b| b.resolve(doc, boxes));
+        let start = connector.start.and_then(|b| b.resolve_existing(doc, boxes));
+        let end = connector.end.and_then(|b| b.resolve_existing(doc, boxes));
         connector.start = connector.start.filter(|_| start.is_some());
         connector.end = connector.end.filter(|_| end.is_some());
         let (new_a, a_dir) = start.unwrap_or((a, Vec2::ZERO));
         let (new_b, b_dir) = end.unwrap_or((b, Vec2::ZERO));
+        connector.keep_copied_route &= (start.is_some() != end.is_some()) && new_a == a && new_b == b;
         // Old files and a newly attached object can form a cycle. Keep the explicit endpoints
         // and stored links until an edit breaks the cycle. A repeated reroute can drift forever.
-        let path =
-            (!cyclic && (start.is_some() || end.is_some())).then(|| connector.route.path(new_a, new_b, a_dir, b_dir)).filter(|next| next != path);
+        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some()))
+            .then(|| connector.route.path(new_a, new_b, a_dir, b_dir))
+            .filter(|next| next != path);
         (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path })
     }
 }
@@ -228,17 +232,14 @@ impl RouteChange {
         if let Some(new) = self.path
             && let Some(path) = node.path_data_mut()
         {
-            if let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
-                && old_last != new_last
+            // Generated bends have no identity across a rebuild. Only the endpoints follow it.
+            if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
+                && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
             {
-                if let Some(anchors) = selection.anchors.get_mut(&id)
-                    && anchors.remove(&(0, old_last))
-                {
-                    anchors.insert((0, new_last));
-                }
-                if selection.key_anchor == Some((id, (0, old_last))) {
-                    selection.key_anchor = Some((id, (0, new_last)));
-                }
+                let mut mapping = vec![None; old_last + 1];
+                mapping[0] = Some(0);
+                mapping[old_last] = Some(new_last);
+                selection.renumber_anchors(id, &[mapping], &new);
             }
             *path = new;
         }
@@ -411,7 +412,7 @@ mod tests {
     use vectorcraft_doc::connector::Port;
 
     #[test]
-    fn revision_command_rejects_hidden_envelope_source() {
+    fn cx_envelope_ports_suspend_existing_links_and_reject_new_ones() {
         use craft_geom::{Affine, Rect};
         use vectorcraft_doc::NodeKind;
         use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
@@ -448,15 +449,27 @@ mod tests {
             .unwrap();
         let params = json!({"start": [20, 20], "end": {"object": target.0, "port": "right"}});
         assert!(s.execute("connector.create", &params).is_err());
-        s.edit("Edit envelope contents", |doc, _| {
-            if let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(envelope).unwrap().kind {
-                *editing = true;
-            }
+        s.select(|_, selection| selection.set([envelope])).unwrap();
+        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+        let wire = s.execute("connector.create", &params).unwrap()["id"].clone();
+        let query = json!({"id": wire});
+        let before = s.execute("connector.get", &query).unwrap();
+        s.select(|_, selection| selection.set([envelope])).unwrap();
+        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
+        assert_eq!(s.execute("connector.get", &query).unwrap(), before);
+        assert!(s.execute("connector.create", &params).is_err());
+        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
+        assert_ne!(s.execute("connector.get", &query).unwrap()["points"], before["points"]);
+        s.select(|_, selection| selection.set([envelope])).unwrap();
+        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
+        s.edit("Remove hidden source", |doc, _| {
+            doc.remove(target)?;
             Ok(())
         })
         .unwrap();
-        assert!(s.execute("connector.create", &params).is_ok());
-        assert!(s.execute("connector.create", &json!({"start": [20,20], "end": {"object": 999999, "port": "right"}})).is_err());
+        assert!(s.execute("connector.get", &query).unwrap()["end"].is_null());
+        assert!(s.execute("connector.create", &params).is_err());
     }
 
     fn revision_editing_mask() -> (Session, NodeId) {
@@ -493,6 +506,112 @@ mod tests {
             }
         });
         assert_eq!(stored.as_ref(), Some(live));
+    }
+
+    #[test]
+    fn cx_mask_release_remaps_only_internal_links() {
+        let (mut s, obj) = revision_editing_mask();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let wire =
+            s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].as_u64().unwrap();
+        s.edit("External binding fixture", |doc, _| {
+            doc.node_mut(NodeId(wire)).unwrap().extras_mut().connector.as_mut().unwrap().start = Some(Binding { object: obj, port: Port::Right });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("transparency.releaseOpacityMask", &json!({"id": obj})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut released = None;
+        doc.walk(|node| {
+            if let Some(connector) = node.extras().connector {
+                released = Some((node.id, connector));
+            }
+        });
+        let (copy, connector) = released.expect("released connector");
+        assert_ne!(copy, NodeId(wire));
+        assert!(connector.start.is_none());
+        let binding = connector.end.expect("internal binding");
+        assert_ne!(json!(binding.object), target);
+        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        s.execute("object.move", &json!({"ids": [binding.object], "dx": 25, "dy": 0})).unwrap();
+        assert_eq!(s.execute("connector.get", &json!({"id": copy})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
+    }
+
+    #[test]
+    fn cx_mask_copy_keeps_the_route_after_dropping_an_external_link() {
+        for reenter in [false, true] {
+            let (mut s, obj) = revision_editing_mask();
+            let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+            let wire = s
+                .execute("connector.create", &json!({"start": [250, 0], "end": {"object": target, "port": "right"}, "route": "elbow"}))
+                .unwrap()["id"]
+                .as_u64()
+                .map(NodeId)
+                .unwrap();
+            s.edit("External binding fixture", |doc, _| {
+                doc.node_mut(wire).unwrap().extras_mut().connector.as_mut().unwrap().start = Some(Binding { object: obj, port: Port::Top });
+                Ok(())
+            })
+            .unwrap();
+            let before = s.doc().unwrap().doc.node(wire).unwrap().path_data().unwrap().clone();
+            assert_eq!(before.subpaths[0].anchors.len(), 3);
+
+            if reenter {
+                s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+                s.execute("transparency.editOpacityMask", &json!({"id": obj})).unwrap();
+            } else {
+                s.execute("transparency.releaseOpacityMask", &json!({"id": obj})).unwrap();
+            }
+            let doc = &s.doc().unwrap().doc;
+            let mut copied = None;
+            doc.walk(|node| {
+                if let Some(connector) = node.extras().connector {
+                    copied = Some((node.id, connector));
+                }
+            });
+            let (copy, connector) = copied.unwrap();
+            assert_ne!(copy, wire);
+            assert!(connector.start.is_none());
+            let binding = connector.end.unwrap();
+            assert_ne!(json!(binding.object), target);
+            assert_eq!(doc.node(copy).unwrap().path_data(), Some(&before));
+            s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 20, "height": 20})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.node(copy).unwrap().path_data(), Some(&before));
+            s.execute("object.move", &json!({"ids": [binding.object], "dx": 25, "dy": 0})).unwrap();
+            let after = s.doc().unwrap().doc.node(copy).unwrap().path_data().unwrap();
+            assert_eq!(ends(after).unwrap(), [Point::new(250.0, 0.0), Point::new(205.0, 120.0)]);
+            assert_eq!(after.subpaths[0].anchors.len(), 4);
+        }
+    }
+
+    #[test]
+    fn cx_reroute_keeps_endpoint_identity_and_clears_generated_bends() {
+        for (picks, key, expected, expected_key, shrink, segment) in [
+            (vec![(0, 0), (0, 2)], (0, 2), vec![(0, 0)], None, true, false),
+            (vec![(0, 3)], (0, 3), vec![(0, 2)], Some((0, 2)), true, false),
+            (vec![(0, 1), (0, 2)], (0, 1), vec![], None, false, true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let a = Point::new(10.0, 10.0);
+            let b = Point::new(80.0, 80.0);
+            let dir = Vec2::new(0.0, 1.0);
+            let old = Route::Elbow.path(a, b, dir, dir);
+            let new = Route::Elbow.path(a, b + Vec2::new(10.0, 10.0), if shrink { Vec2::ZERO } else { dir }, dir);
+            assert_eq!(last_anchor(&old), Some(3));
+            assert_eq!(last_anchor(&new), Some(if shrink { 2 } else { 3 }));
+            let id = doc.alloc_id();
+            doc.insert(Some(doc.layers[0].id), 0, Node::path(id, old, Appearance::default_art())).unwrap();
+            let mut selection = Selection::default();
+            selection.anchors.insert(id, picks.into_iter().collect());
+            selection.key_anchor = Some((id, key));
+            if segment {
+                selection.segments.insert(id, [(0, 1)].into_iter().collect());
+            }
+            RouteChange { connector: None, path: Some(new) }.apply(&mut doc, id, &mut selection);
+            assert_eq!(selection.anchors.get(&id).cloned().unwrap_or_default(), expected.into_iter().collect());
+            assert_eq!(selection.key_anchor, expected_key.map(|anchor| (id, anchor)));
+            assert!(!selection.segments.contains_key(&id));
+        }
     }
 
     #[test]
@@ -1130,6 +1249,194 @@ mod tests {
     }
 
     #[test]
+    fn cx_connector_stays_bound_to_a_flattened_live_line() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
+        let start = json!({"object": line, "port": "right"});
+        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [2, 0, 0, 0, 0, 40]})).unwrap();
+        let info = s.execute("connector.get", &connector).unwrap();
+        assert_eq!(info["start"], start);
+        assert_eq!(info["points"][0], json!([280.0, 40.0]));
+    }
+
+    #[test]
+    fn cx_edited_flattened_line_keeps_its_port_endpoint_through_shear() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
+        let start = json!({"object": line, "port": "right"});
+        let wire = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, 0, 0, 0, 20]})).unwrap();
+        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 40})).unwrap();
+        assert_eq!(s.execute("connector.get", &wire).unwrap()["points"][0], json!([140.0, 60.0]));
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, -2, 1, 100, 0]})).unwrap();
+        assert_eq!(s.execute("connector.get", &wire).unwrap()["points"][0], json!([120.0, 60.0]));
+        s.execute("path.reverse", &json!({"ids": [line]})).unwrap();
+        let info = s.execute("connector.get", &wire).unwrap();
+        assert_eq!(info["start"], start);
+        assert_eq!(info["points"][0], json!([120.0, 60.0]));
+    }
+
+    #[test]
+    fn cx_subdividing_a_flattened_line_keeps_its_binding() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
+        let end = json!({"object": line, "port": "right"});
+        let wire = s.execute("connector.create", &json!({"start": [350, 350], "end": end})).unwrap();
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 2, 0, 0, 0, 0]})).unwrap();
+        let before = s.execute("connector.get", &wire).unwrap();
+        for segment in [0, 1] {
+            s.execute("path.insertAnchor", &json!({"id": line, "segment": segment, "t": 0.37})).unwrap();
+            assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
+        }
+        s.execute("path.reverse", &json!({"ids": [line]})).unwrap();
+        assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
+        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("path.moveAnchors", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert!(s.execute("connector.get", &wire).unwrap()["end"].is_null());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
+        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("path.moveAnchors", &json!({"dx": 100, "dy": 200})).unwrap();
+        assert!(s.execute("connector.get", &wire).unwrap()["end"].is_null());
+    }
+
+    #[test]
+    fn cx_singular_shear_preserves_the_port_position() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 40})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+        let start = json!({"object": line, "port": "top"});
+        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+        let before = s.execute("connector.get", &connector).unwrap();
+        let x = before["points"][0][0].as_f64().unwrap();
+        let y = before["points"][0][1].as_f64().unwrap();
+
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, 1, 0, 0, 0]})).unwrap();
+        let after = s.execute("connector.get", &connector).unwrap();
+        assert_eq!(after["start"], start);
+        assert_eq!(after["points"][0], json!([x + y, 0.0]));
+
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        s.execute("object.expandShape", &json!({})).unwrap();
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 1, -1, 0, 160, 0]})).unwrap();
+        let after = s.execute("connector.get", &connector).unwrap();
+        assert_eq!(after["start"], start);
+        assert_eq!(after["points"][0], json!([160.0, x + y]));
+
+        let saved = serde_json::to_value(&s.doc().unwrap().doc).unwrap();
+        let loaded: Document = serde_json::from_value(saved).unwrap();
+        let top = Binding { object: line, port: Port::Top };
+        assert_eq!(top.resolve(&loaded, &loaded.symbol_boxes()), Some((Point::new(160.0, x + y), Vec2::new(0.0, -1.0))));
+
+        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 60})).unwrap();
+        let resized = s.execute("connector.get", &connector).unwrap();
+        assert_eq!(resized["start"], start);
+        assert_eq!(resized["points"][0], json!([160.0, 120.0 + 2.0 * (x + y - 120.0)]));
+    }
+
+    #[test]
+    fn cx_rebuilt_live_line_has_usable_ports_after_collapse() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+        s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 0, 0, 0, 100, 20]})).unwrap();
+        s.execute("object.setLiveShape", &json!({"ids": [line], "lineLength": 40})).unwrap();
+
+        let start = json!({"object": line, "port": "right"});
+        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+        let info = s.execute("connector.get", &connector).unwrap();
+        assert_eq!(info["points"][0], json!([140.0, 20.0]));
+        let doc = &s.doc().unwrap().doc;
+        let top = Binding { object: line, port: Port::Top };
+        assert_eq!(top.resolve(doc, &doc.symbol_boxes()), Some((Point::new(120.0, 20.0), Vec2::new(0.0, -1.0))));
+    }
+
+    #[test]
+    fn cx_flattening_keeps_the_reflected_line_port() {
+        for (end, port, reflection, flatten) in
+            [((140, 20), "right", [-1, 0, 0, 1, 240, 0], [1, 0, 0, 0, 0, 20]), ((100, 60), "bottom", [1, 0, 0, -1, 0, 80], [0, 0, 0, 1, 100, 0])]
+        {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": end.0, "y2": end.1})).unwrap()["id"].clone();
+            let start = json!({"object": line, "port": port});
+            let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+            s.execute("object.transform", &json!({"ids": [line], "matrix": reflection})).unwrap();
+            let reflected = s.execute("connector.get", &connector).unwrap();
+            assert_eq!(reflected["points"][0], json!([100.0, 20.0]));
+
+            s.execute("object.transform", &json!({"ids": [line], "matrix": flatten})).unwrap();
+            let flattened = s.execute("connector.get", &connector).unwrap();
+            assert_eq!(flattened["start"], start);
+            assert_eq!(flattened["points"][0], reflected["points"][0], "{port} port");
+        }
+    }
+
+    #[test]
+    fn cx_expanding_a_flattened_line_keeps_its_connector_bound() {
+        for (command, options) in [("object.expand", json!({"object": true, "stroke": false, "fill": false})), ("object.expandShape", json!({}))] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+            let start = json!({"object": line, "port": "right"});
+            let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
+            s.execute("object.transform", &json!({"ids": [line], "matrix": [2, 0, 0, 0, 0, 40]})).unwrap();
+            let before = s.doc().unwrap().doc.node(line).unwrap().path_data().unwrap().clone();
+
+            s.execute("select.set", &json!({"ids": [line]})).unwrap();
+            s.execute(command, &options).unwrap();
+            let expanded = s.doc().unwrap().doc.node(line).unwrap();
+            assert!(expanded.live_shape().is_none());
+            assert_eq!(expanded.path_data(), Some(&before));
+            let info = s.execute("connector.get", &connector).unwrap();
+            assert_eq!(info["start"], start, "{command}");
+            assert_eq!(info["points"][0], json!([280.0, 40.0]));
+
+            s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 1, -1, 0, 160, 0]})).unwrap();
+            let moved = s.execute("connector.get", &connector).unwrap();
+            assert_eq!(moved["start"], start);
+            assert_eq!(moved["points"][0], json!([120.0, 280.0]));
+        }
+    }
+
+    #[test]
+    fn cx_command_binds_only_visible_shaper_art() {
+        let (mut s, group, original, fill) = shaper_original_move_case();
+        let to = |id| json!({"start": [350, 350], "end": {"object": id, "port": "center"}});
+        assert!(s.execute("connector.create", &to(original)).is_err());
+        assert!(s.execute("connector.create", &to(fill)).is_ok());
+        enter_shaper_construction(&mut s, group, original);
+        assert!(s.execute("connector.create", &to(fill)).is_err());
+        assert!(s.execute("connector.create", &to(original)).is_ok());
+        s.execute("object.exitIsolation", &json!({})).unwrap();
+        assert!(s.execute("connector.create", &to(original)).is_err());
+    }
+
+    #[test]
+    fn cx_command_binds_an_individually_isolated_shaper_original() {
+        let (mut s, _, original, _) = shaper_original_move_case();
+        let other = {
+            let doc = &s.doc().unwrap().doc;
+            let originals = doc.node(doc.parent_of(original).unwrap()).unwrap();
+            originals.children().unwrap().iter().find(|node| node.id != original).unwrap().id
+        };
+        let to = |id| json!({"start": [350, 350], "end": {"object": id, "port": "center"}});
+        s.execute("object.isolate", &json!({"id": original})).unwrap();
+        assert_eq!(s.doc().unwrap().isolation, Some(original));
+        assert!(s.execute("connector.create", &to(other)).is_err());
+        let connector = s.execute("connector.create", &to(original)).unwrap();
+        assert_eq!(s.execute("connector.get", &connector).unwrap()["end"], to(original)["end"]);
+        s.execute("object.exitIsolation", &json!({})).unwrap();
+        assert!(s.execute("connector.create", &to(original)).is_err());
+    }
+
+    #[test]
     fn a_connector_in_a_shaper_feedback_cycle_keeps_its_endpoints_and_binding() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
@@ -1318,7 +1625,7 @@ mod tests {
                 let outer = doc.alloc_id();
                 let mut node =
                     Node::path(outer, Route::Straight.path(Point::new(450.0, 80.0), end, Vec2::ZERO, direction), Appearance::default_art());
-                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding) });
+                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false });
                 doc.insert(Some(layer), usize::MAX, node)?;
                 Ok((outer, binding))
             })

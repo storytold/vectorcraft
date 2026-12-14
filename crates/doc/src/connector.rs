@@ -40,13 +40,18 @@ impl Binding {
     /// Return the position and outward direction in document coordinates. A port travels with
     /// the shape's local side when the shape or symbol is turned or reflected.
     pub fn resolve(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
-        PortFrame::new(doc, doc.node(self.object)?, symbols)?.resolve(self.port)
+        PortFrame::new(doc, doc.node(self.object)?, symbols, false)?.resolve(self.port)
+    }
+
+    /// Follow an existing link to envelope source art even outside Edit Contents.
+    pub fn resolve_existing(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
+        PortFrame::new(doc, doc.node(self.object)?, symbols, true)?.resolve(self.port)
     }
 
     /// Resolve the ports on one object, measuring its frame once.
     pub fn on_object(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> impl Iterator<Item = (Self, Point, Vec2)> {
         let object = node.id;
-        let frame = PortFrame::new(doc, node, symbols);
+        let frame = PortFrame::new(doc, node, symbols, false);
         Port::ALL.into_iter().filter_map(move |port| {
             let (point, direction) = frame?.resolve(port)?;
             Some((Self { object, port }, point, direction))
@@ -56,26 +61,39 @@ impl Binding {
 
 #[derive(Clone, Copy)]
 struct PortFrame {
-    bounds: Rect,
+    geometry: PortGeometry,
     xf: Affine,
     drawn_center: Option<Point>,
     projection: Option<Homography>,
 }
 
+#[derive(Clone, Copy)]
+enum PortGeometry {
+    Bounds(Rect),
+    /// Offsets expressed as fractions of the current segment, measured from its midpoint.
+    FlattenedSegment {
+        center: Point,
+        segment: Vec2,
+        side_fractions: Vec2,
+    },
+    /// A segment saved without its pre-flattening local size.
+    LegacySegment(Point, Point),
+}
+
 impl PortFrame {
-    fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> Option<Self> {
+    fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes, existing: bool) -> Option<Self> {
         if node.extras().connector.is_some()
             || node.is_ruler_guide()
             || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
         {
             return None;
         }
-        // Hidden envelope sources and clipping masks have no displayed source ports.
-        // Compound and imported masks may have no path-level clipping flag.
+        // Hidden envelope sources are unavailable for new links. Compound and imported
+        // clipping masks may have no path-level clipping flag.
         if doc.ancestry(node.id).is_some_and(|chain| {
             chain.windows(2).any(|pair| {
                 doc.node(pair[0]).is_some_and(|parent| {
-                    matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
+                    !existing && matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
                         || parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
                 })
             })
@@ -83,8 +101,10 @@ impl PortFrame {
             return None;
         }
         let live = node.live_shape();
-        let (bounds, xf) = match (&node.kind, live) {
-            (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. })) => (Rect::new(0.0, 0.0, *w, *h), *xf),
+        let (geometry, xf) = match (&node.kind, live) {
+            (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. })) => {
+                (PortGeometry::Bounds(Rect::new(0.0, 0.0, *w, *h)), *xf)
+            }
             (_, Some(shape @ (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }))) => {
                 let inverse = xf.inverse();
                 let path = if inverse.as_coeffs().into_iter().all(f64::is_finite) {
@@ -96,40 +116,122 @@ impl PortFrame {
                     *xf = Affine::IDENTITY;
                     local.to_path()
                 };
-                (path.bounds()?, *xf)
+                (PortGeometry::Bounds(path.bounds()?), *xf)
             }
-            (NodeKind::SymbolInstance { symbol, xf }, _) => (symbols.art(symbol)?.geometric, *xf),
-            (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => {
-                let xf = node.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc());
-                let inverse = xf.inverse();
-                if !inverse.as_coeffs().into_iter().all(f64::is_finite) {
-                    return None;
-                }
-                let bounds = if xf == Affine::IDENTITY { node.geometric_bounds_with(symbols)? } else { node.bounds_in(symbols, inverse, false)? };
-                (bounds, xf)
-            }
+            (NodeKind::SymbolInstance { symbol, xf }, _) => (PortGeometry::Bounds(symbols.art(symbol)?.geometric), *xf),
+            (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };
-        Some(Self { bounds, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
+        Some(Self { geometry, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
     }
 
     fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
-        let Self { bounds, xf, drawn_center, projection } = self;
+        let Self { geometry, xf, drawn_center, projection } = self;
         let direction = port.direction();
-        let center = bounds.center();
-        let position = if port == Port::Center {
-            drawn_center.unwrap_or(xf * center)
-        } else {
-            xf * (center + Vec2::new(bounds.width() * direction.x / 2.0, bounds.height() * direction.y / 2.0))
+        let flat_direction = transform_direction(xf, direction);
+        let position = match geometry {
+            PortGeometry::Bounds(bounds) if port == Port::Center => drawn_center.unwrap_or(xf * bounds.center()),
+            PortGeometry::Bounds(bounds) => {
+                xf * (bounds.center() + Vec2::new(bounds.width() * direction.x / 2.0, bounds.height() * direction.y / 2.0))
+            }
+            PortGeometry::FlattenedSegment { center, segment, side_fractions } => center + segment * side_fractions.dot(direction),
+            // Older frames do not have enough information to recover the original offsets.
+            PortGeometry::LegacySegment(a, b) => {
+                let along = (b - a).dot(flat_direction);
+                if along > 0.0 {
+                    b
+                } else if along < 0.0 {
+                    a
+                } else {
+                    a.midpoint(b)
+                }
+            }
         };
-        let flat_direction = xf * (center + direction) - xf * center;
         let (position, direction) = match projection {
-            Some(h) => (h.apply(position)?, h.apply(position + flat_direction)? - h.apply(position)?),
+            Some(h) => {
+                let projected = h.apply(position)?;
+                let tangent = h.affine_at(position).map_or(Vec2::ZERO, |local| transform_direction(local, flat_direction));
+                (projected, tangent)
+            }
             None => (position, flat_direction),
         };
         let len = direction.hypot();
-        position.is_finite().then_some((position, if len > 0.0 { direction / len } else { Vec2::ZERO }))
+        position.is_finite().then_some((position, if len.is_finite() && len > 0.0 { direction / len } else { Vec2::ZERO }))
     }
+}
+
+fn path_port_frame(node: &Node, symbols: &SymbolBoxes) -> Option<(PortGeometry, Affine)> {
+    let box_frame = || crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc();
+    let xf = node.extras().port_frame.unwrap_or_else(box_frame);
+    if !xf.is_finite() {
+        return None;
+    }
+    let inverse = xf.inverse();
+    let local_delta = node.extras().port_segment_delta;
+    if local_delta.is_none() && inverse.is_finite() {
+        let bounds = if xf == Affine::IDENTITY { node.geometric_bounds_with(symbols)? } else { node.bounds_in(symbols, inverse, false)? };
+        return Some((PortGeometry::Bounds(bounds), xf));
+    }
+    // Expand can remove the live-shape marker while keeping the same segment and port frame.
+    let (a, b) = straight_segment(node)?;
+    let geometry = local_delta.and_then(|delta| flattened_segment(a, b, xf, delta)).unwrap_or(PortGeometry::LegacySegment(a, b));
+    Some((geometry, xf))
+}
+
+fn flattened_segment(a: Point, b: Point, xf: Affine, local_delta: Vec2) -> Option<PortGeometry> {
+    let transformed = transform_direction(xf, local_delta);
+    let length = transformed.hypot();
+    if length == 0.0 || !length.is_finite() {
+        return None;
+    }
+    let axis = transformed / length;
+    let x = transform_direction(xf, Vec2::new(local_delta.x.abs() / 2.0, 0.0)).dot(axis) / length;
+    let y = transform_direction(xf, Vec2::new(0.0, local_delta.y.abs() / 2.0)).dot(axis) / length;
+    // The saved delta runs from the first anchor to the last. Its order changes only
+    // when the subpath is reversed, so geometric edits cannot swap the port endpoints.
+    let segment = b - a;
+    let side_fractions = Vec2::new(x, y);
+    side_fractions.is_finite().then_some(PortGeometry::FlattenedSegment { center: a.midpoint(b), segment, side_fractions })
+}
+
+fn straight_segment(node: &Node) -> Option<(Point, Point)> {
+    let [part] = node.path_data()?.subpaths.as_slice() else { return None };
+    if part.closed || part.anchors.len() < 2 {
+        return None;
+    }
+    let (a, b) = (part.anchors.first()?.p, part.anchors.last()?.p);
+    let length = (b - a).hypot();
+    if !a.is_finite() || !b.is_finite() || !length.is_finite() || length == 0.0 || !(0..part.segment_count()).all(|i| part.segment_is_line(i)) {
+        return None;
+    }
+    if part.anchors.len() > 2 {
+        let axis = (b - a) / length;
+        // Interpolation and affine transforms can round a collinear point off the line.
+        let scale = length.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+        let tolerance = 16.0 * f64::EPSILON * scale;
+        let mut along = 0.0;
+        for anchor in part.anchors.iter().skip(1).take(part.anchors.len() - 2) {
+            let offset = anchor.p - a;
+            let next = offset.dot(axis);
+            if !(offset.is_finite() && offset.cross(axis).abs() <= tolerance && next >= along - tolerance && next <= length + tolerance) {
+                return None;
+            }
+            along = next.max(along);
+        }
+    }
+    Some((a, b))
+}
+
+/// Measure the local dimensions before a rank-deficient transform makes them unrecoverable.
+pub(crate) fn port_segment_delta(node: &Node, frame: Affine) -> Option<Vec2> {
+    let (a, b) = straight_segment(node)?;
+    let delta = transform_direction(frame.inverse(), b - a);
+    delta.is_finite().then_some(delta)
+}
+
+fn transform_direction(xf: Affine, v: Vec2) -> Vec2 {
+    let [xx, yx, xy, yy, _, _] = xf.as_coeffs();
+    Vec2::new(xx * v.x + xy * v.y, yx * v.x + yy * v.y)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -182,6 +284,9 @@ pub struct Connector {
     pub route: Route,
     pub start: Option<Binding>,
     pub end: Option<Binding>,
+    /// A copy that lost one link keeps its placed path until a port moves or an endpoint is edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_copied_route: bool,
 }
 
 #[cfg(test)]
@@ -219,6 +324,63 @@ mod tests {
     }
 
     #[test]
+    fn cx_projected_port_direction_stays_finite_at_the_horizon() {
+        let frame = PortFrame {
+            geometry: PortGeometry::Bounds(Rect::new(0.0, 0.0, 40.0, 20.0)),
+            xf: Affine::IDENTITY,
+            drawn_center: None,
+            projection: Some(Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 40.5]])),
+        };
+        let (at, dir) = frame.resolve(Port::Right).expect("the port is in front of the horizon");
+        assert_eq!(at, Point::new(80.0, 20.0));
+        let expected = Vec2::new(40.5, 10.0);
+        assert!((dir - expected / expected.hypot()).hypot() < 1e-9);
+        assert_eq!(frame.resolve(Port::Center).unwrap().1, Vec2::ZERO);
+        let beyond = PortFrame { geometry: PortGeometry::Bounds(Rect::new(0.0, 0.0, 41.0, 20.0)), ..frame };
+        assert!(beyond.resolve(Port::Right).is_none());
+        let steep = PortFrame {
+            geometry: PortGeometry::Bounds(Rect::new(0.0, 0.0, 1e-10, 1.0)),
+            projection: Some(Homography([[1e302, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1e-8]])),
+            ..frame
+        };
+        let (at, dir) = steep.resolve(Port::Right).expect("a finite point survives an unrepresentable tangent");
+        assert!(at.is_finite());
+        assert_eq!(dir, Vec2::ZERO);
+    }
+
+    #[test]
+    fn cx_live_line_ports_follow_a_reflection() {
+        let mut doc = Document::new(500.0, 500.0);
+        let a = Point::new(100.0, 40.0);
+        let b = Point::new(140.0, 40.0);
+        let object = insert_live(&mut doc, LiveShape::Line { a, b });
+        let left = Binding { object, port: Port::Left };
+        assert_eq!(left.resolve(&doc, &doc.symbol_boxes()), Some((a, Vec2::new(-1.0, 0.0))));
+        doc.node_mut(object).unwrap().transform(Affine::translate((240.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0), false);
+        let symbols = doc.symbol_boxes();
+        assert_eq!(left.resolve(&doc, &symbols), Some((b, Vec2::new(1.0, 0.0))));
+        assert_eq!(Binding { object, port: Port::Right }.resolve(&doc, &symbols), Some((a, Vec2::new(-1.0, 0.0))));
+    }
+
+    #[test]
+    fn cx_live_line_ports_survive_axis_flattening() {
+        let mut doc = Document::new(500.0, 500.0);
+        let object = insert_live(&mut doc, LiveShape::Line { a: Point::new(100.0, 20.0), b: Point::new(140.0, 20.0) });
+        let right = Binding { object, port: Port::Right };
+        let flatten = Affine::new([2.0, 0.0, 0.0, 0.0, 0.0, 40.0]);
+        doc.node_mut(object).unwrap().transform(flatten, false);
+        let symbols = doc.symbol_boxes();
+        let expected = Some((Point::new(280.0, 40.0), Vec2::new(1.0, 0.0)));
+        assert_eq!(right.resolve_existing(&doc, &symbols), expected);
+        assert_eq!(right.resolve(&doc, &symbols), expected);
+        let top = Binding { object, port: Port::Top };
+        assert_eq!(top.resolve(&doc, &symbols), Some((Point::new(240.0, 40.0), Vec2::ZERO)));
+
+        doc.node_mut(object).unwrap().transform(Affine::scale_non_uniform(0.0, 1.0), false);
+        assert!(right.resolve_existing(&doc, &doc.symbol_boxes()).is_none());
+    }
+
+    #[test]
     fn revision_live_corners_keep_reflected_port_frame() {
         let mut doc = Document::new(500.0, 500.0);
         let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
@@ -247,6 +409,7 @@ mod tests {
             route: Route::Straight,
             start: Some(Binding { object: NodeId(999999), port: Port::Top }),
             end: Some(Binding { object: target.id, port: Port::Right }),
+            keep_copied_route: false,
         });
         let group = Node::group(doc.alloc_id(), vec![Arc::new(target), Arc::new(wire)]);
         assert!(doc.reid(&group).children().unwrap()[1].extras().connector.is_none());
