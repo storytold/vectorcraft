@@ -1375,3 +1375,32 @@ fn a_floating_panel_stays_shown_while_a_main_menu_is_open_over_it() {
     }
     assert_eq!(frames_of(&h, menu_id), stopped, "the closed menu's window draws no more frames");
 }
+
+/// A library panel's window that the OS moves in the frame its Next Library button shows another library stays
+/// where the OS put it: the button changes the workspace in the dock's pass, and the move lands in a later pass.
+#[test]
+fn a_native_window_the_os_moves_while_its_panel_shows_the_next_library_stays_put() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let opened = h.app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap();
+    let panel = opened["panel"].as_str().expect("the library's panel id").to_string();
+    h.frames(3);
+    let viewport = h.viewport(&panel);
+    let next =
+        h.host.borrow().windows[&viewport].nodes.iter().find(|(name, _)| name == "Next Library").map(|(_, r)| r.center()).expect("Next Library");
+    for events in [vec![Event::PointerMoved(next)], vec![button(next, true)]] {
+        frame_in(&mut h, viewport, events);
+    }
+    let start = h.host.borrow().windows[&viewport].rect;
+    let moved = start.translate(vec2(150.0, 110.0));
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = moved;
+    frame_in(&mut h, viewport, vec![button(next, false)]);
+    h.frames(5);
+    let shown = h.app.ui.library_panels.iter().map(crate::panels::library_panel::LibraryPanel::panel).find(|p| *p != panel);
+    let shown = shown.expect("the panel shows another library");
+    assert_eq!(window_viewport(&h.app, &shown), Some(viewport), "the same window holds the next library");
+    assert_eq!(h.host.borrow().windows[&viewport].rect, moved, "the window stays where the OS moved it");
+    let window = layout_of(&h.app.ui).floating.iter().find(|w| w.contains(&shown)).expect("the next library's window floats");
+    let recorded = window.native.as_ref().and_then(|place| place.position());
+    assert_eq!(recorded, Some(moved.min.into()), "the workspace records where the OS moved it");
+}
