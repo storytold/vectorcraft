@@ -4461,6 +4461,10 @@ fn collapse_on_either_style_control_closes_the_popover() {
         bar.click_on(&opener).settle();
         assert_eq!(style_popovers(&bar).len(), 1, "a click on the {opens} opens the popover");
         let target = control(&bar, collapses);
+        assert!(
+            bar.tree().declares_key(target.node, craft::ui::testing::access::Declared::Collapse),
+            "the {collapses} offers Collapse while the popover is open"
+        );
         bar.fixture.access(AccessActionKind::Collapse, &target);
         bar.advance(1.0).settle();
         assert!(style_popovers(&bar).is_empty(), "Collapse on the {collapses} closes the popover the {opens} opened");
