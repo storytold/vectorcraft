@@ -441,6 +441,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
         assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
         assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
+        assert!((swap.right() - pair.right()).abs() < 0.5, "{case}: {swap:?} aligns with the right edge of {pair:?}");
         let well = |nodes: &[Node], label: &str| {
             let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
             node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))

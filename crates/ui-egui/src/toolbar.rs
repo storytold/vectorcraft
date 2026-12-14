@@ -292,7 +292,8 @@ fn rail_glyph(ui: &Ui) -> u8 {
 
 /// Runs `body`, a rail's tools, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes through a ribbon
 /// place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so `size.icon.lg`
-/// stays the side of the Fill and Stroke wells and of the icon column's glyphs.
+/// stays the side of the icon column's glyphs and the base side of the Fill and Stroke wells, which grow from it in a
+/// rail of two or more columns.
 fn with_rail_glyph<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     let glyph = rail_glyph(ui);
     with_env(
