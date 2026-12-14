@@ -4,7 +4,7 @@
 //! (`links.update`, an undo step), Ask When Modified offers to, Manually leaves them modified in
 //! the Links panel.
 //!
-//! The active document's linked files are compared by size and modification time with what they
+//! The active document's linked files are compared by metadata and content with what they
 //! were when last seen. The desktop app takes the stamps every two seconds and when its window
 //! comes back to the front, on a worker thread so a file on a slow network share never holds up
 //! the interface ([`Session::start_link_scan`], [`Session::poll_link_scan`]);
@@ -24,8 +24,45 @@ use serde_json::{Value, json};
 
 use crate::{Result, Session};
 
-/// A file's size and modification time (nanoseconds since 1970).
-pub type Stamp = (u64, u128);
+/// A file's last observed metadata and content.
+#[derive(Clone, Copy)]
+pub struct Stamp {
+    size: u64,
+    modified: u128,
+    content: Option<u64>,
+    #[cfg(windows)]
+    hashed_at: Option<std::time::Instant>,
+    #[cfg(unix)]
+    change: Option<(u64, u64, i64, i64)>,
+}
+
+impl Stamp {
+    fn changed_from(self, before: Self) -> bool {
+        if self.size != before.size || self.modified != before.modified {
+            return true;
+        }
+        if let (Some(new), Some(old)) = (self.content, before.content) {
+            return new != old;
+        }
+        #[cfg(unix)]
+        return self.change.zip(before.change).is_some_and(|(new, old)| new != old);
+        #[cfg(not(unix))]
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metadata_only(size: u64, modified: u128) -> Self {
+        Self {
+            size,
+            modified,
+            content: None,
+            #[cfg(windows)]
+            hashed_at: None,
+            #[cfg(unix)]
+            change: None,
+        }
+    }
+}
 
 /// A document's linked-file scan, the condition the worker signals when it ends, and whether
 /// it has. Includes missing-link marker ids when their view toggle is enabled.
@@ -92,15 +129,56 @@ pub(crate) fn ended_without_stamps(scan: &LinkScan, read_ended: impl FnOnce(&Ato
 /// there is no file, its path isn't followed ([`crate::cmd::fileio::document_path`]) or
 /// automation may not read it.
 #[cfg(not(target_arch = "wasm32"))]
-fn stamp(path: &str, doc_path: Option<&str>) -> Option<Stamp> {
+fn stamp(path: &str, doc_path: Option<&str>, previous: Option<Stamp>, force: bool) -> Option<Stamp> {
+    const HASH_LIMIT: u64 = 1 << 30;
     let path = crate::cmd::fileio::document_path(path, doc_path).ok()?;
-    let meta = crate::cmd::fileio::file_metadata(&path)?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some((meta.len(), modified.as_nanos()))
+    let meta = crate::cmd::fileio::file_metadata(&path).filter(|m| m.is_file())?;
+    let size = meta.len();
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let change = {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(unix)]
+    if let Some(old) = previous.filter(|o| o.size == size && o.modified == modified && o.change == change && o.content.is_some()) {
+        return Some(old);
+    }
+    #[cfg(windows)]
+    if let Some(old) = previous.filter(|o| {
+        // Windows timestamps alone miss in-place rewrites. Rehash large, apparently unchanged resources less
+        // often so that polling a large linked image on a network share does not keep it continuously busy.
+        o.size == size
+            && o.modified == modified
+            && size >= 8 * 1024 * 1024
+            && !force
+            && o.hashed_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+    }) {
+        return Some(old);
+    }
+    #[cfg(not(windows))]
+    let _ = force;
+    #[cfg(not(any(unix, windows)))]
+    let _ = previous;
+    let content = if size <= HASH_LIMIT && crate::cmd::fileio::hash_read_allowed(size) {
+        let hash = crate::cmd::fileio::hash_file_from_metadata(&path, &meta)?;
+        hash.strip_prefix("img").and_then(|value| u64::from_str_radix(value, 16).ok())
+    } else {
+        None
+    };
+    Some(Stamp {
+        size,
+        modified,
+        content,
+        #[cfg(windows)]
+        hashed_at: content.map(|_| std::time::Instant::now()),
+        #[cfg(unix)]
+        change,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn stamp(_: &str, _: Option<&str>) -> Option<Stamp> {
+fn stamp(_: &str, _: Option<&str>, _: Option<Stamp>, _: bool) -> Option<Stamp> {
     None
 }
 
@@ -114,8 +192,27 @@ pub fn linked_files(d: &vectorcraft_doc::Document) -> Vec<(String, Vec<u64>)> {
 pub(crate) fn update_changed(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let (uid, files) = (st.uid, crate::cmd::links::linked_groups(&st.doc));
-    let now = files.into_iter().map(|(p, ids)| (p.clone(), ids, stamp(&p, st.path.as_deref()))).collect();
+    let now = collect_stamps(files, st.path.as_deref(), &document_stamps(s, uid), true);
     s.apply_link_stamps(uid, now, true)
+}
+
+fn document_stamps(session: &Session, uid: u64) -> HashMap<String, Stamp> {
+    session.link_stamps.iter().filter(|((doc, _), _)| *doc == uid).map(|((_, path), stamp)| (path.clone(), *stamp)).collect()
+}
+
+fn collect_stamps(
+    files: Vec<(String, Vec<u64>)>,
+    doc_path: Option<&str>,
+    previous: &HashMap<String, Stamp>,
+    force: bool,
+) -> Vec<(String, Vec<u64>, Option<Stamp>)> {
+    files
+        .into_iter()
+        .map(|(path, ids)| {
+            let seen = stamp(&path, doc_path, previous.get(&path).copied(), force);
+            (path, ids, seen)
+        })
+        .collect()
 }
 
 impl Session {
@@ -162,6 +259,7 @@ impl Session {
             }))
         .then(|| st.doc.clone());
         self.plate_scan_requested = false;
+        let previous = document_stamps(self, uid);
         if files.is_empty() {
             // Nothing linked, so nothing missing: an empty scan, which also ends
             // [`Session::missing_link_scan_due`] without starting a worker.
@@ -178,7 +276,7 @@ impl Session {
             let _ended = Ended(out.clone());
             let (stamps, markers, plates) = scope.run(|| {
                 crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
-                    let stamps = files.into_iter().map(|(p, ids)| (p.clone(), ids, stamp(&p, doc_path.as_deref()))).collect();
+                    let stamps = collect_stamps(files, doc_path.as_deref(), &previous, false);
                     let markers = marker_doc.map(|doc| {
                         let base = crate::cmd::links::LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                         let ids = crate::cmd::links::missing_markers(&doc, base);
@@ -283,7 +381,7 @@ impl Session {
                     self.link_stamps.insert((uid, path), *old);
                 }
                 (old, Some(new)) => {
-                    if old.is_some_and(|o| *o != new) {
+                    if old.is_some_and(|o| new.changed_from(*o)) {
                         changed.push((path.clone(), ids));
                     }
                     self.link_stamps.insert((uid, path), new);

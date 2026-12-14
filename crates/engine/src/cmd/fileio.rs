@@ -163,7 +163,7 @@ pub use access::{check_linked_images, check_linked_scripts, write_file_with, wri
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use access::{Placed, copy_new, file_metadata};
+pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
     absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_file, read_file_head, shown_link,
     shown_path, write_file, write_new_file,

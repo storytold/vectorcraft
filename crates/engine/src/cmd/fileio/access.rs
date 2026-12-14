@@ -348,25 +348,38 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// The hash of exactly `size` bytes from a permitted regular file. Keep a growing file, a
-/// resource beyond the active read limits or an incomplete read from becoming a content stamp.
+/// Whether a streamed fingerprint fits the active command's read budget.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn hash_file(path: &str, size: u64) -> Option<String> {
+pub(crate) fn hash_read_allowed(size: u64) -> bool {
     let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
     let scoped = READ_LIMIT.with(std::cell::Cell::get);
-    if [script, scoped].into_iter().flatten().any(|cap| size > cap as u64) {
+    [script, scoped].into_iter().flatten().all(|cap| size <= cap as u64)
+}
+
+/// The hash of exactly `size` bytes from a permitted regular file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_file(path: &str, size: u64) -> Option<String> {
+    let meta = file_metadata(path)?;
+    if meta.len() != size {
         return None;
     }
-    let before = file_metadata(path)?;
-    if !before.is_file() || before.len() != size {
+    hash_file_from_metadata(path, &meta)
+}
+
+/// Hash the regular file identified by an earlier metadata read. Check the read limit and
+/// confirm the path and open handle still identify that file before accepting the fingerprint.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_file_from_metadata(path: &str, before: &std::fs::Metadata) -> Option<String> {
+    let size = before.len();
+    if !before.is_file() || !hash_read_allowed(size) {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    if !same_hash_source(&before, &file.metadata().ok()?) {
+    if !same_hash_source(before, &file.metadata().ok()?) {
         return None;
     }
     let (hash, read) = vectorcraft_doc::links::hash_reader_within(&file, size).ok()?;
-    if read != size || !same_hash_source(&before, &file.metadata().ok()?) || !same_hash_source(&before, &file_metadata(path)?) {
+    if read != size || !same_hash_source(before, &file.metadata().ok()?) || !same_hash_source(before, &file_metadata(path)?) {
         return None;
     }
     Some(hash)
