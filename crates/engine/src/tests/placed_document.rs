@@ -87,6 +87,293 @@ fn pdf_contents(bytes: &[u8]) -> (usize, usize) {
     (images, paths)
 }
 
+#[test]
+fn printing_recovers_shared_placed_art_from_an_excluded_layer() {
+    let dir = Folder::new("print-shared-placed-art");
+    let missing = dir.file("missing.vectorcraft");
+    let alternate = dir.file("alternate.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    star_source(&missing, "print-shared-placed-art");
+    let original = std::fs::read(&missing).unwrap();
+    write(&alternate, &original);
+
+    let mut s = session();
+    let printed = place(&mut s, &missing);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let excluded = place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&missing).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    open(&mut s, &saved);
+
+    let key = placed(&s, printed).key;
+    assert_eq!(key, placed(&s, excluded).key);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+    // Older placements can lack a link hash while still sharing a content key.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links_where(|l| l.path == alternate, |l| l.hash = None);
+
+    // A changed copy cannot supply the missing link's original art.
+    star_source(&alternate, "print-shared-placed-art-changed");
+    let fallback = "placed document output as its preview";
+    for format in ["pdf", "postscript"] {
+        let reply = s.execute("file.print", &json!({"format": format})).unwrap();
+        assert!(reply["warnings"].to_string().contains(fallback), "{format}: {}", reply["warnings"]);
+    }
+
+    write(&alternate, &original);
+    for format in ["pdf", "postscript"] {
+        let reply = s.execute("file.print", &json!({"format": format})).unwrap();
+        assert!(!reply["warnings"].to_string().contains(fallback), "{format}: {}", reply["warnings"]);
+        if format == "pdf" {
+            let (images, paths) = pdf_contents(&decode(&reply));
+            assert!(images == 0 && paths > 0, "expected vector art, got {images} images and {paths} paths");
+        }
+    }
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy(), "printing leaves the open document's preview intact");
+}
+
+#[test]
+fn printing_recovers_relative_links_beside_the_alternate_placed_document() {
+    use crate::tests_links::png;
+
+    let original_dir = Folder::new("print-nested-original");
+    let alternate_dir = Folder::new("print-nested-alternate");
+    let original = original_dir.file("card.vectorcraft");
+    let alternate = alternate_dir.file("card.vectorcraft");
+    let original_image = original_dir.file("photo.png");
+    let alternate_image = alternate_dir.file("photo.png");
+    let pixels = png(600, 300, RED);
+    write(&original_image, &pixels);
+    let mut card = session();
+    crate::tests_links::place(&mut card, &original_image);
+    save(&mut card, &original);
+    let alternate_bytes = std::fs::read(&original).unwrap();
+    write(&alternate, &alternate_bytes);
+
+    let mut s = session();
+    let printed = place(&mut s, &original);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    let saved = original_dir.file("parent.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&original).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    std::fs::remove_file(&original_image).unwrap();
+    open(&mut s, &saved);
+    let placement = placed(&s, printed);
+    assert!(s.doc().unwrap().doc.images[&placement.key].is_proxy());
+    // Use the exact saved document bytes, including its relative link.
+    write(&alternate, &alternate_bytes);
+    // The original absolute path now has different pixels. Only the relative copy matches.
+    write(&original_image, &png(600, 300, BLUE));
+    for with_image in [true, false] {
+        if with_image {
+            write(&alternate_image, &pixels);
+        } else {
+            std::fs::remove_file(&alternate_image).unwrap();
+        }
+        let reply = s.execute("file.print", &json!({})).unwrap();
+        let output = vectorcraft_pdf::import(&decode(&reply)).unwrap();
+        let mut full_size = false;
+        output.visit_images(|_, image| full_size |= image.width > vectorcraft_doc::links::PROXY_SIZE);
+        assert_eq!(full_size, with_image, "warnings: {}", reply["warnings"]);
+        assert_eq!(reply["warnings"].to_string().contains("linked image output as its preview"), !with_image);
+        assert!(!reply["warnings"].to_string().contains("placed document output as its preview"));
+        let postscript = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+        assert_eq!(postscript["warnings"].to_string().contains("linked image output as its preview"), !with_image);
+        if with_image {
+            let svg = s.execute("document.serialize", &json!({"format": "svg", "svg": {"images": "link"}})).unwrap();
+            let xml = svg["text"].as_str().unwrap();
+            assert!(xml.contains(&format!("xlink:href=\"{alternate_image}\"")), "{xml}");
+            assert!(!xml.contains(&format!("xlink:href=\"{original_image}\"")), "{xml}");
+        }
+    }
+    assert_eq!(placed(&s, printed), placement);
+}
+
+#[test]
+fn printing_recovers_a_nested_placed_document_from_a_verified_relative_copy() {
+    let primary = Folder::new("print-nested-placement-primary");
+    let backup = Folder::new("print-nested-placement-backup");
+    let child = primary.file("child.vectorcraft");
+    let child_copy = backup.file("child.vectorcraft");
+    let card = primary.file("card.vectorcraft");
+    let card_copy = backup.file("card.vectorcraft");
+    let saved = primary.file("parent.vectorcraft");
+    star_source(&child, "print-nested-relative-child");
+    let child_bytes = std::fs::read(&child).unwrap();
+    let mut s = session();
+    place(&mut s, &child);
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+    write(&card_copy, &card_bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card_copy);
+    save(&mut s, &saved);
+    std::fs::remove_file(&card_copy).unwrap();
+    std::fs::remove_file(&card).unwrap();
+    open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+    star_source(&child, "print-nested-relative-child-changed");
+    write(&card_copy, &card_bytes);
+
+    let print = |s: &mut Session| s.execute("file.print", &json!({})).unwrap();
+    assert!(print(&mut s)["warnings"].to_string().contains("placed document output as its preview"));
+    write(&child_copy, &child_bytes);
+    let reply = print(&mut s);
+    assert!(!reply["warnings"].to_string().contains("placed document output as its preview"));
+    let (images, paths) = pdf_contents(&decode(&reply));
+    assert!(images == 0 && paths > 0, "expected vector art, got {images} images and {paths} paths");
+}
+
+#[test]
+fn printing_keeps_verified_art_when_the_same_file_is_placed_directly_and_nested() {
+    use crate::tests_links::png;
+
+    let primary = Folder::new("print-repeated-placement-primary");
+    let backup = Folder::new("print-repeated-placement-backup");
+    let photo = primary.file("photo.png");
+    let photo_copy = backup.file("photo.png");
+    let child = primary.file("child.vectorcraft");
+    let child_copy = backup.file("child.vectorcraft");
+    let card = backup.file("card.vectorcraft");
+    let saved = backup.file("parent.vectorcraft");
+
+    let pixels = png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &child);
+    let child_bytes = std::fs::read(&child).unwrap();
+    write(&child_copy, &child_bytes);
+
+    let mut s = session();
+    place(&mut s, &child_copy);
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+
+    let mut s = session();
+    let direct = place(&mut s, &child_copy);
+    place(&mut s, &card);
+    save(&mut s, &saved);
+    for path in [&child_copy, &card] {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, direct).key].is_proxy());
+
+    write(&child_copy, &child_bytes);
+    write(&card, &card_bytes);
+    write(&photo, &png(600, 300, BLUE));
+    write(&photo_copy, &pixels);
+    let reply = s.execute("file.print", &json!({})).unwrap();
+    assert!(!reply["warnings"].to_string().contains("output as its preview"), "{reply:?}");
+    let (output, _) = crate::cmd::fileio::page_document(&decode(&reply), 0, &Default::default()).unwrap();
+    let mut widths = vec![];
+    output.visit_images(|_, image| widths.push(image.width));
+    assert!(widths.len() >= 2 && widths.iter().all(|&width| width > vectorcraft_doc::links::PROXY_SIZE), "{widths:?}");
+}
+
+#[test]
+fn recovered_nested_placements_keep_their_brushes_and_composite_fonts_in_png() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+
+    let dir = Folder::new("recovered-nested-resources");
+    let leaf = dir.file("leaf.vectorcraft");
+    let wrapper = dir.file("wrapper.vectorcraft");
+    let parent = dir.file("parent.vectorcraft");
+    let mut d = Document::new(100.0, 80.0);
+    let mut part = CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular");
+    part.baseline = 40.0;
+    d.composite_fonts.push(CompositeFont { name: "Source font".into(), parts: CompositeParts::all(part), custom: Vec::new() });
+    let style = CharStyle { font_family: "Source font".into(), size: 30.0, fill: Paint::solid(Color::rgb8(0, 0, 255)), ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((10.0, 65.0).into(), "HH", style))));
+    let brush_art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 12.0)), look(RED));
+    vectorcraft_brush::store(
+        &mut d,
+        &[vectorcraft_brush::Brush {
+            name: "Source brush".into(),
+            kind: vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter {
+                art: brush_art,
+                colorization: vectorcraft_brush::Colorization::None,
+                ..Default::default()
+            }),
+        }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Source brush".into());
+    let stroke = Node::path(d.alloc_id(), shapes::line((10.0, 12.0).into(), (90.0, 12.0).into()), appearance);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, text).unwrap();
+    d.insert(Some(layer), 1, stroke).unwrap();
+    let leaf_bytes = vectorcraft_format::save_file(&d);
+    write(&leaf, &leaf_bytes);
+
+    let mut card = session();
+    place(&mut card, &leaf);
+    save(&mut card, &wrapper);
+    let wrapper_bytes = std::fs::read(&wrapper).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &wrapper);
+    let png = |s: &mut Session| {
+        let out = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+        image::load_from_memory(&decode(&out)).unwrap().into_rgba8()
+    };
+    let original = png(&mut s);
+    assert!(original.pixels().any(|p| p[0] > 200 && p[2] < 50 && p[3] > 200), "the custom brush paints red");
+    assert!(original.pixels().any(|p| p[2] > 200 && p[0] < 50 && p[3] > 200), "the composite font draws blue glyphs");
+    save(&mut s, &parent);
+    std::fs::remove_file(&wrapper).unwrap();
+    std::fs::remove_file(&leaf).unwrap();
+    open(&mut s, &parent);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+    write(&leaf, &leaf_bytes);
+    write(&wrapper, &wrapper_bytes);
+
+    let restored = png(&mut s);
+    assert!(restored == original, "the recovered PNG must preserve the brush and glyph positions");
+}
+
+#[test]
+fn printing_over_the_artboard_page_limit_does_not_read_placed_art() {
+    use crate::cmd::fileio::touched;
+
+    let dir = Folder::new("print-page-limit-placed-art");
+    let path = dir.file("source.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    star_source(&path, "print-page-limit-placed-art");
+    let original = std::fs::read(&path).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &path);
+    save(&mut s, &saved);
+    std::fs::remove_file(&path).unwrap();
+    open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+    write(&path, &original);
+
+    for format in ["pdf", "postscript"] {
+        let (reply, reads) = touched(|| s.execute("file.print", &json!({"format": format, "maxPages": 1, "settings": {"copies": 2}})).unwrap());
+        assert_eq!(reply, json!({"format": format, "pages": 2}));
+        assert!(!reads.contains(&path), "{format} read the placed file before rejecting the job");
+
+        let invalid = json!({"format": format, "maxPages": 1, "settings": {"copies": 2}, "includeArtboardFill": "invalid"});
+        let (error, reads) = touched(|| s.execute("file.print", &invalid).unwrap_err().to_string());
+        assert!(error.contains("`includeArtboardFill` must be true or false"));
+        assert!(!reads.contains(&path));
+
+        let (reply, reads) = touched(|| s.execute("file.print", &json!({"format": format, "maxPages": 2, "settings": {"copies": 2}})).unwrap());
+        assert!(reply["dataBase64"].is_string());
+        assert!(reads.contains(&path), "{format} did not recover the placed file");
+    }
+}
+
 /// The JSON of a `.vectorcraft` file (the data after it left out).
 fn file_json(bytes: &[u8]) -> Value {
     let end = bytes.windows(vectorcraft_format::BLOB_MAGIC.len()).position(|w| w == vectorcraft_format::BLOB_MAGIC).unwrap_or(bytes.len());
@@ -1050,6 +1337,239 @@ fn a_pdf_page_placed_in_an_ai_files_editing_data_opens_as_a_placed_document() {
     assert!(p.link.hash.is_some() && p.link.size.is_some(), "{:?}", p.link);
     assert_eq!(bounds(&s, id), place, "the same place");
     assert!(near(shown(&s), RED), "page 2 of the file shows: {:?}", shown(&s));
+}
+
+// A synthetic editing-data file whose placed art is initially available only as its preview.
+fn placed_preview_source(path: &str, link: &str, page: bool) {
+    use vectorcraft_testkit::ai;
+
+    let at = link.replace('\\', "/");
+    let dictionary = if page { "%_/ArtDictionary :\n%_1 /Int (AI11 PlacedPDFPageIndex) ,\n%_4 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n" } else { "" };
+    let place = format!(
+        "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 600 4 4 0\n({at})`\n%%IncludeFile:{at}\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x0a\x0a\x73\x7f\x0a\x0a\x73\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n{dictionary}"
+    );
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &place));
+    let pdf = if page { "0.54 0.54 0.95 rg 20 20 60 60 re f" } else { "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj ET" };
+    write(path, &ai::ai(data.as_bytes(), pdf));
+}
+
+#[test]
+fn printing_recovers_a_never_read_pdf_at_its_original_path() {
+    let dir = Folder::new("print-never-read-pdf");
+    let original = dir.file("original/flyer.pdf");
+    let alternate = dir.file("flyer.pdf");
+    let imported = dir.file("poster.ai");
+    placed_preview_source(&imported, &original, true);
+    let mut s = session();
+    open(&mut s, &imported);
+
+    pdf_source(&alternate, "pdf", &[RED], 0);
+    let reply = s.execute("file.print", &json!({})).unwrap();
+    assert!(reply["warnings"].to_string().contains("placed document output as its preview"));
+    pdf_source(&original, "pdf", &[BLUE], 0);
+    let reply = s.execute("file.print", &json!({})).unwrap();
+    assert!(!reply["warnings"].to_string().contains("placed document output as its preview"));
+    let (images, paths) = pdf_contents(&decode(&reply));
+    assert!(images == 0 && paths > 0, "expected vector art, got {images} images and {paths} paths");
+}
+
+#[test]
+fn printing_a_recovered_placement_recovers_a_never_read_raster_at_its_original_path() {
+    let dir = Folder::new("print-never-read-raster");
+    let original = dir.file("original/photo.png");
+    let alternate = dir.file("photo.png");
+    let imported = dir.file("poster.ai");
+    placed_preview_source(&imported, &original, false);
+    let bytes = std::fs::read(&imported).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &imported);
+    let saved = dir.file("parent.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&imported).unwrap();
+    open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+
+    write(&imported, &bytes);
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&alternate, &pixels);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(!full_size);
+    assert!(warnings.contains("linked image output as its preview"), "{warnings}");
+    write(&original, &pixels);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(full_size, "{warnings}");
+    assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[test]
+fn printing_a_recovered_placement_clips_a_never_read_raster() {
+    use vectorcraft_doc::placed_document::read;
+
+    let dir = Folder::new("print-never-read-clip");
+    let raster = dir.file("photo.eps");
+    let source = dir.file("poster.ai");
+    let saved = dir.file("parent.vectorcraft");
+    placed_preview_source(&source, &raster, false);
+    let bytes = std::fs::read(&source).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &source);
+    save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+    let p = placed(&s, id);
+    assert!(s.doc().unwrap().doc.images[&p.key].is_proxy());
+
+    write(&source, &bytes);
+    write(&raster, &super::dcs::two_plates());
+    let st = s.doc().unwrap();
+    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc);
+    assert!(!warnings.iter().any(|warning| warning.contains("output as its preview")), "{warnings:?}");
+    let _reads = full.use_prepared_placed_reads();
+    let child = read(&p, &full.images[&p.key].bytes).unwrap();
+    fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let [path, image] = children.as_slice()
+            && matches!(image.kind, NodeKind::Image(_))
+        {
+            return Some((path.geometric_bounds()?, image.geometric_bounds()?));
+        }
+        n.children()?.iter().find_map(|child| file_clip(child))
+    }
+    let (clip, image) = file_clip(&child.art).expect("the recovered raster has a file clip");
+    assert!(clip.width() < image.width() && clip.height() > 0.0);
+    assert!(s.doc().unwrap().doc.images[&p.key].is_proxy());
+}
+
+#[test]
+fn print_preflight_reports_fonts_in_recovered_art() {
+    let dir = Folder::new("preflight-recovered-font");
+    let original = dir.file("original.vectorcraft");
+    let alternate = dir.file("alternate.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    let font = "Unavailable Press Fixture Face";
+    let mut child = session();
+    child.execute("text.create", &json!({"x": 10, "y": 25, "text": "Ink", "font": font})).unwrap();
+    save(&mut child, &original);
+    let bytes = std::fs::read(&original).unwrap();
+    write(&alternate, &bytes);
+
+    let mut s = session();
+    let owner = place(&mut s, &original);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&original).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    open(&mut s, &saved);
+
+    let params = json!({"output": "print"});
+    let before = s.execute("document.preflight", &params).unwrap();
+    assert!(before["outputWarnings"].to_string().contains("placed document output as its preview"));
+    write(&alternate, &bytes);
+    let after = s.execute("document.preflight", &params).unwrap();
+    assert!(
+        after["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| { f["code"] == "missingFont" && f["name"].as_str().is_some_and(|name| name.contains(font)) && f["ids"] == json!([owner.0]) }),
+        "{after}"
+    );
+}
+
+#[test]
+fn printing_a_recovered_placement_verifies_svg_imported_rasters() {
+    let dir = Folder::new("print-svg-raster");
+    let raster = dir.file("photo.png");
+    let svg = dir.file("art.svg");
+    let child = dir.file("child.vectorcraft");
+    let parent = dir.file("parent.vectorcraft");
+    let original = crate::tests_links::png(600, 300, RED);
+    write(&raster, &original);
+    write(
+        &svg,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+            <image href="photo.png" width="200" height="100"/>
+        </svg>"#,
+    );
+    let mut source = session();
+    open(&mut source, &svg);
+    save(&mut source, &child);
+    let child_bytes = std::fs::read(&child).unwrap();
+
+    let mut s = session();
+    let id = place(&mut s, &child);
+    save(&mut s, &parent);
+    std::fs::remove_file(&child).unwrap();
+    open(&mut s, &parent);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+
+    write(&child, &child_bytes);
+    write(&raster, &crate::tests_links::png(600, 300, BLUE));
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(!full_size);
+    assert!(warnings.contains("linked image output as its preview"), "{warnings}");
+
+    write(&raster, &original);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(full_size, "{warnings}");
+    assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[test]
+fn print_preview_lists_ink_from_a_placement_recovered_through_an_excluded_layer() {
+    let dir = Folder::new("preview-recovered-spot");
+    let src = dir.file("spot.vectorcraft");
+    let alternate = dir.file("copy.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    let ink = "Recovered Spot";
+    let color = Color::cmyk(0.0, 0.6, 0.8, 0.1);
+    let swatch = vectorcraft_color::Swatch { name: ink.into(), paint: Paint::solid(color), global: true, spot: true };
+    let paint = Paint::Solid { color, swatch: Some(ink.into()), tint: 1.0 };
+    strips_source(&src, &[swatch], &[paint], 1.0);
+    let source = std::fs::read(&src).unwrap();
+    write(&alternate, &source);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let copy = place(&mut s, &alternate);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    // Keep the spot definition only in the placed file.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.retain(|swatch| swatch.name != ink);
+    save(&mut s, &saved);
+    for path in [&src, &alternate] {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &saved);
+
+    let key = placed(&s, id).key;
+    assert_eq!(key, placed(&s, copy).key);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+    assert!(s.doc().unwrap().doc.swatch(ink).is_none());
+
+    let params = json!({"settings": {"output": {"mode": "separations"}}});
+    let without_source = s.execute("file.print", &params).unwrap();
+    write(&alternate, &source);
+    let printed = s.execute("file.print", &params).unwrap();
+    assert!(!printed["warnings"].to_string().contains("output as its preview"), "{}", printed["warnings"]);
+    assert!(printed["pages"].as_u64().unwrap() > without_source["pages"].as_u64().unwrap(), "the recovered ink adds a plate to the print job");
+    let preview = s.execute("print.preview", &params).unwrap();
+    assert!(preview["sheets"].as_array().unwrap().iter().any(|sheet| sheet["ink"] == ink), "{}", preview["inks"]);
+    assert_eq!(preview["pages"], printed["pages"]);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+}
+
+fn print_image_resolution(s: &mut Session) -> (bool, String) {
+    let reply = s.execute("file.print", &json!({})).unwrap();
+    let output = vectorcraft_pdf::import(&decode(&reply)).unwrap();
+    let mut full_size = false;
+    output.visit_images(|_, image| full_size |= image.width > vectorcraft_doc::links::PROXY_SIZE);
+    (full_size, reply["warnings"].to_string())
 }
 
 /// A `.ai` saved without PDF compatibility (its page only text) that places itself as a page is

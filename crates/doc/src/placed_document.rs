@@ -17,8 +17,8 @@
 //! other stop there, showing their previews).
 
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
@@ -283,6 +283,12 @@ impl Document {
         for root in roots_mut(self) {
             update(root, keys, &images);
         }
+        self.placed_preview_keys.extend(keys.iter().cloned());
+    }
+
+    /// Is this image a placed document's saved preview in the prepared output?
+    pub fn is_placed_preview(&self, key: &str) -> bool {
+        self.placed_preview_keys.contains(key)
     }
 }
 
@@ -415,6 +421,7 @@ const CACHE_SIZE: usize = 64;
 const CACHE_BYTES: usize = 256 << 20;
 
 /// A placed document's file read: the art it shows, ready to draw with its own resources.
+#[derive(Debug, PartialEq)]
 pub struct ReadDocument {
     key: String,
     /// Read from the preview, not the file.
@@ -428,6 +435,61 @@ pub struct ReadDocument {
     pub art: Arc<Node>,
     /// The file's resources and setup (no layers: the art is `art`).
     pub doc: Arc<Document>,
+}
+
+type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
+
+struct PreparedScopeReads {
+    verified: PreparedReads,
+    /// The reads whose resources were mounted for the current vector output.
+    collected: Option<BTreeMap<String, Arc<ReadDocument>>>,
+}
+
+thread_local! {
+    static PREPARED: RefCell<Option<PreparedScopeReads>> = const { RefCell::new(None) };
+}
+
+/// Makes one output document's verified reads available to drawing code that only has the
+/// placed object. Nested outputs restore their caller's reads.
+#[must_use]
+pub struct PlacedReadScope(Option<PreparedScopeReads>, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for PlacedReadScope {
+    fn drop(&mut self) {
+        PREPARED.with(|reads| reads.replace(std::mem::take(&mut self.0)));
+    }
+}
+
+impl Document {
+    /// Keep this read with the output document. Its source bytes and resolved child art stay
+    /// together even when another instance of the same file is read elsewhere.
+    pub fn keep_placed_read(&mut self, p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
+        let read = ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc) };
+        Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
+    }
+
+    /// Make this output document's verified reads available while measuring and drawing it.
+    pub fn use_prepared_placed_reads(&self) -> PlacedReadScope {
+        let prepared = PreparedScopeReads { verified: self.prepared_placed.clone(), collected: None };
+        PlacedReadScope(PREPARED.with(|reads| reads.replace(Some(prepared))), std::marker::PhantomData)
+    }
+}
+
+fn prepared_read(p: &PlacedDocument, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
+    PREPARED.with_borrow(|reads| {
+        prepared_entry(&reads.as_ref()?.verified, &p.key, MAX_DEPTH).filter(|e| bytes.is_none_or(|b| Arc::ptr_eq(b, &e.bytes))).cloned()
+    })
+}
+
+/// Vector output adds a resource prefix for each parent placement. Follow those prefixes back
+/// to the prepared child in its own source document.
+fn prepared_entry<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Option<&'a Arc<ReadDocument>> {
+    if let Some(read) = reads.get(key) {
+        return Some(read);
+    }
+    let (parent, local) = key.rsplit_once('/')?;
+    let parent = prepared_entry(reads, parent.strip_prefix(RESOURCE_PREFIX)?, depth.checked_sub(1)?)?;
+    parent.doc.prepared_placed.get(local)
 }
 
 struct Entry {
@@ -500,7 +562,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     if PREVIEWS_ONLY.with(std::cell::Cell::get) {
         return None;
     }
-    if let Some(e) = cache().get(&p.key, false, Some(bytes)) {
+    if let Some(e) = prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
         return Some(e);
     }
     let loader = LOADER.get()?;
@@ -562,15 +624,24 @@ pub fn crossed() -> bool {
 
 /// `p`'s file as read already (else its preview's), without reading it.
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
-    let mut c = cache();
-    c.get(&p.key, false, None).or_else(|| c.get(&p.key, true, None))
+    // Vector output can only expand art whose resources its collection pass mounted.
+    if let Some(read) = PREPARED.with_borrow(|reads| {
+        let collected = reads.as_ref()?.collected.as_ref()?;
+        Some(collected.get(&p.key).cloned())
+    }) {
+        return read;
+    }
+    prepared_read(p, None).or_else(|| {
+        let mut c = cache();
+        c.get(&p.key, false, None).or_else(|| c.get(&p.key, true, None))
+    })
 }
 
 /// `p`'s full file as read already from these exact `bytes`, without reading or parsing it.
 /// A preview has different bytes and is deliberately excluded. Callers must sample the preview
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    cache().get(&p.key, false, Some(bytes))
+    prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes)))
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
@@ -654,7 +725,7 @@ impl Document {
             return Cow::Borrowed(self);
         }
         let mut d = self.clone();
-        let mut found: Vec<Arc<ReadDocument>> = vec![];
+        let mut found = BTreeMap::new();
         // Placed documents are told apart by the names their art's resources get here, so one
         // file placed in itself, or many times in a file placed many times, read again in every
         // branch: past [`MAX_PLACED_READS`] reads, the rest show their previews.
@@ -666,17 +737,15 @@ impl Document {
             let read_full = depth < MAX_DEPTH && (depth == 0 || reads < MAX_PLACED_READS);
             reads += usize::from(read_full && depth > 0);
             let full = if read_full { full_bytes(&p, &blob) } else { None };
-            if full.and_then(|b| read(&p, &b)).is_none() {
+            let e = full.and_then(|b| read(&p, &b)).or_else(|| {
                 // A full read cached for another caller (one allowed to read the file) must not
                 // stand in for the one refused or not tried here: the preview shows instead.
                 cache().remove(&p.key, false);
                 let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-                if let Some(bytes) = preview {
-                    read_preview(&p, &bytes);
-                }
-            }
+                preview.and_then(|bytes| read_preview(&p, &bytes))
+            });
             // What the art (`PlacedDocument::art`) will show.
-            let Some(e) = read_cached(&p) else { continue };
+            let Some(e) = e else { continue };
             let prefix = prefix(&p.key);
             add_resources(&mut d, &e.doc, &prefix);
             // The placed documents in that art, under their names here.
@@ -685,7 +754,8 @@ impl Document {
                 .chain(e.doc.graph_designs.iter().map(|g| &g.art))
                 .chain(e.doc.patterns.iter().flat_map(|p| &p.art))
                 .chain(e.doc.mounted_art.iter().map(|(n, _)| n));
-            for root in inner.filter(|_| reads < MAX_PLACED_READS) {
+            // Even when full reads have stopped, collect the previews of exposed children.
+            for root in inner {
                 walk_all(root, &mut |n| {
                     if let NodeKind::PlacedDocument(q) = &n.kind {
                         let key = format!("{prefix}{}", q.key);
@@ -695,15 +765,20 @@ impl Document {
                     }
                 });
             }
-            found.push(e);
+            found.insert(p.key, e);
         }
         // Read last, so all stay read while the art is made (see `PlacedDocument::art`).
         {
             let mut c = cache();
-            for e in &found {
+            for e in found.values() {
                 c.get(&e.key, e.preview, None);
             }
         }
+        PREPARED.with_borrow_mut(|reads| {
+            if let Some(reads) = reads {
+                reads.collected = Some(found);
+            }
+        });
         Cow::Owned(d)
     }
 
@@ -712,6 +787,7 @@ impl Document {
         self.symbols.retain(|s| !s.name.starts_with(RESOURCE_PREFIX));
         self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
         self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
+        self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
     }
 }
 
@@ -737,6 +813,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
     for (k, b) in &src.images {
         d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
     }
+    d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());
@@ -892,6 +969,65 @@ mod tests {
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    #[test]
+    fn prepared_nested_reads_past_the_vector_budget_show_their_previews() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 200, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let png = Arc::new(png);
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let parent_bytes = Arc::new(b"nest".to_vec());
+        let child_bytes = Arc::new(b"leaf".to_vec());
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        let mut children = vec![];
+        for i in 0..=MAX_PLACED_READS {
+            let parent = placed(&format!("budget-parent-{i}"));
+            let child = placed("budget-child");
+            let mut child_doc = Document::new(40.0, 20.0);
+            child_doc.images.insert("pixel".into(), ImageBlob::new("image/png", png.to_vec()));
+            let raster = ImageObject {
+                key: "pixel".into(),
+                width: 2,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let raster = Node::new(NodeId(0), NodeKind::Image(Box::new(raster)));
+            let mut source = Document::new(40.0, 20.0);
+            source.images.insert(
+                child.key.clone(),
+                ImageBlob { mime: "application/json".into(), bytes: child_bytes.clone(), proxy: Some(png.clone()), file_font: Default::default() },
+            );
+            source.keep_placed_read(&child, child_bytes.clone(), (child_doc, raster, frame));
+            let art = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(child.clone())));
+            d.keep_placed_read(&parent, parent_bytes.clone(), (source, art, frame));
+            d.images.insert(
+                parent.key.clone(),
+                ImageBlob { mime: "application/json".into(), bytes: parent_bytes.clone(), proxy: None, file_font: Default::default() },
+            );
+            children.push(PlacedDocument { key: format!("{}{}", prefix(&parent.key), child.key), ..child });
+            d.insert(Some(layer), i, Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(parent)))).unwrap();
+        }
+        let _reads = d.use_prepared_placed_reads();
+        let output = d.with_placed_art();
+        let mut previews = 0;
+        for child in children {
+            let art = child.art(&Node::group(NodeId(0), vec![]));
+            assert!(!art.is_empty());
+            art[0].walk(&mut |n| {
+                if let NodeKind::Image(image) = &n.kind {
+                    assert!(output.images.contains_key(&image.key), "missing image {}", image.key);
+                    previews += usize::from(image.key.ends_with("/preview"));
+                }
+            });
+        }
+        assert_eq!(previews, 1);
     }
 
     #[test]

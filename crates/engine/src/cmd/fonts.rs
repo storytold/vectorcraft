@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -518,17 +518,30 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
 /// fills or strokes of its own, are taken with it when what it paints meets an area, and so is the
 /// art of a placed document (`d` as [`Document::with_placed_art`] gives it, for that art's
 /// resources).
-pub(super) fn printed_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> (BTreeSet<UsedFont>, BTreeSet<NodeId>) {
+pub(super) fn printed_art(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> PrintedArt {
     let mut walk = Printed::new(d);
+    walk.fallbacks = Some(PrintedFallbacks::default());
     for l in layers {
         walk.node(l, Some(areas));
     }
-    (walk.fonts, walk.overflow)
+    PrintedArt { fonts: walk.fonts, overflow: walk.overflow, fallbacks: walk.fallbacks.unwrap_or_default() }
+}
+
+pub(super) struct PrintedArt {
+    pub fonts: BTreeSet<UsedFont>,
+    pub overflow: BTreeSet<NodeId>,
+    pub fallbacks: PrintedFallbacks,
+}
+
+#[derive(Default)]
+pub(super) struct PrintedFallbacks {
+    pub images: BTreeSet<String>,
+    pub placed: BTreeSet<String>,
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
-/// found as [`printed_type`] finds them for Print: visible objects of the document that aren't on
+/// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
 /// a template layer.
 pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Option<String> {
     let mut walk = Printed::new(d);
@@ -546,18 +559,22 @@ pub(super) struct PreflightType {
     pub fonts: BTreeMap<UsedFont, BTreeSet<NodeId>>,
     pub overflow: BTreeSet<NodeId>,
     pub images: BTreeMap<NodeId, NodeId>,
+    pub fallbacks: PrintedFallbacks,
 }
 
-pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> PreflightType {
+pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect], check_fallbacks: bool) -> PreflightType {
     let mut walk = Printed::new(d);
     walk.preflight = Some(PreflightType::default());
+    walk.fallbacks = check_fallbacks.then(PrintedFallbacks::default);
     for l in layers {
         walk.node(l, Some(areas));
     }
-    walk.preflight.unwrap_or_default()
+    let mut report = walk.preflight.unwrap_or_default();
+    report.fallbacks = walk.fallbacks.unwrap_or_default();
+    report
 }
 
-/// The walk of [`printed_type`].
+/// The walk of [`printed_art`].
 struct Printed<'a> {
     d: &'a Document,
     /// `d`'s symbols, found by name. Each object is measured in boxes of its own made from these
@@ -572,6 +589,7 @@ struct Printed<'a> {
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
     preflight: Option<PreflightType>,
+    fallbacks: Option<PrintedFallbacks>,
     owner: Option<NodeId>,
 }
 
@@ -588,6 +606,7 @@ impl<'a> Printed<'a> {
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
             preflight: None,
+            fallbacks: None,
             owner: None,
         }
     }
@@ -691,18 +710,16 @@ impl<'a> Printed<'a> {
                     }
                 }
             }
-            NodeKind::Image(_) => {
-                if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
-                    p.images.entry(n.id).or_insert(owner);
-                }
-            }
+            NodeKind::Image(im) => self.record_image(n.id, im),
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
             NodeKind::PlacedDocument(p) => {
                 if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
                     report.images.entry(n.id).or_insert(owner);
                 }
                 for art in p.art(n) {
-                    self.art(&art);
+                    let own = std::mem::replace(&mut self.own, false);
+                    self.node(&art, areas);
+                    self.own = own;
                 }
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !moved => {
@@ -721,6 +738,19 @@ impl<'a> Printed<'a> {
                     self.node(c, None);
                 }
             }
+        }
+    }
+
+    fn record_image(&mut self, id: NodeId, im: &ImageObject) {
+        if let Some(fallbacks) = &mut self.fallbacks {
+            if self.d.is_placed_preview(&im.key) {
+                fallbacks.placed.insert(im.key.clone());
+            } else if im.link.is_some() && self.d.image_blob(im).is_some_and(ImageBlob::is_proxy) {
+                fallbacks.images.insert(im.key.clone());
+            }
+        }
+        if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+            p.images.entry(id).or_insert(owner);
         }
     }
 
@@ -2066,7 +2096,7 @@ mod tests {
         s.execute("paint.setFill", &json!({"swatch": "Dots", "ids": [painted]})).unwrap();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_type(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).0.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).fonts.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
         };
         assert_eq!(s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"], 1);
         assert_eq!(printed(&s), ["Source Serif 4"]);
@@ -2204,7 +2234,7 @@ mod tests {
         let found = |s: &mut Session| s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"].as_u64();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_type(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).0.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).fonts.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
         };
         style(&mut s, &|t| {
             for r in t.runs.iter_mut().filter(|r| r.inline.is_some()) {
@@ -2570,7 +2600,7 @@ mod dirty_tests {
             d.insert(Some(l), usize::MAX, n).unwrap();
         }
         let before = vectorcraft_doc::symbols_read();
-        printed_type(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)]);
+        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)]);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
     }

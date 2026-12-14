@@ -35,21 +35,27 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
-    let statuses = super::links::statuses(s.doc()?);
+    let st = s.doc()?;
+    let mut statuses = super::links::statuses(st);
     let context = if output == "print" {
-        super::print::preflight_context(s, &indices)?
+        let context = super::print::preflight_context(s, &indices)?;
+        // A placement reduced to its preview no longer carries a link in the prepared art.
+        // Its original status still explains the fallback.
+        statuses.extend(super::links::document_statuses(&context.art, super::links::LinkBase::of(st)));
+        context
     } else {
-        let st = s.doc()?;
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
-        super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
+        super::print::PreflightContext { art: std::borrow::Cow::Borrowed(&st.doc), layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
-    let st = s.doc()?;
-    let doc = st.doc.with_placed_art();
+    let _reads = (output == "print").then(|| context.art.use_prepared_placed_reads());
+    let doc = context.art.with_placed_art();
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
-    let typed = super::fonts::preflight_type(&doc, &layers, &areas);
+    let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
+    let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
+    output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();
     for (font, ids) in typed.fonts {
@@ -126,7 +132,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     });
     Ok(json!({
         "output": output, "minPpi": min_ppi, "artboards": indices, "checks": checks,
-        "findings": findings, "outputWarnings": context.warnings,
+        "findings": findings, "outputWarnings": output_warnings,
         "limitations": ["These checks do not certify an exported file.", "Resolution inside symbols, patterns, brushes, opacity masks and placed documents is not checked."]
     }))
 }

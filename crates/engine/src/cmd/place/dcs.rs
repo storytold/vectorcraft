@@ -136,6 +136,7 @@ pub(crate) fn plate_file_path(main: &str, name: &str) -> Option<String> {
 /// The plate file a DCS file at `main` names `name` ([`plate_path`]), noted in `files` as it is now.
 fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std::result::Result<Vec<u8>, String> {
     let (path, base) = plate_path(main, name)?;
+    super::super::links::watch_output_file(&path);
     match fileio::file_stamp(&path) {
         None => Err(format!("`{base}` is not in the DCS file's folder")),
         Some((size, _)) if size > MAX_PLATE_FILE => Err(format!("`{base}` is larger than {} MB", MAX_PLATE_FILE >> 20)),

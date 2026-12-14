@@ -211,6 +211,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Enco
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
     let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let doc = &*filled;

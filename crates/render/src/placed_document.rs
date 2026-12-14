@@ -466,6 +466,7 @@ fn render_inside_marked(
     (mark_undecoded_images, smooth_images): Images,
 ) -> Option<crate::Rendered> {
     let _inside = Inside::enter();
+    let _reads = doc.use_prepared_placed_reads();
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, ..Default::default() };
@@ -790,6 +791,7 @@ impl Renderer {
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
+        let _reads = e.doc.use_prepared_placed_reads();
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
         let mut proof_doc = None;
         let mut source = None;

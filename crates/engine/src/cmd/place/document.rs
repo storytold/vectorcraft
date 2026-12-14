@@ -16,7 +16,7 @@
 //! the preview with a warning when it can't be ([`full_documents`]).
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
@@ -26,6 +26,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
+use super::super::links::LinkBase;
 use super::super::{EngineError, NodeId, Result, bad};
 
 /// The largest file placed (bytes).
@@ -127,6 +128,8 @@ pub(crate) struct DocumentArt {
     /// Whether a PDF or `.ai` page was read from the file's editing data (its page only a
     /// placeholder, or its PDF part unreadable) instead of from the page.
     pub editing_data: bool,
+    /// Uncropped layers used as alternate link sources during output recovery.
+    pub source_layers: Vec<Arc<Node>>,
 }
 
 /// Artboard `page` (1-based) of the VectorCraft document `name` (`bytes`, read from `path` when
@@ -144,7 +147,7 @@ pub(crate) fn document_art(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None, false), path, page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes, None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
@@ -154,7 +157,7 @@ pub(crate) fn document_art(
 fn opened_document_art(
     name: &str,
     (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
-    path: Option<&str>,
+    base: Option<LinkBase<'_>>,
     page: u32,
     bounding: bool,
     page_box: PageBox,
@@ -170,7 +173,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened, !linked_pages), path, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (bytes, opened, !linked_pages), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -179,8 +182,10 @@ fn opened_document_art(
     // stored bytes are lost, when resolving reads their files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
     // left as stored.
-    if let Some(_reading) = Reading::enter(bytes) {
-        super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
+    if let Some(base) = base
+        && let Some(_reading) = Reading::enter(bytes)
+    {
+        super::super::links::resolve(&mut l.doc, base, false, false);
     }
     l.doc.drop_edit_modes();
     // Measure and crop in this source's composite fonts, not those of the front document.
@@ -207,7 +212,8 @@ fn opened_document_art(
     let nodes = super::on_artboard(&symbols, &layers, board);
     let frame = if bounding { super::shown_bounds(&symbols, &nodes) } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
-    Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false })
+    let source_layers = if base.is_none() { layers } else { vec![] };
+    Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
 }
 
 /// The most placed documents read inside one another while their links are resolved.
@@ -294,15 +300,14 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     // folder with: a file on another computer is never read here, even one resolving refused
     // (which leaves the stored path in place), so embedding or exporting can't connect to it.
     let path = fileio::document_path(&p.link.path, None).ok()?;
+    let bytes = read_linked_file(&path)?;
+    p.link.hash.as_ref().is_none_or(|h| *h == hash_bytes(&bytes)).then_some(bytes)
+}
+
+fn read_linked_file(path: &str) -> Option<Vec<u8>> {
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes = fileio::read_file_head(&path, MAX_FILE + 1).ok()?;
-    if bytes.len() > MAX_FILE {
-        return None;
-    }
-    if p.link.hash.as_ref().is_some_and(|h| *h != hash_bytes(&bytes)) {
-        return None;
-    }
-    Some(bytes)
+    let bytes = fileio::read_file_head(path, MAX_FILE + 1).ok()?;
+    (bytes.len() <= MAX_FILE).then_some(bytes)
 }
 
 /// A VectorCraft document, or a PDF or `.ai` file, read for placing linked.
@@ -355,6 +360,14 @@ pub(crate) fn shared_source(
     read_source(name, file.bytes, Some(file), path, (page, bounding, page_box), cmd)
 }
 
+fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: bool, page_box: PageBox) -> String {
+    // A PostScript `.ai` is read with the artboard its header gives, an EPS file on its page: the
+    // same bytes under the two names show different art, so they have keys of their own.
+    let ai = is_postscript(bytes) && fileio::detect(name, bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
+    let hash = if ai { format!("{hash}{AI_MARK}") } else { hash };
+    key_for(&hash, page, bounding, page_box)
+}
+
 /// [`source`], the blob keeping `shared`'s bytes when given (else a copy of `bytes`), its hash
 /// used for the key (else `bytes` hashed) and its pages read from what was read of it; `shown` is
 /// the page (or artboard), whether the art's bounds are shown, and the page's box.
@@ -370,12 +383,7 @@ fn read_source(
     let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
-    // A PostScript `.ai` is read with the artboard its header gives, an EPS file on its page: the
-    // same bytes under the two names show different art, so they have keys of their own.
-    let ai = is_postscript(bytes) && fileio::detect(name, bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
-    let hash = if ai { format!("{hash}{AI_MARK}") } else { hash };
-    // The same document placed the same way is read once (placing it again is free).
-    let key = key_for(&hash, page, bounding, page_box);
+    let key = document_key(name, bytes, hash, page, bounding, page_box);
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
     // needs the same path, and nothing is shared with or from a confined (automation) caller.
     let confined = crate::file_access::current().is_some();
@@ -386,7 +394,7 @@ fn read_source(
         }
         return Ok(s);
     }
-    let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), path, page, bounding, page_box, cmd)?;
+    let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
     // Primed reads need the same stored brush roots as reads through the loader.
     vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
@@ -501,50 +509,165 @@ pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool)
 /// files back, else output as their previews, with a warning. The art of the stored brushes counts
 /// too.
 pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    let (d, mut warnings) = super::super::links::full_linked_images(d, Default::default());
-    let doc = match &d {
-        Cow::Borrowed(doc) => doc,
-        Cow::Owned(doc) => doc,
-    };
-    let mut need: Vec<PlacedDocument> = vec![];
-    let mut seen = std::collections::HashSet::new();
-    super::super::links::with_brush_art(doc).visit_placed(|_, p| {
-        if doc.images.get(&p.key).is_some_and(ImageBlob::is_proxy) && seen.insert(p.key.clone()) {
-            need.push(p.clone());
-        }
-    });
-    if need.is_empty() {
-        return (d, warnings);
-    }
-    let mut out = match d {
-        Cow::Borrowed(doc) => doc.clone(),
-        Cow::Owned(doc) => doc,
-    };
+    use super::super::links::{OutputArt, full_linked_images};
+
+    let base = LinkBase::default();
+    let (mut out, mut warnings) = full_linked_images(d, d, base);
+    recover_placed(&mut out, d, d, base, &mut warnings, None, OutputArt::All);
+    (out, warnings)
+}
+
+/// Resolve the preview keys needed by `d` using links throughout `sources`. Fallback warnings
+/// are collected from the sheets after layout.
+pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
+    use super::super::links::{OutputArt, output_linked_images};
+
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, false, OutputArt::Visible);
+    recover_placed(&mut out, d, sources, base, &mut warnings, None, OutputArt::Visible);
+    out
+}
+
+fn recover_placed(
+    out: &mut Cow<'_, Document>,
+    selected: &Document,
+    sources: &Document,
+    base: LinkBase<'_>,
+    warnings: &mut Vec<String>,
+    mut remaining: Option<&mut usize>,
+    art: super::super::links::OutputArt,
+) {
+    use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
+
     let mut previews = BTreeSet::new();
-    for p in need {
-        let Some(blob) = out.images.get(&p.key) else { continue };
-        match vectorcraft_doc::placed_document::full_bytes(&p, blob) {
-            Some(bytes) => {
-                out.images.insert(
-                    p.key.clone(),
-                    ImageBlob { mime: mime(p.link.name(), &bytes).into(), bytes, proxy: blob.proxy.clone(), file_font: Default::default() },
-                );
+    with_brush_art(out).visit_stored_where(
+        |n| art.includes(n),
+        |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind
+                && out.images.get(&p.key).is_some_and(ImageBlob::is_proxy)
+            {
+                previews.insert(p.key.clone());
             }
-            None => {
-                previews.insert(p.key);
-            }
+        },
+    );
+    let mut recovered = BTreeMap::new();
+    let mut tried = HashSet::new();
+    for (source, outside) in [(selected, false), (sources, true)] {
+        if previews.is_empty() {
+            break;
         }
+        with_brush_art(source).visit_stored_where(
+            |n| outside || art.includes(n),
+            |n| {
+                let NodeKind::PlacedDocument(p) = &n.kind else { return };
+                if !previews.contains(&p.key) || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone())) {
+                    return;
+                }
+                let Some(blob) = out.images.get(&p.key) else { return };
+                if let Some(file) = recover_file(p, blob, base, warnings, remaining.as_deref_mut(), art) {
+                    let out = out.to_mut();
+                    out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
+                    out.images.insert(p.key.clone(), file.blob);
+                    recovered.insert(p.key.clone(), file.link);
+                    previews.remove(&p.key);
+                }
+            },
+        );
+        if std::ptr::eq(selected, sources) {
+            break;
+        }
+    }
+    if !recovered.is_empty() {
+        use_placed_sources(out.to_mut(), &recovered);
     }
     if !previews.is_empty() {
-        warnings.push(match previews.len() {
-            1 => "1 placed document output as its preview: its file can't be found, or changed since it was read (relink or update it)".to_string(),
-            n => format!(
-                "{n} placed documents output as their previews: their files can't be found, or changed since they were read (relink or update them)"
-            ),
-        });
-        super::super::links::editing_brush_art(&mut out, |out| out.placed_as_previews(&previews));
+        if matches!(art, super::super::links::OutputArt::All) {
+            warn_placed_previews(previews.len(), warnings);
+        }
+        editing_brush_art(out.to_mut(), |out| out.placed_as_previews(&previews));
     }
-    (Cow::Owned(out), warnings)
+}
+
+pub(in crate::cmd) fn warn_placed_previews(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings
+            .push("1 placed document output as its preview: its file can't be found, or changed since it was read (relink or update it)".to_string()),
+        n => warnings.push(format!(
+            "{n} placed documents output as their previews: their files can't be found, or changed since they were read (relink or update them)"
+        )),
+    }
+}
+
+struct RecoveredFile {
+    link: LinkInfo,
+    blob: ImageBlob,
+    art: (Document, Node, Rect),
+}
+
+/// Read and validate the source together with its path. The general full-bytes cache can supply
+/// bytes from another path and therefore can't tell where the source's relative links belong.
+fn recover_file(
+    p: &PlacedDocument,
+    preview: &ImageBlob,
+    base: LinkBase<'_>,
+    warnings: &mut Vec<String>,
+    remaining: Option<&mut usize>,
+    art: super::super::links::OutputArt,
+) -> Option<RecoveredFile> {
+    use super::super::links::output_linked_images;
+
+    let _drawing = Drawing::enter()?;
+    let mut budget = vectorcraft_doc::placed_document::MAX_PLACED_READS;
+    let remaining = remaining.unwrap_or(&mut budget);
+    let (path, bytes) = verified_placed_file(p, preview, base, remaining)?;
+    let bytes = Arc::new(bytes);
+    let link = LinkInfo { path, ..p.link.clone() };
+    let name = link.name();
+    // The output readers verify the stored identities before any previews are replaced.
+    let a = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let mut source = a.doc;
+    let mut sources = source.clone();
+    sources.layers = a.source_layers;
+    source.layers.push(Arc::new(group(a.nodes, a.clip)));
+
+    let base = LinkBase::file(Some(&link.path));
+    let (mut prepared, image_warnings) = output_linked_images(&source, &sources, base, true, art);
+    warnings.extend(image_warnings);
+    recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
+    let mut source = match prepared {
+        Cow::Borrowed(_) => source,
+        Cow::Owned(prepared) => prepared,
+    };
+    vectorcraft_brush::stored_art::StoredArt::read(&source).mount_as_stored(&mut source);
+    let art = Arc::unwrap_or_clone(source.layers.pop()?);
+    let mime = mime(name, &bytes).into();
+    Some(RecoveredFile {
+        link,
+        blob: ImageBlob { mime, bytes, proxy: preview.proxy.clone(), file_font: Default::default() },
+        art: (source, art, a.frame),
+    })
+}
+
+fn verified_placed_file(p: &PlacedDocument, preview: &ImageBlob, base: LinkBase<'_>, remaining: &mut usize) -> Option<(String, Vec<u8>)> {
+    use super::super::links::{follow_from, matches_image_key, places, unread_preview_key};
+
+    let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
+    let unread =
+        unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
+    let mut seen = HashSet::new();
+    for path in places(&p.link, base).filter(|path| seen.insert(path.clone())) {
+        *remaining = remaining.checked_sub(1)?;
+        super::super::links::watch_output_file(&path);
+        let Some(bytes) = read_linked_file(&path) else { continue };
+        let hash = hash_bytes(&bytes);
+        if p.link.hash.as_ref().is_none_or(|h| h == &hash)
+            && ((unread && original.as_deref() == Some(path.as_str()))
+                || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))
+        {
+            return Some((path, bytes));
+        }
+    }
+    None
 }
 
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file

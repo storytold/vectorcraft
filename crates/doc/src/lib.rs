@@ -92,7 +92,7 @@ pub mod twist;
 pub mod variables;
 pub mod xml_id;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
@@ -411,6 +411,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Verified placed art kept alive by an output document and its copies, never saved.
+    #[serde(skip)]
+    prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// Image keys of placements replaced by their saved previews for output, never saved.
+    #[serde(skip)]
+    placed_preview_keys: BTreeSet<String>,
 }
 
 fn ppi72() -> f64 {

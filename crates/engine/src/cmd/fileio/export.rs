@@ -257,11 +257,15 @@ pub(crate) fn with_artboard_fills<'a>(
     p: &Value,
     artboards: impl IntoIterator<Item = usize>,
 ) -> std::result::Result<Cow<'a, Document>, String> {
-    let include = match p.get("includeArtboardFill") {
-        None | Some(Value::Null) => true,
-        Some(v) => v.as_bool().ok_or("`includeArtboardFill` must be true or false")?,
-    };
+    let include = include_artboard_fill(p)?;
     Ok(include.then(|| doc.with_artboard_fills(artboards)).flatten().map_or(Cow::Borrowed(doc), Cow::Owned))
+}
+
+pub(crate) fn include_artboard_fill(p: &Value) -> std::result::Result<bool, String> {
+    match p.get("includeArtboardFill") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| "`includeArtboardFill` must be true or false".into()),
+    }
 }
 
 /// `p` without its artboard choice, also inside its SVG options (for documents made of one

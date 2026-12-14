@@ -1065,6 +1065,7 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
     // document. Other formats only need the placed files' art.
     if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+        let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
             let mut enc = encode_all_of(&full, format, p)?;
             enc.warnings.extend(warnings);

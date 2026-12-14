@@ -2,9 +2,9 @@
 //! (`print.preview`) and the print settings saved with the document (`print.setup`,
 //! [`vectorcraft_doc::Document::print_setup`]).
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node};
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
             has_doc,
             preview
         ),
@@ -226,62 +226,147 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    preview_layout(s, p, None).map(|(preview, _)| preview)
+}
+
+/// Recovered artwork can be reused across settings changes that leave the artwork unchanged.
+#[derive(Default)]
+pub struct PreviewArtCache {
+    prepared: Option<CachedPreviewArt>,
+}
+
+struct CachedPreviewArt {
+    document: (u64, u64),
+    path: Option<String>,
+    links_from: Option<String>,
+    layers: PrintLayers,
+    art: Arc<Document>,
+    files: super::links::OutputFiles,
+}
+
+impl CachedPreviewArt {
+    fn matches_document(&self, state: &crate::DocState) -> bool {
+        self.document == (state.uid, state.revision) && self.path == state.path && self.links_from == state.links_from
+    }
+}
+
+impl PreviewArtCache {
+    /// Drop the prepared artwork if any file its recovery depended on changed.
+    pub fn invalidate_changed_links(&mut self, state: Option<&crate::DocState>) -> bool {
+        let changed = self
+            .prepared
+            .as_ref()
+            .zip(state)
+            .is_some_and(|(art, state)| art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed()));
+        if changed {
+            self.prepared = None;
+        }
+        changed
+    }
+
+    /// Whether an external file can change the prepared artwork.
+    pub fn watches_links(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|art| !art.files.is_empty())
+    }
+
+    fn art(&mut self, state: &crate::DocState, layers: PrintLayers) -> Arc<Document> {
+        if let Some(cached) = &self.prepared
+            && cached.matches_document(state)
+            && cached.layers == layers
+        {
+            return cached.art.clone();
+        }
+        let (art, files) = super::links::OutputFiles::capture(|| full_print_art(state, layers));
+        let art = Arc::new(art);
+        self.prepared = Some(CachedPreviewArt {
+            document: (state.uid, state.revision),
+            path: state.path.clone(),
+            links_from: state.links_from.clone(),
+            layers,
+            art: art.clone(),
+            files,
+        });
+        art
+    }
+}
+
+/// The print preview and the prepared artwork used for its sheet layout.
+pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<(Value, Arc<Document>)> {
+    preview_layout(s, p, Some(cache))
+}
+
+fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<(Value, Arc<Document>)> {
     const C: &str = "print.preview";
-    let doc = &s.doc()?.doc;
+    let state = s.doc()?;
+    let doc = &state.doc;
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
     let (laid, ppd) = laid_out(C, set.clone())?;
+    let full = match cache {
+        Some(cache) => cache.art(state, laid.print_layers),
+        None => Arc::new(full_print_art(state, laid.print_layers)),
+    };
+    let _reads = full.use_prepared_placed_reads();
+    let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(C, e))?;
+    let doc = &*filled;
     let mut pv = vectorcraft_pdf::preview(doc, &laid).map_err(|e| pdf_error(C, e))?;
-    if laid.advanced.print_as_bitmap && laid.advanced.bitmap_resolution > 0.0 {
-        // Print as Bitmap renders placed documents' art and the artboards' background colors too.
-        let (full, _) = super::place::document::full_documents(doc);
-        let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(C, e))?;
-        pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, &filled, &laid)?);
-    }
-    pv.warnings.extend(type_warnings(doc, laid.print_layers, &areas(&pv)));
+    pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
+    let (mut warnings, typed) = art_warnings(&full, laid.print_layers, &areas(&pv));
+    warnings.append(&mut pv.warnings);
+    warnings.extend(typed);
     // What the job loses comes first, then the notes on the options.
-    let settings = std::mem::take(&mut pv.setting_notes);
-    pv.warnings.extend(settings);
+    warnings.append(&mut pv.setting_notes);
+    pv.warnings = warnings;
     let mut v = serde_json::to_value(pv).map_err(|e| EngineError::Other(e.to_string()))?;
     if let Some(ppd) = ppd {
         v["ppd"] = ppd;
     }
     v["settings"] = to_json(&set)?;
-    Ok(v)
+    Ok((v, full))
 }
 
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
 /// printing, writing a file or duplicating its type warnings.
-pub(super) struct PreflightContext {
+pub(super) struct PreflightContext<'a> {
+    pub art: Cow<'a, Document>,
     pub layers: PrintLayers,
     pub pages: Vec<(Rect, Affine)>,
     pub warnings: Vec<String>,
 }
 
-pub(super) fn preflight_context(s: &Session, indices: &[usize]) -> Result<PreflightContext> {
+pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize]) -> Result<PreflightContext<'a>> {
+    let state = s.doc()?;
     let settings =
         json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
-    let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &s.doc()?.doc, &settings)?)?;
+    let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &state.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
-    let mut pv = vectorcraft_pdf::preview(&s.doc()?.doc, &set).map_err(|e| pdf_error("document.preflight", e))?;
-    let pages = pv
-        .sheets
-        .iter()
-        .filter_map(|p| {
-            let to_page = Affine::new(p.transform);
-            on_page(Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]), to_page, (p.width, p.height)).map(|area| (area, to_page))
-        })
-        .collect();
-    pv.warnings.extend(pv.setting_notes);
-    Ok(PreflightContext { layers: set.print_layers, pages, warnings: pv.warnings })
+    let full = full_print_art(state, set.print_layers);
+    let _reads = full.use_prepared_placed_reads();
+    let filled = full.with_artboard_fills(0..full.artboards.len());
+    let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;
+    let pages = page_areas(&pv).collect();
+    pv.warnings.append(&mut pv.setting_notes);
+    Ok(PreflightContext { art: Cow::Owned(full), layers: set.print_layers, pages, warnings: pv.warnings })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
 fn areas(pv: &PrintPreview) -> Vec<Rect> {
-    pv.sheets
-        .iter()
-        .filter_map(|p| on_page(Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]), Affine::new(p.transform), (p.width, p.height)))
-        .collect()
+    page_areas(pv).map(|(area, _)| area).collect()
+}
+
+fn copy_offsets<T>(copies: &[T], offset: impl FnMut(&T) -> Vec2) -> impl Iterator<Item = Vec2> {
+    std::iter::once(Vec2::ZERO).chain(copies.iter().skip(1).map(offset))
+}
+
+fn page_areas(pv: &PrintPreview) -> impl Iterator<Item = (Rect, Affine)> {
+    pv.sheets.iter().flat_map(|p| {
+        let first = p.copies.first().copied().unwrap_or_default();
+        let area = Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]);
+        copy_offsets(&p.copies, move |copy| Vec2::new(copy[0] - first[0], copy[1] - first[1])).filter_map(move |offset| {
+            let to_page = Affine::translate(offset) * Affine::new(p.transform);
+            on_page(area, to_page, (p.width, p.height)).map(|area| (area, to_page))
+        })
+    })
 }
 
 /// The part of `area` (document space) that lands on a `w` × `h` page placed by `to_page`
@@ -296,16 +381,23 @@ fn on_page(area: Rect, to_page: Affine, (w, h): (f64, f64)) -> Option<Rect> {
     (r.area() > 0.0).then_some(r)
 }
 
-/// The warnings about the type in `doc` that prints (on the layers `which` prints, on pages that
-/// print `areas`): type in the fallback font, and type that doesn't fit its frame.
-fn type_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> Vec<String> {
-    // Placed documents print their files' art, which names the resources this adds.
+/// The fallback and type warnings for artwork that reaches the printed sheets.
+fn art_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> (Vec<String>, Vec<String>) {
     let doc = doc.with_placed_art();
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, which);
-    let (fonts, overflow) = super::fonts::printed_type(&doc, &layers, areas);
-    let overflow: Vec<_> = overflow.into_iter().collect();
-    super::fonts::substitution_warning_of(fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect()
+    let printed = super::fonts::printed_art(&doc, &layers, areas);
+    let fallbacks = fallback_warnings(&printed.fallbacks);
+    let overflow: Vec<_> = printed.overflow.into_iter().collect();
+    let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
+    (fallbacks, typed)
+}
+
+pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> Vec<String> {
+    let mut warnings = vec![];
+    super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
+    super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
+    warnings
 }
 
 const PRINT: &str = "file.print";
@@ -317,6 +409,36 @@ fn to_postscript(p: &Value) -> Result<bool> {
         Some("postscript") => Ok(true),
         Some("pdf") => Ok(false),
         Some(f) => Err(bad(PRINT, format!("format `{f}`: pdf or postscript"))),
+    }
+}
+
+fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
+    nodes.retain_mut(|n| {
+        if n.is_template() {
+            return false;
+        }
+        if n.children().is_some()
+            && let Some(children) = Arc::make_mut(n).children_mut()
+        {
+            omit_templates(children);
+        }
+        true
+    });
+}
+
+fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
+    let mut selected = doc.clone();
+    vectorcraft_pdf::keep_layers(&mut selected.layers, which);
+    omit_templates(&mut selected.layers);
+    selected
+}
+
+fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
+    let doc = &state.doc;
+    let selected = select_print_layers(doc, which);
+    match super::place::document::full_print_documents(&selected, doc, super::links::LinkBase::of(state)) {
+        Cow::Borrowed(_) => selected,
+        Cow::Owned(full) => full,
     }
 }
 
@@ -341,7 +463,8 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(f)) if f == "binary" => Some(DataFormat::Binary),
         Some(v) => return Err(bad(PRINT, format!("dataFormat `{}`: ascii or binary", super::fileio::dxf::text(v)))),
     };
-    let doc = &s.doc()?.doc;
+    let state = s.doc()?;
+    let doc = &state.doc;
     let (mut set, ppd) = laid_out(PRINT, preset_or_saved(PRINT, s, doc, p)?)?;
     if postscript {
         // PostScript has no transparency: `flattenerPreset`, else the Advanced preset, else medium.
@@ -349,11 +472,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         let preset = given.or(Some(set.advanced.flattener_preset.as_str()).filter(|n| !n.trim().is_empty())).unwrap_or("medium");
         set.advanced.flattener_preset = preset.to_string();
     }
-    // Placed documents print their files' art.
-    let (full, mut warnings) = super::place::document::full_documents(doc);
-    // The artboards' background colors print behind the art.
-    let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(PRINT, e))?;
-    let doc = &*filled;
+    let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(PRINT, e))?;
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     let level = match p.get("level").filter(|v| postscript && !v.is_null()) {
         Some(v) => {
@@ -371,10 +490,8 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             PostScriptLevel::Three => Level::Three,
         },
     };
-    // A job past `maxPages` is turned away before its raster effects are flattened and before Print
-    // as Bitmap or a flattener preset prepares it, once the options are checked, when its pages
-    // follow from the artboards alone (composite, no `skipBlank`, artboards not ignored); the pages
-    // are counted again on the prepared art.
+    // When only the artboards determine the page count, reject oversized jobs before preparing any
+    // artwork. The pages are counted again on the prepared art.
     let flattener = super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?;
     let by_artboards = !set.skip_blank
         && !matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore)
@@ -393,6 +510,11 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
         }
     }
+    let full = full_print_art(state, set.print_layers);
+    let _reads = full.use_prepared_placed_reads();
+    // The artboards' background colors print behind the art.
+    let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
+    let doc = filled.as_ref().unwrap_or(&full);
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(doc);
     let doc = flat.as_ref().unwrap_or(doc);
@@ -414,7 +536,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
-        let typed = type_warnings(&full, which, &areas(&laid_out));
+        let (mut warnings, typed) = art_warnings(&full, which, &areas(&laid_out));
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
@@ -442,28 +564,13 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         PrintDataFormat::Ascii => DataFormat::Ascii,
         PrintDataFormat::Binary => DataFormat::Binary,
     });
-    if !bitmap {
-        fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
-            nodes.retain_mut(|n| {
-                if n.is_template() {
-                    return false;
-                }
-                if let Some(children) = Arc::make_mut(n).children_mut() {
-                    omit_templates(children);
-                }
-                true
-            });
-        }
-        let mut selected = doc.clone();
-        vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
-        omit_templates(&mut selected.layers);
-        let transparent = tile_images
-            || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default());
-        if transparent {
-            warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
-        }
-    }
+    let transparency_warning = if !bitmap {
+        let transparent =
+            tile_images || doc.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(doc, &FlattenOptions::default());
+        transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
+    } else {
+        None
+    };
     if !set.color.profile.trim().is_empty() && set.output.mode == vectorcraft_pdf::OutputMode::Composite {
         setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".to_string());
     }
@@ -499,13 +606,21 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let out = vectorcraft_eps::print(&pages, &plan.order, &job);
     vectorcraft_doc::cancel::check()?;
     let out = out.map_err(|e| bad(PRINT, e))?;
+    let areas: Vec<Rect> = plan
+        .sheets
+        .iter()
+        .flat_map(|sh| {
+            copy_offsets(&sh.copies, |offset| *offset).filter_map(|offset| on_page(sh.area, sh.view * Affine::translate(offset) * sh.place, sh.size))
+        })
+        .collect();
+    let (mut warnings, typed) = art_warnings(&full, which, &areas);
+    warnings.extend(transparency_warning);
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }
     }
-    let areas: Vec<Rect> = plan.sheets.iter().filter_map(|sh| on_page(sh.area, sh.view * sh.place, sh.size)).collect();
-    warnings.extend(type_warnings(&full, which, &areas));
+    warnings.extend(typed);
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
         if !warnings.contains(w) && !setting_notes.contains(w) {
             setting_notes.push(w.clone());

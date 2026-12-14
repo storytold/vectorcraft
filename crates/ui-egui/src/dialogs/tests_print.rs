@@ -1230,17 +1230,13 @@ impl PrintService for CopyQueue {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
-        Ok("Sent".into())
+        submit_copy_job(&self.sent, job)
     }
 
     fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
         let sent = self.sent.clone();
         self.shared.then(|| {
-            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| {
-                sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
-                Ok("Sent".into())
-            });
+            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| submit_copy_job(&sent, job));
             submit
         })
     }
@@ -1254,32 +1250,90 @@ impl PrintService for CopyQueue {
     }
 }
 
+fn submit_copy_job(sent: &Copies, job: &PrintJob) -> Result<String, String> {
+    if job.printer == Some("Offline") {
+        return Err("Printer offline".into());
+    }
+    sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
+    Ok("Sent".into())
+}
+
+fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let source = dir.join("photo.png");
+    let saved = dir.join("print.vectorcraft");
+    image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
+    app.session.execute("file.new", &json!({"width": 120, "height": 90})).unwrap();
+    let placed = app.session.execute("file.place", &json!({"path": source, "at": [60, 45]})).unwrap();
+    assert_eq!(placed["linked"], true);
+    app.session.execute("document.save", &json!({"path": saved})).unwrap();
+    (source, saved)
+}
+
 #[test]
 fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
     for shared in [false, true] {
         let sent = Copies::default();
-        let services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
+        let mut services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
+        if shared {
+            services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Ok(())));
+        }
         let mut app = VectorcraftApp::new(Session::new(), services);
         let dir = vectorcraft_testkit::TempDir::new("print-queue-missing-link");
-        let source = dir.join("photo.png");
-        let saved = dir.join("print.vectorcraft");
-        image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
-        app.session.execute("file.new", &json!({"width": 120, "height": 90})).unwrap();
-        let placed = app.session.execute("file.place", &json!({"path": source, "at": [60, 45]})).unwrap();
-        assert_eq!(placed["linked"], true);
-        app.session.execute("document.save", &json!({"path": saved})).unwrap();
-        std::fs::remove_file(&source).unwrap();
-        app.session.execute("document.open", &json!({"path": saved})).unwrap();
-
+        let (source, saved) = linked_print_document(&mut app, &dir);
         app.run("file.print", json!({"printer": "Office"})).unwrap();
         crate::background::wait_all(&mut app);
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(app.ui.status, "Sent");
+
+        std::fs::remove_file(&source).unwrap();
+        app.session.execute("document.open", &json!({"path": saved})).unwrap();
+        let reply = app.run("file.print", json!({"printer": "Office", "settings": {"graphics": {"fonts": "none"}}})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(sent.lock().unwrap().len(), 2);
         let warning = "linked image output as its preview";
+        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
         assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
         let (status, notes) = app.ui.status_notes.as_ref().unwrap();
         assert_eq!(&app.ui.status, status);
-        assert!(notes.iter().any(|note| note.contains(warning)), "{notes:?}");
+        assert_eq!(notes, &crate::io::notes_of(&reply));
+        assert!(notes.len() > 1, "{notes:?}");
+
+        let refused = app.run("file.print", json!({"printer": "Offline"}));
+        if shared {
+            assert_eq!(refused.unwrap()["printed"], false);
+            crate::background::wait_all(&mut app);
+            assert!(app.ui.status.contains("Printer offline"), "{}", app.ui.status);
+        } else {
+            assert_eq!(refused.unwrap_err(), "Printer offline");
+        }
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
+}
+
+#[test]
+fn print_saved_without_a_service_keeps_its_link_warning_notes() {
+    let written = Written::default();
+    let captured = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name, bytes| {
+            captured.borrow_mut().push((name.into(), bytes.to_vec()));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    let dir = vectorcraft_testkit::TempDir::new("print-saved-missing-link");
+    let (source, saved) = linked_print_document(&mut app, &dir);
+    std::fs::remove_file(source).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let reply = app.run("file.print", json!({"settings": {"graphics": {"fonts": "none"}}})).unwrap();
+    assert_eq!(reply["printed"], false);
+    assert_eq!(pages(&written.borrow()[0].1), 1);
+    assert!(app.ui.status.contains("linked image output as its preview"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("saved as a PDF"), "{}", app.ui.status);
+    let (status, notes) = app.ui.status_notes.as_ref().unwrap();
+    assert_eq!(&app.ui.status, status);
+    assert!(notes.iter().any(|note| note.contains("linked image output as its preview")), "{notes:?}");
+    assert!(notes.len() > 1, "{notes:?}");
 }
 
 #[test]

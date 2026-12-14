@@ -44,7 +44,10 @@ pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
-pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, pixels_png, preview_dcs_clip, preview_with_clip, size_note};
+pub(crate) use load::{
+    MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
+    preview_with_clip, preview_with_dcs_key, preview_with_metadata, size_note,
+};
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -81,9 +84,9 @@ pub use encode::{
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::with_artboard_fills;
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
+pub(crate) use export::{include_artboard_fill, with_artboard_fills};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;

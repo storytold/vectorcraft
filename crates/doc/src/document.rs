@@ -83,6 +83,8 @@ impl Document {
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            prepared_placed: _,
+            placed_preview_keys: _,
         } = self;
         *version == other.version
             && *title == other.title
@@ -274,6 +276,8 @@ impl Document {
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            prepared_placed: Default::default(),
+            placed_preview_keys: Default::default(),
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));

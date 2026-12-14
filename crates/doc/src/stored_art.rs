@@ -50,12 +50,19 @@ enum Step {
 /// `n` and everything below it with its place, the opacity-mask art right after the object it
 /// masks, then the children.
 fn visit<'a>(n: &'a Arc<Node>, place: StoredPlace, f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace)) {
+    visit_where(n, place, &|_| true, f);
+}
+
+fn visit_where<'a>(n: &'a Arc<Node>, place: StoredPlace, include: &impl Fn(&Node) -> bool, f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace)) {
+    if !include(n) {
+        return;
+    }
     f(n, place);
     if let Some(m) = &n.extras().mask {
-        visit(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, f);
+        visit_where(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, include, f);
     }
     for c in n.children().into_iter().flatten() {
-        visit(c, place, f);
+        visit_where(c, place, include, f);
     }
 }
 
@@ -205,6 +212,13 @@ impl Document {
     pub fn visit_stored_arcs<'a>(&'a self, mut f: impl FnMut(&'a Arc<Node>, StoredPlace)) {
         for (root, r) in self.stored_roots() {
             visit(root, StoredPlace { root: r, mask_of: None }, &mut f);
+        }
+    }
+
+    /// Visit stored objects that pass `include` along with all their ancestors, in stored-art order.
+    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node) -> bool, mut f: impl FnMut(&'a Node)) {
+        for (root, r) in self.stored_roots() {
+            visit_where(root, StoredPlace { root: r, mask_of: None }, &include, &mut |n, _| f(n));
         }
     }
 

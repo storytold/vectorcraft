@@ -246,6 +246,10 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
 /// visited before it has (art being edited on a layer and its definition) counts once, by its
 /// first place; without `ids` its content is still grouped.
 fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
+    groups_where(d, ids, |_| true)
+}
+
+fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node) -> bool) -> Vec<Group> {
     let view = with_brush_art(d);
     let d = &*view;
     let mut out: Vec<Group> = vec![];
@@ -282,7 +286,7 @@ fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
         }
     };
     let mut seen = std::collections::HashSet::new();
-    d.visit_stored(|n, _| {
+    d.visit_stored_where(include, |n| {
         let Some((l, key, document)) = linked(n) else { return };
         // Id 0 names no object.
         let first = n.id.0 != 0 && seen.insert(n.id);
@@ -509,16 +513,18 @@ fn found_at(path: String) -> Option<Found> {
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
     let mut f = places(link, base).find_map(found_at)?;
-    f.relative = base.relative.map(|from| {
-        let from = absolute_path(from);
-        Path::new(&from).parent().and_then(|dir| relative_path(Path::new(&f.path), dir))
-    });
+    f.relative = base.relative.map(|from| relative_to_document(&f.path, from));
     Some(f)
+}
+
+fn relative_to_document(path: &str, from: &str) -> Option<String> {
+    let from = absolute_path(from);
+    Path::new(&from).parent().and_then(|dir| relative_path(Path::new(path), dir))
 }
 
 /// The places [`locate`] looks for the file of `link` at, in its order, whether or not a file is
 /// there.
-fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
     let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
     let stored = [
         (Some(link.path.as_str()), base.doc),
@@ -793,54 +799,342 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
 
 /// `d` for output: linked raster images that still show only their saved preview read their files
 /// again (Preferences › Use Low Resolution Proxy for Linked EPS keeps the preview on screen only).
-pub(crate) fn full_linked_images<'a>(d: &'a Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
-    let mut keys = BTreeSet::new();
-    // The art of the stored brushes draws its images too.
-    with_brush_art(d).visit_images(|_, im| {
-        if im.link.is_some() && d.images.get(&im.key).is_some_and(ImageBlob::is_proxy) {
-            keys.insert(im.key.clone());
+/// If `sources` includes art left out of `d`, its links can supply the original pixels for a key
+/// whose included links could not be read.
+pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
+    output_linked_images(d, sources, base, false, OutputArt::All)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputArt {
+    All,
+    Visible,
+}
+
+impl OutputArt {
+    pub(super) fn includes(self, n: &Node) -> bool {
+        matches!(self, Self::All) || (n.visible && !n.is_template())
+    }
+}
+
+/// Candidate files consulted during output preparation, including missing files and plate sidecars.
+#[derive(Default)]
+pub(super) struct OutputFiles(BTreeMap<String, Option<OutputFileStamp>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(PartialEq, Eq)]
+struct OutputFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn output_file_stamp(path: &str) -> Option<OutputFileStamp> {
+    let m = fileio::file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    Some(OutputFileStamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        created: m.created().ok(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        },
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+type OutputFileStamp = ();
+
+#[cfg(target_arch = "wasm32")]
+fn output_file_stamp(_: &str) -> Option<OutputFileStamp> {
+    None
+}
+
+thread_local! {
+    static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+impl OutputFiles {
+    pub(super) fn capture<T>(prepare: impl FnOnce() -> T) -> (T, Self) {
+        struct Restore(Option<OutputFiles>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OUTPUT_FILES.replace(self.0.take());
+            }
+        }
+
+        let _restore = Restore(OUTPUT_FILES.replace(Some(Self::default())));
+        let art = prepare();
+        (art, OUTPUT_FILES.take().unwrap_or_default())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.0.iter().any(|(path, before)| output_file_stamp(path) != *before)
+    }
+}
+
+/// Record the state before trying the file, so a change during preparation invalidates the result.
+pub(super) fn watch_output_file(path: &str) {
+    OUTPUT_FILES.with_borrow_mut(|files| {
+        if let Some(files) = files
+            && !files.0.contains_key(path)
+        {
+            files.0.insert(path.to_owned(), output_file_stamp(path));
         }
     });
+}
+
+/// Supply output pixels. For a recovered placed document, verify the primary link against the
+/// stored image as well as any alternates.
+pub(super) fn output_linked_images<'a>(
+    d: &'a Document,
+    sources: &Document,
+    base: LinkBase,
+    verify_primary: bool,
+    art: OutputArt,
+) -> (Cow<'a, Document>, Vec<String>) {
+    let mut keys = BTreeSet::new();
+    // The art of the stored brushes draws its images too.
+    with_brush_art(d).visit_stored_where(
+        |n| art.includes(n),
+        |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && im.link.is_some()
+                && d.images.get(&im.key).is_some_and(ImageBlob::is_proxy)
+            {
+                keys.insert(im.key.clone());
+            }
+        },
+    );
     if keys.is_empty() {
         return (Cow::Borrowed(d), vec![]);
     }
-    let mut out = d.clone();
-    let mut previews = BTreeSet::new();
-    let all = groups(d, None);
-    for key in keys {
-        let Some(g) = all.iter().find(|g| g.document.is_none() && g.key == key) else { continue };
-        let Some(mut f) = locate(&g.link, base) else {
-            previews.insert(key);
-            continue;
-        };
-        let Some(bytes) = f.read().ok() else {
-            previews.insert(key);
-            continue;
-        };
-        let Ok(mut img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
-            previews.insert(key);
-            continue;
-        };
-        let Ok(blob) = apply_plate_names(img.blob, &g.link) else {
-            previews.insert(key);
-            continue;
-        };
-        img.blob = blob;
-        let preview = d.images.get(&key).map(|b| b.bytes.clone());
-        // A file read as it is keeps its own type; one turned upright by its orientation is the PNG, or CMYK TIFF, it became.
-        let mime = match fileio::format_for_name(g.link.name()) {
-            Some(f) if img.blob.bytes.as_slice() == bytes.as_slice() => f.mime.to_string(),
-            _ => img.blob.mime.clone(),
-        };
-        out.images.insert(key, ImageBlob { mime, bytes: img.blob.bytes, proxy: preview, file_font: Default::default() });
+    let mut recovered = BTreeMap::new();
+    let mut tried = BTreeMap::<_, BTreeSet<_>>::new();
+    for (source, outside) in [(d, false), (sources, true)] {
+        if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
+            break;
+        }
+        for g in groups_where(source, None, |n| outside || art.includes(n)) {
+            if g.document.is_some() || !keys.contains(&g.key) {
+                continue;
+            }
+            let links = tried.entry(g.key.clone()).or_default();
+            let preview = d.images.get(&g.key).map(|b| &b.bytes);
+            let relatives = std::iter::once(g.link.relative.clone()).chain(g.other_relatives.into_iter().map(Some));
+            let mut seen = BTreeSet::new();
+            let image = relatives
+                .filter_map(|relative| {
+                    let check = if outside || !links.is_empty() {
+                        OutputImageCheck::Alternate
+                    } else if verify_primary {
+                        OutputImageCheck::VerifyOriginal
+                    } else {
+                        OutputImageCheck::Original
+                    };
+                    links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
+                })
+                .find_map(|(link, check)| output_image(&g.key, &link, base, preview, check, &mut seen));
+            if let Some(image) = image {
+                keys.remove(&g.key);
+                recovered.insert(g.key, image);
+            }
+        }
+    }
+    let mut out = Cow::Borrowed(d);
+    if !recovered.is_empty() {
+        let doc = out.to_mut();
+        editing_brush_art(doc, |doc| {
+            use_raster_sources(doc, &recovered);
+            for (key, recovered) in recovered {
+                if recovered.unread {
+                    super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
+                }
+                doc.images.insert(key, recovered.image.blob);
+            }
+            super::refresh_color_masks(None, doc);
+        });
     }
     let mut warnings = vec![];
-    match previews.len() {
+    if matches!(art, OutputArt::All) {
+        warn_image_previews(keys.len(), &mut warnings);
+    }
+    (out, warnings)
+}
+
+pub(super) fn warn_image_previews(count: usize, warnings: &mut Vec<String>) {
+    match count {
         0 => {}
         1 => warnings.push("1 linked image output as its preview: its file can't be found or read (relink or update it)".to_string()),
         n => warnings.push(format!("{n} linked images output as their previews: their files can't be found or read (relink or update them)")),
     }
-    (Cow::Owned(out), warnings)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputImageCheck {
+    Original,
+    VerifyOriginal,
+    Alternate,
+}
+
+struct RecoveredImage {
+    image: RasterImage,
+    link: LinkInfo,
+    unread: bool,
+}
+
+fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>) {
+    let pick = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && sources.contains_key(&im.key));
+    let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+        let mut out = n.clone();
+        let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
+        let Some((source, link)) = sources.get(&im.key).zip(im.link.as_mut()) else { return (out, ClipTo::Keep) };
+        if source.unread || link.path != source.link.path {
+            link.path.clone_from(&source.link.path);
+            link.relative.clone_from(&source.link.relative);
+            link.hash.clone_from(&source.link.hash);
+            link.size = source.link.size;
+            link.modified = source.link.modified;
+        }
+        if !source.unread {
+            return (out, ClipTo::Keep);
+        }
+        let img = &source.image;
+        if n.is_distorted_image() {
+            let link = im.link.clone();
+            let clip = refill_distorted(&mut out, None, link.as_ref(), img, held);
+            return (out, clip);
+        }
+        let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(img.width), f64::from(im.height) / f64::from(img.height));
+        let clip = clip_to(im.xf, None, None, img, xf, held);
+        (im.width, im.height, im.xf) = (img.width, img.height, xf);
+        (out, clip)
+    };
+    Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+}
+
+/// Read a linked raster for output. An alternate link must still draw the exact image the shared
+/// key represents, including any renamed spot plates.
+fn output_image(
+    key: &str,
+    link: &LinkInfo,
+    base: LinkBase,
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    seen: &mut BTreeSet<String>,
+) -> Option<RecoveredImage> {
+    let mut files =
+        places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path)).filter_map(found_at).map(|mut file| {
+            file.relative = Some(base.relative.and_then(|from| relative_to_document(&file.path, from)));
+            file
+        });
+    let first = files.next()?;
+    let primary = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
+    let check = if primary.as_deref() == Some(first.path.as_str()) { check } else { OutputImageCheck::Alternate };
+    read_output_image(key, link, first, proxy, check)
+        .or_else(|| files.find_map(|file| read_output_image(key, link, file, proxy, OutputImageCheck::Alternate)))
+}
+
+fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<&Arc<Vec<u8>>>, check: OutputImageCheck) -> Option<RecoveredImage> {
+    let bytes = file.read().ok()?;
+    let mut img = super::place::dcs::raster(&bytes, Some(&file.path)).ok()?;
+    let original = readable(img.blob, kept_unread(&bytes), false).ok()?;
+    let renamed = rename_image_plates(&original, &link.plate_names).ok()?;
+    let blob = renamed.as_ref().unwrap_or(&original);
+    let hash = hash_bytes(&bytes);
+    let proxy_bytes = proxy.map(|p| p.as_slice());
+    let sidecars = !original.plate_files().is_empty();
+    let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
+    let unread_original = check != OutputImageCheck::Alternate
+        && !saved_dcs
+        && proxy_bytes.and_then(|preview| unread_preview_key(link, preview)).is_some_and(|preview_key| matches_image_key(key, &preview_key));
+    if !unread_original
+        && (check != OutputImageCheck::Original || sidecars || saved_dcs)
+        && !matches_output_image(key, link, &original, blob, proxy_bytes)
+    {
+        // SVG imports key the stored pixels and the path separately. The stored link hash
+        // identifies the source even when the importer converted the pixels before storing them.
+        let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(&hash);
+        // Legacy previews lack the timestamps needed to reproduce the TIFF key. Use readable
+        // sidecars at the original absolute path when the main file still matches its saved hash.
+        let legacy_original = check != OutputImageCheck::Alternate
+            && Path::new(&link.path).is_absolute()
+            && sidecars
+            && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
+            && !saved_dcs
+            && link.hash.as_ref() == Some(&hash);
+        if !same_svg_source && !legacy_original {
+            return None;
+        }
+    }
+    // A file read as it is keeps its own type; one turned upright keeps its converted type.
+    let mime = match fileio::format_for_name(link.name()) {
+        Some(f) if blob.bytes.as_slice() == bytes.as_slice() => f.mime.to_string(),
+        _ => blob.mime.clone(),
+    };
+    img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
+    img.key = key.to_string();
+    Some(RecoveredImage { image: img, link: file.link_hashed(hash, link), unread: unread_original })
+}
+
+/// A paste can retain the source key after rewriting the TIFF. New previews record the
+/// rewritten TIFF's key. Older pastes can still verify against the original, unrenamed TIFF.
+fn matches_output_image(key: &str, link: &LinkInfo, original: &ImageBlob, drawn: &ImageBlob, proxy: Option<&[u8]>) -> bool {
+    let saved = proxy.and_then(fileio::preview_dcs_key);
+    let matches = |original: &ImageBlob, drawn: &ImageBlob| {
+        saved.map_or_else(
+            || {
+                matches_image_key(key, &linked_image_key(drawn.content_key(), link))
+                    || (!std::ptr::eq(original, drawn) && matches_image_key(key, &original.content_key()))
+            },
+            |saved| saved == drawn.content_key(),
+        )
+    };
+    matches(original, drawn)
+        || proxy.and_then(fileio::preview_dcs_stamps).and_then(|stamps| restamp_plates(original, stamps)).is_some_and(|restamped| {
+            rename_image_plates(&restamped, &link.plate_names).is_ok_and(|renamed| matches(&restamped, renamed.as_ref().unwrap_or(&restamped)))
+        })
+}
+
+/// Only the comparison uses the preview's sidecar timestamps. Output keeps the candidate's plates.
+fn restamp_plates(blob: &ImageBlob, stamps: Vec<u64>) -> Option<ImageBlob> {
+    let mut files = blob.plate_files();
+    if files.is_empty() || files.len() != stamps.len() {
+        return None;
+    }
+    for (file, stamp) in files.iter_mut().zip(stamps) {
+        file.modified = stamp;
+    }
+    let plates = blob.separated()?;
+    ImageBlob::separated_tiff_clipped(&plates, fileio::ppi::resolution(&blob.bytes), &files, blob.separated_clip().as_ref())
+}
+
+/// A stored image key may have copy numbers from pasting or adopting art with an image collision.
+pub(super) fn matches_image_key(stored: &str, content: &str) -> bool {
+    let mut parts = stored.split(' ');
+    parts.next() == Some(content) && parts.all(|part| part.parse::<u32>().is_ok_and(|number| number >= 2))
+}
+
+/// SVG imports use `img-<pixel hash>-img<path hash>`, before any copy numbers.
+fn svg_link_key(stored: &str) -> bool {
+    let Some(key) = stored.split(' ').next() else { return false };
+    let Some((pixels, path)) = key.strip_prefix("img-").and_then(|key| key.split_once("-img")) else { return false };
+    [pixels, path].into_iter().all(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) && matches_image_key(stored, key)
+}
+
+/// Imported links that have never been read use a key derived from the preview bytes and stored path.
+/// Callers may use this only for a file found at the original path.
+pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<String> {
+    (link.hash.is_none() && link.size.is_none() && Path::new(&link.path).is_absolute())
+        .then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
 }
 
 /// The linked files of the open document `st` that `links.findFiles` looks for, each with the
@@ -863,11 +1157,13 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 /// Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
-    let blob = match d.images.get(key) {
+    let old = d.images.get(key);
+    let kept_preview = old.is_some_and(|b| b.proxy.is_some());
+    let blob = match old {
         Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
-    let blob = if linked { fileio::preview_with_clip(blob) } else { blob };
+    let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
 }
 
@@ -936,11 +1232,15 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
         ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
             .ok_or("could not store image plates")?;
     renamed.proxy = blob.proxy.clone();
-    Ok(Some(renamed))
+    Ok(Some(fileio::preview_with_dcs_key(renamed)))
 }
 
 fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
     Ok(rename_image_plates(&blob, &link.plate_names).map_err(|reason| EngineError::Other(format!("{}: {reason}", link.path)))?.unwrap_or(blob))
+}
+
+fn linked_image_key(content: String, link: &LinkInfo) -> String {
+    if link.plate_names.is_empty() { content } else { format!("{content}-{}", hash_bytes(format!("{:?}", link.plate_names).as_bytes())) }
 }
 
 fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
@@ -948,7 +1248,7 @@ fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
         let spots = img.blob.spot_plates();
         link.absent_plates = link.plate_names.keys().filter(|from| !spots.iter().any(|(name, _)| name == *from)).cloned().collect();
         img.blob = apply_plate_names(img.blob, &link)?;
-        img.key = format!("{}-{}", img.blob.content_key(), hash_bytes(format!("{:?}", link.plate_names).as_bytes()));
+        img.key = linked_image_key(img.blob.content_key(), &link);
     }
     Ok((link, img))
 }
@@ -1160,12 +1460,19 @@ struct Nested<'a> {
 impl Nested<'_> {
     /// Every root of `d`: the layers (whose own objects are left alone), then the art of symbols,
     /// graph designs and patterns, then [`Document::mounted_art`].
-    fn run(mut self, d: &mut Document) {
+    fn run(self, d: &mut Document) {
+        self.run_on(d, false);
+    }
+
+    fn run_in_layers(self, d: &mut Document) {
+        self.run_on(d, true);
+    }
+
+    fn run_on(mut self, d: &mut Document, layers_too: bool) {
         let first = d.peek_next_id();
         self.next = first;
         for l in d.layers.iter_mut() {
-            // Nothing is picked in the layers themselves, so no layer is clipped.
-            let _ = self.update(l, false);
+            let _ = self.update(l, layers_too);
         }
         for root in d.symbols.iter_mut().map(|s| &mut s.art).chain(d.graph_designs.iter_mut().map(|g| &mut g.art)) {
             self.root(root);
@@ -2113,6 +2420,28 @@ fn link_mut(n: &mut Node) -> Option<&mut LinkInfo> {
     }
 }
 
+/// Retarget all instances sharing a recovered placed document's bytes in the output copy.
+pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, LinkInfo>) {
+    if sources.is_empty() {
+        return;
+    }
+    let pick = |n: &Node| {
+        matches!(&n.kind, NodeKind::PlacedDocument(p) if sources.get(&p.key)
+        .is_some_and(|link| link.path != p.link.path || link.relative != p.link.relative))
+    };
+    let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut out = n.clone();
+        if let NodeKind::PlacedDocument(p) = &mut out.kind
+            && let Some(link) = sources.get(&p.key)
+        {
+            p.link.path.clone_from(&link.path);
+            p.link.relative.clone_from(&link.relative);
+        }
+        (out, ClipTo::Keep)
+    };
+    editing_brush_art(d, |d| Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d));
+}
+
 /// Linked image objects (or placed documents) `ids`, in the layers or outside them, link to `link`.
 fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
     let nested = nested_ids(d, ids);
@@ -2909,11 +3238,15 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 /// Per linked image or placed document of `st`, wherever it is stored: its file's status, where it was found when away from
 /// its path, and whether the image shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
+    document_statuses(&st.doc, LinkBase::of(st))
+}
+
+pub(super) fn document_statuses(doc: &Document, base: LinkBase<'_>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
-    for g in groups(&st.doc, None).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = probe(g, LinkBase::of(st));
+    for g in groups(doc, None).iter().filter(|g| !g.ids.is_empty()) {
+        let (status, found) = probe(g, base);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
-        let preview = stale(&st.doc, g);
+        let preview = stale(doc, g);
         out.extend(g.ids.iter().map(|id| (*id, (status, found.clone(), preview))));
     }
     out
@@ -3807,6 +4140,25 @@ mod tests {
         write(&path, &png(40, 20, [1, 2, 3]));
         let c = read();
         assert!(!Arc::ptr_eq(&a.blob.bytes, &c.blob.bytes));
+    }
+
+    #[test]
+    fn renamed_dcs_preview_verifies_the_final_plates_after_another_rename() {
+        let mut original = super::super::place::dcs::raster(&crate::tests::dcs::two_plates(), None).unwrap().blob;
+        original.proxy = Some(Arc::new(png(1, 1, RED)));
+        let mut link = LinkInfo::new("pic.eps");
+        let ink = "PANTONE 185 C";
+        link.plate_names.insert(ink.into(), "Ink 2".into());
+        let first = apply_plate_names(original.clone(), &link).unwrap();
+        let stored = linked_image_key(first.content_key(), &link);
+        let twice = rename_image_plates(&first, &BTreeMap::from([("Ink 2".into(), "Ink 3".into())])).unwrap().unwrap();
+        let preview = twice.proxy.as_ref().unwrap().as_slice();
+
+        link.plate_names.insert(ink.into(), "Ink 3".into());
+        let candidate = apply_plate_names(original.clone(), &link).unwrap();
+        assert!(matches_output_image(&stored, &link, &original, &candidate, Some(preview)));
+        link.plate_names.insert(ink.into(), "Ink 2".into());
+        assert!(!matches_output_image(&stored, &link, &original, &first, Some(preview)));
     }
 
     /// Many objects of one file and content that each keep a relative path of their own make one

@@ -675,10 +675,11 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             q["path"] = json!(path);
         }
         return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
-            io::report_saved(app, &path, &v);
+            let mut status = io::save::saved_status(&path, &v);
             if !to_file {
-                app.ui.status.push_str(" (printing isn't available here: the job was saved as a PDF)");
+                status.push_str(" (printing isn't available here: the job was saved as a PDF)");
             }
+            io::show_with_notes(app, status, io::notes_of(&v));
             v["path"] = json!(path);
             v["printed"] = json!(false);
             Ok(v)
