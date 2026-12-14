@@ -454,6 +454,35 @@ fn review13_background_only_clip_identity() {
     }
 }
 
+/// Separating a frame to bake its effects keeps the text object's SVG identity on one element.
+#[test]
+fn baked_type_frame_keeps_one_text_identity() {
+    for bake in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        let mut frame = Appearance::default_art();
+        if bake {
+            frame.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+        }
+        t.type_path_paint = Some(Box::new(frame));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.name = Some("linked-text".into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/text".into();
+            a.data.push(("role".into(), "sample".into()));
+        });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert!(svg.contains("id=\"linked-text\""), "{svg}");
+        assert_eq!(svg.matches("linked-text").count(), 1, "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"https://example.com/text\"").count(), 1, "{svg}");
+        assert_eq!(svg.matches("data-role=\"sample\"").count(), 1, "{svg}");
+        assert!(svg.contains("<text"), "characters stay editable: {svg}");
+    }
+}
+
 /// Pattern definitions keep independent artwork attributes when first used by a frame.
 #[test]
 fn review13_frame_pattern_preserves_tile_attributes() {

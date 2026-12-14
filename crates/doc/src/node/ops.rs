@@ -44,17 +44,20 @@ impl Node {
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
-    /// Object effects and transparency enclose both; frame effects enclose only the path.
+    /// The enclosing group owns the source identity, effects and transparency. Frame effects
+    /// enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
         let NodeKind::Text(t) = &mut text.kind else { return None };
         t.type_path_paint = None;
+        text.name = None;
         text.opacity = 1.0;
         text.blend = BlendMode::Normal;
         text.isolate = false;
         text.appearance.effects.clear();
         text.extras_mut().mask = None;
+        text.extras_mut().attrs = None;
         let mut group = self.clone();
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
