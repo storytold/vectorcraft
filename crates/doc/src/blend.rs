@@ -791,13 +791,19 @@ impl Orient {
         !self.reversed && self.seam() == 0.0 && self.fold.is_none()
     }
 
-    /// Whether two subpaths were turned alike, so one stroke along both turns the same way.
-    fn same_turn(&self, o: &Self) -> bool {
+    /// Whether two subpaths share direction, seam, and fold state, ignoring closure.
+    fn same_direction(&self, o: &Self) -> bool {
         let fold = match (self.fold, o.fold) {
             (Some(a), Some(b)) => (a - b).abs() < 1e-9,
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.closed == o.closed && self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
+        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
+    }
+
+    /// Whether two subpaths were turned alike (including closure), so one stroke along both
+    /// turns the same way in blend preparation.
+    fn same_turn(&self, o: &Self) -> bool {
+        self.closed == o.closed && self.same_direction(o)
     }
 }
 
@@ -1126,38 +1132,44 @@ pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
         NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths).collect(),
         _ => return,
     };
-    let mut turns = subpaths.into_iter().enumerate().map(|(i, sp)| {
-        let mut o = Orient::of(sp);
-        if reversed.get(i).copied().unwrap_or(false) {
-            if sp.closed {
-                o.start_at(sp, sp.anchors.len().saturating_sub(1));
+    let turns: Vec<Orient> = subpaths
+        .into_iter()
+        .enumerate()
+        .map(|(i, sp)| {
+            let mut o = Orient::of(sp);
+            if reversed.get(i).copied().unwrap_or(false) {
+                if sp.closed {
+                    o.start_at(sp, sp.anchors.len().saturating_sub(1));
+                }
+                o.reverse();
             }
-            o.reverse();
-        }
-        o
-    });
-    let Some(o) = turns.next() else { return };
-    if o.is_identity() || !turns.all(|t| t.same_turn(&o)) {
+            o
+        })
+        .collect();
+    let Some(&o) = turns.first() else { return };
+    if o.is_identity() || !turns[1..].iter().all(|t| t.same_direction(&o)) {
         return;
     }
+    let all_closed = turns.iter().all(|t| t.closed);
+    let orient = Orient { closed: all_closed, ..o };
     let lens: Vec<f64> =
         node_path(n).map(|(p, ..)| p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect()).unwrap_or_default();
     for it in n.appearance.items.iter_mut() {
         if let AppearanceItem::Stroke(s) = it {
-            if o.closed && o.reversed && o.fold.is_none() && s.profile.is_some() && s.profile_start_norm() > 0.0 {
+            if all_closed && orient.reversed && orient.fold.is_none() && s.profile.is_some() && s.profile_start_norm() > 0.0 {
                 let ps = s.profile_start_norm();
-                let new_start = (o.seam() - ps).rem_euclid(1.0);
+                let new_start = (orient.seam() - ps).rem_euclid(1.0);
                 let new_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
-                // Reorient dashes/recordings normally via `o`, while preserving `profile` shape in-place with shifted `profile_start`.
+                // Reorient dashes/recordings normally via `orient`, while preserving `profile` shape in-place with shifted `profile_start`.
                 let prof = s.profile.take();
-                reorient_stroke(s, o, &lens);
+                reorient_stroke(s, orient, &lens);
                 if let Some(p) = prof {
                     let flip = Orient { reversed: true, closed: true, ..Orient::default() };
                     s.profile = Some(reorient_profile_points(&p, flip));
                     s.profile_start = new_start;
                 }
             } else {
-                reorient_stroke(s, o, &lens);
+                reorient_stroke(s, orient, &lens);
             }
         }
     }
@@ -4769,6 +4781,19 @@ mod tests {
         let folded_open = stroke(&open_dormant);
         assert_eq!(folded_open.profile_start, 0.0);
         assert!((folded_open.profile.as_ref().unwrap().at(0.25).0 - 1.0).abs() < 1e-3, "folded lens peaks at 0.25/0.75");
+
+        // Reversing an open line + 1-anchor closed subpath still reverses the profile with the path.
+        let mut mixed_one_anchor = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false),
+                SubPath::new(vec![Anchor::corner(Point::new(20.0, 0.0))], true),
+            ]),
+            &|s| s.profile = Some(WidthProfile::taper_start()),
+        );
+        reverse_stroke_records(&mut mixed_one_anchor, &[true, true]);
+        let rev_mixed = stroke(&mixed_one_anchor);
+        assert!(rev_mixed.profile.as_ref().unwrap().at(0.0).0 > 0.9, "reversed taperStart starts full width");
+        assert!(rev_mixed.profile.as_ref().unwrap().at(1.0).0 < 1e-3, "reversed taperStart ends tapered");
     }
 
     #[test]
