@@ -110,7 +110,9 @@ impl Renderer {
                         let bounds = self.bounds_with_patch(symbols, c, patch);
                         acc = craft_geom::union_opt(acc, bounds);
                         if let Some(boxes_so_far) = &mut boxes {
-                            if let Some(b) = bounds.filter(kurbo::Rect::is_finite) && flat_layer_path(c) {
+                            if let Some(b) = bounds.filter(kurbo::Rect::is_finite)
+                                && flat_layer_path(c)
+                            {
                                 boxes_so_far.push(b);
                             } else {
                                 boxes = None;
@@ -136,10 +138,8 @@ impl Renderer {
                     }
                 }
                 if collect_flat {
-                    self.flat_layer_bounds = Some(FlatLayerBounds {
-                        layer: Arc::downgrade(a),
-                        children: boxes.filter(|b| b.len() == children.len()).map(Arc::from),
-                    });
+                    self.flat_layer_bounds =
+                        Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.filter(|b| b.len() == children.len()).map(Arc::from) });
                 }
                 acc
             }
