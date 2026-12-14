@@ -254,9 +254,7 @@ impl VectorcraftApp {
             crate::panels::properties::cancel_inactive_focus(self);
         }
         placing::settle_swatch_paste(self);
-        for (uid, from, to) in self.session.take_swatch_renames() {
-            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
-        }
+        dialogs::color_picker::follow_swatch_renames(self);
         result
     }
 
@@ -559,6 +557,9 @@ impl VectorcraftApp {
         } else {
             self.ui.status = error.to_string();
             self.ui.profile_defaults_warning = None;
+            if id == "script.run" {
+                crate::script_runs::keep_failure_name(self);
+            }
         }
     }
 
@@ -733,6 +734,7 @@ impl VectorcraftApp {
     /// Show a transient status message.
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
+        self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
     }
 

@@ -14,6 +14,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_SPECS, PrefKind, PrefSpec, folder_check, spec};
 
@@ -48,6 +49,8 @@ pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
 
 /// The row key of the Reset All Warning Dialogs button.
 const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
+const TRANSPARENCY_GRID_SECTION: &str = "Transparency Grid";
+const TRANSPARENCY_GRID_PREVIEW: &str = "transparencyGridPreview";
 
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
@@ -131,6 +134,10 @@ fn counted(unit: &str) -> Option<UnitKind> {
     }
 }
 
+/// Preferences nothing reads yet. The window does not show them and its Reset Section leaves them alone; they stay
+/// stored, and prefs.set, prefs.get, prefs.import and Reset All Preferences still take them.
+const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
+
 /// The note under a setting the desktop app reads once, when it starts.
 fn applies_at_start() -> String {
     tl!("Applies the next time VectorCraft starts.").to_string()
@@ -175,8 +182,6 @@ impl Live<'_> {
     /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
     fn enabled(&self, key: &str) -> bool {
         match key {
-            // These settings are saved for compatibility while their features are unavailable.
-            "scratchPrimary" | "scratchSecondary" | "copyAicb" | "aicbMode" => false,
             // Only tells points from picas: dimmed unless a unit is Picas.
             "numbersWithoutUnitsArePoints" => self.picas_in_use(),
             // Replaces the tool tips: dimmed while Show Tool Tips is off.
@@ -196,9 +201,10 @@ impl Live<'_> {
         }
     }
 
-    /// Whether this platform shows the row `key`.
+    /// Whether the window shows the row `key` on this platform.
     fn visible(&self, key: &str) -> bool {
         match key {
+            key if UNREAD.contains(&key) => false,
             // macOS always has the system's title bar, the web has none.
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
@@ -321,11 +327,16 @@ impl Live<'_> {
     /// The page of the English category `cat`: the UI-only rows, then the preferences, in sections.
     fn page(&self, cat: &'static str) -> PageSpec<'_> {
         let mut groups = Groups { groups: Vec::new(), last: None };
+        let mut transparency = GroupSpec::new(Some(tl!(TRANSPARENCY_GRID_SECTION)), Vec::new());
         for &(key, category, label) in UI_FIELDS.iter().filter(|f| f.1 == cat) {
             let _ = category;
             groups.add("", self.row(key, tl!(label), label, RowKind::Bool(self.bool_of(key))));
         }
         for sp in PREF_SPECS.iter().filter(|s| s.category == cat) {
+            if sp.section == TRANSPARENCY_GRID_SECTION {
+                transparency.rows.push(self.spec_row(sp));
+                continue;
+            }
             groups.add(sp.section, self.spec_row(sp));
             if sp.key == "editOriginalSystemDefaults" {
                 groups.add(sp.section, self.row("editOriginal", "", "Edit Original with PhotoCraft", RowKind::Custom));
@@ -338,6 +349,10 @@ impl Live<'_> {
                 let english = "Reset All Warning Dialogs don't show again";
                 groups.add(sp.section, self.row(RESET_WARNINGS_KEY, "", english, RowKind::Custom));
             }
+        }
+        if !transparency.rows.is_empty() {
+            transparency.rows.push(self.row(TRANSPARENCY_GRID_PREVIEW, "", "Transparency Grid Preview", RowKind::Custom));
+            groups.groups.push(transparency);
         }
         if cat == PREF_CATEGORIES[0] {
             let tools = self.row("prefsFile", "", "export import reset preferences", RowKind::Custom);
@@ -450,6 +465,16 @@ impl PreferencesModel for Live<'_> {
         match key {
             "uiScaling" => self.slider(ui, key, 0.75..=2.0, 0.05, Some(UnitKind::Times), |v| json!(v)),
             "anchorSize" => self.slider(ui, key, 1.0..=7.0, 1.0, None, |v| json!(v.round() as i64)),
+            TRANSPARENCY_GRID_PREVIEW => {
+                let size = GridSize::parse(self.text_of("transparencyGridSize")).unwrap_or_default();
+                let first = self.w.draft.get::<String>("transparencyGridColor1").unwrap_or_default();
+                let second = self.w.draft.get::<String>("transparencyGridColor2").unwrap_or_default();
+                let colors = Prefs::transparency_grid_colors([&first, &second]);
+                let display = self.app.display_profile.transform(self.app.session.prefs.monitor_profile_display);
+                let colors = colors.map(|c| crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c)));
+                crate::canvas::transparency_grid_preview(tl!("Transparency Grid Preview"), size, colors).show(ui);
+                false
+            }
             "editOriginal" => {
                 let enabled = self.enabled(key);
                 crate::original_editor::show(self.app, ui, enabled);
@@ -512,7 +537,7 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn reset_page(&mut self, page: &str) {
-        let keys: Vec<&str> = PREF_SPECS.iter().filter(|s| s.category == page).map(|s| s.key).collect();
+        let keys: Vec<&str> = PREF_SPECS.iter().filter(|s| s.category == page && !UNREAD.contains(&s.key)).map(|s| s.key).collect();
         self.w.reset_keys(keys);
         self.reset_ui_rows(|c| c == page);
         // The Edit Original row of its page.

@@ -1939,6 +1939,9 @@ pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, us
 /// The Type tool's selected text while it edits, as [`editing_range`] reads it, with its typing
 /// session left running.
 pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    if !s.tool_has_text_selection() {
+        return None;
+    }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
@@ -1948,6 +1951,9 @@ pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {
+    if !s.tool_has_text_selection() {
+        return vec![];
+    }
     let o = s.tool_options();
     let Some(id) = o.get("editing").and_then(Value::as_u64).map(NodeId) else { return vec![] };
     if !o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) {
@@ -2262,11 +2268,13 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"removed": false}));
     }
     // The newest step whose document lacks the text created it: when the document now is that one
-    // plus the text (and its id), roll back to it without a trace.
+    // plus the text (and its id), roll back to it without a trace. Intervening identity edits
+    // keep their history even when the palette's final values match the earlier snapshot.
     let st = s.doc_mut()?;
     if st.interaction.is_none()
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
+        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();

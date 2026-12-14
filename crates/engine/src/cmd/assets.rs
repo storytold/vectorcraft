@@ -4,6 +4,7 @@
 //! the selection this way and opens Export for Screens on its Assets tab (a UI command).
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{ExportAsset, NodeId};
@@ -113,18 +114,28 @@ fn clean_name(name: &str) -> Option<String> {
 /// Ids of art under `id`: the id itself when it is not a layer, else every non-layer under it
 /// (sublayers unfolded). Layers alone have nothing to collect.
 pub(crate) fn art_under(doc: &vectorcraft_doc::Document, id: NodeId, out: &mut Vec<NodeId>) {
-    let Some(n) = doc.node(id) else { return };
+    let _ = visit_art(doc, id, &mut |art| {
+        out.push(art);
+        ControlFlow::Continue(())
+    });
+}
+
+/// Whether `assets.add {ids: [id]}` finds art to collect under `id` ([`art_under`]): any object but a ruler guide, or
+/// a layer holding one in it or in one of its sublayers. It stops at the first one.
+pub fn collects_art(doc: &vectorcraft_doc::Document, id: NodeId) -> bool {
+    visit_art(doc, id, &mut |_| ControlFlow::Break(())).is_break()
+}
+
+/// Calls `f` with each id [`art_under`] lists, in its order, until `f` breaks.
+fn visit_art(doc: &vectorcraft_doc::Document, id: NodeId, f: &mut impl FnMut(NodeId) -> ControlFlow<()>) -> ControlFlow<()> {
+    let Some(n) = doc.node(id) else { return ControlFlow::Continue(()) };
     if n.is_layer() {
-        if let Some(kids) = n.children() {
-            for c in kids.iter().filter(|c| !c.is_ruler_guide()) {
-                art_under(doc, c.id, out);
-            }
+        for c in n.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
+            visit_art(doc, c.id, f)?;
         }
-        return;
+        return ControlFlow::Continue(());
     }
-    if !n.is_ruler_guide() {
-        out.push(id);
-    }
+    if n.is_ruler_guide() { ControlFlow::Continue(()) } else { f(id) }
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {

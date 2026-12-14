@@ -27,6 +27,7 @@ use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
@@ -91,6 +92,19 @@ pub(super) enum GridMode {
 pub(super) struct GridDraft {
     /// The grid as the dialog shows it.
     def: GridDefinition,
+}
+
+/// A scripted named scale keeps the active Custom editor until focus leaves its two fields.
+#[derive(Default)]
+struct ScaleEdit {
+    fields: [Option<egui::Id>; 2],
+    keep_row: bool,
+}
+
+impl ScaleEdit {
+    fn has_focus(&self, ctx: &egui::Context) -> bool {
+        self.fields.iter().flatten().any(|id| focus::is_focused(ctx, *id))
+    }
 }
 
 impl GridDraft {
@@ -186,6 +200,7 @@ pub(super) struct GridDialog {
     /// Numbers Without Units Are Points.
     bare_points: bool,
     picker: PresetState<String>,
+    scale_edit: ScaleEdit,
     held: HeldAnswer<GridDefinition>,
     /// The draft the filed answer was refused for: the reason shows until the draft changes.
     refused_at: Option<GridDraft>,
@@ -212,6 +227,7 @@ impl GridDialog {
             ppi,
             bare_points,
             picker: PresetState::default(),
+            scale_edit: ScaleEdit::default(),
             held: HeldAnswer::new(),
             refused_at: None,
             open: true,
@@ -265,13 +281,14 @@ struct Pass<'p> {
     rows: &'p [PresetRow<String>],
     ppi: f64,
     bare_points: bool,
+    scale_edit: &'p mut ScaleEdit,
     /// Why the app refused the last OK.
     refusal: Option<&'p Label>,
 }
 
 impl Pass<'_> {
     /// The rows; whether the draft can be accepted. `save` is set when Save Preset… was pressed.
-    fn body(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
+    fn body(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
         self.name(ui, draft, picker, save);
         // Each section's labels share one column, so its controls start at one x.
         crate::panels::section(word("Perspective Grid Settings"))
@@ -291,7 +308,7 @@ impl Pass<'_> {
 
     /// The Name row: in Define Grid the Preset menu (choosing a preset loads its fields) and Save Preset…, else the
     /// preset's name.
-    fn name(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) {
+    fn name(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) {
         if *self.mode != GridMode::Define {
             let label = word("Name:");
             row(ui, &label, "name", |ui| {
@@ -308,13 +325,14 @@ impl Pass<'_> {
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
                 draft.def = preset.clone();
+                self.scale_edit.keep_row = false;
             }
             let button = Button::new(word("Save Preset…")).tooltip(word("Save these settings as a preset")).show(ui);
             *save |= clicked(&button);
         });
     }
 
-    fn settings(&self, ui: &mut egui::Ui, draft: &mut GridDraft) {
+    fn settings(&mut self, ui: &mut egui::Ui, draft: &mut GridDraft) {
         let kind = draft.kind();
         let types: Vec<Entry<u8>> = (1..=3).zip(TYPES).map(|(k, name)| Entry::new(k, word(name))).collect();
         choose(ui, "Type:", "type", &types, kind, |k| draft.def.kind = k);
@@ -325,14 +343,25 @@ impl Pass<'_> {
         let lengths = crate::fields::bare_points(LengthUnits::new(unit_kind(unit), unit_kind(unit), self.ppi), self.bare_points);
         let scale = draft.def.scale;
         let named = SCALES.iter().position(|(_, s)| *s == scale);
+        if !ui.is_sizing_pass() {
+            self.scale_edit.keep_row &= self.scale_edit.has_focus(ui.ctx());
+            self.scale_edit.fields = [None; 2];
+        }
+        let selected = if self.scale_edit.keep_row { SCALES.len() } else { named.unwrap_or(SCALES.len()) };
         let mut scales: Vec<Entry<usize>> = SCALES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
         scales.push(Entry::new(SCALES.len(), word("Custom")));
         // Custom starts from the scale shown.
-        choose(ui, "Scale:", "scale", &scales, named.unwrap_or(SCALES.len()), |i| draft.def.scale = SCALES.get(i).map_or(scale, |(_, s)| *s));
-        if named.is_none() {
+        choose(ui, "Scale:", "scale", &scales, selected, |i| {
+            self.scale_edit.keep_row = false;
+            draft.def.scale = SCALES.get(i).map_or(scale, |(_, s)| *s);
+        });
+        if named.is_none() || self.scale_edit.keep_row {
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).show(ui);
+                    if !ui.is_sizing_pass() {
+                        self.scale_edit.fields[i] = Some(field.edit.response.id);
+                    }
                     if let Some(v) = field.edit.events.landed().copied().flatten() {
                         draft.def.scale[i] = v;
                     }
@@ -449,7 +478,7 @@ impl StackDialog for GridDialog {
 
     /// Sets a field as `GridDefinition::merged` reads it; `units` converts the lengths. The angle takes no input
     /// in a one-point grid, nor the third vanishing point outside a three-point one.
-    fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
+    fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         let known = serde_json::to_value(&self.draft.def).map_err(|e| e.to_string())?;
         if known.get(field).is_none() {
@@ -465,6 +494,9 @@ impl StackDialog for GridDialog {
             return Ok(());
         }
         self.draft.def = self.draft.def.merged(&json!({ field: value.clone() })).map_err(|_| rejects())?;
+        if field == "scale" {
+            self.scale_edit.keep_row = SCALES.iter().any(|(_, named)| *named == self.draft.def.scale) && self.scale_edit.has_focus(ctx);
+        }
         Ok(())
     }
 
@@ -484,12 +516,13 @@ impl StackDialog for GridDialog {
         }
         let mut save = false;
         let title = self.title();
-        let pass = Pass {
+        let mut pass = Pass {
             mode: &self.mode,
             presets: &self.presets,
             rows: &self.rows,
             ppi: self.ppi,
             bare_points: self.bare_points,
+            scale_edit: &mut self.scale_edit,
             refusal: self.held.refusal().map(|(reason, _)| reason),
         };
         let picker = &mut self.picker;
