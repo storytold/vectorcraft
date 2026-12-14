@@ -7,7 +7,7 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
-use vectorcraft_engine::font_export::{Features, GlyphMetrics, KEY, Letters, collect_with_metrics, export};
+use vectorcraft_engine::font_export::{Features, GlyphMetrics, KEY, Letters, collect_for_metric_defaults, collect_with_metrics, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -374,7 +374,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let result = (|| {
                     let mut chars = s.metric_character.chars();
                     let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
-                    let glyphs = collect_with_metrics(&st.doc, &s.sequence, s.baseline.unwrap_or(800), s.auto_space, s.margin, &s.features)?;
+                    let glyphs = collect_for_metric_defaults(&st.doc, &s.sequence, s.baseline.unwrap_or(800), s.auto_space, s.margin, &s.features)?;
                     let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                     if outline.is_empty() {
                         return Err("Draw the glyph before setting custom metrics.".to_owned());
