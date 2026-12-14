@@ -136,6 +136,25 @@ fn installing_a_heavy_filter_asks_first() {
     assert!(h.state().pending_plugin_install.is_none());
 }
 
+/// Install Plug-in asks before it installs an exporter that asks for a heavy budget, and states an
+/// export's terms, not a filter's: each export, ten times an export's work, and no background run.
+#[test]
+fn installing_a_heavy_exporter_states_the_export_terms() {
+    let mut h = window(app());
+    let id = "test.ui.heavy.exporter";
+    let manifest = tpl::exporter(id, r#"["tuh"]"#, "{}").replace(r#""kind":"exporter""#, r#""kind":"exporter","budget":"heavy""#);
+    let bytes = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"dataBase64":""}"#)).unwrap();
+    let r = h.state_mut().run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "stitch.wasm"})).unwrap();
+    assert_eq!(r["pending"], dialogs::plugin::INSTALL_KIND);
+    frame(&mut h);
+    assert!(asking(h.state()));
+    let detail = h.state().pending_plugin_install.as_ref().unwrap().detail.clone();
+    assert!(detail.to_lowercase().contains("each export") && detail.contains("10 times"), "{detail}");
+    assert!(!detail.contains("runs in the background"), "a filter's terms: {detail}");
+    answer(&mut h, false);
+    assert!(registry::get(id).is_none());
+}
+
 /// The heavy-budget question gives the filter's ID and file SHA-256, and also the manifest's own
 /// name when the name it asks with is a translation.
 #[test]
