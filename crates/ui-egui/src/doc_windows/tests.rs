@@ -1824,3 +1824,35 @@ fn a_file_dropped_on_an_inactive_floating_document_window_places_in_that_documen
     assert_eq!(objects(&app, 0), 1, "main document untouched");
     assert_eq!(objects(&app, 1), 2, "image placed in floating document");
 }
+
+#[test]
+fn root_window_drop_yields_while_a_child_viewport_owns_an_os_drop() {
+    use crate::place::{OsDropOwner, allow_window_drop};
+
+    let root = egui::ViewportId::ROOT;
+    let child = egui::ViewportId::from_hash_of("floating-doc-window");
+    let mut owner: Option<OsDropOwner> = None;
+
+    // 1. Child viewport claims hover; ROOT must yield even if ROOT also sees hovered files
+    //    (e.g. overlapping native windows) or runs on the next pass with no raw files.
+    assert!(allow_window_drop(&mut owner, child, true, false));
+    assert!(!allow_window_drop(&mut owner, root, true, false), "ROOT must not overwrite child hover");
+    assert!(!allow_window_drop(&mut owner, root, false, false), "ROOT must stay blocked while child hovers");
+
+    // 2. Child receives the drop; ROOT remains blocked on subsequent passes while the drop resolves.
+    assert!(allow_window_drop(&mut owner, child, false, true));
+    assert!(!allow_window_drop(&mut owner, root, false, true), "ROOT must not steal active child drop");
+    assert!(allow_window_drop(&mut owner, child, false, false), "child may still collect resolved drop");
+
+    // 3. Clearing ownership (as window_files does when the drop is delivered) restores ROOT.
+    owner = None;
+    assert!(allow_window_drop(&mut owner, root, true, false));
+    assert!(allow_window_drop(&mut owner, root, false, true));
+
+    // 4. If a child hover is cancelled without a drop, stale ownership expires and ROOT recovers.
+    owner = None;
+    assert!(allow_window_drop(&mut owner, child, true, false));
+    assert!(!allow_window_drop(&mut owner, root, false, false));
+    assert!(!allow_window_drop(&mut owner, root, false, false));
+    assert!(allow_window_drop(&mut owner, root, false, false), "stale child ownership expires");
+}
