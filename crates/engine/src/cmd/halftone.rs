@@ -114,6 +114,7 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
             let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
             d.insert(par, idx + 1, g)?;
         } else {
+            super::object::mark_replacement(d, &roots, &mut g);
             d.wrap(&roots, |_| g)?;
         }
         sel.set([gid]);

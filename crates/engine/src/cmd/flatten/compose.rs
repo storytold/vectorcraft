@@ -104,11 +104,16 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
         return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
-    let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c)).collect();
-    if n.clips() {
-        let Some(first) = children.first() else { return vec![] };
-        let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
-        let paint = first.clip_paint();
+    let (mask, members) = if n.clips() {
+        let Some((mask, members)) = vectorcraft_doc::split_clipping_path(children) else { return vec![] };
+        (Some(mask), members)
+    } else {
+        (None, children.iter().chain(&[]))
+    };
+    let mut paths: Vec<PathData> = members.flat_map(|c| gradient_paths(c)).collect();
+    if let Some(mask) = mask {
+        let Some((clip, rule)) = effects::clip_outline(mask) else { return vec![] };
+        let paint = mask.clip_paint();
         // The clipping path's fill paints behind the children inside the clip. Its stroke
         // paints over them outside the clip too; an enclosing clip still constrains both.
         if let Some(fill) = paint.fill {
@@ -290,11 +295,10 @@ impl Builder {
         // The compositor models the clipping outline, but not its fill behind the children
         // or its unclipped stroke above them. Render painted clips as a whole so both paints
         // keep their ordering, effects and transparency. Unpainted clips still fit gradients.
-        let painted_clip = n.clips()
-            && n.children().and_then(|ch| ch.first()).is_some_and(|first| {
-                let paint = first.clip_paint();
-                paint.fill.is_some() || paint.stroke.is_some()
-            });
+        let painted_clip = n.clipping_path().is_some_and(|mask| {
+            let paint = mask.clip_paint();
+            paint.fill.is_some() || paint.stroke.is_some()
+        });
         let body = if masked(n) || has_effects(n) || painted_clip {
             let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
             let paths = gradient_paths(n);
@@ -305,16 +309,16 @@ impl Builder {
             match &n.kind {
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     let (clip, rest) = if n.clips() {
-                        let (first, rest) = children.split_first()?;
+                        let (first, rest) = vectorcraft_doc::split_clipping_path(children)?;
                         // Nothing to clip by hides the clipped art.
                         let (bp, rule) = effects::clip_outline(first)?;
                         (Some(self.shape(PathData::from_bezpath(&bp), rule, Kind::Vector)?), rest)
                     } else {
-                        (None, &children[..])
+                        (None, children.iter().chain(&[]))
                     };
                     let outer = self.clip;
                     self.clip = clip.or(outer);
-                    let children = rest.iter().filter_map(|c| self.elem(c)).collect();
+                    let children = rest.filter_map(|c| self.elem(c)).collect();
                     self.clip = outer;
                     Body::Group { clip, children }
                 }

@@ -971,6 +971,10 @@ fn a_grouped_clipping_paths_nested_fill_is_behind_the_selection() {
     assert_eq!(r["against"], "#ff0000", "{r}");
 }
 
+fn child_index(s: &Session, id: vectorcraft_doc::NodeId) -> u32 {
+    u32::try_from(s.active().unwrap().doc.position(id).unwrap().1).unwrap()
+}
+
 /// A fill supplied by a dynamic symbol instance's override is behind the picked object it clips.
 #[test]
 fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
@@ -984,10 +988,11 @@ fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
     s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
     s.execute("appearance.removeItem", &json!({"index": fill_index(&s)})).unwrap();
     assert!(s.doc().unwrap().doc.node(clip).unwrap().appearance.fill().is_none());
+    let (clip_index, square_index) = (child_index(&s, clip), child_index(&s, square));
     let inst = id(s.execute("symbol.new", &json!({"name": "Clipped Square", "ids": [group.0], "type": "dynamic"})).unwrap());
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![clip_index] });
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![square_index] });
     let r = s.execute("color.contrast", &json!({})).unwrap();
     assert_eq!(r["against"], "#ff0000", "{r}");
 }
@@ -2168,10 +2173,12 @@ fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
         s.execute("stroke.set", &json!({"weight": 100})).unwrap();
         s.execute("paint.setStroke", &if stroked { json!({"color": "#000000"}) } else { json!({"none": true}) }).unwrap();
         if picked {
-            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let clip = vectorcraft_doc::NodeId(clip);
+            let group = s.active().unwrap().doc.ancestry(clip).unwrap()[1];
+            let clip_index = child_index(&s, clip);
             let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
             s.active_mut().unwrap().selection.symbol_part =
-                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![clip_index] });
         }
         s.fill_active = !stroked;
         let r = s.execute("color.contrast", &json!({"color": "#000000"}));
@@ -2201,10 +2208,12 @@ fn contrast_selected_clipping_paint_uses_the_active_pass() {
         s.execute("stroke.set", &json!({"weight": 1})).unwrap();
         s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
         if picked {
-            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let clip = vectorcraft_doc::NodeId(clip);
+            let group = s.active().unwrap().doc.ancestry(clip).unwrap()[1];
+            let clip_index = child_index(&s, clip);
             let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
             s.active_mut().unwrap().selection.symbol_part =
-                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![clip_index] });
         }
         for stroke in [false, true] {
             s.fill_active = !stroke;

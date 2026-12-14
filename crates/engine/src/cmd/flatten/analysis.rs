@@ -180,17 +180,22 @@ impl Scratch {
             Some(m) => m,
             None => n.clone(),
         };
+        // What a clipping path becomes (type's outlines, outlined strokes, expanded art) stays its
+        // clip's clipping path, wherever it lies among the members.
+        if n.is_clipping_path() && !m.is_clipping_path() {
+            m.set_clipping_path(true);
+        }
         let previous = self.preserve_strokes;
         let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
-        let clips = m.clips();
+        let clip_at = m.clipping_path_index();
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children_mut()
         {
             for (i, c) in ch.iter_mut().enumerate() {
-                if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                if clip_at == Some(i) && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                     continue;
                 }
-                self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                self.preserve_strokes = preserve_strokes || clip_at == Some(i);
                 *c = Arc::new(self.plain(c));
             }
         }
@@ -371,7 +376,7 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
+/// `to` (art made from `from`) with `from`'s clipping role, name, transparency, opacity mask and effects.
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();

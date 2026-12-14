@@ -36,7 +36,10 @@ fn call(s: &mut Server, name: &str, args: Value) -> Value {
 fn document(s: &mut Server) -> Document {
     let v = rpc(s, 2, "resources/read", json!({"uri": "vectorcraft://document/json"}));
     let text = v["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}"));
-    serde_json::from_str(text).expect("document JSON")
+    // The resource uses native file order. Compare open-document state after normalizing it.
+    let mut doc: Document = serde_json::from_str(text).expect("document JSON");
+    vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    doc
 }
 
 fn doc_uri_json(s: &mut Server) -> String {
@@ -160,6 +163,35 @@ fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn clipping_resource_matches_local_state_after_offset_and_new_art() {
+    use vectorcraft_testkit::strategies::Op;
+    let ops = [
+        Op::Rect(0.0, 0.0, 97.34728259463317, 16.989273513832785),
+        Op::Offset(0.0),
+        Op::Rect(0.0, 0.0, 1.0, 1.0),
+        Op::Batch(vec![Op::SelectSet(vec![3, 7])]),
+        Op::Clip,
+        Op::Rect(0.0, 0.0, 1.0, 92.37248073003221),
+    ];
+    let mut srv = server();
+    let mut local = vectorcraft_engine::Session::new();
+    let remote = document(&mut srv);
+    vectorcraft_testkit::fixtures::exec(&mut local, "file.new", json!({"width":612,"height":792,"created":remote.metadata.created}));
+    for op in ops {
+        let (id, params) = op.command(&local);
+        let ok = local.execute(&id, &params).is_ok();
+        let reply = call(&mut srv, "run_command", json!({"command":id,"params":params}));
+        assert_eq!(ok, reply["result"]["isError"] != json!(true));
+    }
+    let (remote, local) = (doc_json(&document(&mut srv)), doc_json(&local.doc().unwrap().doc));
+    assert!(
+        vectorcraft_testkit::invariants::json_approx_eq(&remote, &local, 1e-12),
+        "{}",
+        vectorcraft_testkit::invariants::first_diff(&local, &remote, "$")
+    );
 }
 
 proptest! {

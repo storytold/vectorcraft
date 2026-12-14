@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Shaper Group",
             [],
             None,
-            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
+            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
             has_doc,
             release_source
         ),
@@ -410,6 +410,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
     // Groups whose source art is all gone are removed through `emptied`, which is made when the
     // first one is found.
     let mut emptied: Option<Beside> = None;
+    let mut before_mask_removal = None;
     let mut rebuilt_any = false;
     for &id in &ids {
         let Some(current) = d.node(id).cloned() else { continue };
@@ -426,6 +427,11 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
             continue;
         }
         if src.is_empty() {
+            if before_mask_removal.is_none()
+                && d.parent_of(id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|mask| mask.id == id)
+            {
+                before_mask_removal = Some(d.clone());
+            }
             emptied.get_or_insert_with(|| Beside::replacing(d, &ids)).put(d, id, vec![])?;
             rebuilt_any = true;
             continue;
@@ -528,6 +534,9 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
         rebuilt_any = true;
     }
     emptied.map_or(Ok(()), |e| e.finish(d))?;
+    if let Some(before_mask_removal) = before_mask_removal {
+        super::refresh_clips(&before_mask_removal, d)?;
+    }
     Ok(rebuilt_any)
 }
 

@@ -202,7 +202,9 @@ fn a_compound_clipping_path_keeps_its_fill() {
     let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     select(&mut s, &[art, compound]);
     let clip = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    assert_eq!(s.doc().unwrap().doc.node(clip).unwrap().children().unwrap()[0].id, compound, "the compound path clips");
+    let group = s.doc().unwrap().doc.node(clip).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|c| c.id), Some(compound));
+    assert_eq!(group.clipping_path().map(|c| c.id), Some(compound));
     s.execute("paint.setFill", &json!({"ids": [compound.0], "color": "#00ff00"})).unwrap();
     let mask_fill = fill(&s, compound);
     assert!(!mask_fill.is_none());

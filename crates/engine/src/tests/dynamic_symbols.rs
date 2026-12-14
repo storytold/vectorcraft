@@ -736,8 +736,10 @@ fn a_picked_clipping_path_is_outlined_by_its_own_geometry() {
     s.execute("effect.apply", &json!({"ids": [clip.0], "effect": "path.offsetPath", "params": {"offset": 10}})).unwrap();
     let group = top(&s);
     assert!(node(&s, group).clips());
+    let at = node(&s, group).clipping_path_index().unwrap();
+    assert_eq!(node(&s, group).children().unwrap()[at].id, clip);
     let inst = id(&s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap());
-    let b = part_outline_box(&s, inst, &[0]);
+    let b = part_outline_box(&s, inst, &[u32::try_from(at).unwrap()]);
     assert!((b.x0 - 10.0).abs() < 0.5 && (b.x1 - 50.0).abs() < 0.5, "the clipping path's own edge: {b:?}");
 }
 

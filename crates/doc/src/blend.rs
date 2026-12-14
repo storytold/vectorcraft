@@ -1698,11 +1698,11 @@ impl Lerp {
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let mut members: Vec<Arc<Node>> = children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect();
-                // Keep the paired mask first when the step becomes editable artwork.
-                if *clip && !members.is_empty() {
-                    members.rotate_right(1);
+                // A clip's clipping path, paired on top ([`Self::new`]), marked as in a document.
+                if *clip {
+                    let last = members.len().saturating_sub(1);
                     for (i, member) in members.iter_mut().enumerate() {
-                        Arc::make_mut(member).set_clipping_path(i == 0);
+                        Arc::make_mut(member).set_clipping_path(i == last);
                     }
                 }
                 let mut g = Node::new(NodeId(0), NodeKind::Group { children: members, clip: *clip });
@@ -3804,8 +3804,7 @@ mod tests {
                 let (sa, sb) = (start(&a, 1), start(&b, 3));
                 let clicked = start_point(&a, sa).unwrap().lerp(start_point(&b, sb).unwrap(), 0.5);
                 let step = Lerp::new(&a, &b, (Some(sa), Some(sb))).at(0.5);
-                let index = (selected + 1) % 3;
-                let p = step.children().unwrap()[index].path_data().unwrap();
+                let p = step.children().unwrap()[selected].path_data().unwrap();
                 assert!(p.subpaths[1].anchors[0].p.distance(clicked) < 1e-6, "mask {mask_index}, child {selected}: the clicked corners pair");
             }
         }
@@ -5491,8 +5490,8 @@ mod tests {
                 let step = Lerp::new(&key, &key, (None, None)).at(t);
                 let children = step.children().unwrap();
                 assert!(matches!(step.clipping_path().unwrap().kind, NodeKind::Path { .. }));
-                assert!(children.first().unwrap().is_clipping_path());
-                assert!(children[1..].iter().all(|n| !n.is_clipping_path()));
+                assert!(children.last().unwrap().is_clipping_path());
+                assert!(children[..children.len() - 1].iter().all(|n| !n.is_clipping_path()));
             }
         }
     }

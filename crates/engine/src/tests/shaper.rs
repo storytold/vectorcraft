@@ -839,31 +839,30 @@ fn shaper_outside_test_handles_flat_and_touching_bounds() {
 }
 
 #[test]
-fn releasing_the_last_shaper_source_marks_the_new_mask() {
+fn releasing_the_last_shaper_source_releases_its_clip() {
     let mut s = session();
     let art = rectangle(&mut s, 300.0, "#00ff00");
     let a = rectangle(&mut s, 0.0, "#ff0000");
     let b = rectangle(&mut s, 50.0, "#0000ff");
     let shaper = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
     s.execute("shaper.releaseSource", &json!({"source": b.0})).unwrap();
-    s.edit("Load Shaper mask", |doc, _| {
-        let id = doc.alloc_id();
-        doc.wrap(&[art, shaper], |mut children| {
-            children.sort_by_key(|child| child.id != shaper);
-            Node::new(id, NodeKind::Group { children, clip: true })
-        })?;
-        Ok(())
-    })
-    .unwrap();
-    assert!(node(&s, shaper).is_clipping_path());
+    let clip = s
+        .edit("Load Shaper mask", |doc, _| {
+            doc.node_mut(shaper).unwrap().set_clipping_path(true);
+            let id = doc.alloc_id();
+            doc.wrap(&[art, shaper], |children| Node::new(id, NodeKind::Group { children, clip: true }))?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(node(&s, clip).clipping_path().unwrap().id, shaper);
 
     s.execute("shaper.releaseSource", &json!({"source": a.0})).unwrap();
 
     assert!(s.doc().unwrap().doc.node(shaper).is_none());
-    assert!(node(&s, a).is_clipping_path());
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert!(node(&s, shaper).is_clipping_path());
+    assert!(!node(&s, clip).clips());
     assert!(!node(&s, a).is_clipping_path());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, clip).clipping_path().unwrap().id, shaper);
 }
 
 /// `shaper.releaseSource` takes the named original shape out, refuses a shape of another group or
