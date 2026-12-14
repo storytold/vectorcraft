@@ -431,6 +431,19 @@ fn a_new_font_rebuilds_the_menus() {
 }
 
 #[test]
+fn create_font_is_enabled_only_with_an_active_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
+    assert!(!enabled(&app, "type.createFont"), "Create Font needs an open drawing");
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert!(enabled(&app, "type.createFont"));
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
+}
+
+#[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let help = menu_nodes("Help");
@@ -837,18 +850,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
@@ -1897,6 +1911,25 @@ fn expand_appearance_is_an_object_menu_item_only() {
     let paths: Vec<Vec<String>> =
         menu_entries(&app).into_iter().filter(|e| e.command.as_deref() == Some("effect.expandAppearance")).map(|e| e.path).collect();
     assert_eq!(paths, [vec!["Object".to_string()]]);
+}
+
+/// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
+/// Keyboard Shortcuts row) end with "…" and Insert Menu Item does not list it as an action step. Blend Options…
+/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits the selected
+/// blends' options or, with no blend selected, the options new blends start with, without making a blend.
+#[test]
+fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
+    let object = menu_nodes("Object");
+    let blend = submenu_nodes(&object, "Blend").expect("Object › Blend");
+    assert_eq!(ids_labelled(blend, "Make…"), ["object.blend.make"]);
+    assert_eq!(vectorcraft_engine::find_command("object.blend.make").map(|c| c.label), Some("Make…"), "the command label matches the menu item");
+    let palette = crate::palette::items();
+    let in_palette = palette.iter().any(|(label, id)| (label.as_str(), id.as_str()) == ("Object › Blend › Make…", "object.blend.make"));
+    assert!(in_palette, "in the command palette");
+    let steps = crate::menus::insertable_items(true, &crate::menus::Listed::default());
+    assert!(!steps.iter().any(|item| item.command == "object.blend.make"), "an item that asks for values first is not an action step");
+    assert!(steps.iter().any(|item| item.command == "object.blend.release"), "its submenu's other items still are");
+    assert_eq!(ids_labelled(blend, "Blend Options…"), ["object.blend.options"]);
 }
 
 /// Object › Distribute follows Object › Align and lists the Align panel's Distribute Objects and

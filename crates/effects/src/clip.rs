@@ -121,6 +121,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         // The path's transparency and raster effects stay on the group of its pieces.
         p.appearance.items.clear();
         p.kind = NodeKind::Group { children, clip: false };
+        p.set_clipping_path(n.is_clipping_path());
         return Some(p);
     }
     if !crate::has_geometry(&n.appearance.effects) {
@@ -139,11 +140,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
-        let clipping = match &cur.kind {
-            NodeKind::Path { clipping, .. } => *clipping,
-            NodeKind::Compound { children, .. } => children.iter().any(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })),
-            _ => false,
-        };
+        let clipping =
+            cur.is_clipping_path() || matches!(&cur.kind, NodeKind::Compound { children, .. } if children.iter().any(|c| c.is_clipping_path()));
         p.kind = Node::path(n.id, g, Appearance::default()).kind;
         if let NodeKind::Path { rule: r, clipping: c, .. } = &mut p.kind {
             (*r, *c) = (rule, clipping);
@@ -167,6 +165,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         *r = rule;
     }
     p.visible = n.visible;
+    p.set_clipping_path(n.is_clipping_path());
     Some(p)
 }
 

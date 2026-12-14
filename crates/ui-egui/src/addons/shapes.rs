@@ -729,7 +729,7 @@ mod tests {
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
     /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show
-    /// the toolbar's icon of that set.
+    /// the toolbar's icon of that set. Spiral shares its icon; Rectangle changes with the set.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
         crate::icons::register();
@@ -743,6 +743,7 @@ mod tests {
             }
             assert_eq!(icon_for_shape("no-such-tool", set), "square-dashed");
         }
-        assert_ne!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
+        assert_eq!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
+        assert_ne!(icon_for_shape("rectangle", ToolIcons::Classic), icon_for_shape("rectangle", ToolIcons::Current));
     }
 }

@@ -155,13 +155,10 @@ impl Release<'_> {
     fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(children) = n.children() else { return Ok(()) };
         let mut parts = vec![];
-        for (k, c) in children.iter().enumerate() {
+        for c in children {
             let mut c = (**c).clone();
-            if clip
-                && k == 0
-                && let NodeKind::Path { clipping, .. } = &mut c.kind
-            {
-                *clipping = false;
+            if clip {
+                c.set_clipping_path(false);
             }
             if compound {
                 c.appearance = n.appearance.clone();
@@ -218,10 +215,10 @@ impl Release<'_> {
             let n = Arc::make_mut(&mut n);
             n.set_clips(false);
             clips = false;
-            if let Some(first) = n.children_mut().and_then(|c| c.first_mut())
-                && let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(first).kind
-            {
-                *clipping = false;
+            if let Some(children) = n.children_mut() {
+                for child in children.iter_mut().filter(|c| c.is_clipping_path()) {
+                    Arc::make_mut(child).set_clipping_path(false);
+                }
             }
         }
         let Some(children) = n.children() else {

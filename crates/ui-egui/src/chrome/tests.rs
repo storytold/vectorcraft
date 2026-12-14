@@ -1717,6 +1717,22 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
+/// on.
+#[test]
+fn the_circle_tool_s_control_bar_has_round_sizes_and_the_size_from_a_center() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("circle");
+    let mut bar = control_shown(app);
+    bar.click("Round Sizes").settle();
+    assert_eq!(bar.app().session.tool_options()["roundSizes"], json!(true));
+    assert!(!bar.shows("Size:"));
+    bar.click("From Center").settle();
+    assert!(bar.shows("Size:"));
+}
+
 /// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
 /// unchecks it, and a second click turns it on again.
 #[test]
