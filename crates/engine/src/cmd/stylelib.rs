@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
 use super::menucmds::squash;
 use super::swatchlib::{
@@ -292,6 +292,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    check_library_tiles(&lib, C, "Save the drawing to keep the tile artwork.")?;
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
     Ok(out)
@@ -313,6 +314,33 @@ fn styles_unread(warnings: &[String]) -> bool {
     warnings.iter().any(|w| w == vectorcraft_eps::STYLES_UNREAD)
 }
 
+/// A style library stores vector tiles without separate artwork and paint resources.
+/// The imported document still owns those resources; refuse a library that would lose them.
+fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
+    for tile in &lib.patterns {
+        let mut unsupported = false;
+        for node in &tile.art {
+            vectorcraft_doc::swatches::walk_with_masks(node, &mut |part| {
+                unsupported |= !matches!(part.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+                    || vectorcraft_doc::swatches::node_paints(part).any(|paint| match paint {
+                        Paint::Solid { swatch, .. } => swatch.is_some(),
+                        Paint::Gradient(gradient) => gradient.swatch.is_some() || gradient.gradient.stops.iter().any(|stop| stop.swatch.is_some()),
+                        Paint::Pattern { .. } => true,
+                        Paint::None => false,
+                    })
+                    || part.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()));
+            });
+        }
+        if unsupported && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) {
+            return Err(bad(
+                cmd,
+                format!("graphic style `{}` uses pattern tile `{}` with artwork the library cannot keep. {recovery}", style.name, tile.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.loadLibrary";
     let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
@@ -324,11 +352,22 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
+                let check_tiles = !loaded.restored
+                    && (matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps")
+                        || (loaded.format.id == "pdf" && loaded.editor_copy)
+                        || vectorcraft_pdf::is_postscript(bytes));
+                if check_tiles && let Some(warning) = loaded.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)) {
+                    return Err(bad(C, warning.clone()));
+                }
                 // Its listed styles couldn't be read: the document's are the default ones.
                 if styles_unread(&loaded.warnings) {
                     return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
                 }
-                StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
+                let library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
+                if check_tiles {
+                    check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
+                }
+                Ok(library)
             }
         }
     })?;

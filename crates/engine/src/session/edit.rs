@@ -214,6 +214,7 @@ impl Session {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
                 spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
+            cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
@@ -232,6 +233,9 @@ impl Session {
             Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
                 Ok((shaper_changed, dim_changed)) => {
+                    if shaper_changed {
+                        cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
+                    }
                     // Attached Shaper groups whose art was rebuilt go back on their path.
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);

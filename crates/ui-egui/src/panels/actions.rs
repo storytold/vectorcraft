@@ -159,6 +159,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
             app.ui.actions_panel.selected = Some(ActionSelection::Action(action));
             command(app, ActionsPanelCommands::Batch)
         }
+        ActionsEvent::ActionOptions(action) => open_action_options(app, action),
         ActionsEvent::Load => command(app, ActionsPanelCommands::Load),
         ActionsEvent::ClearAll => command(app, ActionsPanelCommands::ClearAll),
         ActionsEvent::Reset => command(app, ActionsPanelCommands::Reset),
@@ -212,6 +213,13 @@ fn action_command(app: &mut VectorcraftApp, id: &str, action: usize, fields: Val
         params.extend(fields);
     }
     run(app, id, params)
+}
+
+/// Action Options… from an action row's menu: opens Action Options for the action at list index `action`.
+fn open_action_options(app: &mut VectorcraftApp, action: usize) -> Result<(), String> {
+    let (set, at) = located(&app.ui.actions, action)?;
+    crate::dialogs::action_set_options::open_action(app, set, at);
+    Ok(())
 }
 
 /// Play on from a stop the playback waits at, else play the action.

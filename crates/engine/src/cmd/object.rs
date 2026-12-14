@@ -35,6 +35,7 @@ pub(crate) use align::choice;
 pub(crate) use arrange::group_nodes;
 pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub use commands::specs;
+pub(crate) use compound::refresh_positional_masks;
 pub(super) use compound::{as_clipping_path, copy_transparency, make_clipping_path, release_clip};
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,

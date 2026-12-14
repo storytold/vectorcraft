@@ -45,7 +45,7 @@ pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2
 pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
-    /// The tool icons of version 0.24.
+    /// The tool icons of version 0.24 where available, with the shared Spiral icon.
     #[default]
     Classic,
 }
@@ -67,13 +67,12 @@ impl ToolIcons {
 
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
 /// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
-/// since 0.24 and the 3D Box tool, which had no icon of its own then.
+/// since 0.24 and the 3D Box tool, which had no icon of its own then. Spiral uses the shared icon.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "tool-magic-wand" => "wand-sparkles",
         "tool-lasso" | "tool-lasso-enclosing" => "classic-lasso",
         "tool-curvature" => "classic-spline",
-        "tool-spiral" => "tornado",
         "tool-rect" => "classic-square",
         "tool-star" => "classic-star",
         "tool-blob-brush" => "classic-brush",
@@ -526,7 +525,7 @@ mod tests {
 
     /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
     /// name, and the tools that shared an icon then share it again. Classic is the default; Current keeps this
-    /// version's icons; the tools added since 0.24 show the same icon in both sets.
+    /// version's icons; Spiral and the tools added since 0.24 show the same icon in both sets.
     #[test]
     fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
         assert_eq!(ToolIcons::default(), ToolIcons::Classic);
@@ -535,7 +534,6 @@ mod tests {
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         let then = [
-            ("spiral", "tornado"),
             ("rectangle", "classic-square"),
             ("zoom", "zoom-in"),
             ("eyedropper", "pipette"),
@@ -550,7 +548,7 @@ mod tests {
             assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
             assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
         }
-        for id in ["selection", "pen", "circle", "fillArea", "box3d"] {
+        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d"] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.
