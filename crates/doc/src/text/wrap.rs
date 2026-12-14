@@ -264,6 +264,83 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
     changed
 }
 
+/// Remove the cached shapes of released wrap objects when a full rebuild is too expensive.
+fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize) -> Option<(usize, Vec<(NodeId, Vec<usize>)>)> {
+    let mut updates = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if same_layer(before, index, layer) {
+            continue;
+        }
+        let old_layer = before.layers.iter().find(|old| old.id == layer.id)?;
+        let mut old = Vec::new();
+        let mut current = Vec::new();
+        collect(old_layer, &mut old);
+        collect(layer, &mut current);
+        let mut current = current.into_iter().rev().peekable();
+        let mut slots = 0;
+        let mut removed = Vec::new();
+        for item in old.into_iter().rev() {
+            match item {
+                Item::Wrap(source) => {
+                    let kept = matches!(current.peek(), Some(Item::Wrap(node)) if std::ptr::eq(*node, source));
+                    if kept {
+                        current.next();
+                    }
+                    if outline_size(source).0 != 0 {
+                        if !kept {
+                            removed.push(slots);
+                        }
+                        slots += 1;
+                    }
+                }
+                Item::Text(frame) => {
+                    let Some(Item::Text(current)) = current.next() else { return None };
+                    if !std::ptr::eq(frame, current) {
+                        return None;
+                    }
+                    if !removed.is_empty() {
+                        let NodeKind::Text(text) = &frame.kind else { return None };
+                        if text.wrap.len() != slots {
+                            return None;
+                        }
+                        remaining = remaining.checked_sub(slots)?;
+                        updates.push((frame.id, removed.clone()));
+                    }
+                }
+            }
+        }
+        if current.next().is_some() {
+            return None;
+        }
+    }
+    Some((remaining, updates))
+}
+
+/// Reuse the same text-space shapes after an edit that only removes wrap sources from the
+/// affected stacks. Return `None` without modifying the document if any other stack change
+/// needs a full reflow or even the cache scan exceeds the edit's work limit.
+pub fn reuse_wrap_after_release(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
+    let (remaining, updates) = released_wrap_frames(before, doc, *work)?;
+    let mut changed = Vec::with_capacity(updates.len());
+    for (id, removed) in updates {
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            // Resolved shapes are stored bottom first; the old stack scan was top first.
+            let mut old_slot = text.wrap.len();
+            let mut removed = removed.into_iter().rev().peekable();
+            text.wrap.retain(|_| {
+                old_slot -= 1;
+                if removed.next_if_eq(&old_slot).is_some() {
+                    return false;
+                }
+                true
+            });
+            changed.push(id);
+        }
+    }
+    *work = remaining;
+    Some(changed)
+}
+
 fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
     if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) }
 }
