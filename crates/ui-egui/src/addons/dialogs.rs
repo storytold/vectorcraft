@@ -232,8 +232,8 @@ fn pump_commit(app: &mut VectorcraftApp) {
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
         let answer = match params {
             Ok(params) => {
-                // Other dialogs remember parameter errors. Edit Points Only clears its command error after a successful preview below.
-                if spec.command != super::select::points_only::COMMAND {
+                // Parameter errors can recover with Preview off; command errors need a successful run.
+                if !tracks_preview_error {
                     clear_preview_error(app);
                 }
                 preview.run(app, *previewing, label, spec.command, params)
@@ -288,7 +288,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 };
                 if let Err(error) = answer {
                     app.status(error);
-                } else if tracks_preview_error {
+                } else {
                     clear_preview_error(app);
                 }
             }
