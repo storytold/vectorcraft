@@ -2247,8 +2247,9 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     let mac_cmd = os == egui::os::OperatingSystem::Mac;
     let hold = egui::Modifiers { ctrl: !mac_cmd, mac_cmd, command: true, ..Default::default() };
     let cmd = Mods { cmd: true, ..Default::default() };
-    let frame = |app: &mut VectorcraftApp, modifiers, events| {
-        crate::testing::app_frame(app, &ctx, egui::RawInput { modifiers, events, ..Default::default() });
+    let frame = |app: &mut VectorcraftApp, modifiers, mut events: Vec<egui::Event>| {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() });
     };
     let toggle = |app: &mut VectorcraftApp| app.run("tool.switchSelectionTools", json!({})).unwrap();
 
@@ -2280,7 +2281,11 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
     assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
-    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { focused: false, modifiers: hold, ..Default::default() });
+    crate::testing::app_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() },
+    );
     frame(&mut app, hold, vec![]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "focus loss clears a choice whose release may be missed");
     frame(&mut app, egui::Modifiers::NONE, vec![]);
