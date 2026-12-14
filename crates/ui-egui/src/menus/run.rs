@@ -853,6 +853,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
                 && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
             {
+                app.canvas.hover_cursor = None;
                 return Some(Ok(json!({"tool": tool})));
             }
             let tool = if app.session.tool_id() == "selection" { "directSelection" } else { "selection" };

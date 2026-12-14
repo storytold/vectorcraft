@@ -355,6 +355,11 @@ impl Session {
         Some(drawing)
     }
 
+    /// Whether this Cmd/Ctrl hold has an explicit temporary choice.
+    pub fn has_lent_selection_override(&self) -> bool {
+        self.lent_selection_override.is_some()
+    }
+
     /// End a temporary choice when Cmd/Ctrl is released, leaving any current gesture in place.
     pub fn clear_lent_selection_override(&mut self) {
         if self.lent_selection_override.take().is_some() {

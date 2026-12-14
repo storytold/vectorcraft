@@ -91,11 +91,11 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         let hold_is_current = ctx.input(|input| {
             input.focused
                 && input.modifiers.command
-                && !input.events.iter().skip(fired.place.map_or(0, |place| place.saturating_add(1))).any(|event| {
-                    matches!(event, egui::Event::ModifiersChanged(mods) if !mods.command)
-                })
+                && !input.events.iter().skip(fired.place.map_or(0, |place| place.saturating_add(1))).any(selection_hold_ended)
         });
-        if app.session.switch_lent_selection_tool(&mods, hold_is_current).is_some() {
+        if app.session.switch_lent_selection_tool(&mods, hold_is_current && fired.phase == FirePhase::Press).is_some() {
+            app.canvas.hover_cursor = None;
+            ctx.request_repaint();
             return;
         }
     }
@@ -173,6 +173,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+    }
+}
+
+/// A physical release or loss of focus ends the current temporary selection-tool choice.
+pub(crate) fn selection_hold_ended(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::WindowFocused(false) => true,
+        egui::Event::ModifiersChanged(mods) => !mods.command,
+        _ => false,
     }
 }
 
