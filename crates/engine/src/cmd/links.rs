@@ -37,7 +37,7 @@ use vectorcraft_doc::{
 };
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
-use super::place::dcs::{PlateComparison, compare_plate_files};
+use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -2988,22 +2988,19 @@ pub(crate) struct PlateChecks {
     pub(crate) pending: BTreeSet<NodeId>,
 }
 
-/// Check external plate contents and total the size of the fingerprinted plates.
-pub(crate) fn check_plate_links(links: &[PlateLink], base: LinkBase) -> (PlateChecks, u64) {
+/// Check external plate contents. The background worker can carry successful hashes through a retry.
+pub(crate) fn check_plate_links(links: &[PlateLink], base: LinkBase, mut fingerprints: Option<&mut PlateFingerprints>) -> PlateChecks {
     let mut checks = PlateChecks::default();
-    let mut bytes = 0u64;
     for g in links {
-        let hashed = g.files.iter().filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
-        bytes = bytes.saturating_add(hashed);
-        if let Some(main) = locate(&g.link, base) {
-            match compare_plate_files(&g.files, &main.path, true) {
-                PlateComparison::Changed => checks.changed.extend(g.ids.iter().copied()),
-                PlateComparison::CouldNotRead => checks.pending.extend(g.ids.iter().copied()),
-                PlateComparison::Unchanged => {}
-            }
+        let comparison = locate(&g.link, base)
+            .map_or(PlateComparison::CouldNotRead, |main| compare_plate_files_with(&g.files, &main.path, true, fingerprints.as_deref_mut()));
+        match comparison {
+            PlateComparison::Changed => checks.changed.extend(g.ids.iter().copied()),
+            PlateComparison::CouldNotRead => checks.pending.extend(g.ids.iter().copied()),
+            PlateComparison::Unchanged => {}
         }
     }
-    (checks, bytes)
+    checks
 }
 
 /// Missing placed objects, using the same file resolution as the Links panel. Hidden ones are

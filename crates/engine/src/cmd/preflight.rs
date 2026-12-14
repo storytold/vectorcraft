@@ -59,7 +59,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
     let st = s.doc()?;
-    let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st)).0);
+    let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
     let statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
         super::print::preflight_context(s, &indices)?

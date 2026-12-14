@@ -466,6 +466,68 @@ fn an_unreadable_plate_stays_unchecked_until_a_scan_can_read_it() {
 }
 
 #[test]
+fn a_plate_check_stays_pending_if_its_main_file_returns_after_the_scan() {
+    let dir = temp_dir("plate-main-returns");
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let away = dir.join("offline.eps");
+    std::fs::rename(&path, &away).unwrap();
+    let params = json!({"output": "screen"});
+    s.preflight_panel_report(&params).unwrap();
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("completed plate scan").unwrap();
+    let before = std::fs::metadata(&plate).unwrap().modified().unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+
+    // The status lookup can see the restored main file; the worker could not check its plate.
+    let report = s.preflight_panel_report(&params).unwrap();
+    let link_check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+    assert_eq!(*link_check, json!({"kind": "links", "status": "notChecked", "count": 0, "notChecked": 1}));
+}
+
+#[test]
+fn retrying_one_unreadable_plate_keeps_the_successful_large_plate_fingerprint() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-selective-retry");
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let large = write(&dir, "pic.C", &bytes);
+    let retry = write(&dir, "pic.M", plate_eps([255, 0, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%MagentaPlate: pic.M\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let params = json!({"output": "screen"});
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("completed plate scan").unwrap();
+    };
+    let status = |s: &mut Session| {
+        let report = s.preflight_panel_report(&params).unwrap();
+        report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap()["status"].clone()
+    };
+
+    assert_eq!(status(&mut s), "notChecked");
+    let blocked = FingerprintFailure::for_path(&retry);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "notChecked");
+
+    // A readable plate from the first pass must not be hashed again within the retry cooldown.
+    drop(blocked);
+    let _blocked_large = FingerprintFailure::for_path(&large);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "passed");
+}
+
+#[test]
 fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
     let dir = temp_dir("plate-watch");
     write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());

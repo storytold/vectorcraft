@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cmd::links::{LinkBase, PlateChecks, PlateLink};
+use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
 
 /// A file's last observed metadata and content.
@@ -94,6 +95,7 @@ struct PlateContent {
     links: Vec<PlateLink>,
     checks: PlateChecks,
     read_bytes: u64,
+    fingerprints: PlateFingerprints,
 }
 
 impl PlateScan {
@@ -108,16 +110,22 @@ impl PlateScan {
 
 impl PlateContent {
     fn due(&self, age: Duration) -> bool {
-        !self.checks.pending.is_empty() || (!self.links.is_empty() && (self.read_bytes < 8 * 1024 * 1024 || age >= Duration::from_secs(30)))
+        !self.checks.pending.is_empty() || (!self.links.is_empty() && !self.in_cooldown(age))
+    }
+
+    fn in_cooldown(&self, age: Duration) -> bool {
+        self.read_bytes >= 8 * 1024 * 1024 && age < Duration::from_secs(30)
     }
 
     fn reusable(&self, links: &[PlateLink], age: Duration) -> bool {
-        !self.due(age) && self.links.as_slice() == links
+        self.links.as_slice() == links && self.in_cooldown(age)
     }
 
-    fn read(links: Vec<PlateLink>, base: LinkBase) -> Arc<Self> {
-        let (checks, read_bytes) = crate::cmd::links::check_plate_links(&links, base);
-        Arc::new(Self { links, checks, read_bytes })
+    fn read(links: Vec<PlateLink>, base: LinkBase, mut fingerprints: PlateFingerprints) -> Arc<Self> {
+        let read_bytes =
+            links.iter().flat_map(|link| &link.files).filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
+        let checks = crate::cmd::links::check_plate_links(&links, base, (read_bytes >= 8 * 1024 * 1024).then_some(&mut fingerprints));
+        Arc::new(Self { links, checks, read_bytes, fingerprints })
     }
 }
 
@@ -311,8 +319,15 @@ impl Session {
                         let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                         let links = crate::cmd::links::plate_links(&document);
                         let (content, checked_at) = match previous {
-                            Some((previous, checked_at)) if previous.reusable(&links, checked_at.elapsed()) => (previous, checked_at),
-                            _ => (PlateContent::read(links, base), Instant::now()),
+                            Some((previous, checked_at)) if previous.reusable(&links, checked_at.elapsed()) => {
+                                let content = if previous.checks.pending.is_empty() {
+                                    previous
+                                } else {
+                                    PlateContent::read(links, base, previous.fingerprints.clone())
+                                };
+                                (content, checked_at)
+                            }
+                            _ => (PlateContent::read(links, base, PlateFingerprints::new()), Instant::now()),
                         };
                         PlateScan {
                             uid,
@@ -470,7 +485,12 @@ mod plate_cache_tests {
                 files: vec![PlateFile { name: "plate.C".into(), size: 8 * 1024 * 1024, modified: 0, hash: Some(hash.into()) }],
             }]
         };
-        let cached = PlateContent { links: links("img0000000000000001"), checks: PlateChecks::default(), read_bytes: 8 * 1024 * 1024 };
+        let cached = PlateContent {
+            links: links("img0000000000000001"),
+            checks: PlateChecks::default(),
+            read_bytes: 8 * 1024 * 1024,
+            fingerprints: PlateFingerprints::new(),
+        };
         let during_cooldown = Duration::from_secs(29);
         assert!(cached.reusable(&links("img0000000000000001"), during_cooldown));
         assert!(!cached.reusable(&links("img0000000000000002"), during_cooldown));

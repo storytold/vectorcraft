@@ -159,8 +159,21 @@ pub(crate) enum PlateComparison {
     CouldNotRead,
 }
 
+/// Hashes read in the current scan interval, keyed by the resolved file and its metadata.
+pub(crate) type PlateFingerprints = std::collections::HashMap<(String, u64, Option<u64>), String>;
+
 /// Compare external plates next to the DCS file. The missing-link overlay only compares stamps.
 pub(crate) fn compare_plate_files(files: &[PlateFile], main: &str, compare_content: bool) -> PlateComparison {
+    compare_plate_files_with(files, main, compare_content, None)
+}
+
+/// Check current metadata even if a successful fingerprint can be reused.
+pub(crate) fn compare_plate_files_with(
+    files: &[PlateFile],
+    main: &str,
+    compare_content: bool,
+    mut fingerprints: Option<&mut PlateFingerprints>,
+) -> PlateComparison {
     let mut result = PlateComparison::Unchanged;
     for f in files {
         let Ok((path, _)) = plate_path(Some(main), &f.name) else { return PlateComparison::Changed };
@@ -172,9 +185,23 @@ pub(crate) fn compare_plate_files(files: &[PlateFile], main: &str, compare_conte
             && size <= MAX_PLATE_FILE
             && let Some(hash) = f.hash.as_deref()
         {
-            match plate_hash(&path, size) {
-                Some(seen) if seen != hash => return PlateComparison::Changed,
-                Some(_) => {}
+            let matches = if let Some(cache) = fingerprints.as_deref_mut() {
+                let key = (path, size, modified);
+                if let Some(seen) = cache.get(&key) {
+                    Some(seen == hash)
+                } else {
+                    plate_hash(&key.0, size).map(|seen| {
+                        let matches = seen == hash;
+                        cache.insert(key, seen);
+                        matches
+                    })
+                }
+            } else {
+                plate_hash(&path, size).map(|seen| seen == hash)
+            };
+            match matches {
+                Some(false) => return PlateComparison::Changed,
+                Some(true) => {}
                 None => result = PlateComparison::CouldNotRead,
             }
         }
