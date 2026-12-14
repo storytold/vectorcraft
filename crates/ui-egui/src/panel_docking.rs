@@ -1384,10 +1384,12 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
-        let Some(panel) = panels.get(active).filter(|p| sizes::has_sizes(p)) else { return };
-        // The command has no menu item, so its label comes from here: the button and its tooltip are named by it.
+        let Some(panel) = panels.get(active) else { return };
+        let Some((enabled, tooltip)) = sizes::button(self.app, panel) else { return };
         IconButton::command(IconId::new("dc-cycle-sizes"), CommandRef::with_params("window.panel.cycleOptions", json!({"panel": panel})))
             .label(tl!("Cycle Display Sizes"))
+            .enabled(enabled)
+            .tooltip(tooltip)
             .show(ui);
     }
 

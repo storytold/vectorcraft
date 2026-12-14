@@ -38,6 +38,12 @@ pub struct LinkInfo {
     /// The page shown, for a linked document page (1-based).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
+    /// Spot plate names in the linked file mapped to their swatch names in the document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plate_names: BTreeMap<String, String>,
+    /// Mapped spot plates that were absent when the linked file was last read.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub absent_plates: BTreeSet<String>,
 }
 
 impl LinkInfo {
