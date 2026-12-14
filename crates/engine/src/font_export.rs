@@ -788,9 +788,12 @@ mod tests {
         let result = session.execute(command, &json!({"format":"ttf","family":"Master Limits","autoSpace":true,"features":features}))?;
         let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
-        assert_eq!(visible_ink_metrics(&face, 'A')?, (50, 250, Some(300)));
-        assert_eq!(visible_ink_metrics(&face, 'B')?, (60, 260, Some(600)));
         assert!(face.is_variable());
+        for (character, expected) in [('A', (50, 250, Some(300))), ('B', (60, 260, Some(600)))] {
+            let id = face.glyph_index(character).ok_or_else(|| bad(command, format!("Missing glyph {character}.")))?;
+            let bounds = face.glyph_bounding_box(id).ok_or_else(|| bad(command, format!("Missing outline for {character}.")))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), expected, "glyph {character}");
+        }
         let suggestions = session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"margin":50,"features":features}))?;
         assert_eq!(suggestions["pairs"], "AA -50");
         Ok(())
