@@ -108,7 +108,8 @@ the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
-to finish before requesting suggestions. You can save spacing settings while
+to finish before requesting suggestions. The optional `features` object
+can supply custom glyph metrics for suggestions. You can save spacing settings while
 glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
@@ -146,11 +147,48 @@ filled area after rounding to font units.
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance.
 
+### Import font outlines
+
+Open **Import font outlines** in **Create Font**. Enter 1 to 256 distinct
+characters with outlines, then choose a standalone TTF, OTF, or WOFF 1.0 file. The
+editor creates a new drawing with a separate artboard for each character
+and saves the original advances and left bearings scaled to the drawing's
+font units. For a TrueType composite with inherited metrics, the drawing
+saves the inherited advance and the positioned outline's left bearing.
+Use **Glyph metrics** to edit these values or set custom
+metrics for a drawn glyph. Import reads the
+default outlines and metrics of one face. Layout rules, variable axes and
+color layers require separate authoring.
+
+`document.importFontOutlines` accepts `characters` and either a local
+`path` or both `name` and `dataBase64`. It returns the new document
+`index`, the number of `glyphs`, and a `warning` about omitted font
+features. Local files may be up to 32 MiB.
+WOFF data may expand to at most 32 MiB.
+Use `path` for files that would exceed the transport's inline request limit.
+Export to a different file to preserve the original font. An inline
+import stores no source path. An import from `path` requires
+`acknowledgeLoss` to replace the source while the imported drawing
+remains open. Saving and reopening the drawing clears that source path.
+Font settings accept `features.glyphMetrics`, keyed by mapped character.
+An entry contains an integer `advance` from 0 to 16,000 and an integer
+`leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
+override fitted margins for those glyphs. Reset the metrics to use fitted
+margins again.
+An import stores `features.trueTypeBearings` so the other export formats
+can preserve the same horizontal placement. TrueType measures from the stored
+points of the glyph. CFF measures from the visible edge of its outline.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
 `document.setFontSettings` or `document.exportFont`. An explicit object replaces
-the saved rules for the operation. Use `{}` to export without the features.
+the saved rules for the operation. Use `{}` to export without the features
+and use the artboard widths or fitted margins. Copy `glyphMetrics` into
+the override to keep the saved advances and bearings.
+When calling `document.setFontSettings`, include the existing
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
+Omitting `features` or `glyphMetrics` clears those saved values.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all
 characters in the normalized sequence. Map each source and

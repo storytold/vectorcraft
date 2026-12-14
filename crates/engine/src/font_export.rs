@@ -1,6 +1,7 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
-pub use crate::font_opentype::Features;
+pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
+pub use crate::font_opentype::{Features, GlyphMetrics};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -162,7 +163,8 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     }
     let st = session.doc()?;
     let (mut letters, _) =
-        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None).map_err(|e| bad(CMD, e))?;
+        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None, &settings.features)
+            .map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
@@ -195,9 +197,9 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let params = p.as_object().ok_or_else(|| bad(cmd, "Specify font export options."))?;
     for key in params.keys() {
         let allowed = match key.as_str() {
-            "sequence" | "baseline" | "pairs" | "sample" | "autoSpace" | "margin" => true,
+            "sequence" | "baseline" | "pairs" | "sample" | "autoSpace" | "margin" | "features" => true,
             "gap" => suggest,
-            "family" | "format" | "path" | "acknowledgeLoss" | "features" => !suggest,
+            "family" | "format" | "path" | "acknowledgeLoss" => !suggest,
             _ => false,
         };
         if !allowed {
@@ -239,10 +241,15 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         .map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "Use an integer margin from 0 to 500.")))
         .transpose()?
         .unwrap_or_else(default_margin);
-    let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
-    let letters =
-        collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, requested).map_err(|e| bad(cmd, e))?;
     let pairs = text("pairs")?.unwrap_or("");
+    if option("features").is_some_and(|v| !v.is_object()) {
+        return Err(bad(cmd, "Use an object for font features."));
+    }
+    let features: Features =
+        option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
+    let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
+    let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, requested, &features)
+        .map_err(|e| bad(cmd, e))?;
     if suggest {
         let gap = p
             .get("gap")
@@ -251,6 +258,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
         let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
+        features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
         }
@@ -262,12 +270,6 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
-    if option("features").is_some_and(|v| !v.is_object()) {
-        return Err(bad(cmd, "Use an object for font features."));
-    }
-    let features: Features =
-        option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
-    let mut letters = letters;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
     let bytes = if format == "png" {
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
@@ -288,7 +290,18 @@ pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters,
 }
 
 pub fn collect_spaced(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16) -> Result<Letters, String> {
-    collect_outlines(doc, sequence, baseline, auto_space, margin, None)
+    collect_outlines(doc, sequence, baseline, auto_space, margin, None, &Default::default())
+}
+
+pub fn collect_with_metrics(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, None, features)
 }
 
 type GlyphBoard = (char, craft_geom::Rect, Affine);
@@ -299,6 +312,7 @@ fn map_artboards(
     baseline: u16,
     auto_space: bool,
     sample: Option<&str>,
+    features: &Features,
 ) -> Result<(Letters, Vec<GlyphBoard>), String> {
     if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
         return Err("Enter one character for each artboard, in artboard order.".into());
@@ -334,18 +348,27 @@ fn map_artboards(
     if boards.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
-    if let Some(text) = sample {
-        let used: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
+    let sampled = sample.map(|text| if text.is_empty() { letters.keys().take(80).collect::<String>() } else { text.chars().take(80).collect() });
+    if let Some(sampled) = &sampled {
+        let mut used = sampled.clone();
+        if !features.glyph_metrics.is_empty() {
+            let masters = features.metric_masters()?;
+            let helpers: String = used.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).filter_map(|ch| masters.get(&ch)).collect();
+            used.push_str(&helpers);
+        }
         boards.retain(|(ch, _, _)| used.contains(*ch));
         for (ch, (_, advance)) in &mut letters.glyphs {
-            if !used.contains(*ch) {
+            if !sampled.contains(*ch) {
                 *advance = 1;
             }
         }
     }
     if !auto_space {
         for (ch, r, _) in &boards {
-            if !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round()) {
+            if sampled.as_ref().is_none_or(|sample| sample.contains(*ch))
+                && !features.glyph_metrics.contains_key(ch)
+                && !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round())
+            {
                 return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
             }
         }
@@ -353,12 +376,20 @@ fn map_artboards(
     Ok((letters, boards))
 }
 
-fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16, sample: Option<&str>) -> Result<Letters, String> {
+fn collect_outlines(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    sample: Option<&str>,
+    features: &Features,
+) -> Result<Letters, String> {
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
     let doc = &*doc.without_edit_modes();
-    let (mut letters, boards) = map_artboards(doc, sequence, baseline, auto_space, sample)?;
+    let (mut letters, boards) = map_artboards(doc, sequence, baseline, auto_space, sample, features)?;
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
     let symbols = doc.symbol_boxes();
@@ -425,9 +456,15 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
         }
         shapes.entry(ch).or_default().push((pd, rule));
     }
+    let preserve_metric_contours =
+        if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
-            [(p, FillRule::NonZero)] if !auto_space && sample.is_none() && p.to_bezpath().area() != 0. => p.to_bezpath(),
+            [(p, FillRule::NonZero)]
+                if ((!auto_space && sample.is_none()) || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
+            {
+                p.to_bezpath()
+            }
             _ => {
                 let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
                 craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
@@ -441,7 +478,9 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
     }
     if auto_space {
         for (ch, _, _) in boards {
-            if let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty()) {
+            if !features.glyph_metrics.contains_key(&ch)
+                && let Some(glyph) = letters.glyphs.get_mut(&ch).filter(|glyph| !glyph.0.is_empty())
+            {
                 *glyph = crate::font_spacing::spacing(&glyph.0, margin).map_err(|e| format!("{e}\n{ch}"))?;
             }
         }
@@ -452,6 +491,39 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kern_suggestions_keep_contours_of_masters_with_custom_metrics() -> crate::Result<()> {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (i, (name, second)) in [("A", Some(120.)), ("B", Some(230.)), ("V", None)].into_iter().enumerate() {
+            let x = 640. * i as f64;
+            let mut board = template.clone();
+            board.id = (i + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let mut path = shapes::rectangle(Rect::new(x + 30., 150., x + 190., 700.));
+            if let Some(second) = second {
+                path.subpaths.extend(shapes::rectangle(Rect::new(x + second, 200., x + second + 140., 620.)).subpaths);
+            }
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [false, true] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {

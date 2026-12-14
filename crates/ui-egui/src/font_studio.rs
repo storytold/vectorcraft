@@ -7,7 +7,7 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
-use vectorcraft_engine::font_export::{Features, KEY, Letters, collect_spaced, export};
+use vectorcraft_engine::font_export::{Features, GlyphMetrics, KEY, Letters, collect_with_metrics, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -40,6 +40,10 @@ pub(crate) struct Studio {
     preview: Option<std::sync::Arc<egui::ColorImage>>,
     #[serde(skip)]
     mapped: String,
+    #[serde(skip)]
+    import_characters: String,
+    #[serde(skip)]
+    metric_character: String,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -218,10 +222,36 @@ impl Studio {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
         }
+        if ext == "import" {
+            let characters = self.import_characters.clone();
+            if characters.is_empty() || characters.chars().take(257).count() > 256 {
+                return Err("Enter 1 to 256 characters to import.".into());
+            }
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
+            file_asks::ask(app, request, Owner::Document, move |app, picked| {
+                if let craft::host::Picked::Failed(error) = picked {
+                    return Err(error);
+                }
+                if let craft::host::Picked::Contents(files) = &picked
+                    && files.first().is_some_and(|(_, bytes)| bytes.len() > vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES)
+                {
+                    return Err("Choose a font file of at most 32 MiB.".into());
+                }
+                let Some(mut params) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
+                params.insert("characters".into(), characters.into());
+                let result = app.run("document.importFontOutlines", params.into())?;
+                if let Some(warning) = result["warning"].as_str() {
+                    let warning = crate::i18n::tr(app.ui_language(), warning).to_owned();
+                    app.status(warning);
+                }
+                Ok(result)
+            });
+            return Ok(());
+        }
         if ext == "kern" {
             let params = serde_json::json!({
                 "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
-                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50)
+                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50), "features": self.features
             });
             let result = app.session.execute("document.suggestKerning", &params).map_err(|e| match e {
                 vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
@@ -237,7 +267,7 @@ impl Studio {
             return Ok(());
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
-        let mut letters = collect_spaced(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin)?;
+        let mut letters = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
         self.features.apply(&mut letters)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
@@ -306,6 +336,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
         ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
         ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+        ui.collapsing(tr("Import font outlines"), |ui| {
+            let label = ui.label(tr("Characters to import"));
+            ui.text_edit_singleline(&mut s.import_characters).labelled_by(label.id);
+            if ui.button(tr("Choose TTF, OTF, or WOFF")).clicked() {
+                action = Some("import");
+            }
+        });
         let mut changed = false;
         for (label, field) in
             [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs), ("Sample", &mut s.sample)]
@@ -319,6 +356,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
         if s.auto_space {
             changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();
+            if !s.features.glyph_metrics.is_empty() {
+                ui.label(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins."));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Slider::new(s.gap.get_or_insert(50), 0..=500).text(tr("Target gap")));
@@ -327,6 +367,54 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
         ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
+        ui.collapsing(tr("Glyph metrics"), |ui| {
+            let label = ui.label(tr("Character for custom metrics"));
+            ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+            if ui.button(tr("Set custom metrics")).clicked() {
+                let result = (|| {
+                    let mut chars = s.metric_character.chars();
+                    let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
+                    let glyphs = collect_with_metrics(&st.doc, &s.sequence, s.baseline.unwrap_or(800), s.auto_space, s.margin, &s.features)?;
+                    let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                    if outline.is_empty() {
+                        return Err("Draw the glyph before setting custom metrics.".to_owned());
+                    }
+                    let left_bearing = s.features.default_bearing(&glyphs, ch)?;
+                    if !(-16000..=16000).contains(&left_bearing) {
+                        return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
+                    }
+                    Ok((ch, GlyphMetrics { advance: *advance, left_bearing }))
+                })();
+                match result {
+                    Ok((ch, metrics)) => {
+                        if let std::collections::btree_map::Entry::Vacant(entry) = s.features.glyph_metrics.entry(ch) {
+                            entry.insert(metrics);
+                            changed = true;
+                        }
+                    }
+                    Err(error) => s.error = error,
+                }
+            }
+            let mut remove = None;
+            egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
+                for (ch, metrics) in &mut s.features.glyph_metrics {
+                    ui.horizontal(|ui| {
+                        ui.label(ch.to_string());
+                        let advance = ui.label(format!("{} {ch}", tr("Advance")));
+                        changed |= ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id).changed();
+                        let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
+                        changed |= ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
+                        if ui.button(format!("{} {ch}", tr("Reset metrics"))).clicked() {
+                            remove = Some(*ch);
+                        }
+                    });
+                }
+            });
+            if let Some(ch) = remove {
+                s.features.glyph_metrics.remove(&ch);
+                changed = true;
+            }
+        });
         ui.collapsing(tr("OpenType features"), |ui| {
             ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
             let f = &mut s.features;
