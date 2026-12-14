@@ -271,6 +271,35 @@ fn a_cut_contour_stays_grouped_with_its_artwork_in_every_copy() {
 }
 
 #[test]
+fn each_cut_contour_leaves_four_real_bridges_of_measured_width() {
+    use craft_geom::kurbo::ParamCurveArclen as _;
+
+    let (mut s, cut) = setup();
+    s.edit("Filled cut path with no drawable stroke", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        node.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(CMD, &json!({"columns": 2, "cutId": cut, "bridges": {"count": 4, "width": 2.25, "placement": "extremes"}})).unwrap();
+    for id in r["ids"].as_array().unwrap() {
+        let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let contour = node.path_data().unwrap();
+        assert_eq!(contour.subpaths.len(), 4, "one open cut span lies between each pair of bridges");
+        assert!(contour.subpaths.iter().all(|span| !span.closed));
+        assert!(!node.appearance.has_visible_fill(), "filling an open cut path would draw an implicit edge across a bridge");
+        assert!(node.appearance.has_drawn_stroke(), "converting a filled contour produces visible cut spans");
+        let length: f64 = contour.to_bezpath().segments().map(|segment| segment.arclen(1e-7)).sum();
+        assert!((length - (160.0 - 4.0 * 2.25)).abs() < 1e-6, "the contour's cut length was {length}");
+        let spans = &contour.subpaths;
+        for (left, right) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+            let gap = left.anchors.last().unwrap().p.distance(right.anchors.first().unwrap().p);
+            assert!((gap - 2.25).abs() < 1e-6, "each bridge spans 2.25 points on its straight edge, got {gap}");
+        }
+    }
+}
+
+#[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();
     assert!(s.execute(CMD, &json!({"rows": 0})).is_err());

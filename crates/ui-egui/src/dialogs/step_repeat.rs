@@ -4,7 +4,7 @@
 //!
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
-//! empty for the selection itself).
+//! empty for the selection itself), and optional measured cut bridges.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -97,6 +97,35 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>) -> Vec<Param> {
                 Some("none".into()),
             ),
         ),
+        Param::new(
+            "bridges",
+            tl!("Bridges"),
+            ParamKind::choice(
+                vec![
+                    ("none".into(), Label::from(tl!("None"))),
+                    ("count".into(), Label::from(tl!("By Count"))),
+                    ("spacing".into(), Label::from(tl!("By Spacing"))),
+                ],
+                Some("none".into()),
+            ),
+        ),
+        Param::new("bridgeCount", tl!("Bridge Count"), ParamKind::int(Some(1), Some(512), 4))
+            .enabled_when("bridges", FieldValue::Text("count".into())),
+        Param::number("bridgeSpacing", tl!("Maximum Bridge Spacing"), 36.0, 1.0, 2)
+            .length(lengths)
+            .enabled_when("bridges", FieldValue::Text("spacing".into())),
+        Param::number("bridgeWidth", tl!("Bridge Width"), 2.25, 0.1, 3)
+            .length(lengths)
+            .enabled_when_in("bridges", [FieldValue::Text("count".into()), FieldValue::Text("spacing".into())]),
+        Param::new(
+            "bridgePlacement",
+            tl!("Bridge Placement"),
+            ParamKind::choice(
+                vec![("even".into(), Label::from(tl!("Evenly Along the Path"))), ("extremes".into(), Label::from(tl!("Top, Bottom and Sides")))],
+                Some("even".into()),
+            ),
+        )
+        .enabled_when_in("bridges", [FieldValue::Text("count".into()), FieldValue::Text("spacing".into())]),
     ]
 }
 
@@ -110,6 +139,11 @@ pub fn fields() -> DialogFields {
         ("fill", FieldValue::Bool(false)),
         ("cutId", FieldValue::Text(String::new())),
         ("rotate", FieldValue::Text("none".into())),
+        ("bridges", FieldValue::Text("none".into())),
+        ("bridgeCount", FieldValue::Int(4)),
+        ("bridgeSpacing", FieldValue::Number(36.0)),
+        ("bridgeWidth", FieldValue::Number(2.25)),
+        ("bridgePlacement", FieldValue::Text("even".into())),
     ])
 }
 
@@ -128,6 +162,11 @@ fn params(f: &DialogFields) -> Value {
     p.insert("rotate".into(), json!(f.text("rotate").unwrap_or("none")));
     if let Some(id) = f.text("cutId").and_then(|t| t.parse::<u64>().ok()) {
         p.insert("cutId".into(), json!(id));
+    }
+    if let Some(mode @ ("count" | "spacing")) = f.text("bridges") {
+        let mut bridges = json!({"width": f.number("bridgeWidth").unwrap_or(2.25), "placement": f.text("bridgePlacement").unwrap_or("even")});
+        bridges[mode] = if mode == "count" { json!(count(f, "bridgeCount")) } else { json!(f.number("bridgeSpacing").unwrap_or(36.0)) };
+        p.insert("bridges".into(), bridges);
     }
     Value::Object(p)
 }
