@@ -214,7 +214,8 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             })
             .transpose()?;
         if id.is_some() || class.is_some() || path.is_some() {
-            let attribute_edits = [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
+            let attribute_edits =
+                [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
             for (attribute, changed) in attribute_edits {
                 if changed {
                     patches.push(SourcePatch {
@@ -285,7 +286,8 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
                 Some(attr) => attr.range(),
                 None => {
                     let start = element.range().start;
-                    let name_end = source[start..].find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>')).ok_or("Missing SVG tag end")?;
+                    let name_end =
+                        source[start..].find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>')).ok_or("Missing SVG tag end")?;
                     let insertion = start + name_end;
                     insertion..insertion
                 }
