@@ -5958,10 +5958,24 @@ proptest! {
         // How many objects C's look reached, what applying it answered, and whether that look is
         // C's red 2 pt stroke with no fill.
         let (mut styled, mut applied, mut red_stroke) = (0, Value::Null, false);
+        let expects_pattern = ops.iter().any(|(op, paint)| *paint && (op.ends_with(" p") || op.ends_with(" P")));
+        let mut rejected_incomplete_pattern = false;
+        let mut load_error = None;
         survive("one-paint styles applied", || {
             let mut s = rich_session();
             let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "fuzz.ai"});
-            let library = no_panic(s.execute("graphicStyle.loadLibrary", &p)).ok()?["library"].clone();
+            let before = s.doc().ok()?.doc.clone();
+            let library = match no_panic(s.execute("graphicStyle.loadLibrary", &p)) {
+                Ok(loaded) => loaded["library"].clone(),
+                Err(error) => {
+                    rejected_incomplete_pattern = expects_pattern
+                        && matches!(&error, vectorcraft_engine::EngineError::BadParams { cmd, msg }
+                            if cmd == "graphicStyle.loadLibrary" && msg.contains("`A`") && vectorcraft_eps::is_graphic_style_tile_loss(msg))
+                        && std::sync::Arc::ptr_eq(&before, &s.doc().ok()?.doc);
+                    load_error = Some(error);
+                    return None;
+                }
+            };
             no_panic(s.execute("select.all", &json!({}))).ok()?;
             // Every style is added and the first one, A when it reads, applied; then C is applied.
             let _ = no_panic(s.execute("graphicStyle.addFromLibrary", &json!({"library": library, "apply": true})));
@@ -5976,9 +5990,10 @@ proptest! {
             }
             Some(d)
         })?;
-        // Text that isn't a paint operator can leave a string or a comment open over the style list.
-        if ops.iter().all(|(_, paint)| *paint) {
-            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}");
+        // Unreadable patterns must be reported when loading a library. Other paint-only libraries
+        // must still apply C. Arbitrary text may leave a string or comment open over the style list.
+        if ops.iter().all(|(_, paint)| *paint) && !rejected_incomplete_pattern {
+            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}; load error: {load_error:?}");
         }
     }
 
