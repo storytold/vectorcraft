@@ -60,7 +60,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Apply Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name, scope?: style|preset} apply a saved geometry in one undo step → {changed}",
+            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step → {changed}",
             has_doc,
             apply
         ),
@@ -116,13 +116,26 @@ fn copy(s: &mut Session, params: &Value) -> Result<Value> {
 
 fn paste(s: &mut Session, params: &Value) -> Result<Value> {
     let geometry = match params.get("data") {
-        Some(packet) if packet["format"] == FORMAT => {
-            serde_json::from_value(packet["geometry"].clone()).map_err(|_| bad(PASTE, "invalid Repeater geometry"))?
-        }
-        Some(_) => return Err(bad(PASTE, "data must contain copied Repeater geometry")),
+        Some(packet) => packet_geometry(packet, PASTE)?,
         None => s.repeater_geometry_clipboard.as_deref().cloned().ok_or_else(|| bad(PASTE, "copy Repeater geometry first"))?,
     };
-    set_geometry(s, target(s, params, PASTE)?, geometry, PASTE)
+    apply_geometry(s, params, geometry, PASTE)
+}
+
+fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
+    if packet["format"] != FORMAT {
+        return Err(bad(command, "data must contain copied Repeater geometry"));
+    }
+    serde_json::from_value(packet["geometry"].clone()).map_err(|_| bad(command, "invalid Repeater geometry"))
+}
+
+fn apply_geometry(s: &mut Session, params: &Value, geometry: RepeaterGrid, command: &str) -> Result<Value> {
+    let packet = json!({"format": FORMAT, "geometry": geometry});
+    let result = set_geometry(s, target(s, params, command)?, geometry, command)?;
+    if params.get("data").is_none() {
+        s.note_journal("data", packet);
+    }
+    Ok(result)
 }
 
 fn save(s: &mut Session, params: &Value) -> Result<Value> {
@@ -151,9 +164,14 @@ fn list(s: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn apply(s: &mut Session, params: &Value) -> Result<Value> {
-    let name = name(params, APPLY)?;
-    let geometry = Store::param(params, APPLY)?.entries(s)?.get(name).cloned().ok_or_else(|| bad(APPLY, "no geometry with that name"))?;
-    set_geometry(s, target(s, params, APPLY)?, geometry, APPLY)
+    let geometry = match params.get("data") {
+        Some(packet) => packet_geometry(packet, APPLY)?,
+        None => {
+            let name = name(params, APPLY)?;
+            Store::param(params, APPLY)?.entries(s)?.get(name).cloned().ok_or_else(|| bad(APPLY, "no geometry with that name"))?
+        }
+    };
+    apply_geometry(s, params, geometry, APPLY)
 }
 
 fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command: &str) -> Result<Value> {

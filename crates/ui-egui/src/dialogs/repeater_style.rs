@@ -180,11 +180,11 @@ impl RepeaterStyle {
             action = Some(("object.repeater.options", json!({ "ids": [self.node.0], "sourceSeed": grid.source_seed.wrapping_add(1) })));
         }
         if grid.geometry.is_scatter() {
-            let boundary = NumberField::new(tl!("Boundary"), Bind::given(Some(grid.scatter_options.minimum_separation)))
+            let separation = NumberField::new(tl!("Minimum Separation"), Bind::given(Some(grid.scatter_options.minimum_separation)))
                 .unit("pt")
                 .range(0.0..=1_000_000.0)
                 .show(ui);
-            if let Some(separation) = boundary.events.committed().copied().flatten() {
+            if let Some(separation) = separation.events.committed().copied().flatten() {
                 action = Some(("object.repeater.options", json!({ "ids": [self.node.0], "scatterOptions": { "minimumSeparation": separation } })));
             }
         }

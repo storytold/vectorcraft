@@ -95,7 +95,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
             Some(original.repeated().len())
         }
         Some("replace") => {
-            let index = source_index(&original, params)?;
+            let index = source_index(doc, &original, params)?;
             let old = &original.source[index];
             if let NodeKind::SymbolInstance { symbol, .. } = &old.kind
                 && Some(symbol.as_str()) == str_param(params, "symbol")
@@ -110,7 +110,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
             None
         }
         Some("remove") => {
-            let index = source_index(&original, params)?;
+            let index = source_index(doc, &original, params)?;
             if original.repeated().len() == 1 {
                 return Err(bad(EDIT, "keep at least one Repeater source"));
             }
@@ -118,7 +118,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
             None
         }
         Some("move") => {
-            let index = source_index(&original, params)?;
+            let index = source_index(doc, &original, params)?;
             let destination = params
                 .get("to")
                 .and_then(Value::as_u64)
@@ -151,9 +151,13 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     })
 }
 
-fn source_index(spec: &RepeatSpec, params: &Value) -> Result<usize> {
+fn source_index(doc: &Document, spec: &RepeatSpec, params: &Value) -> Result<usize> {
     let source = id_param(params, "source").ok_or_else(|| bad(EDIT, "source must be an object id"))?;
-    spec.repeated().iter().position(|node| node.id == source).ok_or_else(|| bad(EDIT, "the source is no longer in this Repeater"))
+    let index = spec.repeated().iter().position(|node| node.id == source).ok_or_else(|| bad(EDIT, "the source is no longer in this Repeater"))?;
+    if !doc.is_editable(source) {
+        return Err(bad(EDIT, "the source is hidden or locked"));
+    }
+    Ok(index)
 }
 
 fn symbol_instance(symbols: &SymbolBoxes<'_>, params: &Value, id: NodeId, at: Point) -> Result<Arc<Node>> {

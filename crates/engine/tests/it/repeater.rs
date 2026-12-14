@@ -169,6 +169,7 @@ fn style_geometry_keeps_target_source_rotation_history() {
     };
     let donor = make_rotated(&mut s, 90);
     let target = make_rotated(&mut s, 180);
+    s.execute("object.repeater.options", &json!({"ids":[donor],"pathOptions":{"fixedCount":7}})).unwrap();
     let donor_angle = art_angle(&s, donor);
     let target_angle = art_angle(&s, target);
     assert_ne!(donor_angle, 0.0);
@@ -183,6 +184,7 @@ fn style_geometry_keeps_target_source_rotation_history() {
         assert_eq!(saved["Along Path"].guide_art_angle, 0.0);
         assert_eq!(s.execute("object.repeater.geometry.apply", &json!({"id":target,"name":"Along Path","scope":scope})).unwrap()["changed"], true);
         assert_eq!(art_angle(&s, target), target_angle);
+        assert_eq!(s.execute("object.repeater.info", &json!({"ids":[target]})).unwrap()["repeaters"][0]["pathOptions"]["fixedCount"], 7);
         s.execute("edit.undo", &json!({})).unwrap();
     }
 
@@ -221,6 +223,7 @@ fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
     s.execute("object.repeater.options", &json!({ "distorted": true })).unwrap();
     let distorted = evaluated(&s);
     assert_eq!(distorted[0].appearance.effects[0].id, "distort.transform");
+    assert_eq!(distorted[0].appearance.effects[0].params["moveH"], 40);
     assert_eq!(distorted[0].children().unwrap()[0].geometric_bounds().unwrap().x0, 0.0);
     assert_eq!(undo_steps(&s), steps + 1);
 }
@@ -331,4 +334,124 @@ fn repeater_review_work_limit_refuses_make_and_options_atomically() {
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
     assert!(info(&mut s)["copies"].as_u64().unwrap() > 0);
+}
+
+fn geometry_replay_session(doc: &Document) -> Session {
+    let mut replay = session();
+    replay
+        .edit("Restore drawing", |drawing, _| {
+            *drawing = doc.clone();
+            Ok(())
+        })
+        .unwrap();
+    replay
+}
+
+#[test]
+fn style_geometry_clipboard_paste_records_replay_data() {
+    let mut s = session();
+    shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({"id":id})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+    let drawing = s.doc().unwrap().doc.clone();
+    s.execute("object.repeater.geometry.paste", &json!({"id":id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    let mut replay = geometry_replay_session(&drawing);
+    assert!(replay.execute(&command, &json!({"id":id})).unwrap_err().to_string().contains("copy Repeater geometry first"));
+    replay.replay(&command, &params).unwrap();
+    select(&mut replay, &[NodeId(id)]);
+    assert_eq!(info(&mut replay)["spaceX"], 19.0);
+    // Explicit packets win over the clipboard and retain extra fields verbatim.
+    packet["geometry"]["spaceX"] = json!(7.0);
+    packet["note"] = json!("explicit packet");
+    s.execute(&command, &json!({"id":id,"data":packet})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["data"], packet);
+    assert_eq!(info(&mut s)["spaceX"], 7.0);
+    let before = s.doc().unwrap().doc.clone();
+    let entries = s.journal.len();
+    for data in [json!({"format":"bad"}), json!({"format":"vectorcraft.repeater.geometry","geometry":{}})] {
+        assert!(s.execute(&command, &json!({"id":id,"data":data})).is_err());
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.journal.len(), entries);
+}
+
+#[test]
+fn style_geometry_apply_records_resolved_style_and_preset() {
+    for scope in ["style", "preset"] {
+        let mut s = session();
+        shapes(&mut s);
+        let id = id_of(&s.execute("object.repeater.make", &json!({"spaceX":19})).unwrap()).0;
+        s.execute("object.repeater.geometry.save", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+        s.execute("object.repeater.options", &json!({"spaceX":3})).unwrap();
+        let drawing = s.doc().unwrap().doc.clone();
+        s.execute("object.repeater.geometry.apply", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+        let (command, params) = s.journal.last().unwrap().clone();
+        for conflicting in [false, true] {
+            let mut replay = geometry_replay_session(&drawing);
+            replay
+                .edit("Clear styles", |doc, _| {
+                    doc.repeater_styles.clear();
+                    Ok(())
+                })
+                .unwrap();
+            select(&mut replay, &[NodeId(id)]);
+            if conflicting {
+                replay.execute("object.repeater.geometry.save", &json!({"id":id,"name":"Wide","scope":scope})).unwrap();
+            }
+            replay.replay(&command, &params).unwrap();
+            assert_eq!(info(&mut replay)["spaceX"], 19.0);
+            let packet = params["data"].clone();
+            assert_eq!(replay.execute(&command, &json!({"id":id,"data":packet})).unwrap()["changed"], false);
+            assert_eq!(replay.journal.last().unwrap().1["data"], packet);
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let entries = s.journal.len();
+        assert!(s.execute(&command, &json!({"id":id,"name":"Missing","scope":scope})).is_err());
+        for data in [json!({"format":"bad"}), json!({"format":"vectorcraft.repeater.geometry","geometry":{}})] {
+            assert!(s.execute(&command, &json!({"id":id,"data":data})).is_err());
+        }
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.journal.len(), entries);
+    }
+}
+
+#[test]
+fn style_source_edits_protect_locked_and_hidden_sources() {
+    let mut s = session();
+    let art = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[art]);
+    s.execute("symbol.new", &json!({"name":"Block"})).unwrap();
+    let (_, source) = shapes(&mut s);
+    let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap()).0;
+    s.execute("object.repeater.editSources", &json!({"id":id,"action":"add","symbol":"Block"})).unwrap();
+    for hidden in [false, true] {
+        s.edit("Protect source", |doc, _| {
+            let node = doc.node_mut(source).unwrap();
+            node.locked = !hidden;
+            node.visible = !hidden;
+            Ok(())
+        })
+        .unwrap();
+        for action in ["remove", "replace", "move"] {
+            let before = s.doc().unwrap().doc.clone();
+            let steps = undo_steps(&s);
+            assert!(
+                s.execute("object.repeater.editSources", &json!({"id":id,"action":action,"source":source.0,"symbol":"Block","to":1})).is_err(),
+                "{action}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+        s.execute("object.repeater.editSources", &json!({"id":id,"action":"add","symbol":"Block"})).unwrap();
+    }
+    s.edit("Unlock source", |doc, _| {
+        let node = doc.node_mut(source).unwrap();
+        node.locked = false;
+        node.visible = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.repeater.editSources", &json!({"id":id,"action":"remove","source":source.0})).unwrap();
 }
