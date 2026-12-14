@@ -905,11 +905,12 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
         return None;
     }
     let (x, y) = (point.x.floor() as u32, point.y.floor() as u32);
-    let center = matrix.inverse() * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
     let paper = if key.outline {
         [255; 3]
     } else {
-        artwork_backdrop(app, st).paper_at(center, view.zoom).unwrap_or_else(|| {
+        // Pixel Preview magnifies artwork texels but draws the paper separately in screen space.
+        let paper_at = if pixel.is_some() { at } else { matrix.inverse() * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5) };
+        sample_paper(&artwork_backdrop(app, st), view, paper_at).unwrap_or_else(|| {
             let c = super::artboards::pasteboard_color(app, st, false)
                 .fill()
                 .map_or_else(|| StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.surface.canvas).egui(), |c| c.0);
@@ -928,6 +929,17 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let under = 255 - u32::from(a);
     let mix = |art, paper| (u32::from(art) + (u32::from(paper) * under + 127) / 255).min(255) as f32 / 255.0;
     Some(Srgba::rgb(mix(r, paper[0]), mix(g, paper[1]), mix(b, paper[2])))
+}
+
+fn sample_paper(backdrop: &crate::display_profile::Backdrop, view: &CanvasView, at: Point) -> Option<[u8; 3]> {
+    let Some((colors, cell)) = backdrop.grid else { return backdrop.paper_at(at, view.zoom) };
+    let Some((board, _)) = backdrop.artboards.iter().rev().find(|(board, _)| board.abs().contains(at)) else {
+        return backdrop.everywhere;
+    };
+    // The checker is anchored at the projected artboard origin, with cells along the screen axes.
+    let offset = view.to_screen(at) - view.to_screen(board.abs().origin());
+    let cells = (offset.x / cell).floor() + (offset.y / cell).floor();
+    Some(colors[usize::from(cells.rem_euclid(2.0) >= 1.0)])
 }
 
 /// A frame to render: here, or on the worker.

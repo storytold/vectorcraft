@@ -1659,6 +1659,61 @@ fn the_color_picker_samples_exposed_artboard_paper_without_screen_capture() {
     assert_eq!(fill_hex(&app), before);
 }
 
+fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+}
+
+fn click_canvas(app: &mut VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) {
+    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    canvas_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+    canvas_frame(app, ctx, vec![press(true)]);
+    canvas_frame(app, ctx, vec![press(false)]);
+    canvas_frame(app, ctx, vec![]);
+}
+
+#[test]
+fn the_color_picker_samples_screen_checker_cells_with_pixel_preview() {
+    for (angle, colors) in [(0, ["#884422", "#cceeff"]), (90, ["#cceeff", "#884422"])] {
+        let (mut app, ctx) = app();
+        app.run(
+            "prefs.set",
+            json!({"values": {
+                "canvasColor": "darkGray",
+                "displayPrintSize": false,
+                "transparencyGridOverride": true, "transparencyGridSize": "medium",
+                "transparencyGridColor1": "#cceeff", "transparencyGridColor2": "#884422"
+            }}),
+        )
+        .unwrap();
+        app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+        app.run("view.pixelPreview", json!({})).unwrap();
+        app.run("view.rotate", json!({"angle": angle})).unwrap();
+        app.run("view.setZoom", json!({"zoom": 1200})).unwrap();
+        canvas_frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let origin = app.session.doc().unwrap().doc.artboards[0].rect.abs().origin();
+        let exposed = view.rect.left_center() + egui::vec2(90.0, 0.0);
+        let center = origin + view.unmap_vec(view.rect.center() - exposed);
+        app.run("view.setZoom", json!({"zoom": 1200, "center": [center.x, center.y]})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        for _ in 0..3 {
+            canvas_frame(&mut app, &ctx, vec![]);
+        }
+        let view = app.canvas_view().unwrap();
+        // Both clicks lie in the same document pixel but on opposite sides of a screen checker edge.
+        for (x, expected) in [1.05, 1.5].into_iter().zip(colors) {
+            let pos = view.to_screen(origin + craft_geom::Vec2::new(x, 1.4));
+            assert!(view.rect.contains(pos), "the checker cell is visible at {angle} degrees");
+            click_canvas(&mut app, &ctx, pos);
+            assert_eq!(fill_hex(&app), expected, "checker cell at x={x}, view rotation {angle}");
+        }
+        let outside = view.to_screen(origin + craft_geom::Vec2::new(-0.25, 1.4));
+        click_canvas(&mut app, &ctx, outside);
+        assert_eq!(fill_hex(&app), "#5a5a5a", "the checker stops at the artboard edge");
+    }
+}
+
 #[test]
 fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     // The front document keeps the working CMYK profile; the script's document is assigned another.

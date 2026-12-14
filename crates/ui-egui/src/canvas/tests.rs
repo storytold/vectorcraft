@@ -2222,6 +2222,39 @@ fn an_edit_while_a_mask_is_viewed_renders_all_of_the_canvas() {
     assert_eq!(pos, Some(None), "all of it");
 }
 
+#[test]
+fn preview_picker_samples_one_raster_pixel_for_paper() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    app.run(
+        "prefs.set",
+        json!({"values": {
+            "canvasColor": "darkGray", "transparencyGridOverride": true, "transparencyGridSize": "medium",
+            "transparencyGridColor1": "#cceeff", "transparencyGridColor2": "#884422"
+        }}),
+    )
+    .unwrap();
+    app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+    let origin = app.session.active().unwrap().doc.artboards[0].rect.origin();
+    let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0));
+    // The artboard and checker edges land a quarter of the way across their raster pixels.
+    let view = CanvasView::new(rect, origin + craft_geom::Vec2::new(11.75, 12.0), 1.0);
+    let ctx = crate::testing::ui_context();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let sample = |app: &mut VectorcraftApp, x| {
+            let color = raster::sample_color(app, ui, &view, origin + craft_geom::Vec2::new(x, 2.0)).unwrap();
+            let [r, g, b, _] = color.to_rgba().0;
+            Color32::from_rgb(r, g, b)
+        };
+        for (edge, color) in [(0.0, Color32::from_rgb(204, 238, 255)), (8.0, Color32::from_rgb(136, 68, 34))] {
+            assert_eq!(sample(&mut app, edge - 0.125), color, "paper on the near side of edge {edge}");
+            assert_eq!(sample(&mut app, edge + 0.125), color, "paper on the far side of edge {edge}");
+        }
+        assert_eq!(sample(&mut app, -1.0), Color32::from_gray(90), "the neighboring pasteboard pixel");
+    });
+    output.textures_delta.clear();
+}
+
 /// View › Pixel Preview: magnified, the art shows as the document pixels it rasterizes to (one
 /// per point, hard-edged), not as smooth vectors; zoomed out or out of Pixel Preview the canvas
 /// renders for the screen again.
