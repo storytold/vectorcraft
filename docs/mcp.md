@@ -21078,7 +21078,8 @@ object as vector halftone dots sized by the object's tone, the dots `object.vect
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
 Object › Vector Halftone without Keep Original and with Dot Color from Art, and the Appearance panel reopens it. A new
 effect's dialog opens with the values of its last OK that applied, hidden rows' values included, until the app quits;
-editing an applied effect shows that effect's values.
+editing an applied effect shows that effect's values. In both dialogs each Style and Shape choice shows a strip of its
+dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
