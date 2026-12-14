@@ -1746,9 +1746,13 @@ Convert to Grayscale before the switch would give); other colors convert as usua
 colors that changed in the art, symbols, graph designs and pattern tiles; it does not count the colors of graphic
 styles and brushes.
 `edit.colorSettings`, `file.documentColorMode`, `color.convert`, `color.gamutCheck`, `color.loadProfile`,
-`color.removeProfile`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`, `view.overprintPreview`,
+`color.removeProfile`, `color.installedProfiles`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`, `view.overprintPreview`,
 `view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as `"bpc": "no"`, `"on": 1`,
 `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
+`color.installedProfiles {kind?, rescan?}` returns `{profiles: [{name, kind, path}], folders, warnings}` for
+the folders the host configures for ICC discovery. Set `kind` to `rgb` or `cmyk` to filter the profiles.
+Set `rescan: true` to read the folders again. Document-carried ICC profiles use document identities and appear
+only in selections for the document that carries them.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
@@ -1762,6 +1766,10 @@ The dialog's Save… and Load… buttons save and load a custom proof setup
 ([Save or load a custom proof setup](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf#page=148)).
 The buttons and the saved setups in View › Proof Setup are desktop only; the web build has neither. Load…'s picker
 starts in the Proof Setups folder once a save has made it.
+To save a setup using a device available only through an open document, load its ICC under a standalone name,
+select that name as the proof target, and then save.
+Proof Setup retains a document-carried profile while it is selected. Color Settings requires a standalone
+profile for a working space.
 `view.proofSetup.save {path}` writes the current proof setup, or the settings it is given as `view.proofSetup` takes
 them, to a proof setup file without changing the proof view; the device must be `workingCmyk`, `cmyk:<profile>` or
 `rgb:<profile>`. `view.proofSetup.load {path}` reads one back, makes it the proof setup and turns Proof Colors on;
@@ -2518,8 +2526,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
   settings again at the next start, after the profiles above are registered (#6335). Saved settings that name a
-  profile that is no longer there, or a damaged file, leave the defaults (logged), and the next change writes over
-  the file; settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
+  profile that is no longer there, or a damaged file, leave the current settings in place. The next settings
+  change replaces the file. Settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
   `preserveEmbedded`, `convert`) and `cmykPolicy` (the same and `preserveNumbers`) decide what `document.open`,
   `file.newFromTemplate` and `file.revert` do with an RGB or CMYK profile the file is tagged with that is not the
   working space: keep it, take it off and keep the color numbers (`off`, `preserveNumbers`), or convert the colors
@@ -2553,19 +2561,22 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
   for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
-  document's assigned profile that was removed since counts as the working space it draws through); pasting them
+  document's assigned profile unavailable at Copy counts as the working space it draws through); pasting them
   into a document with another RGB or CMYK profile keeps their numbers or converts them, as `profileMismatch` on the
   paste commands and `edit.dropSelection` says (`preserveNumbers` or `convert` for both models, or `{rgb?, cmyk?}`
   with one for each; `null` is the same as leaving it out), else as the model's policy does (`convert` converts, the
-  others keep the numbers). Colors whose source or destination profile is not available keep their numbers, also
-  with `convert`. `clipboard.profileMismatch` lists the models that differ, only those whose colors the copied
-  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `allArtboards: true`, without the
-  background colors of copied artboards, which Paste on All Artboards leaves behind), and gives `convertible: false`
-  for a model whose colors can't convert. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
-  drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
-  models has a choice for each, each starting on its model's policy. When the profiles a paste brings or the swatch
-  conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. New from
-  Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK
+  others keep the numbers). Copy retains the resolved source transform even if its registered name is later
+  removed or replaced. Mismatches compare the retained profile bytes, so the same name with different bytes can
+  require conversion. If the clipboard lacks the source transform, colors keep their numbers, also with `convert`.
+  An unavailable destination assignment uses its working space. `clipboard.profileMismatch` lists the differing
+  profiles for color models the copied objects use (with `sourceDocument` and `ids`, the objects a drop brings,
+  and `allArtboards: true` to omit the copied artboard backgrounds). It gives `convertible: false` for a model
+  whose colors cannot convert. `clipboardProfileId` and `documentProfileId` identify the resolved profiles for
+  comparison during the session. `clipboardProfileId` is `null` when the clipboard lacks a source transform.
+  With `askMismatchPaste` on, the desktop app asks first on Paste and on a drag between documents, and offers only
+  Preserve Numbers for a model that cannot convert. A question about both models has a choice for each, each starting
+  on its model's policy. New from Template and File › Revert follow the policies without asking. Pasted, dropped or
+  placed into a document in CMYK
   mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file embedded
   through `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode
   converts them: fills, strokes, gradient stops and the swatches, symbols, patterns, styles and brushes they bring, a
@@ -14617,8 +14628,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
   documents in a brush's art as groups of the art they show.
-- `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
-  opening the file installs them where they are missing (a warning names one that can't be used).
+- `embedProfiles` (default true) carries ICC data for the document's assigned profiles. Set it to false to save
+  the assignments by profile name and omit the ICC data. VectorCraft reports a profile it cannot use on open.
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
   (default true) with false write blank pages around the native document (smaller; other apps show empty pages).

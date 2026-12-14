@@ -85,12 +85,13 @@ fn setup_name<'a>(name: &'a str, cmd: &str) -> Result<&'a str> {
 }
 
 /// `Ok` when `t` is a device a custom proof setup can simulate and its profile is loaded.
-fn check_device(t: &ProofTarget) -> std::result::Result<(), String> {
+fn check_device(t: &ProofTarget, pin: bool) -> std::result::Result<(), String> {
+    let validate = if pin { cms::validate_profile } else { cms::check_profile };
     let loaded = |name: &str, kind| cms::profile(name).is_some_and(|k| k.kind == kind);
     match t {
         ProofTarget::WorkingCmyk => Ok(()),
-        ProofTarget::Cmyk(name) if loaded(name, cms::ProfileKind::Cmyk) => Ok(()),
-        ProofTarget::Rgb(name) if loaded(name, cms::ProfileKind::Rgb) => Ok(()),
+        ProofTarget::Cmyk(name) if loaded(name, cms::ProfileKind::Cmyk) => validate(name, cms::ProfileKind::Cmyk).map_err(|e| e.to_string()),
+        ProofTarget::Rgb(name) if loaded(name, cms::ProfileKind::Rgb) => validate(name, cms::ProfileKind::Rgb).map_err(|e| e.to_string()),
         ProofTarget::Cmyk(name) => Err(format!("the device to simulate is the CMYK profile `{name}`, which is not loaded")),
         ProofTarget::Rgb(name) => Err(format!("the device to simulate is the RGB profile `{name}`, which is not loaded")),
         t => Err(format!("`{}` is not a device to simulate: a custom proof setup simulates workingCmyk, cmyk:<profile> or rgb:<profile>", t.id())),
@@ -180,8 +181,18 @@ pub fn draft_bytes(p: &Value) -> Result<Vec<u8>> {
 fn encode_options(p: &Value, file: &str) -> Result<(ProofSetup, Vec<u8>)> {
     const C: &str = "view.proofSetup.save";
     let mut setup = proof::view().setup;
-    setup_params(p, &mut setup, C)?;
-    check_device(&setup.target).map_err(|e| bad(C, e))?;
+    setup_params(p, &mut setup, C, false)?;
+    // Keep a carried device alive while validation determines whether it can be saved.
+    let _device_owner = match &setup.target {
+        ProofTarget::Rgb(name) | ProofTarget::Cmyk(name) => cms::carried_profile(name),
+        _ => None,
+    };
+    check_device(&setup.target, false).map_err(|e| bad(C, e))?;
+    if let ProofTarget::Rgb(name) | ProofTarget::Cmyk(name) = &setup.target
+        && cms::profile_is_document_scoped(name)
+    {
+        return Err(bad(C, "Load the device ICC as a standalone profile, then select that name as the proof target before saving this proof setup."));
+    }
     let bytes = encode(&setup);
     if bytes.len() > MAX_FILE {
         return Err(bad(C, format!("{file}: larger than {MAX_FILE} bytes")));
@@ -209,7 +220,7 @@ fn checked_setup(bytes: &[u8], name: &str, cmd: &str) -> Result<ProofSetup> {
         return Err(bad(cmd, format!("{name}: larger than {MAX_FILE} bytes")));
     }
     let setup = parse(bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
-    check_device(&setup.target).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+    check_device(&setup.target, false).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
     Ok(setup)
 }
 
@@ -222,6 +233,7 @@ pub(super) fn read(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn load(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, setup) = read_setup(s, p, "view.proofSetup.load")?;
+    check_device(&setup.target, true).map_err(|e| bad("view.proofSetup.load", e))?;
     let mut v = proof::view();
     // Separations Preview's plates are not part of a proof setup file.
     v.setup = ProofSetup { separations: v.setup.separations.take(), ..setup };

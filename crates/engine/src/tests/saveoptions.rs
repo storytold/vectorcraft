@@ -130,15 +130,22 @@ fn an_embedded_profile_is_restored() {
         serde_json::from_slice(&bytes_of(&s.execute("file.saveCopy", &json!({"compress": false, "embedProfiles": false})).unwrap()["dataBase64"]))
             .unwrap();
     assert!(none.get("profiles").is_none());
-    // Elsewhere (a profile name this machine lacks): opening installs it and the document keeps it.
+    // An unknown profile is carried under a document identity when opened.
     let elsewhere = format!("Studio RGB elsewhere {}", std::process::id());
     let moved = String::from_utf8(file).unwrap().replace(&name, &elsewhere);
     assert!(cms::profile(&elsewhere).is_none());
     let r =
         s.execute("document.open", &json!({"name": "moved.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(moved.as_bytes())})).unwrap();
     assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
-    assert_eq!(cms::profile(&elsewhere).map(|p| p.kind), Some(cms::ProfileKind::Rgb));
-    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(elsewhere.as_str()));
+    let identity = s.doc().unwrap().doc.color_profiles.rgb.clone().unwrap();
+    assert_eq!(cms::document_profile_name(&identity), Some(elsewhere.as_str()));
+    assert!(cms::profile(&elsewhere).is_none(), "the original name stays available for installed profiles");
+    assert_eq!(cms::profile(&identity).map(|p| p.kind), Some(cms::ProfileKind::Rgb));
+    assert_eq!(cms::icc_bytes(&identity).unwrap().as_ref(), icc.as_ref());
+    let saved = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    let saved = vectorcraft_format::load_file(&saved).unwrap();
+    assert_eq!(saved.doc.color_profiles.rgb.as_deref(), Some(identity.as_str()));
+    assert_eq!(saved.profiles[&identity], icc.to_vec());
     // Damaged profile data opens the document with a warning.
     let broken = format!("Studio RGB broken {}", std::process::id());
     let mut v: Value = serde_json::from_str(&moved.replace(&elsewhere, &broken)).unwrap();
