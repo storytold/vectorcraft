@@ -371,6 +371,161 @@ fn web_save_as_names_the_file_and_picks_the_format() {
     assert!(!ok(&mut app) || open_dialogs(&mut app) == 1);
 }
 
+/// A browser app embedded in a page that hands it files, with File Handling ›
+/// `hostSaveInPlace` set to `save_in_place`.
+fn hosted(save_in_place: bool) -> (VectorcraftApp, Written, crate::services::Inbox) {
+    let (written, page) = (Written::default(), crate::services::Inbox::default());
+    let w = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name: &str, b: &[u8]| {
+            w.borrow_mut().push((name.to_string(), b.to_vec()));
+            Ok(())
+        })),
+        page_inbox: Some(page.clone()),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("prefs.set", json!({"key": "hostSaveInPlace", "value": save_in_place})).unwrap();
+    (app, written, page)
+}
+
+/// The page hands over `name`, and the app opens it, then draws on it.
+fn host_opens(app: &mut VectorcraftApp, page: &crate::services::Inbox, name: &str, bytes: &[u8]) {
+    page.lock().unwrap().push((name.to_string(), bytes.to_vec()));
+    app.drain_inbox();
+    frame(app);
+    app.run("shape.ellipse", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap();
+}
+
+const HOSTED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="10" y="10" width="30" height="20"/></svg>"#;
+
+/// With `hostSaveInPlace` on, Save sends a file the page opened back under its name (without the
+/// folders the page gave) in its own format, without asking; Save As and Save a Copy still ask.
+#[test]
+fn a_file_the_page_opened_saves_back_under_its_name_with_host_save_in_place_on() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "drafts/figure.svg", HOSTED_SVG);
+    let st = app.session.active().unwrap();
+    assert_eq!((st.path.as_deref(), st.format), (Some("figure.svg"), "svg"));
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 0, "Save asks nothing");
+    let (name, bytes) = written.borrow()[0].clone();
+    assert_eq!(name, "figure.svg");
+    assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "written as SVG");
+    assert!(!app.session.active().unwrap().is_dirty());
+    for cmd in ["file.saveAs", "file.saveCopy"] {
+        save_as(&mut app, cmd);
+        assert_eq!(open_dialogs(&mut app), 1, "{cmd} asks");
+        assert_eq!(written.borrow().len(), 1, "{cmd} writes nothing before OK");
+        let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+        host(&app, |h| h.cancel_by_id(&ctx, id));
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 0, "{cmd}: canceled");
+    }
+    // A file that isn't a document still opens from its bytes (a swatch library, in its panel).
+    let documents = app.session.documents().len();
+    page.lock().unwrap().push(("Brand.ase".into(), vectorcraft_testkit::ase::sample()));
+    app.drain_inbox();
+    assert!(!app.ui.status.starts_with("Couldn't open"), "{}", app.ui.status);
+    assert_eq!(app.session.documents().len(), documents, "not opened as a document");
+}
+
+/// Off (the default), a file the page opened has no file of its own: its first Save asks for a
+/// name and a format. On, a file in a format Save does not write asks the same way.
+#[test]
+fn a_file_the_page_opened_asks_on_save_when_host_save_in_place_is_off_or_cannot_save_it() {
+    let plt: &[u8] = b"IN;SP1;PA0,0;PD1016,0;PU;";
+    for (on, name, bytes) in [(false, "figure.svg", HOSTED_SVG), (true, "line.plt", plt)] {
+        let (mut app, written, page) = hosted(on);
+        host_opens(&mut app, &page, name, bytes);
+        assert_eq!(app.session.active().unwrap().path, None, "{name}, on {on}");
+        app.run("file.save", json!({})).unwrap();
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 1, "{name}, on {on}: Save asks");
+        assert!(written.borrow().is_empty(), "{name}, on {on}");
+    }
+}
+
+/// With `hostSaveInPlace` on, a second copy of a file the page opened while the first is still
+/// open opens untitled: its Save asks rather than writing over the first document's file. Names
+/// compare as the page receives them, so a folder or surrounding space makes no other name.
+#[test]
+fn a_second_copy_of_a_file_the_page_opened_asks_on_save() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, " figure.svg ", HOSTED_SVG);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("figure.svg"), "kept as the page receives it");
+    host_opens(&mut app, &page, "other/figure.svg", HOSTED_SVG);
+    let named = app.session.documents().iter().filter(|st| st.path.as_deref() == Some("figure.svg")).count();
+    assert_eq!(named, 1, "only the first copy has the file");
+    assert_eq!(app.session.active().unwrap().path, None, "the second copy opens untitled");
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "the second copy's Save asks");
+    assert!(written.borrow().is_empty());
+}
+
+/// On the web, Save with a null path suggests the first free numbered name when the document
+/// shares a file name.
+#[test]
+fn a_web_save_to_a_name_another_document_saves_under_asks() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "figure-2.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    assert_eq!(app.run("file.save", json!({"path": null})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "Save asks");
+    assert!(written.borrow().is_empty());
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "Save skips both names in use");
+    ok(&mut app); // Save As opens SVG Options.
+    ok(&mut app);
+    let written = written.borrow();
+    assert_eq!(written.first().map(|(name, _)| name.as_str()), Some("figure-3.svg"), "OK writes under the suggested name");
+}
+
+/// Save As asks before replacing a hosted EPS that opened with losses, even with a folder prefix or
+/// a trailing slash.
+#[test]
+fn web_save_as_asks_before_replacing_a_lossy_import_by_host_name() {
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 10 10 rectfill 1 0 div\nshowpage\n%%EOF\n";
+    for path in ["drafts/poster.eps", "drafts/poster.eps/"] {
+        let (mut app, written, page) = hosted(true);
+        host_opens(&mut app, &page, "poster.eps", eps);
+
+        let result = app.run("file.saveAs", json!({"path": path})).unwrap();
+        frame(&mut app);
+        assert_eq!(result["pending"], crate::dialogs::confirm::KIND);
+        assert!(written.borrow().is_empty(), "Save As writes nothing before confirmation");
+    }
+}
+
+/// Save in the Close dialog of a web document whose file name another open document shares opens
+/// Save As instead of writing, and the document stays open until it is answered.
+#[test]
+fn a_web_save_during_close_asks_when_another_document_shares_the_name() {
+    use craft::quit::CloseAnswer;
+    use craft::ui::dialog::HostedUnsavedChangesDialog;
+
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    let documents = app.session.documents().len();
+    let index = app.session.active_index().unwrap();
+    assert_eq!(app.run("file.close", json!({"index": index})).unwrap()["pending"], crate::unsaved::KIND);
+    let ctx = app.ui_ctx.clone().unwrap();
+    host(&app, |h| {
+        h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::Save);
+        assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+    });
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(written.borrow().is_empty(), "Save writes nothing before OK");
+    assert_eq!(app.session.documents().len(), documents, "Close waits for Save As");
+    assert_eq!(host(&app, |h| h.open_dialogs().last().and_then(|d| d.key.clone())).as_deref(), Some(KIND));
+}
+
 #[test]
 fn save_as_pdf_asks_with_the_save_pdf_dialog_and_remembers_its_options() {
     let (mut app, written, _) = desktop("art.pdf");

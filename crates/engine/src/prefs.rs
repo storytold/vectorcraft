@@ -452,6 +452,10 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Save files opened by the host page back under their name (web): a document
+    /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
+    /// format when that format saves back; off, the document opens untitled and its first Save asks.
+    pub host_save_in_place: bool,
     /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -830,6 +834,7 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,

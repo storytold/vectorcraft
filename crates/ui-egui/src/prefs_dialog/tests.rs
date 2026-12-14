@@ -1564,6 +1564,20 @@ fn script_file_access_draws_only_the_rows_in_view() {
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
 }
 
+/// Save files opened by the host page back under their name shows where a hosting page can hand
+/// files over (the web), and nowhere else.
+#[test]
+fn the_host_save_in_place_row_shows_only_where_a_page_hands_files_over() {
+    let mut desktop = app();
+    open(&mut desktop, Some("File Handling"));
+    assert_eq!(row_state(&mut desktop, "hostSaveInPlace"), None);
+    let services = Services { page_inbox: Some(Default::default()), ..Default::default() };
+    let mut hosted = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    open(&mut hosted, Some("File Handling"));
+    assert_eq!(row_state(&mut hosted, "hostSaveInPlace").map(|r| r.0), Some(true));
+    assert_eq!(field(&hosted, "hostSaveInPlace"), json!(false), "off by default");
+}
+
 /// Revoke on a row whose grants were removed elsewhere removes nothing and says so; with no kept
 /// grants the section says there are none, and a session without a settings folder (the web among
 /// them) shows no section.

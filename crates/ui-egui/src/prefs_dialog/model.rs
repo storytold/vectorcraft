@@ -212,6 +212,8 @@ impl Live<'_> {
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
             "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => self.app.services.page_inbox.is_some(),
             _ => true,
         }
     }

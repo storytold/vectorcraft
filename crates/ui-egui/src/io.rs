@@ -31,7 +31,7 @@ pub use open::{
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
 };
 pub(crate) use open::{asks_first, open_document_then};
-pub(crate) use open::{install_module_as, open_bytes_reporting, report_installed};
+pub(crate) use open::{install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(test)]
 pub(crate) use open::{open_file, opened_with_notes};
 #[cfg(test)]

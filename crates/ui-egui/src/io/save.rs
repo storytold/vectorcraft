@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::file_url;
-use super::open::note_recent;
+use super::open::{HOST_FILE_NAME_LIMIT, host_file_name, host_name_taken, note_recent};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -1391,7 +1391,9 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
-/// format). With `ask_options` and no options in `p`,
+/// format). On the web, Save without a `path` opens that dialog too when the file name it would
+/// write under is another open document's, suggesting the first unused numbered name. With
+/// `ask_options` and no options in `p`,
 /// a format picked that way that has options asks for them before anything is written (SVG
 /// Options, the Save PDF dialog, or the save options dialog: native files on Save As only, `.ai`
 /// files on Save As and Save a Copy), and so does Save As or Save a Copy to a given SVG path.
@@ -1414,6 +1416,21 @@ pub(super) fn save_suggesting(
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);
+    // On the web, Save asks when another open document uses the destination's file name.
+    let web = is_web(app);
+    let uid = app.session.active().map(|st| st.uid);
+    if mode == SaveMode::Save
+        && web
+        && p.get("path").and_then(Value::as_str).is_none()
+        && let Some(name) = host_file_name(first.path.as_deref().unwrap_or(&first.name))
+        && host_name_taken(app, &name, uid)
+    {
+        let name = available_host_name(app, &name, first.format, uid);
+        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &name, true));
+    }
+    if web && ask_options && first.path.is_none() {
+        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
+    }
     if let Some(path) = first.path.clone() {
         if let Some(r) = ask_before_losing(app, &path, save_command(mode), p) {
             return Ok(r);
@@ -1425,14 +1442,11 @@ pub(super) fn save_suggesting(
         // the document was read from when the save writes them.
         return write_plan(app, plan(app, mode, p)?, (save_command(mode), with_path(p, &path)), None);
     }
-    if is_web(app) && ask_options {
-        return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
-    }
     let retrying = suggestion.is_some();
     let name = suggestion.as_ref().map_or_else(|| first.name.clone(), |(name, _)| (*name).to_string());
     // The desktop asks with the save panel; the web downloads under the suggested name.
     #[cfg(not(target_arch = "wasm32"))]
-    if !is_web(app) {
+    if !web {
         let directory = match suggestion {
             _ if mode == SaveMode::Template => fileio::templates_dialog_folder(&app.session.prefs).map(PathBuf::from),
             Some((_, directory)) => directory,
@@ -1447,6 +1461,26 @@ pub(super) fn save_suggesting(
     }
     let picked = with_picked_type(&name, &name, None, first.format, mode);
     finish_picked(app, mode, p, ask_options, &picked, retrying)
+}
+
+/// Finds the first numbered file name available to this document on the hosting page.
+fn available_host_name(app: &VectorcraftApp, name: &str, format: &Format, uid: Option<u64>) -> String {
+    let stem = fileio::file_stem(name);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|_| fileio::format_for_name(name).is_some_and(|f| f.id == format.id))
+        .unwrap_or(format.extensions[0]);
+    let mut number = 2_usize;
+    loop {
+        let suffix = format!("-{number}.{extension}");
+        let stem: String = stem.chars().take(HOST_FILE_NAME_LIMIT.saturating_sub(suffix.chars().count())).collect();
+        let candidate = format!("{stem}{suffix}");
+        if !host_name_taken(app, &candidate, uid) {
+            return candidate;
+        }
+        number += 1;
+    }
 }
 
 /// The rest of a save to the path the save panel's answer was made into: the options dialog of
@@ -1564,7 +1598,16 @@ pub(super) fn ask_before_losing_with(
     ask: impl FnOnce(&mut VectorcraftApp, &str, &str, Value),
 ) -> Option<Value> {
     let st = app.session.active()?;
-    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+    let what = if is_web(app) {
+        let (source, losses) = fileio::lossy_source(st, params)?;
+        let target = host_file_name(path)?;
+        if host_file_name(&source).as_deref() != Some(target.as_str()) {
+            return None;
+        }
+        fileio::losses_summary(&losses)
+    } else {
+        fileio::losses_summary(fileio::overwrite_losses(st, path, params)?)
+    };
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
