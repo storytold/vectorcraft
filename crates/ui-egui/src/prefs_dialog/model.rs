@@ -18,7 +18,7 @@ use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
 use crate::VectorcraftApp;
 use crate::i18n::{Lang, LangExt as _};
 use craft::color_ui::ui::ColorPickerDialog;
@@ -129,6 +129,7 @@ fn counted(unit: &str) -> Option<UnitKind> {
         "px" => Some(UnitKind::Pixels),
         "%" => Some(UnitKind::Percent),
         "min" => Some(UnitKind::Minutes),
+        "s" => Some(UnitKind::Seconds),
         _ => None,
     }
 }
@@ -167,6 +168,18 @@ impl Live<'_> {
         self.w.strings.get(key).map_or("", String::as_str)
     }
 
+    /// Whether Render Threads is automatic (-1, or any value under 0 a settings file holds). A whole number written
+    /// as `8.0` is a count, as the engine reads it.
+    fn threads_automatic(&self) -> bool {
+        self.num_of("renderThreads").is_none_or(|n| n < 0.0)
+    }
+
+    /// Whether the panels are drawn dark at the window's Brightness.
+    fn dark(&self) -> bool {
+        use crate::theme::Brightness;
+        matches!(Brightness::parse(self.text_of("uiBrightness")).unwrap_or_default(), Brightness::Dark | Brightness::MediumDark)
+    }
+
     /// Is one of the Units (General, Stroke, Type, East Asian Type) Picas?
     fn picas_in_use(&self) -> bool {
         ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"].iter().any(|k| self.text_of(k) == vectorcraft_doc::Unit::Picas.key())
@@ -185,6 +198,9 @@ impl Live<'_> {
             // Draws the samples that Enable in-menu font previews shows.
             "fontSamplesOnWhite" => self.bool_of("fontPreview"),
             "keyHoldDelay" => self.bool_of("holdShortcuts"),
+            // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
+            "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
+            controls::AUTO_THREADS_KEY => !cfg!(target_arch = "wasm32"),
             // VECTORCRAFT_TITLEBAR chooses the frame while it is set.
             "systemTitleBar" => !self.app.titlebar_from_env,
             // System Title Bar and VECTORCRAFT_TITLEBAR take precedence over it.
@@ -255,6 +271,7 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }
     }
@@ -278,18 +295,30 @@ impl Live<'_> {
     /// The row of the preference `sp`.
     fn spec_row(&self, sp: &'static PrefSpec) -> RowSpec<'_> {
         let key = sp.key;
-        let label = tl!(sp.label);
+        // A label that names a modifier key names the platform's.
+        let label = controls::modifier_label(key, crate::keymap::platform().is_mac()).unwrap_or_else(|| tl!(sp.label));
         let custom = |label: &'static str| self.row(key, label, sp.label, RowKind::Custom);
+        let (decimals, step) = controls::number(key);
+        let mut segments = false;
         let kind = match sp.kind {
             PrefKind::Bool => RowKind::Bool(self.bool_of(key)),
             PrefKind::Num { .. } | PrefKind::Int { .. } if matches!(key, "uiScaling" | "anchorSize") => return custom(label),
             PrefKind::Num { min, max, unit } => {
-                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, 3);
+                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, decimals);
                 match counted(unit) {
                     Some(kind) => field.counting(kind),
                     None if !unit.is_empty() => field.unit_text(tl!(unit)),
                     None => field,
                 }
+            }
+            // Under Automatic Render Threads: dimmed while it is on, showing the count it gives.
+            PrefKind::Int { max, .. } if key == "renderThreads" => {
+                let threads = match self.num_of(key) {
+                    Some(n) if n >= 0.0 => n.round() as i64,
+                    _ => controls::automatic_threads(),
+                };
+                // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
+                RowKind::int(threads, 0..=max.max(threads))
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
@@ -298,24 +327,38 @@ impl Live<'_> {
                 let lengths = crate::fields::bare_points(lengths, self.app.session.prefs.numbers_without_units_are_points);
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
-            PrefKind::Int { min, max } => RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max),
+            PrefKind::Int { min, max } => {
+                let field = RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max);
+                match controls::int_unit(key) {
+                    Some(unit) => field.counting(unit),
+                    None => field,
+                }
+            }
             PrefKind::Choice(opts) => {
                 let value = opts.iter().find(|o| o.0 == self.text_of(key)).map_or("", |o| o.0);
-                RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect())
+                segments = controls::segmented(key, opts.iter().map(|o| tl!(o.1)));
+                let choice = RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect());
+                // Each accent's swatch beside its name.
+                if key == "uiAccent" { choice.colors(controls::accent_colors(self.dark())) } else { choice }
             }
             PrefKind::Color => {
                 let hex = self.w.draft.get::<String>(key).unwrap_or_default();
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
+            // File Handling › Data Recovery › Recovery Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
             // typed, or picked where the host has a folder picker (not on the web).
             PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
                 return self.row(key, "", sp.label, RowKind::Custom);
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
-        self.row(key, label, sp.label, kind)
+        let row = self.row(key, label, sp.label, kind);
+        let row = if segments { row.pills(true) } else { row };
+        match step {
+            Some(step) => row.step(step),
+            None => row,
+        }
     }
 
     /// The row `key` as [`placement`] places it: a UI-only row, a preference, or one of the window's own rows.
@@ -332,6 +375,7 @@ impl Live<'_> {
             script_access::KEY => (tl!("Script File Access"), "Script File Access revoke read write file folder", RowKind::CustomRows),
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
+            controls::AUTO_THREADS_KEY => (tl!(controls::AUTO_THREADS_LABEL), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
@@ -436,6 +480,21 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
+        // Automatic Render Threads sets Render Threads: -1 when turned on, and the count it gives when turned off.
+        if key == controls::AUTO_THREADS_KEY {
+            if let PrefValue::Bool(on) = value
+                && on != self.threads_automatic()
+            {
+                let threads = if on { controls::AUTO_THREADS } else { controls::automatic_threads().min(controls::MAX_THREADS) };
+                let _ = self.w.put("renderThreads", &json!(threads));
+            }
+            return;
+        }
+        // The field is dimmed while Automatic Render Threads is on: a count it commits in the pass that turned the box
+        // on comes after the box's edit, and leaves the box on.
+        if key == "renderThreads" && self.threads_automatic() {
+            return;
+        }
         let value = match value {
             PrefValue::Bool(b) => json!(b),
             PrefValue::Int(i) => json!(i),
