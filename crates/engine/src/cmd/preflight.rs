@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::links::{LinkBase, PlateChecks, check_plate_links, plate_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -23,6 +24,28 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    check_with_plates(s, p, None)
+}
+
+impl Session {
+    /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
+    pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
+        self.plate_scan_requested = true;
+        let checks = if let Some(checks) = self.scanned_plate_links() {
+            checks.clone()
+        } else {
+            let links = plate_links(&self.doc()?.doc);
+            if let Some(checks) = self.scanned_plate_links_after_edit(&links) {
+                checks.clone()
+            } else {
+                PlateChecks { pending: links.into_iter().flat_map(|link| link.ids).collect(), ..PlateChecks::default() }
+            }
+        };
+        check_with_plates(self, p, Some(checks))
+    }
+}
+
+fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -36,12 +59,13 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         None => (0..s.doc()?.doc.artboards.len()).collect(),
     };
     let st = s.doc()?;
-    let mut statuses = super::links::statuses(st);
+    let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
+    let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
         let context = super::print::preflight_context(s, &indices)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
-        statuses.extend(super::links::document_statuses(&context.art, super::links::LinkBase::of(st)));
+        statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
         context
     } else {
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
@@ -78,7 +102,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     for id in typed.overflow {
         findings.push(finding("text", "overflow", id, &doc));
     }
-    let mut resolution_unchecked = 0usize;
+    let (mut links_unchecked, mut resolution_unchecked) = (0usize, 0usize);
     for (source, owner) in typed.images {
         if let Some((status, _, _)) = statuses.get(&source) {
             let code = match status.as_str() {
@@ -90,6 +114,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(source.0);
                 findings.push(f);
+            } else if checks.pending.contains(&source) {
+                links_unchecked += 1;
             }
         }
         // A vector placed document has no single bitmap resolution. Its embedded artwork, and
@@ -127,7 +153,11 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let checks = KINDS.map(|kind| {
         let count = findings.iter().filter(|f| f["kind"] == kind).count();
-        let not_checked = if kind == "resolution" { resolution_unchecked } else { 0 };
+        let not_checked = match kind {
+            "links" => links_unchecked,
+            "resolution" => resolution_unchecked,
+            _ => 0,
+        };
         let status = if count > 0 {
             "failed"
         } else if not_checked > 0 {
