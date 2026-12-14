@@ -119,7 +119,7 @@ fn trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) ->
         .output
 }
 
-fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key: &str, title: &str) {
+fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key: &str, title: &'static str) {
     form::stacked(ui, fields, |ui, fields| {
         Text::new(title).role(TypeRole::BodyStrong).show(ui);
         let Some(FieldValue::Json(mut value)) = fields.get(key).cloned() else { return };
@@ -165,7 +165,7 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
     });
 }
 
-fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label: &str, name: String) -> bool {
+fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label: &'static str, name: String) -> bool {
     let shown = state(node).map_or(Mixed::Mixed, Mixed::Same);
     let output = Checkbox::new(Bind::given(shown)).label(label).id_salt(key).show(ui);
     output.response().clone().accessible_name(name);
