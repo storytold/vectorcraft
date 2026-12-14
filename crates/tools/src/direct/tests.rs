@@ -3184,6 +3184,8 @@ fn a_lone_anchor_can_be_clicked_over_a_fill_behind_it() {
 
 #[test]
 fn a_filled_intertwine_member_occludes_the_lone_anchor_where_it_is_raised() {
+    use std::sync::Arc;
+
     let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
     let layer = doc.layers[0].id;
     let (group, fill, lone) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
