@@ -207,6 +207,37 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
     changed
 }
 impl Studio {
+    fn set_custom_metrics(&mut self, doc: &vectorcraft_doc::Document) -> bool {
+        let result = (|| {
+            let mut chars = self.metric_character.chars();
+            let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
+            let glyphs = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+            let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+            if outline.is_empty() {
+                return Err("Draw the glyph before setting custom metrics.".to_owned());
+            }
+            let left_bearing = self.features.default_bearing(&glyphs, ch)?;
+            if !(-16000..=16000).contains(&left_bearing) {
+                return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
+            }
+            Ok((ch, GlyphMetrics { advance: *advance, left_bearing }))
+        })();
+        match result {
+            Ok((ch, metrics)) => {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.features.glyph_metrics.entry(ch) {
+                    entry.insert(metrics);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                self.error = error;
+                false
+            }
+        }
+    }
+
     fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
         let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
@@ -371,29 +402,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let label = ui.label(tr("Character for custom metrics"));
             ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
             if ui.button(tr("Set custom metrics")).clicked() {
-                let result = (|| {
-                    let mut chars = s.metric_character.chars();
-                    let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
-                    let glyphs = collect_with_metrics(&st.doc, &s.sequence, s.baseline.unwrap_or(800), s.auto_space, s.margin, &s.features)?;
-                    let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
-                    if outline.is_empty() {
-                        return Err("Draw the glyph before setting custom metrics.".to_owned());
-                    }
-                    let left_bearing = s.features.default_bearing(&glyphs, ch)?;
-                    if !(-16000..=16000).contains(&left_bearing) {
-                        return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
-                    }
-                    Ok((ch, GlyphMetrics { advance: *advance, left_bearing }))
-                })();
-                match result {
-                    Ok((ch, metrics)) => {
-                        if let std::collections::btree_map::Entry::Vacant(entry) = s.features.glyph_metrics.entry(ch) {
-                            entry.insert(metrics);
-                            changed = true;
-                        }
-                    }
-                    Err(error) => s.error = error,
-                }
+                changed |= s.set_custom_metrics(&st.doc);
             }
             let mut remove = None;
             egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
@@ -519,6 +528,47 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
     use vectorcraft_engine::font_export::collect;
+
+    fn metrics_document(width: f64) -> Result<Document, String> {
+        let mut doc = Document::new(width, 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(20., 50., 260., 420.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    #[test]
+    fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
+        let doc = metrics_document(16_001.)?;
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        assert!(studio.set_custom_metrics(&doc), "{}", studio.error);
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
+        studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        studio.store(&mut session)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_existing_custom_metrics_clears_the_error_without_replacing_them() -> Result<(), String> {
+        let doc = metrics_document(600.)?;
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        assert!(studio.set_custom_metrics(&doc), "{}", studio.error);
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 600, left_bearing: 20 });
+        let custom = GlyphMetrics { advance: 480, left_bearing: -20 };
+        studio.features.glyph_metrics.insert('A', custom);
+        studio.metric_character = "Z".into();
+        assert!(!studio.set_custom_metrics(&doc));
+        assert_eq!(studio.error, "Enter one mapped character.");
+        studio.metric_character = "A".into();
+        assert!(!studio.set_custom_metrics(&doc));
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        assert_eq!(studio.features.glyph_metrics[&'A'], custom);
+        Ok(())
+    }
     #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
         let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
