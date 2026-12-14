@@ -306,9 +306,116 @@ fn alternating_tapered_contours_nest_with_the_requested_clearance() {
     };
     assert!((distance(0, 1) - 36.0).abs() < 1e-6, "the measured contour clearance is {}", distance(0, 1));
     assert!((distance(1, 2) - 36.0).abs() < 1e-6, "the other half-turn pair also keeps exactly 36 points");
+    assert!((distance(0, 3) - 36.0).abs() < 1e-6, "the next row keeps the vertical clearance");
     assert!(distance(1, 3) >= 36.0 - 1e-6, "diagonal neighbors keep the clearance");
     let box_of = |index: usize| bounds(&s, r["ids"][index].as_u64().unwrap());
     assert!(box_of(1).0 - box_of(0).0 < 116.0, "the tapered contours nest closer than their boxes");
+}
+
+#[test]
+fn contour_spacing_requires_a_closed_path_and_nonnegative_gaps() {
+    let (mut s, cut) = setup();
+    let before = s.doc().unwrap().doc.clone();
+    for (params, reason) in [
+        (json!({"spacing": "unknown"}), "`spacing` must be `bounds` or `contour`"),
+        (json!({"spacing": "contour", "gapX": -1.0}), "contour gaps must be 0 or more"),
+    ] {
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains(reason));
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+
+    s.edit("Open cut fixture", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+        path.subpaths[0].closed = false;
+        *live = None;
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute(CMD, &json!({"spacing": "contour", "columns": 2})).unwrap_err();
+    assert!(err.to_string().contains("choose one closed cut contour to measure"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.execute(CMD, &json!({"spacing": "bounds", "columns": 2})).unwrap()["count"], 2);
+}
+
+#[test]
+fn contour_spacing_accepts_long_flat_cubics() {
+    use craft_geom::PathData;
+    use craft_geom::kurbo::BezPath;
+
+    for rise in [0.0, 0.0005] {
+        let (mut s, cut) = setup();
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.curve_to((0.0, rise), (0.0, rise), (1500.0, 0.0));
+        outline.line_to((1500.0, 30.0));
+        outline.curve_to((1500.0, 30.0 - rise), (1500.0, 30.0 - rise), (0.0, 30.0));
+        outline.close_path();
+        s.edit("Flat cubic cut fixture", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+            *path = PathData::from_bezpath(&outline);
+            *live = None;
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute(CMD, &json!({"spacing": "contour", "columns": 2, "gap": 15})).unwrap();
+        let ids = r["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        let first = bounds(&s, ids[0].as_u64().unwrap());
+        let second = bounds(&s, ids[1].as_u64().unwrap());
+        assert!((15.0..15.01).contains(&(second.0 - first.2)));
+    }
+}
+
+fn assert_ellipse_contour_clearance(width: f64, height: f64, anchors: usize) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": width, "height": height, "anchors": anchors})).unwrap();
+
+    let r = s.execute(CMD, &json!({"spacing": "contour", "columns": 2, "gap": 15})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let first = bounds(&s, ids[0].as_u64().unwrap());
+    let second = bounds(&s, ids[1].as_u64().unwrap());
+    assert!((15.0..15.01).contains(&(second.0 - first.2)));
+}
+
+#[test]
+fn contour_spacing_accepts_circles_with_the_requested_clearance() {
+    for diameter in [600.0, 1400.0] {
+        assert_ellipse_contour_clearance(diameter, diameter, 4);
+    }
+}
+
+#[test]
+fn contour_spacing_accepts_an_ellipse_near_the_edge_budget() {
+    assert_ellipse_contour_clearance(1810.0, 1130.0, 4);
+}
+
+#[test]
+fn contour_spacing_accepts_an_elongated_ellipse_with_the_requested_clearance() {
+    assert_ellipse_contour_clearance(5000.0, 500.0, 4);
+}
+
+#[test]
+fn contour_spacing_accepts_a_thin_two_anchor_ellipse_with_the_requested_clearance() {
+    assert_ellipse_contour_clearance(10.0, 0.0012, 2);
+}
+
+#[test]
+fn contour_spacing_rejects_a_large_ellipse_before_copying() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let size = vectorcraft_doc::MAX_COORD / 4.0;
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": size, "height": size, "anchors": 3})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_steps(&s);
+    let err = s.execute(CMD, &json!({"spacing": "contour", "columns": 2})).unwrap_err();
+    assert!(err.to_string().contains("the cut contour is too complex"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), undo);
 }
 
 #[test]

@@ -210,6 +210,16 @@ mod tests {
     }
 
     #[test]
+    fn contour_spacing_is_sent_only_when_chosen() {
+        let mut f = fields();
+        assert!(params(&f).get("spacing").is_none());
+        f.set("spacing", FieldValue::Text("contour".into()));
+        assert_eq!(params(&f)["spacing"], json!("contour"));
+        f.set("spacing", FieldValue::Text("bounds".into()));
+        assert!(params(&f).get("spacing").is_none());
+    }
+
+    #[test]
     fn cut_choices_reach_objects_nested_in_groups() {
         let mut s = vectorcraft_engine::Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
