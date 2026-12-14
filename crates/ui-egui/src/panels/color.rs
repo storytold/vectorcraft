@@ -784,6 +784,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .recent(&chips)
         .recent_models(&recent_models)
         .recent_labels(&recent_labels)
+        .recent_room(vectorcraft_engine::Session::RECENT_MAX)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)

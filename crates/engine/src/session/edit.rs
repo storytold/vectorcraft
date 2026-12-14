@@ -404,7 +404,8 @@ impl Session {
 
     /// Give document `uid` back a selection it had, new art included, through the selection
     /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
-    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// artboard that is not new art are left out. Saved type paths also leave out targets hidden,
+    /// locked or outside isolation, matching `select.typePath`. In the active document, outside a command and an
     /// interaction, the journal records the selection that comes back, with the current layer kept,
     /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
     /// them (with New Art Has Basic Appearance on, a symbol part or an Objects on Path member does
@@ -416,6 +417,13 @@ impl Session {
         let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;
         st.selection = selection;
+        // A frame selection is journaled through select.typePath, which rejects hidden,
+        // locked and isolated-out targets. Filter them before restoring or recording it.
+        if st.selection.is_type_paths() {
+            let locks = st.doc.locked_artboards();
+            st.selection.objects.retain(|id| st.doc.is_editable_with(&locks, *id) && cmd::select::is_selectable(&st.doc, st.isolation, &locks, *id));
+            st.selection.prune(&st.doc);
+        }
         self.select_in_document(uid, |_, _| {})?;
         if !active {
             return Ok(());
@@ -1466,7 +1474,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         return vec![("object.objectsOnPath.selectMember".into(), json!({ "member": member.0 }))];
     } else {
         let ids: Vec<u64> = selection.objects.iter().map(|id| id.0).collect();
-        let mut steps = vec![("select.set".to_string(), json!({ "ids": ids }))];
+        let command = if selection.is_type_paths() { "select.typePath" } else { "select.set" };
+        let mut steps = vec![(command.to_string(), json!({ "ids": ids }))];
         // `select.set` selects each path whole: subtracting the anchors that are not selected leaves
         // the ones that are, and keeps the order of the objects. A path with every anchor selected
         // as anchors gets them back with `select.anchors`, which keeps them all as anchors.

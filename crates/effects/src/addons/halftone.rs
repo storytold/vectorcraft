@@ -931,7 +931,8 @@ impl Halftone {
         Some(Self::from_params(&e.params))
     }
 
-    fn from_params(p: &Value) -> Self {
+    /// The settings the effect's parameters `p` hold, brought into range as [`Halftone::of`] brings them.
+    pub fn from_params(p: &Value) -> Self {
         // A named style sets the shape and angle over the stored ones (which hold the defaults).
         let styled = style(text(p, "style", "custom")).flatten();
         Self {

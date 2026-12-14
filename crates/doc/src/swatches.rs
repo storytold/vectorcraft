@@ -427,18 +427,19 @@ fn item_paint_mut(it: &mut AppearanceItem) -> &mut Paint {
     }
 }
 
-/// The paints a node holds itself (not its children): appearance items, then text runs, then an
-/// image's colorize paint and a generated Repeater color.
+/// A node's own paints, in order: appearance items, text runs, type path fills and strokes,
+/// image colorize paint, and generated Repeater color.
 pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
-    let runs = match &n.kind {
-        NodeKind::Text(t) => t.runs.as_slice(),
-        _ => &[],
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
     };
     n.appearance
         .items
         .iter()
         .map(item_paint)
         .chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+        .chain(type_path.iter().map(item_paint))
         .chain(n.extras().colorize.as_deref())
         .chain(n.extras().repeater_color.as_deref())
 }
@@ -486,9 +487,12 @@ fn default_legend_fill(n: &Node) -> Option<usize> {
 
 /// Mutable [`node_paints`], in the same order.
 pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
-    let runs = match &mut n.kind {
-        NodeKind::Text(t) => t.runs.as_mut_slice(),
-        _ => &mut [],
+    let (runs, type_path) = match &mut n.kind {
+        NodeKind::Text(t) => {
+            let t = &mut **t;
+            (t.runs.as_mut_slice(), t.type_path_paint.as_deref_mut().map_or(&mut [][..], |a| a.items.as_mut_slice()))
+        }
+        _ => (&mut [][..], &mut [][..]),
     };
     let (colorize, repeater) = match n.extras.0.as_deref_mut() {
         Some(e) => (e.colorize.as_deref_mut(), e.repeater_color.as_deref_mut()),
@@ -499,6 +503,7 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         .iter_mut()
         .map(item_paint_mut)
         .chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]))
+        .chain(type_path.iter_mut().map(item_paint_mut))
         .chain(colorize)
         .chain(repeater)
 }

@@ -1,9 +1,9 @@
 //! The Quick Pen toolbar: a floating bar on the canvas while the Quick Pen tool is active. It holds
-//! the tool's actions (Straight Line, Continuous Arc, Sharp Corner Arc), Flip Arc for the last
-//! sharp-corner arc, and the task bar's More menu (hide, pin, reset the position).
+//! the tool's actions (Straight Line, Continuous Arc, Sharp Corner Arc), Flip Arc, and the task
+//! bar's More menu (hide, pin, reset the position).
 //!
 //! Public behavior: selecting the tool shows the toolbar, its actions decide what a click or drag
-//! draws, Flip Arc flips the sharp-corner arc just drawn, the More menu hides the toolbar and resets
+//! draws, Flip Arc changes the side of an arc whose start is free, the More menu hides the toolbar and resets
 //! its position, and the toolbar moves by dragging it
 //! ([Draw with the Quick Pen tool](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/draw-with-quick-pen-tool.html)).
 //! The toolbar follows the drawing, beside the point the path goes on from and away from what was
@@ -13,7 +13,7 @@
 
 use craft::behavior::IconId;
 use craft::behavior::overlay::{Align, Side};
-use craft::ui::buttons::IconButton;
+use craft::ui::buttons::ToggleButton;
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::TaskBar;
 use craft::ui::choice::Segmented;
@@ -49,8 +49,14 @@ fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
     let uid = app.session.active().map(|st| st.uid)?;
     let view = app.view_info();
     let end = app.session.tool_drawing_end(view);
-    let flip = app.session.tool_claims_key(vectorcraft_tools::ToolKey::Letter('c'), view);
-    let current = app.session.tool_options().get("action").and_then(serde_json::Value::as_str).and_then(Action::parse).unwrap_or_default();
+    let flipped = app.session.tool_key_toggle_state(vectorcraft_tools::ToolKey::Letter('c'), view);
+    let options = app.session.tool_options();
+    let current = options.get("action").and_then(serde_json::Value::as_str).and_then(Action::parse).unwrap_or_default();
+    let flip_tip = if flipped.is_none() && current == Action::ContinuousArc && end.is_some_and(|(_, direction)| direction.is_some()) {
+        tl!("A continuous arc follows the incoming direction and has only one side")
+    } else {
+        tl!("Flip Arc (C)")
+    };
     let key = (uid, end.is_some());
     let mut local = app.ui.quick_pen_bar_place.for_key(key);
     let before = local;
@@ -104,8 +110,13 @@ fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
         if let Some(action) = Segmented::new(tl!("Action"), Bind::given(current), &entries).show(ui).value() {
             run = Some(("tool.setOption", json!({"key": "action", "value": action.name()})));
         }
-        let flip_arc = IconButton::new(IconSpec::svg(IconId::new("flip-horizontal-2"))).label(tl!("Flip Arc")).enabled(flip).show(ui);
-        if flip_arc.clicked() {
+        let flip_arc = ToggleButton::new(tl!("Flip Arc"), Bind::given(flipped.unwrap_or_default()))
+            .icon(IconSpec::svg(IconId::new("flip-horizontal-2")))
+            .icon_only()
+            .tooltip(flip_tip)
+            .enabled(flipped.is_some())
+            .show(ui);
+        if flip_arc.clicks != 0 {
             run = Some(("tool.quickPen.flipArc", json!({})));
         }
     });
