@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 mod profile_picker;
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
 
-use craft::behavior::{ColumnWidth, EditEvent, GestureId, IconId, Mixed};
+use craft::behavior::{Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
@@ -426,10 +426,11 @@ static BLANK_WEIGHT_STOPS: [f64; 2] = [0.25, 0.5];
 
 /// The weight field (Stroke panel, Control bar, Properties panel): Units > Stroke, the presets list, step arrows and
 /// scrubbing by its label, blank when mixed. A plain step stops at each preset (0.52 pt goes down to 0.5 pt, not to
-/// 0 pt); Shift or Page steps the grid by ten.
+/// 0 pt); Shift or Page steps the grid by ten. The field is as wide as the widest weight its range holds in the stroke
+/// unit ("352.7778 mm"), so every weight shows whole with its unit.
 // PLAN: the sheet names `NumberField<'static, f64>`; `NumberField::length` takes `Option<f64>`.
 pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>, target: &EditTarget) -> NumberField<'static> {
-    let field = steps_weight(app, weight, target);
+    let field = steps_weight(app, weight, target, None).sizing(Sizing::Content);
     match weight_ladder(app) {
         Some(l) => field.presets(&l.rows),
         None => field,
@@ -536,21 +537,41 @@ pub(crate) fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     sink.0.finish()
 }
 
-/// [`weight_number`] without the presets list: a plain step still stops at each preset.
-pub(crate) fn steps_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
+/// [`weight_number`] without the presets list. A plain step stops at each preset unless it already reads as that preset.
+pub(crate) fn steps_weight(
+    app: &VectorcraftApp,
+    weight: Option<f64>,
+    target: &impl egui::AsIdSalt,
+    compact_decimals: Option<fn(f64, f64) -> usize>,
+) -> NumberField<'static> {
     let unit = app.session.stroke_unit();
-    let lengths =
-        crate::fields::bare_points(LengthUnits::new(UnitKind::Points, shown_kind(unit), 72.0), app.session.prefs.numbers_without_units_are_points);
+    let shown = shown_kind(unit);
+    let lengths = crate::fields::bare_points(LengthUnits::new(UnitKind::Points, shown, 72.0), app.session.prefs.numbers_without_units_are_points);
     let ladder = weight_ladder(app);
     let field = NumberField::length(tl!("Weight"), Bind::given(weight), lengths)
         .range(0.0..=1000.0)
         .step_arrows(StepArrows::Leading)
         .scrub_by_label()
         .edit_target(target);
+    let step_unit = if compact_decimals.is_some() && shown == UnitKind::Points { Unit::Points } else { unit };
+    let one_point = step_unit.from_pt(1.0);
+    let compact_decimals = compact_decimals.filter(|_| weight.is_some()).map(|decimals| move |shown| decimals(shown, one_point));
+    let field = match (weight, compact_decimals) {
+        (Some(pt), Some(decimals)) => field.max_decimals(decimals(step_unit.from_pt(pt))).scrub_decimals(8),
+        _ => field,
+    };
     // The stepper steps the number the field shows; the ladders are in points.
     let in_points = move |stops: &'static [f64], blank: bool| {
-        let step = crate::fields::stops_stepper(1.0, stops, move |pt| unit.format(pt));
-        move |from: f64, direction: i32, scale: f64| unit.from_pt(step(if blank { stops[0] } else { unit.to_pt(from) }, direction, scale))
+        // The unit and locale are the same for both values, so compare their numbers in the codec's default locale.
+        let step = crate::fields::stops_stepper(1.0, stops, move |pt| {
+            if let Some(decimals) = compact_decimals {
+                let shown = step_unit.from_pt(pt);
+                NumberCodec::new(Default::default(), decimals(shown)).format(&Some(shown))
+            } else {
+                unit.format(pt)
+            }
+        });
+        move |from: f64, direction: i32, scale: f64| step_unit.from_pt(step(if blank { stops[0] } else { step_unit.to_pt(from) }, direction, scale))
     };
     match ladder {
         // A blank weight (the selected objects differ) steps in points from 0.25 pt, whatever the unit's ladder: up
@@ -1227,6 +1248,48 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+
+    /// The weight field shows its whole value and unit in the Appearance panel's stroke row, the Stroke panel, the
+    /// Properties panel (each at the narrowest panel width) and the Control bar: 1 pt in millimeters (four decimals in
+    /// the full-size fields), the range's widest weight in millimeters and in picas, and an inch weight, at UI scales 1
+    /// and 2.
+    #[test]
+    fn the_weight_field_shows_its_whole_value_and_unit() {
+        use crate::panel_docking::PANEL_MIN_WIDTH;
+        type Draw = fn(&mut VectorcraftApp, &mut Ui);
+        let views: [(&str, Draw, f32); 4] = [
+            ("Appearance", crate::panels::appearance::show, PANEL_MIN_WIDTH),
+            ("Stroke", show, PANEL_MIN_WIDTH),
+            ("Properties", crate::panels::properties::show, PANEL_MIN_WIDTH),
+            ("Control bar", crate::chrome::control_bar, 1600.0),
+        ];
+        for (unit, weight) in [("millimeters", 1.0), ("millimeters", 1000.0), ("picas", 1000.0), ("inches", 1.0)] {
+            for (view, draw, width) in views {
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+                app.run("select.set", json!({ "ids": [id] })).unwrap();
+                app.session.prefs.units_stroke = unit.into();
+                app.run("stroke.set", json!({"weight": weight})).unwrap();
+                let mut panel = Panel::new(app, draw);
+                panel.room(egui::vec2(width, 900.0)).frame();
+                for scale in [1.0, 2.0] {
+                    panel.paint_at(scale);
+                    let role = craft::ui::contract::Role::SPIN_BUTTON;
+                    let value = panel.value_role("Weight", role).unwrap_or_else(|| panic!("{view} shows a weight"));
+                    let field = panel.rect_role("Weight", role);
+                    let runs = panel.painted_runs(&value);
+                    assert!(!runs.is_empty(), "{view} paints {value:?} at scale {scale}");
+                    for (run, clip, elided) in runs {
+                        let at = format!("{view}'s {value:?} at scale {scale}: run {run:?}, clip {clip:?}, field {field:?}");
+                        assert!(!elided, "{at} is not cut to an ellipsis");
+                        assert!(run.right() <= clip.right() + 0.5 && run.left() >= clip.left() - 0.5, "{at} shows whole");
+                        assert!(field.contains_rect(run.shrink(0.5)), "{at} stands inside its field");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn paint_digest_tracks_stroke_width() {
