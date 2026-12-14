@@ -1,5 +1,5 @@
 //! Reads the ICC profile of the display that shows most of the main window, for Preferences ›
-//! Performance › Use Monitor Profile for Canvas, and hands it to [`DisplayProfile::report`].
+//! User Interface › Use Monitor Profile for Canvas, and hands it to [`DisplayProfile::report`].
 //!
 //! - Windows: the display's default profile for its standard color mode. A display with Advanced
 //!   Color on (HDR or Automatic Color Management) is converted by Windows, and nothing is read.
