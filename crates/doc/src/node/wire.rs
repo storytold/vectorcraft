@@ -97,7 +97,16 @@ impl Serialize for Node {
         field!("shaper", &e.shaper);
         // A generated art object's art, written while this lives, holds plain art only.
         let _inside = generated.map(|_| crate::generated::Inside::enter());
-        field!("kind", &self.kind);
+        let kind = if e.clipping && matches!(self.kind, NodeKind::Path { clipping: false, .. }) {
+            let mut kind = self.kind.clone();
+            if let NodeKind::Path { clipping, .. } = &mut kind {
+                *clipping = true;
+            }
+            std::borrow::Cow::Owned(kind)
+        } else {
+            std::borrow::Cow::Borrowed(&self.kind)
+        };
+        field!("kind", kind.as_ref());
         field!("graphic_style", &e.graphic_style);
         field!("attrs", &e.attrs);
         field!("slice", &e.slice);
@@ -536,7 +545,15 @@ impl From<NodeWire> for Node {
             image_quad,
             embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
+            // Non-path clipping marks are restored by the containing mask on read.
+            clipping: false,
         };
+        if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
+            && let Some(mask) = children.first_mut()
+            && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
+        {
+            std::sync::Arc::make_mut(mask).set_clipping_path(true);
+        }
         Node {
             id: w.id,
             name: w.name,
