@@ -1,40 +1,48 @@
 //! Remove physical-width bridges from a closed contour while keeping its original curves on either side.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2};
-use vectorcraft_color::{Color, GradientKind, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, Dash, LineCap, LineJoin, Node, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
 use vectorcraft_render::effects::{
     draws_effects,
     stroke::{line_outline, round_cap_support},
 };
 
-use super::DEFAULT_CUT_STROKE_WIDTH;
+use super::{DEFAULT_CUT_STROKE_WIDTH, stroke_has_geometry};
 
 const ACCURACY: f64 = 1e-6;
 const MAX_BRIDGES: usize = 512;
 const OUTLINE_TOL: f64 = 1e-4;
-// Bound geometry checks per layout. A command tries at most two layouts before making copies.
+// Bound geometry and paint checks per layout. The command tries at most two layouts.
 const MAX_PAINT_CHECKS: usize = 262_144;
-const COMPLEX_PAINT: &str = "the stroke geometry is too complex to check the bridges";
+const COMPLEX_PAINT: &str = "the stroke coverage is too complex to check the bridges";
 const CAPS_CLOSE: &str = "the stroke caps can close a painted bridge";
 const CAP_TOUCHES_BODY: &str = "a stroke cap touches the neighboring stroke across a bridge";
+const STROKE_COVERS_GAP: &str = "a retained stroke covers the center of a painted bridge";
 const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
 
-pub(super) struct StrokeEnd {
+pub(super) struct StrokeEnd<'a> {
     cap: LineCap,
     left: f64,
     right: f64,
     join: LineJoin,
     miter_limit: f64,
     profiled: bool,
+    center_gradient: Option<&'a GradientPaint>,
 }
 
 /// Validate paint that survives opening the contour, including any stroke that replaces its fill.
-pub(super) fn collect_stroke_ends(node: &Node, remove_fills: bool, ends: &mut Vec<StrokeEnd>) -> Result<Option<StrokeLayer>, &'static str> {
+pub(super) fn collect_stroke_ends<'a>(
+    node: &'a Node,
+    remove_fills: bool,
+    paint_follows_cut: bool,
+    ends: &mut Vec<StrokeEnd<'a>>,
+) -> Result<Option<StrokeLayer>, &'static str> {
     let appearance = &node.appearance;
     let top_fill = appearance.items.iter().rev().find_map(|item| match item {
         AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && paint_can_draw(&fill.paint, false) => Some(&fill.paint),
@@ -52,21 +60,18 @@ pub(super) fn collect_stroke_ends(node: &Node, remove_fills: bool, ends: &mut Ve
     {
         return Err("bridges need a cut path without live effects");
     }
-    let mut strokes = appearance
+    let strokes = appearance
         .painted_strokes()
-        .filter(|stroke| stroke.width > 0.0 && stroke.opacity > 0.0 && paint_can_draw(&stroke.paint, stroke.path_gradient().is_some()))
-        .peekable();
-    let has_drawn_stroke = strokes.peek().is_some();
+        .filter(|stroke| stroke.opacity > 0.0 && stroke_has_geometry(stroke) && paint_can_draw(&stroke.paint, stroke.path_gradient().is_some()));
+    let previous_ends = ends.len();
     for stroke in strokes {
-        let end = stroke_end(stroke)?;
-        if end.left > 0.0 || end.right > 0.0 {
-            ends.push(end);
-        }
+        let gradient = paint_follows_cut && stroke.path_gradient().is_none();
+        ends.push(stroke_end(stroke, gradient.then(|| center_gradient(&stroke.paint)).flatten())?);
     }
-    if remove_fills && !has_drawn_stroke {
+    if remove_fills && ends.len() == previous_ends {
         let paint = top_fill.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
         let stroke = StrokeLayer::new(paint, DEFAULT_CUT_STROKE_WIDTH);
-        ends.push(stroke_end(&stroke)?);
+        ends.push(stroke_end(&stroke, top_fill.and_then(center_gradient))?);
         return Ok(Some(stroke));
     }
     Ok(None)
@@ -89,7 +94,17 @@ fn paint_can_draw(paint: &Paint, path_gradient: bool) -> bool {
     }
 }
 
-fn stroke_end(stroke: &StrokeLayer) -> Result<StrokeEnd, &'static str> {
+fn center_gradient(paint: &Paint) -> Option<&GradientPaint> {
+    // Across gradients, freeform fields and tiles need separate sampling.
+    match paint {
+        Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform && g.gradient.stops.iter().any(|stop| stop.opacity == 0.0) => {
+            Some(g.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPaint>) -> Result<StrokeEnd<'a>, &'static str> {
     if stroke.brush.is_some() || stroke.start_arrow.is_some() || stroke.end_arrow.is_some() {
         return Err("bridges need a cut path without brushes or arrowheads");
     }
@@ -120,10 +135,11 @@ fn stroke_end(stroke: &StrokeLayer) -> Result<StrokeEnd, &'static str> {
         join: stroke.join,
         miter_limit: if stroke.join == LineJoin::Miter { stroke.miter_limit } else { 0.0 },
         profiled: stroke.profile.is_some(),
+        center_gradient,
     })
 }
 
-impl StrokeEnd {
+impl StrokeEnd<'_> {
     fn cap(&self, outward: Vec2, at_start: bool) -> Cap {
         // In the cap frame the tangent points away from the span. Reversing it at a start
         // also reverses the normal, so the right width comes first there.
@@ -152,6 +168,12 @@ struct Cap {
 }
 
 impl Cap {
+    fn nearby_bounds(&self, endpoint: Point) -> Rect {
+        // A square cap's half-diagonal bounds the reach of all supported cap styles.
+        let radius = self.first.max(self.last).hypot(self.first.midpoint(self.last)) + ACCURACY;
+        Rect::new(endpoint.x - radius, endpoint.y - radius, endpoint.x + radius, endpoint.y + radius)
+    }
+
     fn support(&self, direction: Vec2) -> Vec2 {
         let edge = self.side * if direction.dot(self.side) >= 0.0 { self.first } else { -self.last };
         match self.style {
@@ -212,17 +234,117 @@ impl PaintChecks {
     }
 }
 
+struct RetainedSpan {
+    path: BezPath,
+    first: PathSeg,
+    last: PathSeg,
+}
+
+struct StrokeBody<'a> {
+    style: StrokeLayer,
+    paint: CenterPaint<'a>,
+}
+
+// None means at least one stroke paints everywhere or needs a geometric coverage check.
+struct CenterPaint<'a>(Option<Vec<&'a GradientPaint>>);
+
+fn group_strokes<'s, 'a, K: Eq + Hash>(strokes: &'s [StrokeEnd<'a>], key: impl Fn(&StrokeEnd<'a>) -> K) -> Vec<(&'s StrokeEnd<'a>, CenterPaint<'a>)> {
+    let mut indices = HashMap::new();
+    let mut groups: Vec<(&StrokeEnd<'_>, CenterPaint<'_>)> = Vec::new();
+    for stroke in strokes {
+        let index = *indices.entry(key(stroke)).or_insert(groups.len());
+        let gradient = stroke.center_gradient;
+        if let Some((_, paint)) = groups.get_mut(index) {
+            match (&mut paint.0, gradient) {
+                (Some(gradients), Some(gradient)) => gradients.push(gradient),
+                (_, None) => paint.0 = None,
+                (None, Some(_)) => {}
+            }
+        } else {
+            groups.push((stroke, CenterPaint(gradient.map(|g| vec![g]))));
+        }
+    }
+    groups
+}
+
+fn stroke_bodies<'a>(strokes: &[StrokeEnd<'a>]) -> Vec<StrokeBody<'a>> {
+    group_strokes(strokes, |s| (s.left.to_bits(), s.right.to_bits(), s.profiled, s.join, s.miter_limit.to_bits()))
+        .into_iter()
+        .map(|(stroke, paint)| StrokeBody { style: stroke.body_style(), paint })
+        .collect()
+}
+
+impl CenterPaint<'_> {
+    fn paints_center(&self, center: Point, checks: &mut PaintChecks) -> Result<bool, &'static str> {
+        let Some(gradients) = &self.0 else { return Ok(true) };
+        for g in gradients {
+            checks.spend(g.gradient.stops.len())?;
+            if gradient_paints_center(g, center) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn gradient_paints_center(g: &GradientPaint, center: Point) -> bool {
+    let Some(geom) = g.geom else { return true };
+    let kind = g.gradient.kind;
+    let period = geom.length() / f64::from(g.gradient.painted_spread().1);
+    // Leave degenerate vectors to the geometric check. The renderer substitutes a minimum
+    // vector or radius and clamps the radial aspect in these cases.
+    if !period.is_finite()
+        || (kind == GradientKind::Linear && period < 1e-9)
+        || (kind == GradientKind::Radial && (period < 1e-6 || geom.aspect < 1e-3))
+    {
+        return true;
+    }
+    let t = g.gradient.spread_param(geom.param_at(kind, center)) as f32;
+    if !t.is_finite() {
+        return true;
+    }
+    let (_, opacity) = g.gradient.sample_with(t, |a, _, _| *a);
+    opacity != 0.0
+}
+
+struct GapCenters {
+    by_x: Vec<Point>,
+    by_y: Vec<Point>,
+}
+
+impl GapCenters {
+    fn new(centers: &[Point]) -> Self {
+        let mut by_x = centers.to_vec();
+        let mut by_y = centers.to_vec();
+        by_x.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        by_y.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+        Self { by_x, by_y }
+    }
+
+    fn candidates(&self, bounds: Rect) -> &[Point] {
+        fn in_range(points: &[Point], min: f64, max: f64, coord: impl Fn(&Point) -> f64) -> &[Point] {
+            let points = &points[points.partition_point(|p| coord(p) < min)..];
+            &points[..points.partition_point(|p| coord(p) <= max)]
+        }
+        // On a long straight edge many centers share one coordinate. Use the axis
+        // that yields fewer candidates so the work budget follows the local geometry.
+        let by_x = in_range(&self.by_x, bounds.x0, bounds.x1, |p| p.x);
+        let by_y = in_range(&self.by_y, bounds.y0, bounds.y1, |p| p.y);
+        if by_x.len() <= by_y.len() { by_x } else { by_y }
+    }
+}
+
 fn validate_painted_gaps(
     path: &BezPath,
-    strokes: &[StrokeEnd],
+    gap_centers: &[Point],
+    strokes: &[StrokeEnd<'_>],
     single_span_bodies: Option<&[BezPath; 2]>,
     checks: &mut PaintChecks,
 ) -> Result<(), &'static str> {
     if strokes.is_empty() {
         return Ok(());
     }
-    let mut seen_caps = HashSet::new();
-    let caps: Vec<_> = strokes.iter().filter(|s| seen_caps.insert((s.cap, s.left.to_bits(), s.right.to_bits()))).collect();
+    let caps = group_strokes(strokes, |s| (s.cap, s.left.to_bits(), s.right.to_bits()));
     let spans: Vec<_> = subpaths(path)
         .into_iter()
         .filter_map(|(range, _)| {
@@ -230,68 +352,120 @@ fn validate_painted_gaps(
             let mut segments = kurbo::segments(elements.iter().copied()).filter(has_length);
             let first = segments.next()?;
             let last = segments.last().unwrap_or(first);
-            Some((elements, first, last))
+            Some(RetainedSpan { path: BezPath::from_vec(elements.to_vec()), first, last })
         })
         .collect();
     checks.spend(spans.len().saturating_mul(caps.len().saturating_pow(2)))?;
-    let mut seen_bodies = HashSet::new();
-    let bodies: Vec<_> =
-        strokes.iter().filter(|s| seen_bodies.insert((s.left.to_bits(), s.right.to_bits(), s.profiled, s.join, s.miter_limit.to_bits()))).collect();
+    let bodies = stroke_bodies(strokes);
     // Each body needs at least one check at both ends of every gap.
     if spans.len().saturating_mul(bodies.len()).saturating_mul(2) > checks.0 {
         return Err(COMPLEX_PAINT);
     }
-    let bodies: Vec<_> = bodies.into_iter().map(StrokeEnd::body_style).collect();
-    for ((before_path, _, before), (after_path, after, _)) in spans.iter().zip(spans.iter().cycle().skip(1)) {
-        let gap = after.start() - before.end();
-        let before_caps: Vec<_> = caps.iter().map(|stroke| stroke.cap(tangent(before, 1.0), false)).collect();
-        let after_caps: Vec<_> = caps.iter().map(|stroke| stroke.cap(-tangent(after, 0.0), true)).collect();
+    let centers = GapCenters::new(gap_centers);
+    let neighboring_centers = single_span_bodies.is_none().then_some(&centers);
+    let mut covered = false;
+    for (before, after) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+        let gap = after.first.start() - before.last.end();
+        let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(tangent(&before.last, 1.0), false)).collect();
+        let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(-tangent(&after.first, 0.0), true)).collect();
         if before_caps.iter().any(|a| after_caps.iter().any(|b| convex_shapes_touch(gap, |d| a.support(d) - b.support(-d)))) {
             return Err(CAPS_CLOSE);
         }
-        let neighboring_bodies;
-        let [after_body, before_body] = if let Some(halves) = single_span_bodies {
-            halves
-        } else {
-            neighboring_bodies = [BezPath::from_vec(after_path.to_vec()), BezPath::from_vec(before_path.to_vec())];
-            &neighboring_bodies
-        };
-        check_neighboring_body(before.end(), &before_caps, after_body, &bodies, checks)?;
-        check_neighboring_body(after.start(), &after_caps, before_body, &bodies, checks)?;
+        if !covered {
+            covered = caps_cover_center(before.last.end(), &before_caps, &caps, &centers, checks)?
+                || caps_cover_center(after.first.start(), &after_caps, &caps, &centers, checks)?;
+        }
+        let [after_body, before_body] = single_span_bodies.map_or([&after.path, &before.path], |[after, before]| [after, before]);
+        // Every full span is checked once against all gap centers using an outline already
+        // needed for the neighboring cap. A single span needs its unsplit outline separately.
+        covered |= check_body(after_body, &bodies, Some((before.last.end(), &before_caps)), neighboring_centers, checks)?;
+        check_body(before_body, &bodies, Some((after.first.start(), &after_caps)), None, checks)?;
     }
-    Ok(())
+    if single_span_bodies.is_some()
+        && let Some(span) = spans.first()
+    {
+        covered |= check_body(&span.path, &bodies, None, Some(&centers), checks)?;
+    }
+    if covered { Err(STROKE_COVERS_GAP) } else { Ok(()) }
 }
 
-fn check_neighboring_body(
+fn caps_cover_center(
     endpoint: Point,
     caps: &[Cap],
-    path: &BezPath,
-    bodies: &[StrokeLayer],
+    styles: &[(&StrokeEnd<'_>, CenterPaint<'_>)],
+    centers: &GapCenters,
     checks: &mut PaintChecks,
-) -> Result<(), &'static str> {
-    for stroke in bodies {
+) -> Result<bool, &'static str> {
+    for (cap, (_, paint)) in caps.iter().zip(styles).filter(|(cap, _)| cap.style != LineCap::Butt) {
+        let bounds = cap.nearby_bounds(endpoint);
+        let candidates = centers.candidates(bounds);
+        checks.spend(candidates.len())?;
+        for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
+            if convex_shapes_touch(center - endpoint, |d| cap.support(d)) && paint.paints_center(center, checks)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_body(
+    path: &BezPath,
+    bodies: &[StrokeBody<'_>],
+    cap_check: Option<(Point, &[Cap])>,
+    centers: Option<&GapCenters>,
+    checks: &mut PaintChecks,
+) -> Result<bool, &'static str> {
+    let mut covered = false;
+    for body in bodies {
         checks.spend(path.elements().len())?;
-        // Butt ends cover the retained body and joins. The actual caps were checked separately.
-        let outline = line_outline(path, stroke, stroke.width, OUTLINE_TOL);
+        // Butt ends cover the retained body and joins. The actual caps are tested separately.
+        let outline = line_outline(path, &body.style, body.style.width, OUTLINE_TOL);
         checks.spend(outline.elements().len())?;
         let bounds = kurbo::Shape::bounding_box(&outline);
-        for cap in caps {
-            checks.spend(1)?;
-            // A square cap's half-diagonal is the greatest possible reach for these styles.
-            let radius = cap.first.max(cap.last).hypot(cap.first.midpoint(cap.last)) + ACCURACY;
-            let near = Rect::new(endpoint.x - radius, endpoint.y - radius, endpoint.x + radius, endpoint.y + radius);
-            if !bounds.overlaps(near) {
-                continue;
-            }
-            checks.spend(outline.elements().len())?;
-            // The cap's origin can lie wholly within the body without crossing its boundary.
-            if kurbo::Shape::winding(&outline, endpoint) != 0 {
+        if let Some((endpoint, caps)) = cap_check {
+            check_caps_against_body(endpoint, caps, &outline, bounds, checks)?;
+        }
+        if !covered && let Some(centers) = centers {
+            covered = outline_covers_center(&outline, bounds, centers, body, checks)?;
+        }
+    }
+    Ok(covered)
+}
+
+fn outline_covers_center(
+    outline: &BezPath,
+    bounds: Rect,
+    centers: &GapCenters,
+    body: &StrokeBody<'_>,
+    checks: &mut PaintChecks,
+) -> Result<bool, &'static str> {
+    let candidates = centers.candidates(bounds);
+    checks.spend(candidates.len())?;
+    for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
+        checks.spend(outline.elements().len())?;
+        if kurbo::Shape::winding(outline, center) != 0 && body.paint.paints_center(center, checks)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_caps_against_body(endpoint: Point, caps: &[Cap], outline: &BezPath, bounds: Rect, checks: &mut PaintChecks) -> Result<(), &'static str> {
+    for cap in caps {
+        checks.spend(1)?;
+        let near = cap.nearby_bounds(endpoint);
+        if !bounds.overlaps(near) {
+            continue;
+        }
+        checks.spend(outline.elements().len())?;
+        // The cap's origin can lie wholly within the body without crossing its boundary.
+        if kurbo::Shape::winding(outline, endpoint) != 0 {
+            return Err(CAP_TOUCHES_BODY);
+        }
+        for segment in outline.segments().filter(|segment| segment.bounding_box().inflate(ACCURACY, ACCURACY).overlaps(near)) {
+            if cap_touches_curve(endpoint, cap, segment, checks, 0)? {
                 return Err(CAP_TOUCHES_BODY);
-            }
-            for segment in outline.segments().filter(|segment| segment.bounding_box().inflate(ACCURACY, ACCURACY).overlaps(near)) {
-                if cap_touches_curve(endpoint, cap, segment, checks, 0)? {
-                    return Err(CAP_TOUCHES_BODY);
-                }
             }
         }
     }
@@ -353,7 +527,7 @@ pub(super) struct Bridges {
 }
 
 impl Bridges {
-    pub(super) fn cut(&self, contour: &PathData, stroke_ends: &[StrokeEnd]) -> Result<PathData, &'static str> {
+    pub(super) fn cut(&self, contour: &PathData, stroke_ends: &[StrokeEnd<'_>]) -> Result<PathData, &'static str> {
         let [shape] = contour.subpaths.as_slice() else { return Err("choose one closed contour for bridges") };
         if !shape.closed {
             return Err("choose one closed contour for bridges");
@@ -393,7 +567,7 @@ impl Bridges {
         let extremes = extreme_centers(&segments, total, count);
         let centers = self.subdivide_extremes(&extremes, total, count, roundoff)?;
         match self.cut_at_centers(&segments, total, &centers, stroke_ends) {
-            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | COMPLEX_PAINT) if centers.len() > extremes.len() => {
+            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | STROKE_COVERS_GAP | COMPLEX_PAINT) if centers.len() > extremes.len() => {
                 // Midpoints can move a bridge off a corner or cut away geometry that made the
                 // first layout too complex to validate. Each layout has its own paint budget.
                 let centers = self.midpoint_centers(extremes, total, count, roundoff)?;
@@ -403,7 +577,13 @@ impl Bridges {
         }
     }
 
-    fn cut_at_centers(&self, segments: &[MeasuredSegment], total: f64, centers: &[f64], stroke_ends: &[StrokeEnd]) -> Result<PathData, &'static str> {
+    fn cut_at_centers(
+        &self,
+        segments: &[MeasuredSegment],
+        total: f64,
+        centers: &[f64],
+        stroke_ends: &[StrokeEnd<'_>],
+    ) -> Result<PathData, &'static str> {
         let mut output = BezPath::new();
         let mut single_span_bodies = None;
         for (i, center) in centers.iter().enumerate() {
@@ -424,7 +604,10 @@ impl Bridges {
                 single_span_bodies = Some(halves);
             }
         }
-        validate_painted_gaps(&output, stroke_ends, single_span_bodies.as_ref(), &mut PaintChecks(MAX_PAINT_CHECKS))?;
+        // Check the measured midpoint of each removed arc against all retained strokes.
+        // Checking at the endpoints would count each end's own attached stroke as contact.
+        let gap_centers: Vec<_> = centers.iter().map(|&at| point_at_length(segments, at.rem_euclid(total))).collect();
+        validate_painted_gaps(&output, &gap_centers, stroke_ends, single_span_bodies.as_ref(), &mut PaintChecks(MAX_PAINT_CHECKS))?;
         Ok(PathData::from_bezpath(&output))
     }
 
@@ -476,6 +659,12 @@ impl Bridges {
             centers.insert(centers.partition_point(|old| *old < at), at);
         }
     }
+}
+
+fn point_at_length(segments: &[MeasuredSegment], distance: f64) -> Point {
+    let index = segments.partition_point(|(at, _, _)| *at <= distance).saturating_sub(1);
+    let (at, length, segment) = segments[index];
+    segment.eval(segment.inv_arclen((distance - at).min(length), ACCURACY))
 }
 
 fn extreme_centers(segments: &[MeasuredSegment], total: f64, count: usize) -> Vec<f64> {

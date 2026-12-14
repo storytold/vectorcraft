@@ -389,7 +389,7 @@ mod tests {
         assert!(h.state().object_dialogs.step.is_none());
     }
 
-#[test]
+    #[test]
     fn cut_stroke_picker_requires_a_named_layer() {
         let mut h = start(two_documents());
         open(h.state_mut());

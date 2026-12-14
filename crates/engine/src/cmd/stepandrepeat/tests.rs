@@ -283,7 +283,10 @@ fn each_cut_contour_leaves_four_real_bridges_of_measured_width() {
     })
     .unwrap();
     let r = s.execute(CMD, &json!({"columns": 2, "cutId": cut, "bridges": {"count": 4, "width": 2.25, "placement": "extremes"}})).unwrap();
-    for id in r["ids"].as_array().unwrap() {
+    let [original, copy] = r["ids"].as_array().unwrap().as_slice() else { panic!("expected the original and one copy") };
+    assert_eq!(original, &json!(cut));
+    assert_ne!(copy, original);
+    for id in [original, copy] {
         let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         let contour = node.path_data().unwrap();
         assert_eq!(contour.subpaths.len(), 4, "one open cut span lies between each pair of bridges");
@@ -297,6 +300,53 @@ fn each_cut_contour_leaves_four_real_bridges_of_measured_width() {
             let gap = left.anchors.last().unwrap().p.distance(right.anchors.first().unwrap().p);
             assert!((gap - 2.25).abs() < 1e-6, "each bridge spans 2.25 points on its straight edge, got {gap}");
         }
+    }
+}
+
+#[test]
+fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
+    use vectorcraft_doc::{Effect, WidthProfile};
+
+    for (right, override_paint) in [(0.0, false), (1.0, false), (0.0, true), (1.0, true)] {
+        let (mut s, cut) = setup();
+        let id = NodeId(cut);
+        let fill = Paint::solid(Color::from_hex("#123456").unwrap());
+        s.edit("Set the profiled cut stroke", |doc, _| {
+            let node = doc.node_mut(id).unwrap();
+            node.appearance = vectorcraft_doc::Appearance::basic(fill.clone(), Paint::solid(Color::BLACK), 1.0).into();
+            let stroke = node.appearance.stroke_mut().unwrap();
+            stroke.profile = Some(WidthProfile { points: vec![(0.0, 0.0, right)] });
+            stroke.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+            Ok(())
+        })
+        .unwrap();
+        let mut params = json!({"cutId": cut, "bridges": {"count": 4, "width": 2.25, "placement": "extremes"}});
+        if override_paint {
+            params["cutLayer"] = json!("Die Cut");
+            params["cutStroke"] = json!({"color": "#ff00ff"});
+        }
+        let steps = undo_steps(&s);
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without live effects"));
+        assert_eq!(undo_steps(&s), steps);
+        assert!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].closed);
+        s.edit("Hide the stroke effect", |doc, _| {
+            doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().effects[0].visible = false;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &params).unwrap();
+        let node = s.doc().unwrap().doc.node(id).unwrap();
+        let stroke = node.appearance.stroke().unwrap();
+        assert!(!node.appearance.has_visible_fill());
+        assert_eq!(stroke.profile.is_some(), right > 0.0);
+        let color = if override_paint {
+            "#ff00ff"
+        } else if right > 0.0 {
+            "#000000"
+        } else {
+            "#123456"
+        };
+        assert_eq!(stroke.paint.color().unwrap().to_hex(), color);
     }
 }
 
@@ -990,6 +1040,316 @@ fn cut_bridges_refuse_caps_that_touch_the_neighboring_stroke_body() {
 }
 
 #[test]
+fn cut_bridges_reject_projecting_caps_covering_the_gap_center() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::LineCap;
+
+    for (count, cap, clear_paint, accepted) in
+        [(1, LineCap::Square, false, false), (2, LineCap::Round, false, false), (1, LineCap::Butt, false, true), (2, LineCap::Square, true, true)]
+    {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Set the stepped cut contour", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            // Shift the seam a quarter perimeter for two bridges to keep one centered on the step.
+            let svg = if count == 1 { "M-10 8V0H-0.5V-2H0V10H-10Z" } else { "M-7 0H-0.5V-2H0V10H-10V0Z" };
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+            let paint = if clear_paint {
+                let mut gradient = GradientPaint::new(Gradient {
+                    stops: [(0.0, 1.0), (0.9, 0.0), (1.0, 0.0)]
+                        .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                        .to_vec(),
+                    ..Gradient::default()
+                });
+                gradient.pin(Rect::new(-10.0, 0.0, 0.0, 10.0));
+                Paint::Gradient(Box::new(gradient))
+            } else {
+                Paint::solid(Color::BLACK)
+            };
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { cap, ..StrokeLayer::new(paint, 3.0) })];
+            Ok(())
+        })
+        .unwrap();
+        // The bridge center is (0, 0). The cap at (-1, 0) reaches it without
+        // touching the opposite cap or stroke body.
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": {"count": count, "width": 10.0}}));
+        if accepted {
+            result.unwrap();
+            let spans = &s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths;
+            assert_eq!(spans.len(), count);
+            assert!(spans.iter().all(|span| !span.closed));
+        } else {
+            assert!(result.unwrap_err().to_string().contains("covers the center"), "{cap:?}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_reject_stroke_bodies_covering_the_gap_center() {
+    use craft_geom::kurbo::BezPath;
+
+    for (count, inherited, painted, clear) in [
+        (1, false, "M0 0H50V1H0Z", "M0 0H50V3H0Z"),
+        // With four bridges, the return edge is separated from the top gap by other cuts.
+        (4, true, "M0 0H50V20H40V1H10V20H0Z", "M0 0H50V20H40V3H10V20H0Z"),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let set_path = |s: &mut Session, svg| {
+            s.edit("Set the cut contour and stroke", |doc, _| {
+                let node = doc.node_mut(cut).unwrap();
+                *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+                node.appearance.items.clear();
+                let stroke_owner = if inherited { doc.ancestry(cut).unwrap()[0] } else { cut };
+                doc.node_mut(stroke_owner).unwrap().appearance.items =
+                    vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 3.0))];
+                Ok(())
+            })
+            .unwrap();
+        };
+        let params = json!({"bridges": {"count": count, "width": 10.0, "placement": "extremes"}});
+        set_path(&mut s, painted);
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(s.doc().unwrap().doc, before);
+        set_path(&mut s, clear);
+        s.execute(CMD, &params).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths.len(), count);
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_protected_source_containers_before_grouping() {
+    for command in ["object.clippingMask.make", "object.compoundShape.make"] {
+        let (mut s, cut) = setup();
+        let member = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [cut, member]})).unwrap();
+        let source = s.execute(command, &json!({})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        assert!(before.ancestry(NodeId(cut)).unwrap().contains(&NodeId(source)));
+        assert!(!before.ancestry(NodeId(art)).unwrap().contains(&NodeId(source)));
+        for cut_layer in [None, Some("Die Cut")] {
+            let mut params = json!({"cutId": cut, "columns": 2, "bridges": {"count": 4, "width": 2.25, "placement": "extremes"}});
+            if let Some(layer) = cut_layer {
+                params["cutLayer"] = json!(layer);
+            }
+            let error = s.execute(CMD, &params).expect_err(command).to_string();
+            assert!(error.contains("outside a clipped or live object") || error.contains("source container"), "{command}: {error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_check_the_parent_used_after_grouping() {
+    use craft_geom::kurbo::BezPath;
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let (source, destination) = s
+        .edit("Put the cut and artwork in separate groups", |doc, selection| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V1H0Z").unwrap());
+            node.appearance.items.clear();
+            let source = group_nodes(doc, &[cut])?;
+            let destination = group_nodes(doc, &[NodeId(art)])?;
+            doc.node_mut(destination).unwrap().appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 3.0))];
+            selection.set([cut, NodeId(art)]);
+            Ok((source, destination))
+        })
+        .unwrap();
+    let params = json!({"cutId": cut, "columns": 2, "gapX": 120.0, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+
+    s.edit("Move the inherited stroke to the source group", |doc, _| {
+        let paint = std::mem::take(&mut doc.node_mut(destination).unwrap().appearance.items);
+        doc.node_mut(source).unwrap().appearance.items = paint;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [source, art]})).unwrap();
+    assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let result = s.execute(CMD, &params).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let ids = result["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let group = NodeId(id.as_u64().unwrap());
+        assert!(doc.ancestry(group).unwrap().contains(&destination));
+        let children = doc.node(group).unwrap().children().unwrap();
+        assert!(!children[0].path_data().unwrap().subpaths[0].closed);
+    }
+    assert!(doc.node(source).unwrap().children().unwrap().is_empty());
+}
+
+#[test]
+fn cut_bridges_sample_placed_gradient_opacity_at_the_gap_center() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::LineCap;
+
+    for (extra_first, shifted_gradient) in [(None, false), (Some(false), false), (Some(true), false), (Some(false), true)] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let mut gradient = GradientPaint::new(Gradient {
+            stops: [(0.0, 1.0), (0.4, 0.0), (0.6, 0.0), (1.0, 1.0)]
+                .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                .to_vec(),
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 1.0));
+        let covering_paint = if shifted_gradient {
+            let mut shifted = gradient.clone();
+            shifted.transform(Affine::translate((25.0, 0.0)));
+            Paint::Gradient(Box::new(shifted))
+        } else {
+            Paint::solid(Color::BLACK)
+        };
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Set the cut contour and strokes", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V1H0Z").unwrap());
+            let stroke = |paint| AppearanceItem::Stroke(StrokeLayer { cap: LineCap::Butt, ..StrokeLayer::new(paint, 3.0) });
+            node.appearance.items = vec![stroke(paint.clone())];
+            if let Some(first) = extra_first {
+                node.appearance.items.insert(usize::from(!first), stroke(covering_paint));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"columns": 2, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
+        if extra_first.is_some() {
+            assert!(result.unwrap_err().to_string().contains("covers the center"));
+            assert_eq!(s.doc().unwrap().doc, before);
+        } else {
+            let result = result.unwrap();
+            let ids = result["ids"].as_array().unwrap();
+            assert_eq!(ids.len(), 2);
+            for id in ids {
+                let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+                let [span] = node.path_data().unwrap().subpaths.as_slice() else { panic!("expected one retained span") };
+                assert!(!span.closed);
+            }
+            assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), paint);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_keep_placed_gradient_coverage_in_the_paint_space() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_color::{Gradient, GradientPaint, GradientSpread, GradientStop};
+    use vectorcraft_doc::FillLayer;
+
+    for (inherited, fallback, columns, repeats, clear) in
+        [(false, false, 2, 3, true), (false, false, 1, 2, false), (true, false, 1, 1, true), (true, false, 2, 1, false), (false, true, 1, 3, true)]
+    {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let mut gradient = GradientPaint::new(Gradient {
+            spread: GradientSpread::Repeat,
+            repeats,
+            stops: [(0.0, 1.0), (0.4, 0.0), (0.6, 0.0), (1.0, 1.0)]
+                .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                .to_vec(),
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 1.0));
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Set the cut contour and stroke", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            let svg = if fallback { "M0 0H50V0.25H0Z" } else { "M0 0H50V1H0Z" };
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+            node.appearance.items.clear();
+            let owner = if inherited { doc.ancestry(cut).unwrap()[0] } else { cut };
+            let item = if fallback { AppearanceItem::Fill(FillLayer::new(paint)) } else { AppearanceItem::Stroke(StrokeLayer::new(paint, 3.0)) };
+            doc.node_mut(owner).unwrap().appearance.items = vec![item];
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"columns": columns, "gapX": 20.0, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
+        if clear {
+            assert_eq!(s.execute(CMD, &params).unwrap()["count"], columns);
+        } else {
+            let before = s.doc().unwrap().doc.clone();
+            assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_sample_inherited_gradients_in_a_copied_subtree() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let root = s
+        .edit("Place the cut under a painted group", |doc, selection| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V1H0Z").unwrap());
+            node.appearance.items.clear();
+            let mut gradient = GradientPaint::new(Gradient {
+                stops: [(0.0, 1.0), (0.4, 0.0), (0.6, 0.0), (1.0, 1.0)]
+                    .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                    .to_vec(),
+                ..Gradient::default()
+            });
+            gradient.pin(Rect::new(0.0, 0.0, 50.0, 1.0));
+            let owner = group_nodes(doc, &[cut])?;
+            let paint = Paint::Gradient(Box::new(gradient));
+            doc.node_mut(owner).unwrap().appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 3.0))];
+            let root = group_nodes(doc, &[owner])?;
+            selection.set([root]);
+            Ok(root)
+        })
+        .unwrap();
+    let params =
+        json!({"cutId": cut, "columns": 2, "gapX": 20.0, "rotate": "columns", "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
+    let result = s.execute(CMD, &params).unwrap();
+    let [original, copy] = result["ids"].as_array().unwrap().as_slice() else { panic!("expected two groups") };
+    assert_eq!(original.as_u64(), Some(root.0));
+    assert_ne!(original, copy);
+    for id in [original, copy] {
+        let root = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let owner = &root.children().unwrap()[0];
+        let node = &owner.children().unwrap()[0];
+        let path = node.path_data().unwrap();
+        let [span] = path.subpaths.as_slice() else { panic!("expected one retained span") };
+        assert!(!span.closed);
+        let Paint::Gradient(gradient) = owner.appearance.stroke_paint() else { panic!("expected inherited gradient") };
+        let geom = gradient.geom.unwrap();
+        let center = span.anchors.first().unwrap().p.midpoint(span.anchors.last().unwrap().p);
+        let t = geom.param_at(gradient.gradient.kind, center) as f32;
+        assert_eq!(gradient.gradient.sample_with(t, |a, _, _| *a).1, 0.0);
+    }
+}
+
+#[test]
 fn cut_bridges_bound_work_by_distinct_stroke_geometry() {
     use craft_geom::kurbo::BezPath;
     use vectorcraft_doc::{LineCap, StrokeLayer};
@@ -1191,15 +1551,65 @@ fn cut_bridges_refuse_stroke_styles_that_change_on_open_spans() {
 
 #[test]
 fn cut_bridges_ignore_non_drawing_strokes() {
-    use vectorcraft_doc::{Dash, StrokeLayer};
+    use vectorcraft_doc::{Arrowhead, Dash, StrokeLayer, WidthProfile};
 
     let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
     let mut dashed = solid.clone();
     dashed.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+    let zero = WidthProfile { points: vec![(0.0, 0.0, 0.0)] };
     for inherited in [false, true] {
         bridge_stroke_case(inherited, [solid.clone(), dashed.clone()], false);
         bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { width: 0.0, ..dashed.clone() }], true);
         bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { opacity: 0.0, ..dashed.clone() }], true);
+        bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { profile: Some(zero.clone()), ..dashed.clone() }], true);
+        let arrow = StrokeLayer { profile: Some(zero.clone()), end_arrow: Some(Arrowhead::Triangle), ..solid.clone() };
+        bridge_stroke_case(inherited, [solid.clone(), arrow], false);
+    }
+}
+
+#[test]
+fn cut_bridges_keep_zero_reach_gradient_rows_when_setting_cut_color() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{Effect, WidthProfile};
+
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    for has_lower_stroke in [false, true] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Add an unplaced gradient on a zero-reach stroke", |doc, _| {
+            let items = &mut doc.node_mut(cut).unwrap().appearance.items;
+            items.clear();
+            if has_lower_stroke {
+                items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.5)));
+            }
+            let mut stroke = StrokeLayer::new(gradient.clone(), 1.0);
+            stroke.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0)] });
+            stroke.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+            items.push(AppearanceItem::Stroke(stroke));
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "bridges": {"count": 4, "width": 2.25}});
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without live effects"));
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+
+        s.edit("Hide the gradient stroke's effect", |doc, _| {
+            doc.node_mut(cut).unwrap().appearance.stroke_mut().unwrap().effects[0].visible = false;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &params).unwrap();
+        let node = s.doc().unwrap().doc.node(cut).unwrap();
+        assert!(node.path_data().unwrap().subpaths.iter().all(|span| !span.closed));
+        let strokes: Vec<_> = node.appearance.painted_strokes().collect();
+        assert_eq!(strokes.len(), 2);
+        let (drawn, skipped) = if has_lower_stroke { (strokes[0], strokes[1]) } else { (strokes[1], strokes[0]) };
+        assert_eq!(drawn.paint.color().unwrap().to_hex(), "#ff00ff");
+        assert_eq!(skipped.paint, gradient);
+        assert_eq!(skipped.reach(), 0.0);
     }
 }
 

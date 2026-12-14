@@ -11593,16 +11593,23 @@ has one unturned column or row. The copies then stay on the pixel grid and the o
 their places against each other. The grid is one undo step, at most 10,000 cells, and the copies are selected. A grid
 whose new copies (every cell but the first) would hold more than 250,000 objects in all is refused; the count includes
 the art of opacity masks and the group made for a selection of several objects.
-A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
+For a single cell, the command adds no undo step if the artwork and selection stay the same and the command
+adds no bridges or cut layer output.
 
-To leave uncut bridges, pass `bridges` with `width` in points and either `count` (1–512) or `spacing` (the maximum
-center-to-center distance along the path in points). The default `placement: "even"` spaces bridges evenly around
-the contour. `placement: "extremes"` starts at the top, bottom, left, and right, then divides the intervals as needed.
+To leave uncut bridges, pass `bridges` with `width` measured in points along the original path and either `count`
+(1–512) or `spacing` (the maximum center-to-center distance along the path in points). The default
+`placement: "even"` spaces bridges evenly around the contour. `placement: "extremes"` starts with up to four
+positions at the top, bottom, left, and right, then divides the intervals as needed.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
 fills. If the path has no drawn stroke, it uses the topmost drawn fill's paint for a new stroke, or black if there
-is no drawn fill. The command skips fully transparent gradients when choosing a cut stroke. A gradient used for
-the new stroke must already have a fixed placement. The command rejects stroke geometry that can close the gaps or
-is too complex to check. Global Edit must be off.
+is no drawn fill. The command skips strokes with no painted reach and fully transparent gradients when
+choosing bridge paint. A gradient used for the new stroke must already have a fixed placement. Drawn strokes
+must be centered and undashed, with constant width. The command rejects caps that touch each other or the
+neighboring stroke across a gap, as well as stroke bodies and projecting caps that paint a gap's center.
+The cut must start outside clipped, masked, and live containers. The command checks inherited paint from the
+cut's final ancestry after grouping or on the destination cut layer. The center check accounts for transparent
+areas in placed stop gradients on the cut and in inherited gradients whose placement stays aligned with the cut.
+Stroke coverage that is too complex to check is refused. Global Edit must be off.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
