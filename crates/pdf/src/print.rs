@@ -538,7 +538,12 @@ impl<'a> Job<'a> {
 
 /// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
-    let job = Job::new(doc, set, false)?;
+    preview_for_output(doc, set, false)
+}
+
+/// The same preview with setting notes for the selected PDF or PostScript output.
+pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
+    let job = Job::new(doc, set, postscript)?;
     let sheets = job
         .sheets
         .iter()

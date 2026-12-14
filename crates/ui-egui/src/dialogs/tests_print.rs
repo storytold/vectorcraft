@@ -1496,6 +1496,26 @@ fn the_summary_names_its_pages_options_and_warnings() {
     }
 }
 
+#[test]
+fn print_summary_warnings_follow_the_output_format() {
+    let (mut app, _) = app();
+    app.run("print.setup", json!({"settings": {"graphics": {"fonts": "complete", "autoFlatness": false}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Summary"));
+
+    for (destination, warn_about_pdf) in [("PDF File", true), ("PostScript File", false), ("PDF File", true)] {
+        set(&mut app, "printer", json!(destination));
+        pump(&mut app);
+        let ctx = ctx(&app);
+        let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let warnings = nodes.iter().find(|(_, n)| n.label() == Some("Warnings")).and_then(|(_, n)| n.value()).unwrap();
+        assert_eq!(warnings.contains("PDF print embeds subsets"), warn_about_pdf, "{destination}: {warnings}");
+        assert_eq!(warnings.contains("a fixed flatness is not written"), warn_about_pdf, "{destination}: {warnings}");
+    }
+}
+
 /// Scale W and H of the open dialog, and its link.
 fn scale(app: &VectorcraftApp) -> (f64, f64, bool) {
     let f = fields(app);
