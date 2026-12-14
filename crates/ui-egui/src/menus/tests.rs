@@ -2233,11 +2233,19 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
 
 #[test]
 fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
+    for os in [egui::os::OperatingSystem::Windows, egui::os::OperatingSystem::Mac] {
+        check_selection_tools_toggle_during_hold(os);
+    }
+}
+
+fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
     let mut app = app_with_a_rectangle();
     let ctx = crate::testing::ui_context();
-    let hold = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    ctx.set_os(os);
+    let mac_cmd = os == egui::os::OperatingSystem::Mac;
+    let hold = egui::Modifiers { ctrl: !mac_cmd, mac_cmd, command: true, ..Default::default() };
     let cmd = Mods { cmd: true, ..Default::default() };
     let frame = |app: &mut VectorcraftApp, modifiers, events| {
         crate::testing::app_frame(app, &ctx, egui::RawInput { modifiers, events, ..Default::default() });
@@ -2271,8 +2279,14 @@ fn selection_tools_toggle_can_keep_the_drawing_tool_for_one_modifier_hold() {
     assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
     frame(&mut app, hold, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::ModifiersChanged(hold)]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "a release and re-press in one frame start a fresh hold");
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { focused: false, modifiers: hold, ..Default::default() });
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "focus loss clears a choice whose release may be missed");
     frame(&mut app, egui::Modifiers::NONE, vec![]);
-    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "the command still switches tools when the key is up");
+    assert_eq!(toggle(&mut app), json!({"tool": "selection"}), "{os:?}: the command still switches tools when the key is up");
+    frame(&mut app, hold, vec![]);
+    assert_eq!(toggle(&mut app), json!({"tool": "directSelection"}), "{os:?}: explicit Selection still switches permanently");
     assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
 }
 

@@ -154,6 +154,7 @@ pub struct Prefs {
     pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
+    pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
@@ -688,6 +689,7 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
+            keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
