@@ -1119,7 +1119,11 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().any(|c| expandable_except(c, skip))
         }
-        NodeKind::Text(_) => !n.appearance.items.is_empty() || !n.appearance.effects.is_empty(),
+        NodeKind::Text(_) => {
+            !n.appearance.items.is_empty()
+                || !n.appearance.effects.is_empty()
+                || n.type_path_shape().is_some_and(|frame| expandable_except(&frame, skip))
+        }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
             effects::has_item_geometry(n) || effects::has_instance_row_raster(n) || !n.appearance.effects.is_empty()
         }
@@ -1547,7 +1551,7 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// of the expanded `n`, `n`'s first when its own does. The objects `skip` lists are not expanded.
 fn expanded_node(
     d: &mut Document,
-    mut n: Node,
+    n: Node,
     brushes: &[vectorcraft_brush::Brush],
     skip: &[NodeId],
     out: &mut Vec<Listed>,
@@ -1557,6 +1561,58 @@ fn expanded_node(
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
+    if let Some(group) = separate_expandable_type(&n) {
+        let before = out.len();
+        let images = has_seeded_frame(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
+        let budget = (raster.images, raster.pixels);
+        let left = raster.left;
+        let mut group = expanded_node(d, group, brushes, skip, out, raster)?;
+        // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
+        if raster.left > left && has_seeded_frame(&group) {
+            out.truncate(before);
+            if let Some(keys) = images {
+                d.images.retain(|key, _| keys.contains(key));
+            }
+            (raster.images, raster.pixels) = budget;
+            return None;
+        }
+        // Export preparation shares the source id between the group, frame and text. Editable
+        // art needs distinct ids, after evaluation so random effects keep their original seeds.
+        fresh_ids_listed(d, &mut group, &mut std::collections::HashSet::new(), &mut out[before..]);
+        return Some(group);
+    }
+    expanded_art(d, n, brushes, skip, out, raster)
+}
+
+/// Include live frame effects when deciding whether partial expansion can renumber its owners.
+fn has_seeded_frame(n: &Node) -> bool {
+    let mut frame = false;
+    n.walk(&mut |n| {
+        frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
+    });
+    has_seeded(n) || frame
+}
+
+/// Preserve clipping geometry before expanding a painted type frame into ordinary artwork.
+fn separate_expandable_type(n: &Node) -> Option<Node> {
+    if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
+        return n.separate_type_path();
+    }
+    let first = n.children()?.first()?;
+    first.type_path_shape().filter(expandable)?;
+    effects::separate_type_clip(n)
+}
+
+/// Expand an ordinary node after separating any expandable type-path appearance.
+fn expanded_art(
+    d: &mut Document,
+    mut n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &[NodeId],
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let id = n.id;
     // What `out` held before `n`: an object left by the raster budget lists nothing.
     let listed_before = out.len();
     // Colour adjustments: the colours inside become the adjusted ones (an embedded image a
@@ -1805,10 +1861,12 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut std::col
         })
 }
 
-/// Does `n` have a visible plug-in effect of its own, or on a visible fill or stroke?
+/// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?
 fn has_own_plugin_effect(n: &Node) -> bool {
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
-    n.appearance.effects.iter().any(plugin) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+    n.appearance.effects.iter().any(plugin)
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+        || n.type_path_shape().is_some_and(|shape| has_own_plugin_effect(&shape))
 }
 
 /// Does a group or layer in `n` with a raster effect make an image of a visible plug-in effect
