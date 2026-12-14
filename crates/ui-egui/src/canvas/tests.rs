@@ -643,6 +643,101 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
+/// Whether an opaque gray mesh triangle covers `point`, excluding degenerate triangles.
+pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
+    mesh.indices.as_chunks::<3>().0.iter().any(|indices| {
+        let vertices = [indices[0], indices[1], indices[2]].map(|index| mesh.vertices[index as usize]);
+        if vertices.iter().any(|v| v.color != Color32::from_rgb(128, 128, 128)) {
+            return false;
+        }
+        let [a, b, c] = vertices.map(|v| v.pos);
+        let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+        let area = cross(b - a, c - a);
+        if area == 0.0 {
+            return false;
+        }
+        [cross(b - a, point - a), cross(c - b, point - b), cross(a - c, point - c)].iter().all(|side| side * area >= 0.0)
+    })
+}
+
+/// Coverage requires a solid triangle with area, in either winding, and a point inside it.
+#[test]
+fn band_coverage_rejects_degenerate_and_transparent_triangles() {
+    let mut mesh = egui::Mesh::default();
+    for pos in [Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0), Pos2::new(0.0, 10.0)] {
+        mesh.colored_vertex(pos, Color32::from_rgb(128, 128, 128));
+    }
+    let inside = Pos2::new(2.0, 2.0);
+    assert!(!band_covers(&mesh, inside), "vertices without triangles cover nothing");
+    for indices in [[0, 1, 2], [2, 1, 0]] {
+        mesh.indices = indices.to_vec();
+        assert!(band_covers(&mesh, inside), "either winding covers the interior");
+        assert!(!band_covers(&mesh, Pos2::new(8.0, 8.0)), "inside the bounds but outside the triangle");
+    }
+    mesh.indices = vec![0, 0, 1];
+    assert!(!band_covers(&mesh, Pos2::new(2.0, 0.0)), "a degenerate triangle has no coverage");
+    mesh.indices = vec![0, 1, 2];
+    mesh.vertices[0].color = Color32::TRANSPARENT;
+    assert!(!band_covers(&mesh, inside), "an antialiased edge is not solid band coverage");
+}
+
+/// The gray band's bounds in the next canvas frame, checking that its triangles cover the drag's interior.
+fn eraser_band(app: &mut VectorcraftApp, ctx: &egui::Context, samples: &[Pos2]) -> egui::Rect {
+    let mut covered = egui::Rect::NOTHING;
+    let meshes: Vec<_> = shapes(app, ctx).into_iter().filter_map(|shape| if let Shape::Mesh(m) = shape { Some(m) } else { None }).collect();
+    for mesh in &meshes {
+        mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).for_each(|v| covered.extend_with(v.pos));
+    }
+    for point in samples {
+        assert!(meshes.iter().any(|mesh| band_covers(mesh, *point)), "the band leaves a gap at {point:?}");
+    }
+    covered
+}
+
+/// A long round Eraser drag shows a band as wide as a short one does, from the tip's edge before the press to its edge
+/// at the pointer, also when Size follows the pen. A step of the drag tessellates the piece it adds to, with the piece
+/// it fills when it starts another, and a frame in which the pointer stays tessellates none.
+#[test]
+fn a_long_eraser_drag_shows_a_band_as_wide_as_a_short_one() {
+    let built = || super::selection::tests::MESHES_BUILT.with(std::cell::Cell::get);
+    for size_mode in ["fixed", "pressure"] {
+        let (mut app, stylus, ctx) = pen_app();
+        app.canvas.worker_started = true; // every frame on this thread
+        app.ui.view.smart_guides = false;
+        app.select_tool("eraser");
+        // Half pressure is the middle of the range Size varies in: 20 pt, as the fixed size.
+        stylus.set(tip(0.5));
+        for (key, value) in [("size", json!(20)), ("sizeMode", json!(size_mode)), ("sizeVariation", json!(8))] {
+            app.session.set_tool_option(key, &value);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(100.0, 150.0));
+        let half = (10.0 * view.zoom) as f32;
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), press(start, true)]);
+        for step in 1..=140_u8 {
+            let at = start + vec2(1.5 * f32::from(step), 0.0);
+            let before = built();
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            assert!((1..=2).contains(&(built() - before)), "{size_mode}, {step} steps: {} meshes", built() - before);
+            // A drag of 64 points shows its line in one piece, one of 67 points or more in several.
+            if ![63, 66, 140].contains(&step) {
+                continue;
+            }
+            let before = built();
+            // Check between pointer samples, including where the long preview changes pieces.
+            let samples: Vec<_> = (0..step).map(|i| start + vec2(1.5 * (f32::from(i) + 0.5), half * 0.5)).collect();
+            let covered = eraser_band(&mut app, &ctx, &samples);
+            let want = egui::Rect::from_min_max(start - vec2(half, half), at + vec2(half, half));
+            assert!(
+                (covered.min - want.min).length() < 1.5 && (covered.max - want.max).length() < 1.5,
+                "{size_mode}, {step} steps: {covered:?}, not {want:?}"
+            );
+            assert_eq!(built(), before, "{size_mode}, {step} steps: the meshes are kept");
+        }
+    }
+}
+
 /// A drag with the Selection tool draws the moved object's marks in the frame the pointer moves: at the corner the
 /// object has after that frame's event, and none at the corner it had before it.
 #[test]
@@ -1434,6 +1529,57 @@ fn primary(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event 
 /// A press or release of Space.
 fn space_key(pressed: bool) -> egui::Event {
     egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn holding_space_pans_with_pointer_motion_alone() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let at = xf.rect.center();
+    let delta = vec2(40.0, -20.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let before = app.canvas_view().unwrap();
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    assert_eq!(app.canvas_view().unwrap().center, before.center);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    let moved = app.canvas_view().unwrap();
+    assert!((moved.center - (before.center - before.unmap_vec(delta))).length() < 1e-6, "the view follows the pointer");
+    assert_eq!(moved.zoom, before.zoom);
+    assert_eq!(app.session.tool_id(), "rectangle");
+
+    app_step(&mut app, &ctx, vec![space_key(false), egui::Event::PointerMoved(at)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center);
+    assert!(drawn_paths(&app).is_empty());
+
+    app_step(&mut app, &ctx, vec![space_key(true)]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center, "re-entering the canvas starts at the new pointer position");
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta * 2.0)]);
+    assert!((app.canvas_view().unwrap().center - (moved.center - moved.unmap_vec(delta))).length() < 1e-6, "panning resumes after re-entry");
+    app_step(&mut app, &ctx, vec![space_key(false)]);
+}
+
+#[test]
+fn space_pointer_pan_resets_its_anchor_outside_the_canvas_and_with_modifiers() {
+    for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let at = xf.rect.center();
+        let delta = vec2(20.0, 10.0);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(true)]);
+        let before = app.canvas_view().unwrap();
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at + delta)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "modified Space does not pan: {modifiers:?}");
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "clearing modifiers starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(-10.0, -10.0))]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "outside the canvas does not pan");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(app.canvas_view().unwrap().center, before.center, "returning starts a new anchor");
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at + delta)]);
+        assert!((app.canvas_view().unwrap().center - (before.center - before.unmap_vec(delta))).length() < 1e-6);
+        app_step(&mut app, &ctx, vec![space_key(false)]);
+        assert!(drawn_paths(&app).is_empty());
+    }
 }
 
 /// A tool drag ends with the modifiers held when its button went up. Shift let go after the
@@ -9000,15 +9146,16 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
     }
 }
 
-/// The canvas measures the art and the artboards once per document revision, not in every pass: frames that change
-/// nothing measure nothing, an edit measures once, and two open documents keep a measure each.
+/// The canvas keeps the drawing's size through selection, pan and zoom. It measures changed art and
+/// artboards, including when Undo or Redo restores them, and keeps a separate size for each drawing.
 #[test]
-fn the_canvas_measures_the_document_once_per_revision() {
+fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
+    let _steady_fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     for i in 0..20 {
-        let x = f64::from(i) * 15.0;
+        let x = 10.0 + f64::from(i) * 15.0;
         app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -9020,24 +9167,83 @@ fn the_canvas_measures_the_document_once_per_revision() {
         app_step(&mut app, &ctx, vec![]);
     }
     assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.len(), 20);
+    app_step(&mut app, &ctx, vec![]);
+    app.session.execute("select.none", &json!({})).unwrap();
+    assert!(app.session.active().unwrap().selection.is_empty());
+    app_step(&mut app, &ctx, vec![]);
+    assert_eq!(measures() - before, 0, "selection changes leave full drawing bounds cached");
+    let st = app.session.active().unwrap();
+    let key = (st.uid, st.revision);
+    assert_eq!(app.canvas.content_bounds[0].0, key, "the public cache keeps the current drawing revision");
+    app.canvas.content_bounds.clear();
+    assert!(app.content_bounds().is_some());
+    assert_eq!(measures() - before, 1, "clearing the public cache discards the measurement");
+    let before = measures();
+
+    app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = |app: &mut VectorcraftApp| {
+        let win = crate::doc_windows::current(app).unwrap();
+        super::view_target(app, win, &scheme).document
+    };
+    let original = size(&mut app);
+    assert_eq!((original.width, original.height), (400.0, 300.0), "the view uses the full drawing size at any zoom");
+    assert_eq!(measures() - before, 0, "pan and zoom keep that measurement");
+
     app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
     for _ in 0..5 {
         app_step(&mut app, &ctx, vec![]);
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
-    let win = crate::doc_windows::current(&app).unwrap();
-    let scheme = crate::app::view::zoom_scheme(None, 1.0);
-    let size = super::view_target(&mut app, win, &scheme).document;
-    assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
+    let expanded = size(&mut app);
+    assert!(expanded.width >= 510.0 && expanded.height >= 410.0, "the new rectangle is in the fit target: {expanded:?}");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(size(&mut app), original, "Undo removes the rectangle from the fit target");
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(size(&mut app), expanded, "Redo restores the rectangle to the fit target");
+    app.session.execute("artboard.setProps", &json!({"index": 0, "width": 800, "height": 600})).unwrap();
+    let larger = size(&mut app);
+    assert!(larger.width >= 800.0 && larger.height >= 600.0, "the larger artboard is in the fit target: {larger:?}");
+    assert_eq!(measures() - before, 4, "each change of the drawing measures once");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    app.sync_views();
     let before = measures();
     for _ in 0..5 {
-        for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0), &scheme);
-        }
+        app.session.execute("document.activate", &json!({"index": 0})).unwrap();
+        assert_eq!(size(&mut app), larger, "the first drawing keeps its measurement");
+        app.session.execute("document.activate", &json!({"index": 1})).unwrap();
+        let other = size(&mut app);
+        assert_eq!((other.width, other.height), (200.0, 100.0), "the second drawing has its own size");
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
+}
+
+#[test]
+fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("canvas-content-bounds-linked-image");
+    let path = dir.join("image.png");
+    let write = |width| image::RgbaImage::from_pixel(width, 10, image::Rgba([200, 120, 40, 255])).save(&path).unwrap();
+    write(20);
+    let placed = app.session.execute("file.place", &json!({"path": path, "link": true, "at": [180, 75]})).unwrap();
+    let id = &placed["ids"][0];
+    app.session.execute("links.placementOptions", &json!({"ids": [id], "preserve": "fileDimensions", "align": "topLeft"})).unwrap();
+    let original = app.content_bounds().unwrap();
+    write(60);
+    let updated = app.session.execute("links.update", &json!({"ids": [id]})).unwrap();
+    assert_eq!(updated["updated"], json!([id]));
+    let expanded = app.content_bounds().unwrap();
+    assert!(expanded.x1 > original.x1, "the bigger image extends the bounds from {original:?} to {expanded:?}");
+    assert_eq!(expanded.x0, original.x0, "the update keeps the image at its old left edge");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.content_bounds(), Some(original));
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.content_bounds(), Some(expanded));
 }
 
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
@@ -9082,6 +9288,48 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
+
+/// While type is being edited, Alt (Option) with an arrow steps the type and moves no caret: Left and Right the
+/// tracking of a range and the kerning at a caret, Down the leading, Shift+Up the baseline shift, and the command
+/// modifier five steps (#10523, #10733).
+#[test]
+fn alt_arrows_step_the_type_being_edited() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let inc = app.session.prefs.tracking_increment;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abcd".into())]);
+    let key = |key, modifiers| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+    let style = |app: &VectorcraftApp, byte: usize| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => vectorcraft_text::edit::style_at(&t.runs, byte + 1),
+        _ => panic!("not text"),
+    };
+    let (alt, shift) = (egui::Modifiers::ALT, egui::Modifiers::SHIFT);
+    // Select "cd".
+    typing_frame(&mut app, &ctx, [key(egui::Key::ArrowLeft, shift), key(egui::Key::ArrowLeft, shift)].concat());
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowRight, alt));
+    assert_eq!([0, 1, 2, 3].map(|at| style(&app, at).tracking), [0.0, 0.0, inc, inc], "Alt+Right tracks the range, which stays selected");
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowRight, alt | egui::Modifiers::COMMAND));
+    assert_eq!(style(&app, 3).tracking, inc * 6.0, "with the command modifier, five steps");
+    let leading = style(&app, 3).leading;
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowDown, alt));
+    assert_ne!(style(&app, 3).leading, leading, "Alt+Down steps the leading");
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowUp, alt | shift));
+    assert!(style(&app, 3).baseline_shift > 0.0, "Alt+Shift+Up raises the baseline");
+    assert_eq!(style(&app, 0).baseline_shift, 0.0);
+    // A caret between "b" and "c".
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowLeft, egui::Modifiers::NONE));
+    typing_frame(&mut app, &ctx, key(egui::Key::ArrowLeft, alt));
+    assert_eq!(style(&app, 1).kerning, Some(-inc), "Alt+Left kerns at the caret");
+    // The caret did not move by a word: typing goes in where it was.
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("x".into())]);
+    assert_eq!(plain(&app, id), "abxcd");
+    // In one frame the steps run in the order the keys came: Alt+Right tracks "abx" before a plain Left collapses it.
+    typing_frame(&mut app, &ctx, key(egui::Key::Home, shift));
+    typing_frame(&mut app, &ctx, [key(egui::Key::ArrowRight, alt), key(egui::Key::ArrowLeft, egui::Modifiers::NONE)].concat());
+    assert_eq!(style(&app, 0).tracking, inc, "the step ran on the range, before the move that collapsed it");
 }
 
 /// A worker frame that left stacks of colorized images for a later frame (past its budget for

@@ -37,9 +37,10 @@ pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.p
 /// (dates from the clock: `cmd::clock_date`; the artboards the app passes to the
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
-/// tool chosen; the view's center the app passes to Edit Symbol); an action leaves them out
+/// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
+/// passes to Edit Symbol); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 41] = [
+const REPLAY_ONLY: [(&str, &str); 42] = [
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
@@ -81,6 +82,7 @@ const REPLAY_ONLY: [(&str, &str); 41] = [
     ("symbol.edit", "artboard"),
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
+    ("artboard.move", "matchedArt"),
 ];
 
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').

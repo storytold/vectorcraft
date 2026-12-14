@@ -239,6 +239,9 @@ fn icc_named(name: &str) -> Vec<u8> {
 
 #[test]
 fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
+    if !super::in_own_process("tests::store::stored_profiles_register_again_and_removing_one_removes_its_copy") {
+        return;
+    }
     let root = fresh_dir("profiles");
     let dir = root.join("Color Profiles");
     std::fs::create_dir_all(&dir).unwrap();
@@ -269,4 +272,11 @@ fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
     assert!(s.execute("color.removeProfile", &json!({"name": name})).is_err(), "already gone");
     assert!(s.execute("color.removeProfile", &json!({"name": cms::SRGB})).is_err(), "built-in profiles stay");
     s.execute("color.removeProfile", &json!({"name": other})).unwrap();
+}
+
+#[test]
+fn stored_profiles_preserve_parent_registry_generation() {
+    let before = cms::profiles_generation();
+    stored_profiles_register_again_and_removing_one_removes_its_copy();
+    assert_eq!(cms::profiles_generation(), before, "profile store tests must not mutate the parent registry");
 }

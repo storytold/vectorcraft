@@ -239,6 +239,7 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
             drawn.push(String::new());
             continue;
         }
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let (s, found) = sheet(p, job, fonts.as_ref())?;
         for (face, gids) in used_glyphs(&found) {
             used.entry(face).or_default().extend(gids);
@@ -257,7 +258,9 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
             }
         }
         drawn.push(s);
+        vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.
     let (mut setup, mut setting_notes, mut resources) = (String::new(), vec![], vec![]);
     if let Some(f) = &fonts {
@@ -312,11 +315,13 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
     let mut out = Vec::with_capacity(size + s.len() + 64 * order.len());
     out.extend_from_slice(s.as_bytes());
     for (n, i) in order.iter().enumerate() {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let page = drawn.get(*i).ok_or("a page out of range")?;
         out.extend_from_slice(format!("%%Page: {0} {0}\n", n + 1).as_bytes());
         out.extend_from_slice(page);
     }
     out.extend_from_slice(b"%%Trailer\n%%EOF\n");
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     Ok(EpsOutput { bytes: out, warnings, setting_notes })
 }
 

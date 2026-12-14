@@ -32,12 +32,13 @@ use vectorcraft_doc::{ColorMode, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
+use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
 use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
-use crate::panels::{color_json, srgba};
+use crate::panels::{color_json, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
 
 /// What a picker's OK writes.
@@ -109,10 +110,12 @@ pub(crate) struct Open {
     pub target: Target,
     /// The colour it opened with.
     pub start: Srgba,
+    /// What OK does with `start` unchanged.
+    pub unchanged: Unchanged,
+    /// The removal that detached the original, cleared only by its exact history inverse.
+    swatch_deleted: Option<u64>,
     /// The row's opening model values, so clipped display colors do not hide native edits.
     pub start_model: Option<ModelValues>,
-    /// OK with `start` unchanged leaves the target as it is (an artboard opened without a `color`).
-    pub keep: bool,
     /// The live preview of its colour on the target.
     pub preview: LivePreview,
     /// What its Color Swatches view listed when it opened, over Recolor Artwork; empty otherwise.
@@ -120,6 +123,109 @@ pub(crate) struct Open {
     /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
     /// otherwise. OK answers nothing when the row at its key no longer matches.
     pub row: Option<Value>,
+}
+
+/// What a picker's OK does when the color is still the one it opened with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Unchanged {
+    /// It writes the color: the opener gave one, or the target has no color of its own.
+    Write,
+    /// It leaves the artboard, gradient stop or freeform point, which had this color, as it is.
+    Keep(Color),
+    /// It keeps the fill or stroke at this solid paint, with its swatch link, tint and color model.
+    Paint(Paint),
+}
+
+impl Unchanged {
+    /// The color of the target as the picker opened, when OK keeps it.
+    fn color(&self) -> Option<Color> {
+        match self {
+            Self::Write => None,
+            Self::Keep(color) => Some(*color),
+            Self::Paint(paint) => paint.color(),
+        }
+    }
+}
+
+impl Open {
+    /// Whether OK on `picked` keeps what the target held when the picker opened. CMYK, gray and Lab
+    /// values that differ from the target's own are a change, also when they show the same color.
+    fn keeps(&self, picked: &PickedColor) -> bool {
+        self.unchanged.color().is_some_and(|opened| {
+            let typed = picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "gray" | "lab"));
+            picked.color == self.start && typed.is_none_or(|v| *v == model_values(&opened))
+        })
+    }
+
+    /// Whether the target still holds what it held when the picker opened.
+    fn target_unchanged(&self, app: &VectorcraftApp) -> bool {
+        match (&self.unchanged, &self.target) {
+            (Unchanged::Write, _) => false,
+            (Unchanged::Paint(paint), target) => {
+                let stroke = matches!(target, Target::Stroke { .. });
+                let (fill, line) = app.session.proxy_paints();
+                let shown = if stroke { line } else { fill };
+                ((self.swatch_deleted.is_none() && shown == *paint) || shown == current_paint(app, paint, self.swatch_deleted.is_some()))
+                    && app.session.proxy_shows_all(stroke)
+            }
+            (Unchanged::Keep(color), Target::Artboard { index, .. }) => app
+                .session
+                .active()
+                .and_then(|st| st.doc.artboards.get(*index))
+                .is_some_and(|artboard| artboard.color.unwrap_or(Color::WHITE) == *color),
+            (Unchanged::Keep(color), target) => {
+                let stroke = match target {
+                    Target::GradientStop { stroke, .. } | Target::FreeformPoint { stroke, .. } => *stroke,
+                    _ => matches!(target, Target::Stroke { .. }),
+                };
+                let (now, _, unchanged) = proxy_target(app, stroke, None);
+                now == *target && unchanged == Unchanged::Keep(*color)
+            }
+        }
+    }
+}
+
+/// Forward committed swatch changes before either dialog consumes a picker answer. Only the
+/// link changes: the captured color still decides whether the user changed the opening color.
+pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
+    let (changes, lost) = app.session.take_swatch_notifications();
+    if lost {
+        for open in &mut app.color_dialogs.pickers {
+            if let Unchanged::Paint(paint) = &mut open.unchanged
+                && let Some(color) = paint.color()
+            {
+                *paint = Paint::solid(color);
+                open.swatch_deleted = None;
+            }
+        }
+        super::gradient_stop::forget_swatch_pick(app);
+    }
+    for change in changes {
+        let uid = change.document;
+        for open in &mut app.color_dialogs.pickers {
+            if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
+                && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
+            {
+                match &change.edit {
+                    SwatchEdit::Rename { from, to } if open.swatch_deleted.is_none() && name == from => name.clone_from(to),
+                    SwatchEdit::Presence { name: removed, token, present: false } if open.swatch_deleted.is_none() && name == removed => {
+                        open.swatch_deleted = Some(*token);
+                    }
+                    SwatchEdit::Presence { name: restored, token, present: true } if open.swatch_deleted == Some(*token) => {
+                        name.clone_from(restored);
+                        open.swatch_deleted = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The gradient popover intentionally falls back after a history restore.
+        if !change.history
+            && let SwatchEdit::Rename { from, to } = change.edit
+        {
+            super::gradient_stop::follow_swatch_rename(app, uid, &from, &to);
+        }
+    }
 }
 
 /// The records of the colour area's open dialogs: one holder, so the app has one field for them.
@@ -141,36 +247,44 @@ fn gradient_defaults_only(app: &VectorcraftApp, stroke: bool, owner: Option<(Nod
     owner.is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some())
 }
 
-/// What the fill or stroke proxy opens on, its starting colour, and whether the proxy holds a
-/// gradient: when the proxy holds a gradient, the active stop (or freeform point) so picking a
-/// colour edits that stop instead of replacing the gradient with a solid colour. A freeform gradient
-/// on no object (the default for new art) has stops to edit and no points.
-fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color, bool) {
+/// What the fill or stroke proxy opens on, its starting color, and what OK does with that color
+/// unchanged: when the proxy holds a gradient, the active stop (or freeform point) so picking a
+/// color edits that stop instead of replacing the gradient with a solid color. `paint` stands for
+/// the proxy's paint (the fill of the selected characters). A freeform gradient on no object
+/// (the default for new art) has stops to edit and no points.
+fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Target, Color, Unchanged) {
     let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
-    let (f, s) = crate::panels::current_paints(app);
-    let paint = if stroke { s } else { f };
+    let paint = paint.unwrap_or_else(|| {
+        let (f, s) = crate::panels::current_paints(app);
+        if stroke { s } else { f }
+    });
     let fallback = if stroke { Target::Stroke { document, reverts } } else { Target::Fill { document, reverts } };
     // The selected stop or point is one of the active proxy's gradient.
     let in_front = stroke != app.session.fill_active;
     let owner = app.session.proxy_source_id(stroke);
     let defaults_only = gradient_defaults_only(app, stroke, owner);
     match paint {
-        Paint::Solid { color, .. } => (fallback, color, false),
+        Paint::Solid { color, .. } => (fallback, color, Unchanged::Paint(paint)),
         Paint::Gradient(g) if !defaults_only && crate::panels::gradient::proxy_edits_points(app, &g, stroke) => {
             let f = crate::panels::gradient::shown_points(&g);
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
-                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, f.points[index].color, true);
+                let color = f.points[index].color;
+                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, color, Unchanged::Keep(color));
             }
-            (fallback, app.session.last_solid, true)
+            let color = app.session.last_solid;
+            (fallback, color, Unchanged::Keep(color))
         }
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
             let index = app.session.selected_stop().filter(|_| in_front).unwrap_or(0).min(g.gradient.stops.len() - 1);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, true)
+            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, Unchanged::Keep(color))
         }
-        Paint::Gradient(_) => (fallback, app.session.last_solid, true),
-        Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, false),
+        Paint::Gradient(_) => {
+            let color = app.session.last_solid;
+            (fallback, color, Unchanged::Keep(color))
+        }
+        Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, Unchanged::Write),
     }
 }
 
@@ -318,6 +432,13 @@ fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Opt
 /// or for artboard `artboard`'s background color, starting from `color`, else the proxy's color
 /// or the artboard's color (white when it has none).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_on(app, p, None)
+}
+
+/// [`open`], with `paint` in place of the fill (or stroke) proxy's paint: the selected characters'.
+pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>) -> Result<Value, String> {
+    // Queued session edits predate this picker and belong only to dialogs already open.
+    follow_swatch_renames(app);
     let stroke = p.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active);
     let artboard = match p.get("artboard") {
         None | Some(Value::Null) => None,
@@ -331,9 +452,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             Some(found.ok_or("no such artboard")?)
         }
     };
-    let (target, default_color, is_gradient) = match artboard {
-        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c, false),
-        None => proxy_target(app, stroke),
+    let (target, default_color, unchanged) = match artboard {
+        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c, Unchanged::Keep(c)),
+        None => proxy_target(app, stroke, paint),
     };
     let color = match p.get("color") {
         Some(v) => color_value(v).ok_or_else(|| format!("bad color {v}"))?,
@@ -365,9 +486,19 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             let _ = app.session.cancel_interaction();
         }
     }
-    // OK with the artboard's or gradient's color unchanged leaves it as it is.
-    let keep = (artboard.is_some() || is_gradient) && p.get("color").is_none();
-    app.color_dialogs.pickers.push(Open { id, target, start, start_model: None, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
+    // A color the opener gave is written also when it is left as it is.
+    let unchanged = if p.get("color").is_some() { Unchanged::Write } else { unchanged };
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        swatch_deleted: None,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
     Ok(Value::Null)
 }
 
@@ -454,8 +585,9 @@ pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool
         id,
         target,
         start,
+        unchanged: Unchanged::Write,
+        swatch_deleted: None,
         start_model: None,
-        keep: false,
         preview: LivePreview::default(),
         view: Vec::new(),
         row: None,
@@ -526,6 +658,7 @@ pub(super) fn rows_changed() -> String {
 /// each open picker's colour on the art, hands it the screen picks, and settles the ones that
 /// closed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
     while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
@@ -577,8 +710,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             id,
             target: Target::Answer { parent, key },
             start,
+            unchanged: Unchanged::Write,
+            swatch_deleted: None,
             start_model: own.as_ref().map(|(color, _)| model_values(color)),
-            keep: false,
             preview: LivePreview::default(),
             view,
             row,
@@ -597,6 +731,13 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
     let live = dialogs.with(|h| {
         h.get_mut_by_id::<ColorPickerDialog>(open.id).map(|d| {
             d.screen_busy(busy);
+            // A row's opening is settled on the picker's first pass, when it restores Only Web
+            // Colors. Keep native opening values separately so an actual CMYK or Lab edit still applies.
+            if open.row.is_some()
+                && let Some(opening) = d.opening()
+            {
+                open.start = opening.color;
+            }
             (d.current(), d.take_screen_pick())
         })
     });
@@ -788,11 +929,44 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     open.preview.run(app, true, label, cmd, &params);
 }
 
-/// OK: apply the colour to the target, keeping the live preview as one undo step. An untouched
-/// artboard picker with `keep` leaves the artboard as it was.
+/// The solid `paint` as the document has it now: in its swatch's current color while the document
+/// has the original swatch, else its own color without the link.
+fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
+    if deleted && let Some(color) = paint.color() {
+        return Paint::solid(color);
+    }
+    match paint {
+        Paint::Solid { color, swatch: Some(name), tint } => {
+            app.session.active().and_then(|st| st.doc.tint_paint(name, *tint)).unwrap_or_else(|| Paint::solid(*color))
+        }
+        _ => paint.clone(),
+    }
+}
+
+/// OK: apply the color to the target, keeping the live preview as one undo step. With the color
+/// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel.
 fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
-    if open.keep && !app.session.in_interaction() && picked.color == open.start {
-        return Ok(());
+    if open.keeps(picked) {
+        if matches!(open.unchanged, Unchanged::Keep(_)) && !app.session.in_interaction() {
+            return Ok(());
+        }
+        preview.clone().cancel(app);
+        let keeps = open.target_unchanged(app);
+        if let Unchanged::Paint(paint) = &open.unchanged {
+            let paint = current_paint(app, paint, open.swatch_deleted.is_some());
+            // The selection or its paints are not the ones it opened on: they take the whole paint.
+            if !keeps {
+                let cmd = if matches!(open.target, Target::Stroke { .. }) { "paint.setStroke" } else { "paint.setFill" };
+                preview.commit(app, cmd, swatch_paint_params(&paint))?;
+            }
+            if let Some(c) = paint.color() {
+                crate::panels::color_guide::choose_linked_base(app, c, crate::panels::color_guide::paint_link(&paint));
+            }
+            return Ok(());
+        }
+        if keeps {
+            return Ok(());
+        }
     }
     let c = in_document_model(app, picked_color(picked));
     let (cmd, params) = paint_command(app, &open.target, c);

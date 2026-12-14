@@ -13,6 +13,10 @@ pub struct Features {
     pub weight_masters: String,
     pub preview_weight: u16,
     pub preview_alternate: u8,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub palettes: Vec<BTreeMap<String, [u8; 3]>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preview_palette: usize,
     #[serde(skip_serializing_if = "FontMetadata::is_empty", deserialize_with = "FontMetadata::deserialize_object")]
     pub metadata: FontMetadata,
     #[serde(skip_serializing_if = "Style::is_regular")]
@@ -31,6 +35,10 @@ pub struct Features {
     pub preview_width: u8,
     #[serde(skip_serializing_if = "is_default_slant")]
     pub preview_slant: i8,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 fn is_default_width(value: &u8) -> bool {
@@ -95,6 +103,8 @@ impl Default for Features {
             weight_masters: String::new(),
             preview_weight: 400,
             preview_alternate: 0,
+            palettes: Vec::new(),
+            preview_palette: 0,
             metadata: FontMetadata::default(),
             style: Style::Regular,
             italic_angle: 0,
@@ -115,6 +125,7 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
+    pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
     pub style: Style,
     pub italic_angle: i8,
     pub weight_instances: BTreeMap<u16, String>,
@@ -145,6 +156,18 @@ impl Plan {
     pub(crate) fn is_variable(&self) -> bool {
         !self.masters.is_empty() || self.width_axis || self.slant_axis
     }
+
+    pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
+        palette.checked_sub(1).and_then(|i| self.palettes.get(i)).and_then(|colors| colors.get(&color)).copied().unwrap_or(color)
+    }
+}
+
+fn parse_color(code: &str) -> Option<[u8; 3]> {
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(code, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
 }
 
 fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
@@ -165,6 +188,43 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
 }
 
 impl Features {
+    pub fn move_color_layer(&mut self, character: char, from: usize, to: usize) -> Result<bool, String> {
+        let mut rows: Vec<_> = rules(&self.layers)?.into_iter().map(|(base, layers)| (base, layers.split('+').collect::<Vec<_>>())).collect();
+        let key = character.to_string();
+        if rows.iter().filter(|(base, _)| *base == key).take(2).count() > 1 {
+            return Err("Remove duplicate color layer rules before reordering.".into());
+        }
+        let layers = rows.iter_mut().find(|(base, _)| *base == key).ok_or("Choose a glyph with color layers.")?;
+        if from >= layers.1.len() || to >= layers.1.len() {
+            return Err("Choose a valid layer position.".into());
+        }
+        if layers.1[from.min(to)..=from.max(to)].iter().all(|layer| layer.trim() == layers.1[from].trim()) {
+            return Ok(false);
+        }
+        let layer = layers.1.remove(from);
+        layers.1.insert(to, layer);
+        self.layers = rows.into_iter().map(|(base, layers)| format!("{base}={}", layers.join("+"))).collect::<Vec<_>>().join(",");
+        Ok(true)
+    }
+
+    pub fn color_layer_rows(&self) -> impl Iterator<Item = (char, Vec<&str>)> {
+        rules(&self.layers).unwrap_or_default().into_iter().filter_map(|(base, layers)| {
+            let mut chars = base.chars();
+            let ch = chars.next()?;
+            chars.next().is_none().then(|| (ch, layers.split('+').collect()))
+        })
+    }
+
+    pub fn layer_colors(&self) -> Vec<(String, [u8; 3])> {
+        let colors: std::collections::BTreeSet<_> = rules(&self.layers)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(_, layers)| layers.split('+'))
+            .filter_map(|layer| parse_color(layer.split_once('#')?.1))
+            .collect();
+        colors.into_iter().map(|[r, g, b]| (format!("{r:02X}{g:02X}{b:02X}"), [r, g, b])).collect()
+    }
+
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
@@ -220,11 +280,7 @@ impl Features {
             for part in values.split('+') {
                 let invalid = "Enter color layers as A=B#FF0000+C#0044FF.";
                 let (layer, hex) = part.split_once('#').ok_or(invalid)?;
-                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(invalid.into());
-                }
-                let [_, r, g, b] = u32::from_str_radix(hex, 16).map_err(|_| invalid)?.to_be_bytes();
-                layers.push((glyph(layer)?, [r, g, b]));
+                layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
             }
             if plan.layers.insert(base, layers).is_some() {
                 return Err("Enter one color layer list per character.".into());
@@ -289,6 +345,20 @@ impl Features {
         }
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
+        if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
+            return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
+        }
+        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        for palette in &self.palettes {
+            let mut replacements = BTreeMap::new();
+            for (key, &rgb) in palette {
+                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                if replacements.insert(source, rgb).is_some() {
+                    return Err("Enter each source color once per palette.".into());
+                }
+            }
+            plan.palettes.push(replacements);
+        }
         letters.plan = plan;
         Ok(())
     }
@@ -451,14 +521,25 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         let mut records = Vec::new();
         for (base, layers) in &plan.layers {
             bases.push(BaseGlyph::new(id(base), records.len() as u16, layers.len() as u16));
-            for (ch, [r, g, b]) in layers {
+            for (ch, rgb) in layers {
                 records.push(Layer::new(id(ch), colors.len() as u16));
-                colors.push(ColorRecord::new(*b, *g, *r, 255));
+                colors.push(*rgb);
             }
         }
-        let n = colors.len() as u16;
-        font.add_table(&Cpal::new(n, 1, n, Some(colors), vec![0])).map_err(|e| e.to_string())?;
-        font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), n)).map_err(|e| e.to_string())?;
+        let entries = colors.len() as u16;
+        let count = plan.palettes.len() as u16 + 1;
+        let mut color_records = Vec::new();
+        for index in 0..count {
+            for &rgb in &colors {
+                let [r, g, b] = plan.palette_color(usize::from(index), rgb);
+                color_records.push(ColorRecord::new(b, g, r, 255));
+            }
+        }
+        let total = u16::try_from(color_records.len()).map_err(|_| "Use fewer colors or palettes.")?;
+        let starts = (0..count).map(|index| index * entries).collect();
+        font.add_table(&Cpal::new(entries, count, total, Some(color_records), starts)).map_err(|e| e.to_string())?;
+        let layers = records.len() as u16;
+        font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
         if cff {

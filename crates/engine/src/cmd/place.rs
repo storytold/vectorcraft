@@ -662,6 +662,18 @@ pub(crate) fn pdf_art(
     Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone })
 }
 
+/// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
+pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: usize, opts: &fileio::LoadOptions) -> Option<Document> {
+    let art = pdf_art(name, (bytes, None, true), path, page.checked_add(1)?, opts.clone(), opts.crop == CropTo::Bounding, "file.place").ok()?;
+    let mut doc = art.doc;
+    let mut board = doc.artboards.get(if art.editing_data { page } else { 0 })?.clone();
+    board.rect = art.frame;
+    doc.artboards = vec![board];
+    let layer = doc.add_layer(None);
+    doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
+    Some(doc)
+}
+
 /// The bounds of what `nodes` draw, as an export measures art
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`.

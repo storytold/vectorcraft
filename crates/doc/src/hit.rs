@@ -2092,6 +2092,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
         NodeKind::Text(_) | NodeKind::PlacedDocument(_) => {
             n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
             match &n.kind {
+                NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
                 NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
                 _ => Some(HitKind::Bounds),
             }
@@ -2241,6 +2242,24 @@ fn on_type_path(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
         path = crate::live::map_nonlinear(&path, piece, project);
     }
     stroke_contains(&path.to_bezpath(), 0.0, tol, p)
+}
+
+/// Point type takes hits inside the transformed text box and within the document-space
+/// tolerance of its edges. The page-bounds check in `hit_leaf` has already passed.
+fn within_point_type(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
+    let [a, b, c, d, ..] = t.xf.as_coeffs();
+    let determinant = t.xf.determinant();
+    if ((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) || determinant == 0.0 || n.projection().is_some() {
+        return true;
+    }
+    let bounds = t.local_bounds();
+    if bounds.contains(t.xf.inverse() * p) {
+        return true;
+    }
+    let corners =
+        [Point::new(bounds.x0, bounds.y0), Point::new(bounds.x1, bounds.y0), Point::new(bounds.x1, bounds.y1), Point::new(bounds.x0, bounds.y1)]
+            .map(|point| t.xf * point);
+    corners.into_iter().zip(corners.into_iter().cycle().skip(1)).any(|(a, b)| Line::new(a, b).nearest(p, 1e-9).distance_sq <= tol * tol)
 }
 
 /// Is `p` on area type `t` (in `n`) where it is drawn: within `tol` of its frame's edge or inside
@@ -2993,6 +3012,29 @@ pub struct PathTouchOptions {
 /// clipping masks, `opt.skip_guides`, `opt.ignore_fills`, and `opt.type_path_only`.
 pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) -> Vec<NodeId> {
     let Some(probe) = Probe::from_path(points) else { return Vec::new() };
+    marquee_with(
+        doc,
+        probe,
+        opt.scope,
+        true,
+        Rules { whole_compounds: true, skip_guides: opt.skip_guides, ignore_fills: opt.ignore_fills, type_path_only: opt.type_path_only },
+        opt.outline,
+    )
+}
+
+/// Individual leaf objects reached by the filled, closed even-odd loop `points`. Retains the
+/// loop's region and every ancestor clipping constraint through the final object test.
+/// Visibility, isolation and guide eligibility follow [`touched_by_path`].
+pub fn touched_by_loop(doc: &Document, points: &[Point], opt: PathTouchOptions) -> Vec<NodeId> {
+    let Some(&first) = points.first().filter(|_| points.len() >= 3) else { return Vec::new() };
+    let mut path = BezPath::new();
+    path.move_to(first);
+    for &p in &points[1..] {
+        path.line_to(p);
+    }
+    path.close_path();
+    let bounds = path.bounding_box();
+    let Some(probe) = probe_in_regions(&[(path, FillRule::EvenOdd)], &Probe::Rect(bounds)) else { return Vec::new() };
     marquee_with(
         doc,
         probe,
@@ -3915,6 +3957,17 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     }
                 };
                 frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
+            }
+            // Retain the exact placed frame alongside every loop and clipping constraint.
+            NodeKind::PlacedDocument(p) if matches!(probe, Probe::ClippedRect { .. }) => {
+                let corners = p.corners();
+                let mut frame = BezPath::new();
+                frame.move_to(corners[0]);
+                for &corner in &corners[1..] {
+                    frame.line_to(corner);
+                }
+                frame.close_path();
+                probe_in_regions(&[(frame, FillRule::NonZero)], probe).is_some_and(|p| p.clipped_boundary().is_some())
             }
             NodeKind::Text(t) => match probe {
                 Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),

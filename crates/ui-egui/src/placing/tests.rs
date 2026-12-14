@@ -2482,6 +2482,44 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
     texts
 }
 
+/// A ready placement leaves the canvas free to finish a Dimension preview, then places the file.
+#[test]
+fn place_progress_waits_for_a_live_dimension_preview() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = app(true);
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.select_tool("dimension");
+    let view = vectorcraft_engine::ViewInfo::default();
+    let click = |app: &mut VectorcraftApp, x, y| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 20.0, 20.0);
+    click(&mut app, 80.0, 20.0);
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 50.0, 60.0), view);
+    assert!(app.session.in_interaction());
+
+    let path = saved("dimension-progress", "Placed.png", &picture(Png, 16, 16));
+    start(&mut app, &json!({"path": path, "at": [250, 180]}), false).unwrap();
+    poll_read(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the file waits for the preview");
+    age(&mut app);
+    progress(&mut app, &ctx); // The first frame measures the new window.
+    assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
+    assert!(!app.any_dialog_open());
+
+    click(&mut app, 50.0, 60.0);
+    assert!(!app.session.in_interaction());
+    placed(&mut app);
+    assert!(names(&app).iter().any(|name| name == "Placed.png"));
+    let doc = &app.session.doc().unwrap().doc;
+    assert!(doc.layers.iter().flat_map(|layer| layer.children().into_iter().flatten()).any(|node| node.extras().dimension.is_some()));
+}
+
 /// #5930: placing a file that takes longer than 0.4 s shows a progress window with its name,
 /// an indeterminate moving bar and a Cancel button (Escape); never two modals at once.
 #[test]
