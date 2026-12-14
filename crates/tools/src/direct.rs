@@ -703,8 +703,10 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
     }
     let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
     let fill = hit.as_ref().filter(|h| anchor_occluding_fill(cx, h));
-    // A stroke can be the top hit even though a fill directly behind it covers a lone anchor.
-    let covered = if fill.is_none() && hit.is_some() && lone_anchor_near(cx, p, tol, None) {
+    // A guide is pickable without painting a fill. A stroke can also be in front of a fill
+    // that covers a lone anchor.
+    let guide_hit = hit.as_ref().is_some_and(|h| cx.doc.node(h.leaf).is_some_and(|node| node.is_guide()));
+    let covered = if fill.is_none() && hit.is_some() && (guide_hit || lone_anchor_near(cx, p, tol, None)) {
         vectorcraft_doc::hit::hit_test_fill(cx.doc, p, cx.selection_hit_options())
     } else {
         None

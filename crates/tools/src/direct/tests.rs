@@ -3224,6 +3224,29 @@ fn a_lone_anchor_stays_occluded_when_a_stroke_is_the_top_hit() {
 }
 
 #[test]
+fn a_guide_keeps_the_real_fill_below_it_in_the_anchor_occlusion_test() {
+    let (mut doc, fill) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let (behind, guide) = (doc.alloc_id(), doc.alloc_id());
+    let at = Point::new(150.0, 150.0);
+    let path = PathData::single(craft_geom::SubPath::polyline(&[at, Point::new(160.0, 160.0)], false));
+    doc.insert(Some(layer), 0, Node::path(behind, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut node = Node::path(guide, craft_geom::shapes::rectangle(Rect::new(80.0, 80.0, 220.0, 220.0)), vectorcraft_doc::Appearance::default_art());
+    let NodeKind::Path { guide: is_guide, .. } = &mut node.kind else { panic!("the guide is a path") };
+    *is_guide = true;
+    doc.insert(Some(layer), 2, node).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let hit = hit_test(&doc, at, c.selection_hit_options()).unwrap();
+    assert_eq!((hit.leaf, hit.kind), (guide, HitKind::Fill));
+    assert_eq!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).unwrap().leaf, fill);
+    assert_eq!(hit_anchor(&c, at, c.point_tol()), None, "a real fill covers the anchor in the two-anchor path");
+    doc.remove(fill).unwrap();
+    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    assert_eq!(hit_anchor(&c, at, c.point_tol()), Some((behind, 0, 0, at)));
+}
+
+#[test]
 fn a_nearby_front_anchor_wins_hover_and_click_over_a_lone_anchor() {
     let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
     let layer = doc.layers[0].id;
