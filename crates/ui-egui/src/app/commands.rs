@@ -271,7 +271,7 @@ impl VectorcraftApp {
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
     /// may change it. The app's own commands (its dialogs, panels and view) wait too.
-    fn wait_for_tool_edit(&mut self, id: &str) {
+    pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
         let ui_command = vectorcraft_engine::find_command(id).is_none();
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();

@@ -589,6 +589,15 @@ fn glyph_artboard_parameters(doc: &vectorcraft_doc::Document, ch: char) -> Resul
     Ok(serde_json::json!({"name": name, "x": room.x0, "y": room.y0, "width": width, "height": height}))
 }
 
+fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<serde_json::Value, String> {
+    let uid = app.session.active().ok_or("Open a document first.")?.uid;
+    // A pending tool edit can move artwork before the artboard command runs.
+    app.wait_for_tool_edit("artboard.new");
+    let state = app.session.active().filter(|state| state.uid == uid).ok_or("The active document changed. Add the glyph artboard again.")?;
+    let params = glyph_artboard_parameters(&state.doc, ch)?;
+    app.run("artboard.new", params)
+}
+
 pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
@@ -759,13 +768,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.error.clear();
     }
     if let Some(ch) = add {
-        let created = app
-            .session
-            .active()
-            .ok_or_else(|| "Open a document first.".to_owned())
-            .and_then(|state| glyph_artboard_parameters(&state.doc, ch))
-            .and_then(|params| app.run("artboard.new", params));
-        match created {
+        match add_glyph_artboard(app, ch) {
             Ok(value) => {
                 jump = value["index"].as_u64().and_then(|i| usize::try_from(i).ok());
             }
@@ -842,6 +845,48 @@ mod tests {
         assert_eq!(params["name"], "U+0042");
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
+    }
+
+    #[test]
+    fn adding_a_glyph_artboard_uses_placement_after_held_tool_input() {
+        use serde_json::json;
+        use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 200, "name": "Glyphs"})).unwrap();
+        let mut merge_shapes = Vec::new();
+        for k in 0..40 {
+            let shape = app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+            merge_shapes.push(shape["id"].clone());
+        }
+        let artwork = app.run("shape.rectangle", json!({"x": 700, "y": 50, "width": 30, "height": 30})).unwrap();
+        let id = vectorcraft_doc::NodeId(artwork["id"].as_u64().unwrap());
+        app.run("select.set", json!({"ids": merge_shapes})).unwrap();
+        app.select_tool("shapeBuilder");
+        let view = app.view_info();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15., 10.), view).unwrap();
+        app.session.tool_poll(view, true).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, 15., 10.), view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Up, 15., 10.), view).unwrap();
+        assert!(app.session.tool_waiting(), "the merge is pending before Add computes placement");
+        let cmd = Mods { cmd: true, ..Default::default() };
+        let before_drag = app.session.input_count();
+        for (kind, x) in [(PointerKind::Down, 715.), (PointerKind::Drag, 895.), (PointerKind::Up, 895.)] {
+            app.session.pointer(&PointerEvent::new(kind, x, 65.).with_mods(cmd), view).unwrap();
+        }
+        assert!(!app.session.input_applied(before_drag, app.session.input_count()), "the drag is still held");
+        let initial = app.session.active().unwrap();
+        let old = glyph_artboard_parameters(&initial.doc, 'B').unwrap();
+        let x = old["x"].as_f64().unwrap();
+        let y = old["y"].as_f64().unwrap();
+        let old_placement = Rect::new(x, y, x + 800., y + 200.);
+
+        add_glyph_artboard(&mut app, 'B').unwrap();
+        let state = app.session.active().unwrap();
+        let moved = state.doc.node(id).unwrap().geometric_bounds().unwrap();
+        let board = state.doc.artboards.iter().find(|board| board.name == "U+0042").unwrap();
+        assert!(old_placement.intersect(moved).area() > 0., "the held drag blocks the original location");
+        assert!(board.rect.intersect(moved).area() <= 0., "the new board avoids the moved artwork");
     }
 
     #[test]
