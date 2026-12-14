@@ -430,6 +430,7 @@ fn first_handle_angle(s: &Session, id: NodeId) -> f64 {
     let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
     let a = &path.subpaths[0].anchors[0];
     let v = a.h_out - a.p;
+    assert!(v.hypot() > 1e-6, "the first handle has a length: {a:?}");
     (-v.y).atan2(v.x).to_degrees()
 }
 
@@ -462,6 +463,7 @@ fn constrain_angle_draws_a_dragged_arc_along_the_turned_axes() {
 /// The Arc tool drags from the press at (200, 200) to `to`, pressing `keys` part way, and returns
 /// the arc's anchor points, its first anchor's outgoing handle and whether it is closed.
 fn drag_arc(s: &mut Session, mods: Mods, to: (f64, f64), keys: &[char]) -> (Vec<Point>, Point, bool) {
+    let before = s.doc().unwrap().selection.objects.first().copied();
     s.select_tool("arc", ViewInfo::default()).unwrap();
     let mid = ((200.0 + to.0) / 2.0, (200.0 + to.1) / 2.0);
     gesture(s, mods, &[(Down, 200.0, 200.0), (Drag, mid.0, mid.1)]);
@@ -470,6 +472,7 @@ fn drag_arc(s: &mut Session, mods: Mods, to: (f64, f64), keys: &[char]) -> (Vec<
     }
     gesture(s, mods, &[(Drag, to.0, to.1), (Up, to.0, to.1)]);
     let id = last_id(s);
+    assert_ne!(Some(id), before, "the drag to {to:?} drew a new arc");
     let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
     (path_points(s, id), path.subpaths[0].anchors[0].h_out, path.subpaths[0].closed)
 }
@@ -534,7 +537,8 @@ fn a_dragged_arc_keeps_its_direction_with_shift_alt_and_a_turned_constrain_angle
         let v = h - press;
         assert!(close(v.x * x_axis.y - v.y * x_axis.x, 0.0), "30° along x, to {to:?}: {v:?}");
         assert!((v.x * x_axis.x + v.y * x_axis.y) * (run.x * x_axis.x + run.y * x_axis.y) > 0.0, "30° along x toward the pointer, to {to:?}: {v:?}");
-        // Alt turns about the press as a half turn does, so the first end is opposite the pointer.
+        // Alt reflects the first end across the press, opposite the pointer; the arc turns about
+        // that first end and leaves it along the turned x axis.
         let (pts, h, _) = drag_arc(&mut s, alt, to, &[]);
         assert!(near(pts[0], 400.0 - to.0, 400.0 - to.1) && near(pts[1], to.0, to.1), "30° with Alt, to {to:?}: {pts:?}");
         let v = h - pts[0];

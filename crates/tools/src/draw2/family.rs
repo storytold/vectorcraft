@@ -1306,7 +1306,8 @@ mod tests {
         let (a, b) = (Point::new(100.0, 100.0), Point::new(160.0, 120.0));
         let flat = t.command(a, b, Mods::default());
         assert!(flat.1.get("rotation").is_none(), "{flat:?}");
-        assert_eq!(t.command_at(a, b, Mods::default(), 0.0), flat);
+        let ends = |v: &Value| [&v["x1"], &v["y1"], &v["x2"], &v["y2"]].map(|n| n.as_f64().unwrap());
+        assert_eq!(ends(&flat.1), [100.0, 100.0, 160.0, 120.0], "{flat:?}");
         assert_eq!(t.command_at(a, b, Mods::default(), 360.0), flat);
         // At 90° the drag runs 20 along the turned x axis and 60 along the turned y axis; the arc
         // starts at the press and turns about it.
@@ -1330,7 +1331,7 @@ mod tests {
         assert!(dx.abs() > 1.0 && (dx.abs() - dy.abs()).abs() < 1e-9, "equal along the turned axes: {v}");
         assert_eq!(v["rotation"], json!(-30.0));
         // The square's corner is on the pointer's side of the press along both turned axes: the
-        // pointer's run (60, 20) taken back through a turn of 30° counterclockwise on the page.
+        // pointer's run (60, 20) taken back through a turn of 30° clockwise on the y-down page.
         let r = 30f64.to_radians();
         let (ux, uy) = (60.0 * r.cos() - 20.0 * r.sin(), 60.0 * r.sin() + 20.0 * r.cos());
         assert!(dx * ux > 0.0 && dy * uy > 0.0, "toward the pointer: {v}");
