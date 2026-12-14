@@ -9,8 +9,8 @@
 use craft::behavior::{ColumnWidth, Mixed};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _};
+use craft::ui::controls::disclosure::Disclosure;
 use craft::ui::display::Text;
-use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
@@ -52,7 +52,7 @@ fn params() -> Vec<Param> {
     let sizes = SAMPLE_SIZES.iter().map(|(n, label)| (n.to_string(), Label::from(tl!(label)))).collect();
     vec![
         Param::new("sampleSize", tl!("Raster Sample Size:"), ParamKind::choice(sizes, Some("1".into()))),
-        Param::custom("trees", "", trees).companions(["pickUp", "apply"]).full_width(),
+        Param::custom("trees", "", trees).companions(["pickUp", "apply", "__pickUpOpen", "__applyOpen"]).full_width(),
     ]
 }
 
@@ -105,54 +105,69 @@ fn set_all(v: &mut Value, on: bool) {
     }
 }
 
-/// The two trees share one indented label per row, with independent pick-up and apply controls.
+const OPEN_GROUPS: &[&str] = &["/appearance", "/appearance/fill", "/appearance/stroke"];
+
+/// Each tree has its own disclosure state for this dialog instance.
 fn trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) -> egui::Response {
-    const COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.2), ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
-    let keys = ["pickUp", "apply"];
-    let titles = [tl!("Eyedropper Picks Up:"), tl!("Eyedropper Applies:")];
-    let mut values = keys.map(|key| match fields.get(key) {
-        Some(FieldValue::Json(value)) => value.clone(),
-        _ => Value::Null,
-    });
-    let mut changed = [false; 2];
-    let shown = Grid::new(COLUMNS).fill_width().show(ui, |ui, _| {
-        Text::new(tl!("Attributes")).role(TypeRole::BodyStrong).show(ui);
-        for title in titles {
-            Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
-                Text::new(title).role(TypeRole::BodyStrong).show(ui);
-            });
-        }
+    const COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
+    Grid::new(COLUMNS)
+        .fill_width()
+        .show(ui, |ui, _| {
+            option_tree(ui, fields, "pickUp", "__pickUpOpen", tl!("Eyedropper Picks Up:"));
+            option_tree(ui, fields, "apply", "__applyOpen", tl!("Eyedropper Applies:"));
+        })
+        .output
+}
+
+fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key: &str, title: &str) {
+    form::stacked(ui, fields, |ui, fields| {
+        Text::new(title).role(TypeRole::BodyStrong).show(ui);
+        let Some(FieldValue::Json(mut value)) = fields.get(key).cloned() else { return };
+        let mut expanded = match fields.get(open_key) {
+            Some(FieldValue::Json(value)) => serde_json::from_value::<[bool; 3]>(value.clone()).unwrap_or([false, true, true]),
+            _ => [false, true, true],
+        };
+        let before = expanded;
+        let mut changed = false;
         for &(path, label, depth) in TREE {
-            let label = tl!(label);
-            Row::new().indent(depth).fill_width().show(ui, |ui, _| {
-                Text::new(label).role(if depth == 0 { TypeRole::BodyStrong } else { TypeRole::Body }).show(ui);
-            });
-            for i in 0..keys.len() {
-                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
-                    if let Some(node) = values[i].pointer_mut(path) {
-                        changed[i] |= option_checkbox(ui, node, (keys[i], path), titles[i], label);
-                    }
-                });
+            let in_fill = path.starts_with("/appearance/fill/");
+            let in_stroke = path.starts_with("/appearance/stroke/");
+            if depth > 0 && (!expanded[0] || in_fill && !expanded[1] || in_stroke && !expanded[2]) {
+                continue;
             }
+            let Some(node) = value.pointer_mut(path) else { continue };
+            let group = OPEN_GROUPS.iter().position(|&group| group == path);
+            let label = tl!(label);
+            Row::new().indent(depth + u8::from(group.is_none())).fill_width().show(ui, |ui, _| {
+                if let Some(index) = group {
+                    let output = Disclosure::new(Bind::given(expanded[index])).id_salt((key, path, "disclosure")).show(ui);
+                    output.response().clone().accessible_name(format!("{title} {label} {}", tl!("Options")));
+                    if let Some(&open) = output.value() {
+                        expanded[index] = open;
+                    }
+                }
+                let name = if in_fill {
+                    format!("{title} {} {label}", tl!("Focal Fill"))
+                } else if in_stroke {
+                    format!("{title} {} {label}", tl!("Focal Stroke"))
+                } else {
+                    format!("{title} {label}")
+                };
+                changed |= option_checkbox(ui, node, (key, path), label, name);
+            });
         }
-    });
-    for ((key, value), changed) in keys.into_iter().zip(values).zip(changed) {
         if changed {
             fields.set(key, FieldValue::Json(value));
         }
-    }
-    shown.output
+        if expanded != before {
+            fields.set(open_key, FieldValue::Json(json!(expanded)));
+        }
+    });
 }
 
-fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), title: &str, label: &str) -> bool {
+fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label: &str, name: String) -> bool {
     let shown = state(node).map_or(Mixed::Mixed, Mixed::Same);
-    let output = Checkbox::new(Bind::given(shown)).id_salt(key).show(ui);
-    let group = match key.1 {
-        path if path.starts_with("/appearance/fill/") => tl!("Focal Fill"),
-        path if path.starts_with("/appearance/stroke/") => tl!("Focal Stroke"),
-        _ => "",
-    };
-    let name = if group.is_empty() { format!("{title} {label}") } else { format!("{title} {group} {label}") };
+    let output = Checkbox::new(Bind::given(shown)).label(label).id_salt(key).show(ui);
     output.response().clone().accessible_name(name);
     if let Some(&on) = output.value() {
         set_all(node, on);
@@ -169,8 +184,8 @@ mod tests {
     use vectorcraft_engine::Session;
 
     #[test]
-    fn the_dialog_paints_complete_aligned_rows_and_keeps_each_column_independent() {
-        use egui_kittest::kittest::{NodeT, Queryable};
+    fn the_dialog_opens_the_trees_independently_and_paints_complete_labels() {
+        use egui_kittest::kittest::Queryable;
 
         let app = VectorcraftApp::new(Session::new(), Default::default());
         let mut ready = false;
@@ -192,26 +207,36 @@ mod tests {
         open(h.state_mut());
         h.run_steps(3);
 
-        let labels = |name: &str| -> Vec<egui::Rect> {
-            h.output()
-                .shapes
-                .iter()
-                .filter_map(|clipped| {
-                    let egui::Shape::Text(text) = &clipped.shape else { return None };
+        let labels = |shapes: &[egui::epaint::ClippedShape], name: &str| -> Vec<egui::Rect> {
+            crate::tests::labels::painted_shapes(shapes)
+                .into_iter()
+                .filter_map(|(shape, transform, clip)| {
+                    let egui::Shape::Text(text) = shape else { return None };
                     if text.galley.text() != name {
                         return None;
                     }
-                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
-                    assert!(clipped.clip_rect.expand(1.0).contains_rect(bounds), "{name} is clipped");
+                    let bounds = transform * text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(bounds.left() >= clip.left() - 1.0 && bounds.right() <= clip.right() + 1.0, "{name} is clipped horizontally");
                     Some(bounds)
                 })
                 .collect()
         };
-        let dash = labels("Dash Pattern");
-        assert_eq!(dash.len(), 1, "the two settings share one complete label");
-        assert_eq!(labels("Miter Limit").len(), 1);
-        assert_eq!(labels("Transparency").len(), 3);
-        assert!(dash[0].left() > labels("Focal Stroke")[0].left(), "subordinate attributes are indented");
+        assert!(labels(&h.output().shapes, "Dash Pattern").is_empty(), "Appearance starts closed");
+        assert_eq!(labels(&h.output().shapes, "Character Style").len(), 2);
+
+        h.get_by_label("Eyedropper Picks Up: Appearance Options").click();
+        h.run_steps(2);
+        let dash = labels(&h.output().shapes, "Dash Pattern");
+        assert_eq!(dash.len(), 1, "only Picks Up opened");
+        assert_eq!(labels(&h.output().shapes, "Miter Limit").len(), 1);
+        assert!(dash[0].left() > labels(&h.output().shapes, "Focal Stroke")[0].left());
+
+        h.get_by_label("Eyedropper Applies: Appearance Options").click();
+        h.run_steps(2);
+        assert_eq!(labels(&h.output().shapes, "Dash Pattern").len(), 2);
+        h.get_by_label("Eyedropper Applies: Focal Stroke Options").click();
+        h.run_steps(2);
+        assert_eq!(labels(&h.output().shapes, "Dash Pattern").len(), 1, "only the Applies stroke group closed");
 
         h.get_by_label("Eyedropper Applies: Focal Stroke").click();
         h.run_steps(2);
@@ -224,6 +249,9 @@ mod tests {
         assert!(!saved.pick_up.appearance.stroke.dash && saved.pick_up.appearance.stroke.color);
 
         open(h.state_mut());
+        h.run_steps(2);
+        assert!(labels(&h.output().shapes, "Dash Pattern").is_empty());
+        h.get_by_label("Eyedropper Applies: Appearance Options").click();
         h.run_steps(2);
         h.get_by_label("Eyedropper Applies: Focal Stroke").click();
         h.run_steps(2);
