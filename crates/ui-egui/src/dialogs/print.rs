@@ -151,8 +151,8 @@ struct Open {
 type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
-/// the output and color settings, as JSON.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>);
+/// the output and color settings, as JSON, plus whether the print simulates composite overprints.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool);
 
 /// What the pump took from the dialog this pass.
 struct Drained {
@@ -1174,7 +1174,8 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let texture = art_texture(app, open, layers, area, plate)?;
+    let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
+    let texture = art_texture(app, open, layers, area, plate, simulate)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1251,6 +1252,7 @@ fn art_texture(
     layers: PrintLayers,
     area: DRect,
     plate: Option<(PrintSettings, &str)>,
+    simulate: bool,
 ) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
     // A plate also changes with the output and color settings it is separated with.
@@ -1258,13 +1260,13 @@ fn art_texture(
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated);
+    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)));
+    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate);
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
@@ -1279,6 +1281,7 @@ pub(super) fn art_image(
     layers: PrintLayers,
     area: DRect,
     plate: Option<(&PrintSettings, &str)>,
+    simulate: bool,
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
@@ -1286,6 +1289,12 @@ pub(super) fn art_image(
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
         doc = vectorcraft_pdf::plate_document(&doc, set, ink);
+    } else if simulate {
+        // Use the document prepared by the writer so the same overprinting art darkens the composite preview.
+        let mut set = PrintSettings { print_layers: layers, ..Default::default() };
+        set.advanced.overprints = PrintOverprints::Simulate;
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_pdf::printed_document(&doc, &set).into_owned();
     }
     graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
 }
@@ -1808,6 +1817,46 @@ mod plate_cache_tests {
     use vectorcraft_engine::Session;
 
     #[test]
+    fn composite_print_preview_shows_simulated_overprints() {
+        use craft::print::ui::SheetContent;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+        for (x, color) in [(10, "#00ffff"), (40, "#ffff00")] {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
+            if x == 40 {
+                app.run("object.setOverprint", json!({"ids": [id], "fill": true})).unwrap();
+            }
+        }
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let mut pictures = std::collections::HashMap::new();
+        let mut pixel = |overprints| {
+            let settings = json!({"advanced": {"overprints": overprints}});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
+            let SheetContent::Image { picture, .. } = sheet.content else { panic!("the preview shows the art") };
+            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+            for (id, deltas) in &delta.set {
+                if let Some(last) = deltas.last() {
+                    pictures.insert(*id, last.image.clone());
+                }
+            }
+            delta.clear();
+            let egui::ImageData::Color(image) = &pictures[&picture.id];
+            let [width, height] = image.size;
+            image.pixels[(height * 30 / 100) * width + width * 55 / 200]
+        };
+        let yellow = pixel("discard");
+        let green = pixel("simulate");
+        assert!(yellow.r() > 192 && yellow.g() > 192 && yellow.b() < 64, "Discard shows the yellow foreground: {yellow:?}");
+        let other_channels = green.r().max(green.b());
+        assert!(green.g() > 128 && green.g().saturating_sub(other_channels) >= 80, "Simulate shows the green ink overlap: {green:?}");
+    }
+
+    #[test]
     fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1816,26 +1865,26 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false).unwrap().id();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false).unwrap().id();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false).unwrap().id();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false).unwrap().id();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, false).unwrap().id();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
         assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false).is_none(),
             "no context cannot upload a new plate"
         );
         app.session = Session::new();
-        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None, false).is_none(), "no document cannot reuse stale art");
     }
 }
 
