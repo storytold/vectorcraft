@@ -328,6 +328,29 @@ mod tests {
         p.close_path();
         Letters::from([('A', (p, 600))])
     }
+
+    #[test]
+    fn cff_fractional_outline_keeps_its_width_at_a_custom_bearing() -> Result<(), String> {
+        use crate::font_opentype::{Features, GlyphMetrics};
+        use std::collections::BTreeMap;
+        let outline = Rect::new(20.5, 0., 120.5, 300.).to_path(0.1);
+        for left_bearing in [30, -10] {
+            let mut letters = Letters::from([('A', (outline.clone(), 600))]);
+            let features = Features {
+                glyph_metrics: BTreeMap::from([('A', GlyphMetrics { advance: 600, left_bearing })]),
+                true_type_bearings: Some(false),
+                ..Default::default()
+            };
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Proof", "", "otf")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            let bounds = face.glyph_bounding_box(id).ok_or("Missing outline")?;
+            assert_eq!((face.glyph_hor_side_bearing(id), bounds.x_min, bounds.x_max), (Some(left_bearing), left_bearing, left_bearing + 100));
+        }
+        Ok(())
+    }
+
     #[test]
     fn disjoint_rounded_contours_keep_their_fill() -> Result<(), String> {
         let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);
