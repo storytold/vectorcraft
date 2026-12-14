@@ -153,8 +153,8 @@ Use the same **Family** for related drawings. Choose **Regular**, **Italic**,
 export. The style sets the exported names and metadata. Draw the outlines
 for that style on its glyph artboards.
 Set `features.italicAngle` to a whole number of degrees from -45 to 45 for an
-italic style. Use a negative angle for right-leaning outlines. The angle sets
-the font metadata and caret slope.
+italic style. Use a negative angle for right-leaning outlines. SVG and UFOZ
+store the angle as font metadata. Binary font exports also set the caret slope.
 
 For a variable weight font, use Regular or Italic and add named instances
 from 401 to 900. These names identify positions between the regular and
