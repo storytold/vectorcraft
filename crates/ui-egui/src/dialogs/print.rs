@@ -38,7 +38,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
 use craft::ui::runtime::requests::PathKind;
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
-use craft_geom::Rect as DRect;
+use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_engine::cmd::print::PAPER;
@@ -151,8 +151,8 @@ struct Open {
 type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
-/// the output and color settings, as JSON, plus whether the print simulates composite overprints and the sheet's pixel orientation.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder);
+/// the output and color settings, as JSON, plus composite overprint simulation, the sheet's pixel orientation and copy grid.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder, Option<CopyGrid>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PixelOrder {
@@ -187,6 +187,54 @@ impl PixelOrder {
             }
         }
         egui::ColorImage::new([new_width, new_height], pixels)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct CopyGrid {
+    size: [u32; 2],
+    copy_size: [u32; 2],
+    /// Each copy's pixel offset in the texture. Moving the entire grid on the paper keeps the picture cached.
+    offsets: Vec<(i64, i64)>,
+}
+
+impl CopyGrid {
+    /// The full art box and its pixel layout, both relative to the first copy's top-left corner.
+    fn new(art: DRect, copies: &[Vec2]) -> Option<(DRect, Self)> {
+        if copies.len() < 2 || !(art.width() > 0.0 && art.height() > 0.0) {
+            return None;
+        }
+        let local = DRect::new(0.0, 0.0, art.width(), art.height());
+        let image = copies.iter().fold(local, |bounds, offset| bounds.union(local + *offset));
+        let scale = ART_PX / image.width().max(image.height()).max(1.0);
+        let length = |points: f64| (points * scale).round().max(1.0) as u32;
+        let size = [length(image.width()), length(image.height())];
+        let copy_size = [length(art.width()), length(art.height())];
+        let offsets = copies
+            .iter()
+            .map(|copy| {
+                let x = ((copy.x - image.x0) * scale).round() as i64;
+                let y = ((copy.y - image.y0) * scale).round() as i64;
+                // Rounding the offset and size separately can push a copy past the last pixel.
+                (x.clamp(0, i64::from(size[0] - copy_size[0])), y.clamp(0, i64::from(size[1] - copy_size[1])))
+            })
+            .collect();
+        Some((image, Self { size, copy_size, offsets }))
+    }
+
+    /// Paint the same picture in every copy box, at a resolution bounded by the whole grid.
+    fn paint(&self, art: &egui::ColorImage) -> egui::ColorImage {
+        let [w, h] = self.size;
+        let mut grid = image::RgbaImage::new(w, h);
+        let source = image::RgbaImage::from_fn(art.size[0] as u32, art.size[1] as u32, |x, y| {
+            image::Rgba(art.pixels[y as usize * art.size[0] + x as usize].to_srgba_unmultiplied())
+        });
+        let [width, height] = self.copy_size;
+        let picture = image::imageops::resize(&source, width, height, image::imageops::FilterType::Triangle);
+        for &(x, y) in &self.offsets {
+            image::imageops::overlay(&mut grid, &picture, x, y);
+        }
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], grid.as_raw())
     }
 }
 
@@ -1191,6 +1239,21 @@ fn egui_rect(r: &DRect) -> egui::Rect {
     egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
 }
 
+/// Lay out the preview texture before applying the sheet's placement.
+fn sheet_art(sheet: &Value, area: DRect) -> Option<(egui::Rect, PixelOrder, Option<CopyGrid>)> {
+    let coeffs: Vec<f64> = sheet["transform"].as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [a, b, c, d, e, f] = <[f64; 6]>::try_from(coeffs).ok()?;
+    let art = Affine::new([a, b, c, d, 0.0, 0.0]).transform_rect_bbox(area);
+    let copies: Vec<_> =
+        sheet["copyOffsets"].as_array().into_iter().flatten().filter_map(|v| Some(Vec2::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))).collect();
+    let placement = Vec2::new(e, f);
+    let order = PixelOrder::from_transform(a, b, c, d);
+    Some(match CopyGrid::new(art, &copies) {
+        Some((image, grid)) => (egui_rect(&(image + (placement + art.origin().to_vec2()))), order, Some(grid)),
+        None => (egui_rect(&(art + placement)), order, None),
+    })
+}
+
 /// The sheet the preview shows: sheet `index` (clamped to the pages there are) of the `print.preview` reply `pv`.
 fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usize, settings: &Value) -> Option<PrintSheet> {
     let sheets = pv["sheets"].as_array()?;
@@ -1199,11 +1262,8 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if !(paper.x.is_finite() && paper.y.is_finite() && paper.x > 0.0 && paper.y > 0.0) {
         return None;
     }
-    let coeffs: Vec<f64> = sheet["transform"].as_array()?.iter().filter_map(Value::as_f64).collect();
-    let [a, b, c, d, e, f] = <[f64; 6]>::try_from(coeffs).ok()?;
     let area = rect_of(&sheet["area"])?;
-    let at = |x: f64, y: f64| egui::pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
-    let image = egui::Rect::from_points(&[at(area.x0, area.y0), at(area.x1, area.y0), at(area.x1, area.y1), at(area.x0, area.y1)]);
+    let (image, order, grid) = sheet_art(sheet, area)?;
     let layers = serde_json::from_value::<PrintLayers>(settings["printLayers"].clone()).unwrap_or(PrintLayers::VisiblePrintable);
     // A separation's sheet shows its ink's plate, separated with the settings the preview was made for.
     let plate = match sheet["ink"].as_str() {
@@ -1211,8 +1271,6 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         None => None,
     };
     let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
-    let order = PixelOrder::from_transform(a, b, c, d);
-    let texture = art_texture(app, open, layers, area, plate, simulate, order)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1228,6 +1286,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if let Some(ink) = sheet["ink"].as_str() {
         what.push(ink.to_string());
     }
+    let texture = art_texture(app, open, layers, area, plate, simulate, (order, grid))?;
     let unit = app.session.general_unit();
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
@@ -1282,7 +1341,7 @@ fn round2(v: f64) -> f64 {
 }
 
 /// The art of `area` as it prints ([`art_image`]), cached for the document, layers, area, plate,
-/// composite overprint simulation, and sheet orientation.
+/// composite overprint simulation, sheet orientation and copy grid.
 fn art_texture(
     app: &mut VectorcraftApp,
     open: &mut Open,
@@ -1290,7 +1349,7 @@ fn art_texture(
     area: DRect,
     plate: Option<(PrintSettings, &str)>,
     simulate: bool,
-    order: PixelOrder,
+    (order, copies): (PixelOrder, Option<CopyGrid>),
 ) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
     // A plate also changes with the output and color settings it is separated with.
@@ -1299,13 +1358,16 @@ fn art_texture(
         None => None,
     };
     let key: ArtKey =
-        (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order);
+        (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order, copies);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate));
+    let mut image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate));
+    if let Some(copies) = &key.8 {
+        image = copies.paint(&image);
+    }
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
@@ -1899,6 +1961,67 @@ mod plate_cache_tests {
     }
 
     #[test]
+    fn fractional_copy_grid_reuses_texture_after_placement_changes() {
+        use craft::print::ui::SheetContent;
+
+        // The two copies and their gutter span 128 pt, putting the short raster side at 32.5 pixels before rounding.
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 58, "height": 4.0625})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let mut settings = json!({"media": "custom", "width": 140, "height": 8, "autoRotate": false, "copiesPerSheet": true, "gutter": 12});
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let original = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+        let SheetContent::Image { image, picture, .. } = original.content else { panic!("expected artwork") };
+        for y in [12.01, 3.03] {
+            settings["placement"] = json!({"origin": "center", "x": 12, "y": y});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let shifted = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+            let SheetContent::Image { image: shifted_image, picture: shifted_picture, .. } = shifted.content else { panic!("expected artwork") };
+            assert_ne!(image.min, shifted_image.min);
+            assert_eq!(picture.id, shifted_picture.id, "fractional copies keep their texture when moved");
+        }
+        settings["gutter"] = json!(18.0);
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let changed = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+        let SheetContent::Image { picture: changed_picture, .. } = changed.content else { panic!("expected artwork") };
+        assert_ne!(picture.id, changed_picture.id, "a new grid requires a new texture");
+        app.session = Session::new();
+        assert!(print_sheet(&mut app, &mut open, &preview, 0, &settings).is_none(), "a closed document cannot reuse the grid");
+    }
+
+    #[test]
+    fn copy_grid_leaves_single_copies_alone_and_refuses_empty_art() {
+        let art = DRect::new(0.0, 0.0, 20.0, 30.0);
+        let offsets = [Vec2::ZERO, Vec2::new(25.0, 0.0)];
+        assert!(CopyGrid::new(art, &[]).is_none());
+        assert!(CopyGrid::new(art, &offsets[..1]).is_none());
+        assert!(CopyGrid::new(DRect::new(0.0, 0.0, 0.0, 30.0), &offsets).is_none());
+        assert!(CopyGrid::new(art, &offsets).is_some());
+    }
+
+    #[test]
+    fn thin_boundary_copies_remain_inside_the_texture_on_both_axes() {
+        for vertical in [false, true] {
+            let (art, step) = if vertical {
+                (DRect::new(0.0, 0.0, 10.0, 1.0), Vec2::new(0.0, 701.0))
+            } else {
+                (DRect::new(0.0, 0.0, 1.0, 10.0), Vec2::new(701.0, 0.0))
+            };
+            let offsets: Vec<_> = (0..20).map(|i| step * f64::from(i)).collect();
+            let (_, grid) = CopyGrid::new(art, &offsets).unwrap();
+            let painted = grid.paint(&egui::ColorImage::filled([1, 1], egui::Color32::RED));
+            assert_eq!(painted.pixels.last(), Some(&egui::Color32::RED), "the final copy survives rounding on either axis");
+            assert!(painted.pixels.contains(&egui::Color32::TRANSPARENT), "gutters stay empty");
+            for &(x, y) in &grid.offsets {
+                assert!(x >= 0 && y >= 0);
+                assert!(x + i64::from(grid.copy_size[0]) <= i64::from(grid.size[0]));
+                assert!(y + i64::from(grid.copy_size[1]) <= i64::from(grid.size[1]));
+            }
+        }
+    }
+
+    #[test]
     fn asymmetric_print_preview_art_follows_the_page_transform() {
         use craft::print::ui::SheetContent;
 
@@ -1935,6 +2058,58 @@ mod plate_cache_tests {
     }
 
     #[test]
+    fn copies_per_sheet_preview_paints_every_mirrored_copy() {
+        use craft::print::ui::SheetContent;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let shape = app.run("shape.rectangle", json!({"x": 10, "y": 0, "width": 30, "height": 100})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#e00000", "ids": [shape]})).unwrap();
+        app.run("paint.setStroke", json!({"none": true, "ids": [shape]})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = json!({"media": "custom", "width": 240, "height": 120, "autoRotate": false, "copiesPerSheet": true, "gutter": 10, "output": {"emulsion": "down"}});
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let copies = preview["sheets"][0]["copies"].as_array().expect("the sheet has copies");
+        assert_eq!(copies.len(), 2);
+        let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet with art");
+        let SheetContent::Image { image, picture, .. } = sheet.content else { panic!("the print preview shows a picture") };
+        let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+        let texture =
+            delta.set.iter().find(|(id, _)| **id == picture.id).and_then(|(_, deltas)| deltas.last()).expect("the preview uploads its new picture");
+        let egui::ImageData::Color(colors) = texture.image.clone();
+        delta.clear();
+        for copy in copies {
+            let copy = egui_rect(&rect_of(copy).unwrap());
+            let center = copy.center() + egui::vec2(copy.width() * 0.25, 0.0);
+            assert!(image.contains(center), "the preview image covers this copy: {center:?} in {image:?}");
+            let u = (center.x - image.min.x) / image.width();
+            let v = (center.y - image.min.y) / image.height();
+            let pixel = colors.pixels[(v * colors.size[1] as f32) as usize * colors.size[0] + (u * colors.size[0] as f32) as usize];
+            assert!(pixel.r() > 160 && pixel.g() < 50 && pixel.b() < 50, "the artwork is visible in each copy: {pixel:?}");
+        }
+        let mut moved = settings;
+        moved["placement"] = json!({"origin": "center", "x": 12, "y": 3});
+        let preview = app.session.execute("print.preview", &json!({"settings": moved})).unwrap();
+        let shifted = print_sheet(&mut app, &mut open, &preview, 0, &moved).expect("a moved sheet");
+        let SheetContent::Image { image: new_image, picture: same_picture, .. } = shifted.content else { panic!("the preview shows a picture") };
+        assert_ne!(image.min, new_image.min, "placement moves the grid on the paper");
+        assert_eq!(same_picture.id, picture.id, "moving a grid reuses its painted picture");
+    }
+
+    #[test]
+    fn a_print_copy_keeps_its_art_outside_the_paper_until_it_can_be_dragged_into_view() {
+        let sheet = json!({"transform": [1, 0, 0, 1, 150, 0], "copyOffsets": [[0, 0], [-180, -30]]});
+        let (image, _, grid) = sheet_art(&sheet, DRect::new(0.0, 0.0, 40.0, 40.0)).unwrap();
+        let art = egui::ColorImage::new([2, 2], vec![egui::Color32::RED, egui::Color32::GREEN, egui::Color32::GREEN, egui::Color32::BLUE]);
+        let paint = grid.unwrap().paint(&art);
+        let off_paper = DRect::new(-30.0, -30.0, 10.0, 10.0);
+        assert!(image.contains_rect(egui_rect(&off_paper)), "the image retains the off-paper part of the copy while it moves");
+        assert!(paint.size.iter().all(|side| *side <= ART_PX as usize), "the copy grid never exceeds the preview resolution");
+        assert_eq!(paint.pixels.first(), Some(&egui::Color32::RED), "the off-paper corner retains its source pixels");
+    }
+
+    #[test]
     fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1943,36 +2118,36 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let order = PixelOrder::default();
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, order).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, order).unwrap().id();
+        let layout = || (PixelOrder::default(), None);
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, layout()).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, layout()).unwrap().id();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, order).unwrap().id();
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, layout()).unwrap().id();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, order).unwrap().id();
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, layout()).unwrap().id();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, order).unwrap().id();
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), false, layout()).unwrap().id();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, false, order).unwrap().id();
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, false, layout()).unwrap().id();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
         assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, None, true, order).is_none(),
+            art_texture(&mut app, &mut open, set.print_layers, area, None, true, layout()).is_none(),
             "a different composite mode cannot reuse cached art when the new texture cannot upload"
         );
         assert_eq!(
-            art_texture(&mut app, &mut open, set.print_layers, area, None, false, order).unwrap().id(),
+            art_texture(&mut app, &mut open, set.print_layers, area, None, false, layout()).unwrap().id(),
             composite,
             "the failed upload preserves the cached composite"
         );
         assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, order).is_none(),
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, layout()).is_none(),
             "no context cannot upload a new plate"
         );
         app.session = Session::new();
-        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None, false, order).is_none(), "no document cannot reuse stale art");
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None, false, layout()).is_none(), "no document cannot reuse stale art");
     }
 }
 
