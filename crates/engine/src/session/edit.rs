@@ -229,7 +229,13 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
-                    cmd::repeater::refresh_backdrops(&before, Arc::make_mut(&mut st.doc));
+                    if cmd::repeater::refresh_backdrops(&before, Arc::make_mut(&mut st.doc)) {
+                        // Only a refreshed sample can change bounds after the earlier wrap pass.
+                        cmd::textwrap::refresh(&before, Arc::make_mut(&mut st.doc));
+                        if !st.doc.text_threads.is_empty() {
+                            cmd::threads::reflow(&before, Arc::make_mut(&mut st.doc));
+                        }
+                    }
                     if let Err(e) = symbol_synced {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {

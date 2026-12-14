@@ -308,11 +308,12 @@ fn inline_symbols(doc: &Document) -> HashSet<String> {
 }
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain?
+/// its fill's stain or a generated Repeater color?
 fn repaints(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. })
         && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
-            || vectorcraft_doc::symbol_overrides::stain(n).is_some())
+            || vectorcraft_doc::symbol_overrides::stain(n).is_some()
+            || n.extras().repeater_color.is_some())
 }
 
 /// Does `n`'s subtree hold a repainting instance ([`repaints`]) or an instance of one of the

@@ -507,7 +507,7 @@ impl Writer<'_> {
                 }
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                let custom = !n.extras().symbol_overrides.is_empty();
+                let custom = !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
                 if symbols.insert((symbol.clone(), custom.then_some(n.id)))
                     && let Some(s) = self.symbol_lookup.symbol(symbol)
                 {
@@ -1156,11 +1156,16 @@ impl Writer<'_> {
 
     /// The id of the `<symbol>` def instance `inst` can `<use>` with transform `xf` (the `<use>`'s
     /// own: the instance's transform after those of the instances it sits in), written on first
-    /// use. `None` when the instance needs its own copy of the art: stained by its fill, or moved
+    /// use. `None` when the instance needs its own copy of the art: stained by its fill, colored
+    /// by a generated Repeater color, or moved
     /// by a transform under which the def would not look as the canvas paints it ([`Reuse`]).
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
-        if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
+        if self.tiny()
+            || vectorcraft_brush::stain(inst).is_some()
+            || !inst.extras().symbol_overrides.is_empty()
+            || inst.extras().repeater_color.is_some()
+        {
             return None;
         }
         if !self.symbols.contains_key(&sym.name) {

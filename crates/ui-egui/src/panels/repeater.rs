@@ -182,7 +182,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::transform::set_pref(app, "constrainProportions", on);
     }
     if let Some(id) = run {
-        command(app, id, json!({}));
+        command(app, id, json!({"ids": [r["id"]]}));
     }
 }
 

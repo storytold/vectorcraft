@@ -9428,7 +9428,7 @@ With `scaling: "backdropContent"`, each copy samples the boundary artwork at its
 tones scaled in between. The two percentages are clamped to 0–1000 and the minimum must be at most
 the maximum. `rotateByTone: true` adds a clockwise rotation from zero for white to `toneRotation`
 for black (45 degrees by default, clamped to −360–360). `colorizer: "backdropContent"` gives each vector
-copy the color it reads. For symbol instances it uses the symbol's full-strength tint on solid paints.
+copy the color it reads. Symbol artwork uses the same paint replacement as direct copies, including gradients.
 `scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
 sampled over white, and its appearance is kept if the Repeater is released.
 A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
@@ -9442,6 +9442,8 @@ with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
 without one). `object.repeat.release` gives the shapes and the boundary back, and `object.repeat.expand` and Object ›
 Expand turn a Repeater into a clip group only with Clipped Content on; otherwise they give a group of whole copies.
+Symbol copies with sampled colors become editable artwork, including nested symbol art. Repeat Expand keeps uncolored symbol copies linked.
+Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
 `object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
 

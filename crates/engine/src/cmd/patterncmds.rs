@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{} release the selected repeats back to their source art → {ids}",
+            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art → {ids}",
             has_repeat,
             repeat_release
         ),
@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{} replace the selected repeats by groups of their instances → {ids}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances; sampled symbol colors become editable artwork → {ids}",
             has_repeat,
             repeat_expand
         ),
@@ -992,6 +992,15 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
+/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
+/// the last root's parent, which must be checked before removing any members.
+pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
+    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+        return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    Ok(())
+}
+
 /// Make a repeat from the selection, or switch the selected repeat's kind.
 fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
     let existing = selected_repeats(s);
@@ -1015,6 +1024,7 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
     if roots.is_empty() {
         return Err(EngineError::Other("select the art to repeat".into()));
     }
+    check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();
         d.wrap(&roots, |nodes| Node::new(id, NodeKind::Repeat(make(nodes))))?;
@@ -1062,8 +1072,8 @@ fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
     make_repeat(s, p, "object.repeat.mirror", "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
 }
 
-fn repeat_release(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
+fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
+    let reps = repeat_targets(s, p, "object.repeat.release")?;
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &reps);
@@ -1091,8 +1101,26 @@ fn fix_ids(d: &mut Document, n: &mut Node) {
     }
 }
 
-fn repeat_expand(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
+fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
+    let mut ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
+    if ids.is_empty() {
+        return Err(bad(command, "select a Repeat"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    for id in &ids {
+        if !s.doc()?.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))) {
+            return Err(bad(command, "each target must be a Repeat"));
+        }
+        if s.doc()?.doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().any(|a| a != id && seen.contains(a))) {
+            return Err(bad(command, "Repeat targets must not contain one another"));
+        }
+    }
+    Ok(ids)
+}
+
+fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    let reps = repeat_targets(s, p, "object.repeat.expand")?;
     let ids = s.edit("Expand Repeat", |d, sel| {
         for r in &reps {
             expand_repeat(d, *r)?;
@@ -1117,6 +1145,7 @@ fn expand_repeat(d: &mut Document, r: NodeId) -> Result<()> {
     let (par, idx, _) = d.position(r).ok_or(EngineError::NoNode(r))?;
     d.remove(r)?;
     d.insert(par, idx, g)?;
+    super::brushsym::expand_colored_instances_under(d, r)?;
     Ok(())
 }
 

@@ -59,7 +59,7 @@ impl Renderer {
     pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, scale_strokes: bool, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         // An instance with appearance changes of its own isn't kept: the key doesn't tell them apart.
-        let overridden = inst.is_some_and(|i| !i.extras().symbol_overrides.is_empty());
+        let overridden = inst.is_some_and(|i| !i.extras().symbol_overrides.is_empty() || i.extras().repeater_color.is_some());
         if !kept_kind || overridden || fx::has_object_fx(art) {
             return (place(art, xf, scale_strokes, inst), false);
         }
@@ -101,7 +101,7 @@ impl Renderer {
         let stain = stain_bits(vectorcraft_brush::stain(inst));
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), false, stain);
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
-        let overridden = !inst.extras().symbol_overrides.is_empty();
+        let overridden = !inst.extras().symbol_overrides.is_empty() || inst.extras().repeater_color.is_some();
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)

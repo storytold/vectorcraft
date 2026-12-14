@@ -183,7 +183,7 @@ pub fn visit_node_colors(n: &mut Node, f: &mut ColorVisitor) {
         }
     }
     if let Some(e) = n.extras.0.as_deref_mut() {
-        if let Some(p) = e.colorize.as_deref_mut() {
+        for p in [e.colorize.as_deref_mut(), e.repeater_color.as_deref_mut()].into_iter().flatten() {
             visit_paint(p, f);
         }
         for p in e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {

@@ -448,14 +448,10 @@ fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) 
 }
 
 /// Change the visible paints of a generated copy without adding a fill or stroke.
-fn color_repeat_copy(node: &mut Node, color: &Paint) {
+pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
     if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-        node.appearance.set_fill(color.clone());
-        if let Some(fill) = node.appearance.fill_mut() {
-            fill.visible = true;
-            fill.opacity = 1.0;
-            fill.source_inks = None;
-        }
+        // Resolve paints lazily with the symbol, retaining the renderer's symbol work budget.
+        node.extras_mut().repeater_color = Some(Box::new(color.clone()));
         return;
     }
     let colorize = |paint: &mut Paint, inks: &mut crate::PaintSources| {
@@ -1023,7 +1019,7 @@ impl RepeatSpec {
             .iter()
             .map(|s| {
                 let mut n = (**s).clone();
-                n.transform(instance.transform, false);
+                place_art(&mut n, instance.transform, false);
                 if let Some(paint) = &paint {
                     color_repeat_copy(&mut n, paint);
                 }
@@ -2283,5 +2279,81 @@ mod tests {
         assert!(r.expand(None).is_empty());
         assert_eq!(r.instances(None), 0);
         assert_eq!(r.bounds(None), None);
+    }
+    #[test]
+    fn copies_move_unlinked_and_linked_masks() {
+        for linked in [false, true] {
+            let mut r = repeater(false);
+            let source = Arc::make_mut(&mut r.source[0]);
+            let mut mask = crate::OpacityMask::new(source.clone(), true);
+            mask.linked = linked;
+            source.extras_mut().mask = Some(Box::new(mask));
+            let copies = r.expand(None);
+            assert!(copies.len() > 1);
+            for copy in copies {
+                let n = &copy.children().unwrap()[0];
+                let mask = n.extras().mask.as_ref().unwrap();
+                assert_eq!(mask.linked, linked);
+                assert_eq!(mask.art.geometric_bounds(), n.geometric_bounds());
+            }
+        }
+    }
+
+    #[test]
+    fn colorizes_resolved_gradient_symbol() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+        art.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+        doc.symbols.push(crate::Symbol { name: "Tone".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        instance.appearance.set_fill(paint.clone());
+        let ordinary = crate::symbol_overrides::instance_art(&art, &instance);
+        assert!(matches!(ordinary.appearance.fill_paint(), Paint::Gradient(_)));
+        instance.appearance.set_fill(Paint::None);
+        color_repeat_copy(&mut instance, &paint);
+        assert!(crate::swatches::node_paints(&instance).any(|p| p == &paint));
+        let mut repainted = instance.clone();
+        let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+        for p in crate::swatches::node_paints_mut(&mut repainted) {
+            if *p == paint {
+                *p = green.clone();
+            }
+        }
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &repainted).appearance.fill_paint(), green);
+        crate::inks::visit_node_colors(&mut repainted, &mut |color, _, _, _| *color = Color::BLACK);
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &repainted).appearance.fill_paint(), Paint::solid(Color::BLACK));
+        let placed = crate::symbol_overrides::instance_art(&art, &instance);
+        assert_eq!(placed.appearance.fill_paint(), paint);
+        // Generated symbol colors survive saving expanded copies.
+        let reopened: Node = serde_json::from_value(serde_json::to_value(&instance).unwrap()).unwrap();
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &reopened).appearance.fill_paint(), paint);
+        let mut nested = Node::group(NodeId(100), vec![Arc::new(instance.clone())]);
+        color_repeat_copy(&mut nested, &paint);
+        assert_eq!(nested.children().unwrap()[0].extras().repeater_color.as_deref(), Some(&paint));
+        assert!(matches!(doc.symbols[0].art.appearance.fill_paint(), Paint::Gradient(_)));
+    }
+
+    #[test]
+    fn tone_rotation_follows_uneven_stretch() {
+        let mut r = repeater(false);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.backdrop.rotate_by_tone = true;
+            g.backdrop.tone_rotation = 90.0;
+            g.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        }
+        let stretch = Affine::scale_non_uniform(2.0, 1.0);
+        let mut expected = r.expand(None);
+        for copy in &mut expected {
+            copy.transform(stretch, false);
+        }
+        r.transform(stretch, false);
+        r = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        let actual = r.expand(None);
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+            assert!(a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6, "{a:?} {b:?}");
+        }
     }
 }

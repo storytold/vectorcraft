@@ -94,6 +94,9 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// As an envelope with margins in Edit Contents, the margins its strokes gave when Edit Contents
     /// began ([`crate::live::EnvelopeOptions::bounds_margin`]).
     pub envelope_edit_margin: Option<[f32; 4]>,
@@ -164,6 +167,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    repeater_color: None,
     envelope_edit_margin: None,
     pixel_aligned: false,
     color_mask: None,

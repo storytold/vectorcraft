@@ -174,6 +174,7 @@ impl RepeaterGrid {
         if !(sx.is_finite() && sy.is_finite() && sx > 1e-12 && sy > 1e-12) {
             return;
         }
+        self.backdrop.tone_aspect *= sx / sy;
         self.extent_w *= sx;
         self.space_x *= sx;
         self.extent_h *= sy;
@@ -439,13 +440,20 @@ fn cells_indexed(
     mut keep: impl FnMut(&Cell, &mut usize) -> Option<bool>,
 ) -> Option<Vec<Cell>> {
     let step = grid.step();
+    if index.is_some()
+        && [half.x / step.x, half.y / step.y, grid.extent_w / step.x, grid.extent_h / step.y]
+            .iter()
+            .any(|v| !v.is_finite() || *v >= (1u64 << 51) as f64)
+    {
+        return None;
+    }
     // With a fixed count the steps fit a whole number of cells across the bounds, and the first
     // center sits half a fitted step inside the edge. Each row and column keeps that count, and
     // a shift moves its cells along it. Otherwise one cell sits on the center and the grid runs past both edges by the
     // cell's half-extent, and by as many more steps as the shift along that axis moves a row or column.
     let axis = |half: f64, extent: f64, step: f64, shift: f64, reverse: bool| -> (f64, f64, i64, i64) {
         if grid.fixed_tile_count {
-            let n = (2.0 * half / step).round().clamp(1.0, 1e6) as i64;
+            let n = (2.0 * half / step).round().clamp(1.0, if index.is_some() { (1u64 << 52) as f64 } else { 1e6 }) as i64;
             let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
             if reverse {
                 // Negating the original indices preserves parity even when the count is even.
@@ -454,7 +462,11 @@ fn cells_indexed(
                 (fitted, -half + fitted / 2.0, 0, n - 1)
             }
         } else {
-            let k = ((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil()).min(1e6) as i64;
+            let k = ((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil()).min(if index.is_some() {
+                (1u64 << 52) as f64
+            } else {
+                1e6
+            }) as i64;
             (step, 0.0, -k, k)
         }
     };
@@ -771,8 +783,15 @@ pub(crate) fn checked_repeater_instances(grid: &RepeaterGrid, source: Rect, boun
             let backdrop = &grid.backdrop;
             let rgb = backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center));
             let (scale, turn) = if backdrop.reads_art() { backdrop.modifiers(rgb) } else { (1.0, 0.0) };
-            let transform =
-                Affine::translate(center.to_vec2()) * rotate * Affine::rotate(turn) * flip * Affine::scale(s * scale) * to_origin * unrotate;
+            let transform = Affine::translate(center.to_vec2())
+                * rotate
+                * Affine::scale_non_uniform(backdrop.tone_aspect, 1.0)
+                * Affine::rotate(turn)
+                * Affine::scale_non_uniform(1.0 / backdrop.tone_aspect, 1.0)
+                * flip
+                * Affine::scale(s * scale)
+                * to_origin
+                * unrotate;
             let color = (backdrop.colorizer == BackdropMode::BackdropContent).then_some(rgb);
             transform.is_finite().then_some(RepeatInstance { transform, color })
         })
@@ -1462,5 +1481,24 @@ mod tests {
         assert!(!g.reverse_rows);
         let s = serde_json::to_string(&grid(10.0, 2.0)).unwrap();
         assert_eq!(serde_json::from_str::<RepeaterGrid>(&s).unwrap(), grid(10.0, 2.0));
+    }
+    #[test]
+    fn sparse_components_keep_cells_beyond_former_index_cap() {
+        let source = Rect::new(0.0, 0.0, 0.001, 0.001);
+        let mut g = grid(0.001, 0.0);
+        g.extent_w = 0.001;
+        g.extent_h = 0.001;
+        g.clipped = false;
+        let mut boundary = square(Rect::new(-1500.001, -0.001, -1499.999, 0.001));
+        boundary.extend(square(Rect::new(1499.999, -0.001, 1500.001, 0.001)).elements().iter().copied());
+        let copies = checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).unwrap();
+        assert!(copies.iter().any(|m| (*m * source.center()).x < -1000.0));
+        assert!(copies.iter().any(|m| (*m * source.center()).x > 1000.0));
+        g.fixed_tile_count = true;
+        let fixed = checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).unwrap();
+        assert!(fixed.iter().any(|m| (*m * source.center()).x < -1000.0));
+        assert!(fixed.iter().any(|m| (*m * source.center()).x > 1000.0));
+        g.extent_w = 1e-300;
+        assert!(checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).is_none());
     }
 }

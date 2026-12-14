@@ -26,6 +26,8 @@ pub struct RepeaterBackdrop {
     pub scale_max: f64,
     pub rotate_by_tone: bool,
     pub tone_rotation: f64,
+    /// Accumulated grid-axis stretch ratio for tone rotation.
+    pub tone_aspect: f64,
     pub colorizer: BackdropMode,
     /// A bounded RGB sampling of the boundary, saved for geometry and export consumers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,7 @@ impl Default for RepeaterBackdrop {
             scale_max: 100.0,
             rotate_by_tone: false,
             tone_rotation: 45.0,
+            tone_aspect: 1.0,
             colorizer: BackdropMode::None,
             sample: None,
         }
@@ -56,7 +59,10 @@ impl RepeaterBackdrop {
     }
 
     pub(super) fn valid(&self) -> bool {
-        (0.0..=1000.0).contains(&self.scale_min)
+        self.tone_aspect.is_finite()
+            && self.tone_aspect > 0.0
+            && self.tone_aspect.recip().is_finite()
+            && (0.0..=1000.0).contains(&self.scale_min)
             && (self.scale_min..=1000.0).contains(&self.scale_max)
             && (-360.0..=360.0).contains(&self.tone_rotation)
             && self.sample.as_deref().is_none_or(BackdropSample::valid)

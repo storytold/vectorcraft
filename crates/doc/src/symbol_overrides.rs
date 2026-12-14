@@ -254,13 +254,17 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
 }
 
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
+/// Repeater colors then replace visible paints, including gradients, as direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((_, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
         tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount);
+    }
+    if let Some(color) = inst.extras().repeater_color.as_deref() {
+        crate::pattern::color_repeat_copy(&mut a, color);
     }
     a
 }

@@ -15,7 +15,6 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::addons::halftone::MAX_SAMPLE_PIXELS;
 
 use super::patterncmds::{is_repeater, roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, id_param, number_or, switch_or};
@@ -95,11 +94,20 @@ fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
     if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
         return None;
     }
-    let scale = (BACKDROP_SIDE as f64 / side).min((MAX_SAMPLE_PIXELS / region.area()).sqrt()).min(16.0);
-    let sampled = vectorcraft_render::addons::halftone::sample(doc, vec![boundary.clone()], region, scale, true, false)?;
-    let rgb = sampled.into_rgb()?;
-    let placement = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
-    BackdropSample::new(rgb.width, rgb.height, placement, rgb.pixels)
+    let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
+    let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+    let h = (region.height() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
+    // Map the entire boundary to the rounded raster, including its fractional last row.
+    let view =
+        Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
+    let mut sampled_doc = doc.clone();
+    let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
+    layer.children_mut()?.push(Arc::new(boundary.clone()));
+    sampled_doc.layers = vec![Arc::new(layer)];
+    let sampled = vectorcraft_render::Renderer::new().render(&sampled_doc, u32::from(w), u32::from(h), view, &opts);
+    let pixels = sampled.pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
 }
 
 /// Whether the boundary may paint differently through a definition it references, even when the
@@ -126,7 +134,8 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
 
 /// Refresh after an edit to a live Repeater boundary or an artwork definition it may use, in the
 /// same undo step as that edit.
-pub(crate) fn refresh_backdrops(before: &Document, doc: &mut Document) {
+pub(crate) fn refresh_backdrops(before: &Document, doc: &mut Document) -> bool {
+    let mut changed = false;
     let mut resources = backdrop_resources_changed(before, doc);
     // Stored art must settle before layers sample it. A pass can change a definition used by
     // another definition (or a nested boundary), so propagate until samples stop changing.
@@ -137,8 +146,10 @@ pub(crate) fn refresh_backdrops(before: &Document, doc: &mut Document) {
                 break;
             }
             resources = true;
+            changed = true;
         }
     }
+    changed
 }
 
 fn refresh_backdrop_roots(before: &Document, doc: &mut Document, resources: bool, stored: bool) -> bool {
@@ -299,6 +310,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if !doc.node(boundary).and_then(|n| n.geometric_bounds()).is_some_and(|b| b.width() > 0.0 && b.height() > 0.0) {
         return Err(bad(C, "the boundary must have positive width and height"));
     }
+    super::patterncmds::check_repeat_parent(doc, &roots, C)?;
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
     apply(p, &mut grid, C)?;
@@ -360,6 +372,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select a Repeater"));
     }
     let doc = &s.doc()?.doc;
+    let mut staged = (**doc).clone();
     let mut changes = vec![];
     for r in &reps {
         let Some(old) = grid_of(s, *r) else { continue };
@@ -369,18 +382,30 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             if g.backdrop.reads_art() && g.backdrop.sample.is_none() {
                 g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
             }
-            let mut proposed = spec.clone();
-            proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            if !proposed.repeater_fit_valid() {
-                return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
-            }
         }
         if g != old {
+            if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
+                spec.kind = RepeatKind::Repeater(Box::new(g.clone()));
+            }
             changes.push((*r, g));
         }
     }
     if changes.is_empty() {
         return Ok(json!({ "changed": 0 }));
+    }
+    let affected: std::collections::HashSet<_> =
+        reps.iter().flat_map(|id| std::iter::once(*id).chain(staged.ancestry(*id).unwrap_or_default())).collect();
+    let mut valid = true;
+    staged.walk(|n| {
+        if let NodeKind::Repeat(spec) = &n.kind
+            && matches!(spec.kind, RepeatKind::Repeater(_))
+            && affected.contains(&n.id)
+        {
+            valid &= spec.repeater_fit_valid();
+        }
+    });
+    if !valid {
+        return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
     let changed = changes.len();
     s.edit("Repeater Options", |d, _| {
@@ -442,8 +467,12 @@ fn tool(s: &mut Session, _: &Value) -> Result<Value> {
     if s.tool_id() == vectorcraft_tools::repeater::ID {
         return Ok(json!({}));
     }
-    let prev = s.tool_id().to_owned();
+    let prev = s.lender.as_ref().map_or_else(|| s.tool_id(), |t| t.id()).to_owned();
     let view = s.last_view;
+    if prev == vectorcraft_tools::repeater::ID {
+        s.select_tool(vectorcraft_tools::repeater::ID, view)?;
+        return Ok(json!({}));
+    }
     s.select_tool(vectorcraft_tools::repeater::ID, view)?;
     s.set_tool_option("prev", &json!(prev));
     Ok(json!({}))

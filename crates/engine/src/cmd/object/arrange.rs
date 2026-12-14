@@ -39,10 +39,17 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
+            // The boundary stays last and never consumes a selected source's destination slot.
+            let mut len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
+            if par
+                .and_then(|p| d.node(p))
+                .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))))
+            {
+                len = len.saturating_sub(1);
+            }
+            group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx < len));
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
-                // The parent's art, without the ruler guides that stay above it.
-                let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
                 if len <= floor {
                     continue;
                 }

@@ -251,7 +251,7 @@ impl Tool for RepeaterTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
-            PointerKind::Move => {
+            PointerKind::Move | PointerKind::Drag => {
                 self.dragged |= self.down.is_some_and(|start| start.distance(p) >= cx.tol(3.0));
                 self.hover = Self::boundary_at(cx, p).map(|(id, _)| id);
                 vec![]
@@ -514,8 +514,8 @@ mod tests {
         );
         // Crossing the drag threshold permanently disqualifies this press, even after returning.
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
-        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 20.0, at.y));
-        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
         assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty());
         // A click on the selected shape itself, or on nothing, makes nothing.
         let at = Point::new(205.0, 5.0);
