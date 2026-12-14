@@ -1138,3 +1138,36 @@ fn clipping_kind_transitions_normalize_marks() {
     path.set_clips(false);
     assert_eq!(path, before, "unsupported kinds remain untouched");
 }
+
+#[test]
+fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
+    let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));
+    // A path keeps it in its kind, with no extras.
+    let mut p = (*rect(1, 0.0)).clone();
+    p.set_clipping_path(true);
+    assert!(p.is_clipping_path() && matches!(p.kind, NodeKind::Path { clipping: true, .. }) && p.extras_box().is_none());
+    p.set_clipping_path(false);
+    assert!(!p.is_clipping_path());
+    // A compound path keeps it in its extras, which go when it comes off; files don't write it.
+    let mut c = Node::new(NodeId(2), NodeKind::Compound { children: vec![rect(3, 0.0)], rule: FillRule::NonZero });
+    c.set_clipping_path(true);
+    assert!(c.is_clipping_path() && c.extras().clipping);
+    let back: Node = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert!(!back.is_clipping_path());
+    let mut group = Node::group(NodeId(5), vec![Arc::new(c.clone()), rect(6, 1.0)]);
+    group.set_clips(true);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
+    assert!(reopened.children().unwrap()[0].is_clipping_path());
+    assert!(!reopened.children().unwrap()[1].is_clipping_path());
+    c.set_clipping_path(false);
+    assert!(!c.is_clipping_path() && c.extras_box().is_none());
+    // A path that carries the mark in its extras (made from another object) is marked, and taking
+    // it off clears it there too.
+    let mut q = (*rect(4, 0.0)).clone();
+    q.extras_mut().clipping = true;
+    assert!(q.is_clipping_path());
+    let back: Node = serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+    assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
+    q.set_clipping_path(false);
+    assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}

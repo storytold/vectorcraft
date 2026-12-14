@@ -6333,9 +6333,9 @@ the window's edge.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, shows the tool icons of version 0.24, where tools added since then keep their current icon;
-`current` shows this version's tool icons. Preferences saved without the key use `classic`. The change shows at once
-and is saved with the preferences. Any other value is an error and changes nothing.
+`classic`, the default, uses version 0.24's tool icons where available, except Spiral uses its current icon. Other tools
+keep their current icon. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
+The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
@@ -6887,9 +6887,11 @@ already walks Image Trace. Short agent entry points:
   Options and Hide Options items set, largest first, and the smallest is followed by the largest. Align, Attributes,
   Character, Color, Flattener Preview, Gradient, Info, Paragraph, Stroke and Transform have two sizes (options shown,
   options hidden). Transparency has three: thumbnails and options, thumbnails alone, and neither. A panel whose
-  states match none of its sizes goes to its largest. An unknown panel or a panel without display sizes is an error,
-  and then nothing changes. It answers `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes
-  and the panels that have them are VectorCraft's own.
+  states match none of its sizes goes to its largest. Character and Paragraph need a text context: selected text,
+  a caret while editing a text object, or a selected group containing text. Flattener Preview needs a
+  document, and Transform needs its object controls. A panel that cannot change size in the current context returns
+  an error and keeps its saved size, as does an unknown panel or a panel without display sizes. It answers
+  `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes and the panels that have them are VectorCraft's own.
 - The Brushes panel menu's Select All Unused: `brush.unused` (a query) lists the brushes no stroke paints with, in
   library order, and the panel selects them. Strokes in the art (opacity masks included), symbols, graph designs,
   pattern tiles (with the tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
@@ -7455,7 +7457,9 @@ already walks Image Trace. Short agent entry points:
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
   sends no `to`, and neither does the step. These are VectorCraft's own rules. A
-  View menu step plays as `ui.action.play` describes. With `set` and `action`, the
+  View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
+  Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
+  current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
   step goes into that action, after step `step`, else after its last step, becomes the panel's selected step, and the
   command returns `{set, action, step}`. Without them it goes into the recording in progress and returns
   `{recording: true}`. A command no such item runs, params that are not an object, an index past the last set, action
@@ -9409,6 +9413,38 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
+`object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
+grid that fills the boundary, a path or compound path. `boundary` names the boundary; without it, the object with the
+largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
+the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
+and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
+the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
+and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
+`shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
+default 0).
+`fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching
+or shrinking the steps while leaving the cell extents unchanged. Before shifts, the outer cell centers sit half a
+fitted step inside the edges.
+`verticalFirst: true` draws the copies column by column. `flipRowsHorizontal`, `flipRowsVertical`,
+`flipColumnsHorizontal` and `flipColumnsVertical` flip every other row or column; rows and columns are counted from
+the cell at the boundary's center. With `fixedTileCount` on, each row and column keeps its count of cells and a shift
+moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
+cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
+segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
+`boundary: null` is invalid. These are VectorCraft's own rules and defaults.
+`object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
+`{changed}`; duplicate IDs count once, and a call that changes nothing records no undo step. The panel edits only the displayed Repeater. Release is required before removing a Repeater's boundary. Both commands reject a param of the wrong type, an
+`extentW` or `extentH` that is not above 0, a `spaceX` or `spaceY` that leaves no step between cells, and a `content`
+outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
+selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
+with the shapes selected, a click on a
+path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
+without one). `object.repeat.release` gives the shapes and the boundary back, and `object.repeat.expand` and Object ›
+Expand turn a Repeater into a clip group only with Clipped Content on; otherwise they give a group of whole copies.
+The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+`object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
+
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
 mode moves the tile by the same offset: `object.move`, `object.nudge`, `object.transform` with a translation, and drags
 with the Selection tool. A move of only some of the art, a move of direct-selected anchors, a copy, a rotation and a
@@ -9606,6 +9642,12 @@ and `layerRows`, the rows highlighted in the panel.
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.
+  The Label Color submenu at the end of a layer or sublayer row's menu, and the label colors of the eye's menu, run
+  `layer.setProps {ids, color}` on the layer rows they act on (every highlighted layer when the row is one of them),
+  one undo step. Each label sets a layer color: Red, Orange, Yellow, Green, Blue, Magenta, Violet and Gray set the
+  color of the same name, Seafoam sets Teal, Indigo sets Dark Blue, Fuchsia sets Purple, and No Color sets Light
+  Blue. A layer of one of those colors shows its label in the eye cell and checks it in the submenu; a layer of any
+  other color checks No Color. Object, group, guide and spine rows have no Label Color submenu.
   A ruler guide's row has its own eye and lock: `ids` may name ruler guides (their `id` in `guide.list`), which take
   `visible` and `locked`. They can be changed while the guide's layer is hidden or locked, and the guide shows
   or can be edited only when its layer allows it as well. Alt-click on a guide row's eye or lock acts on the other
@@ -9649,6 +9691,8 @@ and `layerRows`, the rows highlighted in the panel.
   started),
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the
   one frontmost in the stacking order, whatever order they were selected in; an `id` locates that object instead;
+  Locate Object in the panel menu and in the menu of a layer, object, ruler guide or blend spine row sends no `id`,
+  so it finds the selection whichever row was right-clicked, and is off with nothing selected;
   the panel opens the rows around it;
   it scrolls to the row on every call when the row is in the list, also when the row was already highlighted;
   Show Layers Only, a search, the filter, or editing an opacity mask on another layer can leave the row out, and then
@@ -11548,14 +11592,16 @@ same limit for its four corners), the corners stay circular through uneven scale
 or keeps its size with Scale Corners off), and a rectangle from a file that kept an uneven scale in its transform
 (elliptical corners) gets circular ones in document units when its corners are next set. Dragging a corner widget
 rounds the picked corners (every corner, or the Direct-Selected ones) whose widgets show, on every selected path at once,
-outlining in red those that reach their limit; the Selection tool shows the widgets of live rectangles and polygons,
+outlining in red those that reach their limit (with relative radii, a corner's limit is its own largest radius, and
+the red outline shows each corner at the radius it draws); the Selection tool shows the widgets of live rectangles and polygons,
 the Direct Selection tool those of any path. Direct Selection shows the widget of every corner, picked or not: a
 picked corner's widget has a dot at its center and the others are hollow. A click on a widget that is not picked
 picks its corner alone (`select.anchors` with mode `set`), and a click on a picked widget leaves the picks as they
 are. A Shift-click adds or removes that corner, on any selected path, and keeps the other picks (`select.anchors`
 with mode `toggle`, or `select.anchorsMany` with mode `toggle` on a path selected whole). While every corner of every
 selected path is picked, paths whose widgets are hidden included, a click or Shift-click picks that corner alone. A drag or Alt-click on a widget whose
-corner is not picked edits that corner with the picked ones and does not pick it. A double-click on a
+corner is not picked edits that corner alone, so the picked corners keep their radius and kind, and does not pick
+it; with Shift it edits that corner with the picked ones. A double-click on a
 picked widget opens Corners for the picked corners of its path, and on a widget that is not picked, for its corner
 alone; while every corner is picked, the double-click's first click has already picked the widget's corner alone. A
 selected anchor's handle end, or an anchor as near to the pointer as the center of a widget that is not picked or nearer, takes
@@ -12791,6 +12837,8 @@ and adds no undo step.
 Reset Preferences also sets the dialog's `__smartGuides`, `__snapToGrid` and `__taskBar` fields to their defaults
 (`__taskBar` takes the value the current workspace was saved with). A category's own reset sets the field of that
 category (Smart Guides, Guides & Grid or General), and File Handling's also resets the app chosen for Edit Original.
+The Preferences window's Reset Section leaves the hidden `scratchPrimary`, `scratchSecondary`, `copyAicb` and
+`aicbMode` settings as they are, and `prefs.reset {category}` still resets them.
 `prefs.reset` run while Preferences is open updates its unchanged fields and preserves edits in the dialog. In the app, `prefs.reset` also resets Smart Guides,
 Snap to Grid and Enable Contextual Task Bar when it resets every category or their category (Smart Guides, Guides &
 Grid and General), and the app chosen for Edit Original when it resets every category or File Handling. A `category`
@@ -13835,7 +13883,8 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 `path` and `folder` and relinks each link to its own file. An unknown scope, `paths` without `each`, `each` with `ids`,
 `path` or `folder`, an entry without `path` or `ids`, an id in two entries and `missingInFolder` with `folder` are
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
-(`ui.relinkDialog`) with a Replace menu of these four choices. Its OK relinks only in the document where the dialog
+(`ui.relinkDialog`) with a Replace menu of these four choices; the web build cannot pick a file to link to, so there
+Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
@@ -15152,9 +15201,11 @@ then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to
 left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
 reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
 [book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146)),
-`"dmpl"` (`;:` and `EC1`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
-command per line, in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
-moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, and the program has
+`"dmpl"` (`;:`, `EC1` and `A`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
+command per line, in absolute coordinates in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
+moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, `A` selects absolute
+addressing as section 2.1 of the [Summa Cutters Programmer's Guide](https://support.summa.eu/helpdesk/attachments/43536422444)
+describes, and the program has
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
@@ -15498,7 +15549,11 @@ Layers panel ≡ menu and row menu, File › Export Selection…).
 under it (sublayers included). Art already collected keeps its asset. Assets name their objects, so they follow edits:
 moving the art moves the crop, and deleting it removes it from its asset (an asset left with nothing goes).
 `assets.list` gives each asset's id, name, objects and crop (`bounds`); `assets.rename {asset, name}` and
-`assets.remove {assets}` are undo steps.
+`assets.remove {assets}` are undo steps. Object › Collect for Export and the Layers panel's Collect for Export entries
+run `ui.collectForExport {ids?, multiple?}` (control channel and the app's MCP): `assets.add` with those params, then
+the Asset Export panel is shown with the collected assets selected, also when the art was collected already (then no
+undo step). The Layers panel's entries leave highlighted ruler guide rows out of `ids` and are off when `assets.add`
+would find nothing to collect: a layer with nothing in it but ruler guides and empty sublayers.
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any

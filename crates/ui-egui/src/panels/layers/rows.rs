@@ -320,8 +320,23 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         }
         LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
+        LayersEvent::LabelColor { rows, color, .. } => label_color_command(&st.doc, &rows, color).into_iter().collect(),
         _ => vec![],
     }
+}
+
+/// A pick in the Label Color submenu or the eye menu: the layer and sublayer rows among `rows` take the layer color
+/// that `color` sets ([`label_layer_color`](super::model::label_layer_color)) in one `layer.setProps`, one undo step.
+/// Other rows have no layer color of their own and are left alone; with no layer row there is no command.
+pub(super) fn label_color_command(doc: &Document, rows: &[RowId], color: Option<craft::theme::LabelColor>) -> Option<(String, Value)> {
+    let ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|row| match row {
+            RowId::Node(id) if doc.node(*id).is_some_and(Node::is_layer) => Some(id.0),
+            _ => None,
+        })
+        .collect();
+    (!ids.is_empty()).then(|| ("layer.setProps".into(), json!({ "ids": ids, "color": super::model::label_layer_color(color) })))
 }
 
 /// Whether isolation mode is on: the other layers are outside the isolated art, so the Alt and

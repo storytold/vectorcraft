@@ -431,6 +431,19 @@ fn a_new_font_rebuilds_the_menus() {
 }
 
 #[test]
+fn create_font_is_enabled_only_with_an_active_drawing() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let type_menu = menu_nodes("Type");
+    assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
+    assert!(!enabled(&app, "type.createFont"), "Create Font needs an open drawing");
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    assert!(enabled(&app, "type.createFont"));
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
+}
+
+#[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let help = menu_nodes("Help");
@@ -837,18 +850,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
