@@ -19,6 +19,28 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn held_canvas_modifiers_follow_the_window_platform() {
+    use craft::keymap::{Mods as ShortcutMods, Platform};
+
+    for (os, raw, expected) in [
+        (Platform::Mac, ShortcutMods::CTRL.to_egui(Platform::Mac), (false, true)),
+        (Platform::Mac, egui::Modifiers::MAC_CMD, (true, false)),
+        (Platform::Windows, ShortcutMods::CMD.to_egui(Platform::Windows), (true, true)),
+        (Platform::Windows, egui::Modifiers::CTRL, (true, true)),
+    ] {
+        let ctx = crate::testing::ui_context();
+        craft::ui::testing::windows::set_os(&ctx, os);
+        let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(raw)], ..Default::default() };
+        let mut held = Mods::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            held = held_mods(ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert_eq!((held.cmd, held.ctrl), expected, "{os:?} {raw:?}");
+    }
+}
+
+#[test]
 fn canvas_accessibility_exposes_an_angled_ruler_guide() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();

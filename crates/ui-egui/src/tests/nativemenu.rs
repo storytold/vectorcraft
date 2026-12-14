@@ -485,9 +485,7 @@ fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
     let id = vectorcraft_doc::NodeId(id);
     m.frame(vec![]);
     for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
-        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
-        modifiers.command = true;
-        modifiers.shift = shift;
+        let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&m.ctx));
         m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
         m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
         assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");

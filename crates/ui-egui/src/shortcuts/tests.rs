@@ -9,13 +9,8 @@ use crate::tests_synthetic::key_frame;
 
 /// What egui reports for the command key: Cmd on a Mac, Ctrl elsewhere. The keymap reads a
 /// Mac's Ctrl as a key of its own, so Ctrl+L there is not Cmd+L.
-fn command_key() -> Modifiers {
-    if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND }
-}
-
-/// Cmd as egui reports it on this platform.
 fn cmd() -> Modifiers {
-    command_key()
+    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform())
 }
 
 /// A press of `key` with `m` held.
@@ -1584,7 +1579,7 @@ fn grid_drag_letters_take_plain_and_shift_presses() {
     key_frame(&mut app, &ctx, press(Key::X, Modifiers::ALT));
     assert_eq!(skews(&app), (json!(10.0), json!(0.0)));
     for key in [Key::F, Key::X] {
-        key_frame(&mut app, &ctx, press(key, command_key()));
+        key_frame(&mut app, &ctx, press(key, cmd()));
         assert_eq!(skews(&app), (json!(10.0), json!(0.0)), "{key:?} with Ctrl/Cmd");
     }
     app.session.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 220.0), view).unwrap();
