@@ -556,10 +556,13 @@ fn a_page_reset_resets_the_ui_only_row_of_the_page() {
         a.prefs = Some(w);
     };
     reset_page(&mut a, "General");
-    assert_eq!(field(&a, "__taskBar"), json!(default.2), "General: Enable Contextual Task Bar");
-    assert_eq!((field(&a, "__smartGuides"), field(&a, "__snapToGrid")), (json!(!default.0), json!(!default.1)), "the other pages' rows");
+    assert_eq!(field(&a, "__taskBar"), json!(!default.2), "General no longer shows Enable Contextual Task Bar");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a), chosen, "General keeps the Edit Original choice");
+    reset_page(&mut a, "User Interface");
+    assert_eq!(field(&a, "__taskBar"), json!(default.2), "User Interface › Panels and Tools: Enable Contextual Task Bar");
+    assert_eq!((field(&a, "__smartGuides"), field(&a, "__snapToGrid")), (json!(!default.0), json!(!default.1)), "the other pages' rows");
+    confirm(&mut a).unwrap();
     reset_page(&mut a, "File Handling");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
@@ -1764,8 +1767,8 @@ fn click_reset_warnings(a: &mut VectorcraftApp) {
     reset_warnings_frame(a, vec![press(false)]);
 }
 
-/// General shows Reset All Warning Dialogs beside the warning a Don't Show Again box turned off. With the warning
-/// off, the button turns it back on in the window and OK saves it; with every warning on, the button is dimmed and
+/// General › Preferences File shows Reset All Warning Dialogs after Reset All Preferences…. With a warning off,
+/// the button turns it back on in the window and OK saves it. With every warning on, the button is dimmed and
 /// a click leaves the row untouched.
 #[test]
 fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
@@ -1777,8 +1780,8 @@ fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
         general.groups.iter().flat_map(|g| g.rows.iter().map(|r| (g.title.unwrap_or_default().to_string(), r.key.to_string()))).collect()
     });
     let at = |key: &str| rows.iter().position(|(_, k)| k == key).unwrap_or_else(|| panic!("no {key} in {rows:?}"));
-    let (warning, reset) = (at("showExternalScriptWarning"), at("resetWarningDialogs"));
-    assert!(warning < reset && rows[warning].0 == rows[reset].0, "the button follows the warning's row in its section: {rows:?}");
+    let (file, reset) = (at("prefsFile"), at("resetWarningDialogs"));
+    assert!(file < reset && rows[reset].0 == "Preferences File", "the button follows Reset All Preferences… under Preferences File: {rows:?}");
 
     click_reset_warnings(&mut a);
     assert_eq!(field(&a, "showExternalScriptWarning"), json!(true), "the window shows the warning on");
@@ -2051,4 +2054,231 @@ fn unavailable_interface_language_is_not_displayed_as_auto() {
     assert_eq!(field(&a, "interfaceLanguage"), json!("gu"));
     confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs.interface_language, "gu");
+}
+
+/// The preferences shown on another page than their category's, with the UI-only Enable Contextual Task Bar.
+const MOVED: &[(&str, &str, &str)] = &[
+    ("selectSameTintPercent", "General", "Selection & Anchor Display"),
+    ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
+    ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("linuxDisplayServer", "Performance", "User Interface"),
+    ("monitorProfileDisplay", "Performance", "User Interface"),
+    ("smoothBitmaps", "File Handling", "User Interface"),
+    ("antiAliasedBitmaps", "File Handling", "User Interface"),
+];
+
+/// A value of the preference `key` other than its default.
+fn other_value(key: &str) -> Value {
+    use vectorcraft_engine::cmd::prefscmds::PrefKind;
+    let default = Prefs::default().to_json()[key].clone();
+    match &spec(key).expect("a preference").kind {
+        PrefKind::Bool => json!(!default.as_bool().expect("a flag")),
+        PrefKind::Choice(opts) => json!(opts.iter().map(|o| o.0).find(|o| Some(*o) != default.as_str()).expect("another choice")),
+        _ => panic!("`{key}` is neither a flag nor a choice"),
+    }
+}
+
+/// Reset Section of the page `page` in the open window.
+fn reset_section(a: &mut VectorcraftApp, page: &str) {
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut *a, w: &mut w }.reset_page(page);
+    a.prefs = Some(w);
+}
+
+/// A built group: its title and its rows' keys.
+type Group = (Option<String>, Vec<String>);
+
+/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// page's sections are built in order with their titles, and only a page's first section may be untitled.
+#[test]
+fn every_setting_has_one_place_under_a_titled_section() {
+    use std::collections::BTreeMap;
+    let ids: Vec<&str> = placement::PREF_PLACEMENT.iter().map(|p| p.id).collect();
+    assert_eq!(ids, PREF_CATEGORIES, "a page per category, in order");
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in placement::PREF_PLACEMENT.iter().flat_map(|p| p.keys()) {
+        *count.entry(key).or_default() += 1;
+    }
+    let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    bad.extend(
+        PREF_SPECS
+            .iter()
+            .map(|s| s.key)
+            .chain(UI_FIELDS.iter().map(|f| f.0))
+            .filter(|k| !count.contains_key(k))
+            .map(|k| format!("`{k}` has no place")),
+    );
+    for page in placement::PREF_PLACEMENT {
+        for (i, section) in page.sections.iter().enumerate() {
+            if i > 0 && section.title.is_empty() {
+                bad.push(format!("{}: an untitled section after the first", page.id));
+            }
+            if page.sections.len() > 1 && section.title.is_empty() && section.keys.len() > 1 {
+                bad.push(format!("{}: an untitled section beside titled ones", page.id));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+
+    let mut a = app();
+    open(&mut a, None);
+    let built: Vec<(String, Vec<Group>)> = with_pages(&mut a, |pages| {
+        pages
+            .iter()
+            .map(|p| {
+                let groups = p.groups.iter().map(|g| (g.title.map(str::to_string), g.rows.iter().map(|r| r.key.to_string()).collect())).collect();
+                (p.id.to_string(), groups)
+            })
+            .collect()
+    });
+    for page in placement::PREF_PLACEMENT {
+        let (_, groups) = built.iter().find(|(id, _)| id == page.id).expect("the page is built");
+        let want: Vec<Group> = page
+            .sections
+            .iter()
+            .map(|s| ((!s.title.is_empty()).then(|| s.title.to_string()), s.keys.iter().map(|k| k.to_string()).collect()))
+            .collect();
+        assert_eq!(groups, &want, "{}: every placed row is built, under its section, in order", page.id);
+    }
+}
+
+/// A setting shown on another page keeps its category: `prefs.list` reports it and `prefs.reset {category}` resets
+/// it, and the page that shows it does not.
+#[test]
+fn a_moved_setting_keeps_its_category_for_prefs_list_and_prefs_reset() {
+    let moved: Vec<(&str, &str, &str)> = PREF_SPECS
+        .iter()
+        .filter_map(|s| placement::place(s.key).filter(|(p, _)| p.id != s.category).map(|(p, _)| (s.key, s.category, p.id)))
+        .collect();
+    let mut want = MOVED.to_vec();
+    want.sort_by_key(|m| PREF_SPECS.iter().position(|s| s.key == m.0));
+    assert_eq!(moved, want);
+    assert_eq!(placement::place("__taskBar").map(|(p, s)| (p.id, s.title)), Some(("User Interface", "Panels and Tools")));
+    let mut a = app();
+    let list = a.run("prefs.list", json!({})).unwrap();
+    for &(key, category, page) in MOVED {
+        let listed = list.as_array().unwrap().iter().find(|p| p["key"] == key).expect("listed");
+        assert_eq!(listed["category"], category, "{key}: prefs.list keeps its category");
+        let default = Prefs::default().to_json()[key].clone();
+        a.run("prefs.set", json!({"key": key, "value": other_value(key)})).unwrap();
+        a.run("prefs.reset", json!({"category": page})).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], other_value(key), "{key}: a reset of {page}, where it shows, keeps it");
+        a.run("prefs.reset", json!({"category": category})).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], default, "{key}: a reset of {category} resets it");
+    }
+}
+
+/// Reset Section resets the settings its page shows: a moved setting is reset on the page that shows it, platform
+/// hidden or not, and not on its category's page. Cancel then keeps the value in use, and Apply writes the default.
+#[test]
+fn reset_section_resets_the_settings_its_page_shows() {
+    for &(key, category, page) in MOVED {
+        let default = Prefs::default().to_json()[key].clone();
+        let other = other_value(key);
+        let mut a = app();
+        a.run("prefs.set", json!({"key": key, "value": other})).unwrap();
+        open(&mut a, Some(page));
+        assert_eq!(field(&a, key), other, "{key}: the window shows the saved value");
+        reset_section(&mut a, category);
+        assert_eq!(field(&a, key), other, "{key}: Reset Section of {category}, which no longer shows it, keeps it");
+        reset_section(&mut a, page);
+        assert_eq!(field(&a, key), default, "{key}: Reset Section of {page} resets it");
+        cancel(&mut a);
+        assert_eq!(a.session.prefs.to_json()[key], other, "{key}: Cancel keeps the value in use");
+        open(&mut a, Some(page));
+        reset_section(&mut a, page);
+        apply(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], default, "{key}: Apply writes the default");
+        cancel(&mut a);
+    }
+}
+
+/// Opening the window on any page, as Edit › Preferences, a Settings menu item or a saved toolbar button does with
+/// `edit.preferences {category}`, or choosing a page with `__category` while a search has text, shows that page, and
+/// the page holds the rows placed on it.
+#[test]
+fn every_way_to_a_page_shows_the_rows_placed_on_it() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{list_pages, shown_position};
+
+    let query = "e";
+    for placed in placement::PREF_PLACEMENT {
+        let mut a = app();
+        a.run("edit.preferences", json!({"category": placed.id.to_lowercase()})).unwrap();
+        assert_eq!(page(&a), Some(placed.id));
+        let keys: Vec<String> = with_pages(&mut a, |pages| {
+            let shown = pages.iter().find(|p| p.id == placed.id).expect("the page");
+            shown.groups.iter().flat_map(|g| &g.rows).map(|r| r.key.to_string()).collect()
+        });
+        assert_eq!(keys, placed.keys().collect::<Vec<_>>(), "{}", placed.id);
+        cancel(&mut a);
+        // The search matches rows on both the starting page and the chosen page.
+        let other = if placed.id == "Devices" { "General" } else { "Devices" };
+        open(&mut a, Some(other));
+        set_field(&mut a, "__search", json!(query)).unwrap();
+        set_field(&mut a, "__category", json!(placed.id)).unwrap();
+        let search = field(&a, "__search");
+        assert_eq!(search, json!(query), "the search keeps its text");
+        let matcher = Matcher::new(&Folder::new("en"), search.as_str().unwrap());
+        let selected = page(&a).expect("a selected page").to_owned();
+        with_pages(&mut a, |pages| {
+            let listed = list_pages(pages, &matcher);
+            assert!(listed.iter().any(|page| pages[page.index].id == other), "{other}: listed during the search");
+            let shown = shown_position(&listed, pages, &selected).map(|position| pages[listed[position].index].id);
+            assert_eq!(shown, Some(placed.id), "{}: chosen during the search", placed.id);
+        });
+        cancel(&mut a);
+    }
+}
+
+/// The search finds a setting by its section's title in English and in the interface's language, and by the other
+/// words people use for it; a match on another page lists that page.
+#[test]
+fn search_finds_settings_by_section_title_and_other_words() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{list_pages, row_shown};
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let folder = Folder::new("en");
+    let found = |a: &mut VectorcraftApp, query: &str| -> Vec<(String, String)> {
+        let matcher = Matcher::new(&folder, query);
+        with_pages(a, |pages| {
+            list_pages(pages, &matcher)
+                .iter()
+                .flat_map(|listed| {
+                    let page = &pages[listed.index];
+                    page.groups
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .filter(|r| row_shown(&matcher, listed, r))
+                        .map(|r| (page.id.to_string(), r.key.to_string()))
+                })
+                .collect()
+        })
+    };
+    let mouse = found(&mut a, "Mouse, Trackpad and Keyboard");
+    for key in ["zoomWithMouseWheel", "scrubNumericFields", "holdShortcuts"] {
+        assert!(mouse.contains(&("General".into(), key.into())), "{key} in {mouse:?}");
+    }
+    assert!(!mouse.iter().any(|(_, k)| k == "keyboardIncrement"), "{mouse:?}");
+    for (query, page, key) in [
+        ("autosave", "File Handling", "autosaveInterval"),
+        ("undo", "Performance", "historyStates"),
+        ("Panels and Tools", "User Interface", "__taskBar"),
+        ("Artboards", "General", "moveLockedWithArtboard"),
+    ] {
+        let hits = found(&mut a, query);
+        assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
+    }
+    let task_bar = found(&mut a, "Enable Contextual Task Bar");
+    let pages: Vec<&str> = task_bar.iter().filter(|(_, k)| k == "__taskBar").map(|(p, _)| p.as_str()).collect();
+    assert_eq!(pages, ["User Interface"], "a match on another page lists that page");
+    // A translated section title is in the row's search text, whichever language the interface is in.
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let grid = crate::i18n::tr(de, "Grid");
+    assert_ne!(grid, "Grid", "German translates Grid");
+    let words = model::keywords_in(de, "gridColor", "Color");
+    assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
 }

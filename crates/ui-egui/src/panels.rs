@@ -43,6 +43,7 @@ pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
+pub mod repeater;
 pub mod retype;
 pub mod script_console;
 pub mod separations;
@@ -609,6 +610,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
         "patternOptions" => pattern_options::show(app, ui),
+        repeater::ID => repeater::show(app, ui),
         "imageTrace" => image_trace::show(app, ui),
         "openType" => opentype::show(app, ui),
         "docInfo" => doc_info::show(app, ui),

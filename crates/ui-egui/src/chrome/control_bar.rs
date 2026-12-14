@@ -11,7 +11,7 @@ use craft::ui::popover::Popover;
 use craft::ui::shell::{BarGrip, OptionsBarPlace};
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::NumberField;
-use egui::{Ui, vec2};
+use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
@@ -27,13 +27,13 @@ pub(crate) mod rank {
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar and Snapping and before every other member, so Opacity, the Style picker,
+    /// they leave after Select Similar and Snapping and before every other member, so Opacity, the Style chip,
     /// Recolor Artwork and the X/Y/W/H fields show while type is selected.
     pub const TYPE: u8 = 3;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
     pub const DETAIL: u8 = 4;
-    /// The Opacity link and field: they leave before the groups, so the narrower Style link and picker after them
+    /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
     pub const OPACITY: u8 = 5;
     /// The inline reference point for an object, or the full set of artboard fields.
@@ -323,12 +323,11 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::paint_chip(app, ui, false);
         crate::panels::paint_chip(app, ui, true);
     });
-    ranked(ui, rank::GROUP, |ui| stroke_panel::link_field(app, ui, tl!("Stroke:"), weight));
+    ranked(ui, rank::GROUP, |ui| {
+        stroke_panel::link_field(app, ui, tl!("Stroke:"), weight);
+    });
     ranked(ui, rank::DETAIL, |ui| stroke_panel::profile_select(app, ui));
 }
-
-const PANEL_POPOVER_W: f32 = 260.0;
-const PANEL_POPOVER_MIN_TALL: f32 = 200.0;
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
 /// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
@@ -363,21 +362,11 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
     }
 }
 
-/// The Control bar's Graphic Style group for a selection: the Style link and picker, then Recolor Artwork and
+/// The Control bar's Graphic Style group for a selection: the Style link and chip, then Recolor Artwork and
 /// Global Edit Options. A narrow bar leaves out Global Edit Options first, then Recolor Artwork, then the Style
-/// link with its picker.
+/// link with its chip.
 fn style_group(app: &mut VectorcraftApp, ui: &mut Ui) {
-    ranked(ui, rank::GROUP, |ui| {
-        let link = crate::panels::option_link(tl!("Style:")).show(ui);
-        let tall = (ui.ctx().content_rect().height() * 0.6).max(PANEL_POPOVER_MIN_TALL);
-        Popover::new(tl!("Graphic Styles"), Bind::kept()).collection_body().overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(
-            ui,
-            |ui, _| {
-                ui.allocate_ui(vec2(PANEL_POPOVER_W, tall), |ui| crate::panels::graphic_styles::popover(app, ui));
-            },
-        );
-        crate::panels::graphic_styles::style_picker(app, ui);
-    });
+    ranked(ui, rank::GROUP, |ui| crate::panels::graphic_styles::style_control(app, ui));
     // Recolor Artwork, when the selection has colours to recolour.
     let colored = app.session.active().is_some_and(|st| crate::canvas::has_colors(&st.doc, &st.selection.objects));
     if colored {

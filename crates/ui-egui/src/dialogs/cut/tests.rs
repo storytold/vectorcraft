@@ -541,6 +541,19 @@ fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
 }
 
 #[test]
+fn closing_the_last_document_clears_its_preview_error() {
+    let mut app = opened();
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_some_and(|error| error.contains("nothing to cut")));
+
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_none(), "the error belonged to the drawing that closed");
+    assert!(app.run("ui.cutDryRun", json!({})).unwrap_err().contains("no document"));
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
@@ -1024,6 +1037,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+}
+
+#[test]
+fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-panel-pending");
+    let file = dir.join("job.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "export waits for the cutter panel request");
+    assert!(!file.exists());
+    assert!(!control.canceled(), "the pending panel request is kept");
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL)["ok"], true);
+
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "the file is written once the request completes");
 }
 
 #[test]
