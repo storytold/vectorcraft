@@ -291,6 +291,8 @@ pub(super) struct Raster {
     /// `XI`'s operands when its samples follow as hex in comment lines (`%FF00…`) up to
     /// `%AI5_EndRaster`, the form the version 7 specification documents (§8).
     pub(super) operands: Option<Vec<V>>,
+    /// A binary `XI` or linked `XF` header was read directly, without pending hex samples.
+    pub(super) header_read: bool,
     /// The bytes of those hex digits, up to `max`.
     pub(super) samples: Vec<u8>,
     /// The bytes of samples the image reads (0 when it isn't read).

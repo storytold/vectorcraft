@@ -1107,6 +1107,56 @@ fn clipping_marks_read_only_for_their_container_kind() {
     }
 }
 
+/// A node whose kind changed in place keeps only the marks its new kind holds: the overlap mark
+/// on a plain group, the Release mark on a clip group, and the corners and embedded profile on an
+/// image. A native file reads back the same marks.
+#[test]
+fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
+    let image = ImageObject { key: "k".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut clip = Node::group(NodeId(1), vec![Arc::new(path.clone())]);
+    clip.set_clips(true);
+    let quad = Box::new([Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(2.0, 2.0), Point::new(0.0, 1.0)]);
+    // (kind, keeps the overlap mark, keeps the Release mark, keeps the image marks)
+    let cases = [
+        (path.kind.clone(), false, false, false),
+        (NodeKind::Group { children: vec![], clip: false }, true, false, false),
+        (clip.kind, false, true, false),
+        (NodeKind::Image(Box::new(image)), false, false, true),
+    ];
+    for (kind, overlap, wrapper, image_marks) in cases {
+        let mut n = Node::new(NodeId(5), kind);
+        {
+            let mut e = n.extras_mut();
+            (e.clip_intersect, e.clip_wrapper, e.embedded_profile, e.image_quad) = (true, true, true, Some(quad.clone()));
+        }
+        let saved = serde_json::to_value(&n).unwrap();
+        n.drop_marks_of_other_kinds();
+        let e = n.extras();
+        let what = format!("{:?}", n.kind);
+        assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
+        assert_eq!(e.embedded_profile, image_marks, "{what}");
+        assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
+        // A file reads back the same marks, except an image's corners, which it also checks
+        // against the image's pixels.
+        let read: Node = serde_json::from_value(saved).unwrap();
+        let r = read.extras();
+        assert_eq!((r.clip_intersect, r.clip_wrapper, r.embedded_profile), (overlap, wrapper, image_marks), "{what}: read");
+        if !image_marks {
+            assert!(r.image_quad.is_none(), "{what}: read");
+        }
+    }
+    // Corners alone on a path are cleared too.
+    let mut cornered = path.clone();
+    cornered.extras_mut().image_quad = Some(quad);
+    cornered.drop_marks_of_other_kinds();
+    assert_eq!(cornered, path, "a path holds no image corners");
+    // A node with no marks stays as it is.
+    let mut plain = path.clone();
+    plain.drop_marks_of_other_kinds();
+    assert_eq!(plain, path);
+}
+
 /// Changing clipping kind normalizes marks just as saving and reopening would.
 #[test]
 fn clipping_kind_transitions_normalize_marks() {
@@ -1137,4 +1187,37 @@ fn clipping_kind_transitions_normalize_marks() {
     path.set_clips(true);
     path.set_clips(false);
     assert_eq!(path, before, "unsupported kinds remain untouched");
+}
+
+#[test]
+fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
+    let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));
+    // A path keeps it in its kind, with no extras.
+    let mut p = (*rect(1, 0.0)).clone();
+    p.set_clipping_path(true);
+    assert!(p.is_clipping_path() && matches!(p.kind, NodeKind::Path { clipping: true, .. }) && p.extras_box().is_none());
+    p.set_clipping_path(false);
+    assert!(!p.is_clipping_path());
+    // A compound path keeps it in its extras, which go when it comes off; files don't write it.
+    let mut c = Node::new(NodeId(2), NodeKind::Compound { children: vec![rect(3, 0.0)], rule: FillRule::NonZero });
+    c.set_clipping_path(true);
+    assert!(c.is_clipping_path() && c.extras().clipping);
+    let back: Node = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert!(!back.is_clipping_path());
+    let mut group = Node::group(NodeId(5), vec![Arc::new(c.clone()), rect(6, 1.0)]);
+    group.set_clips(true);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
+    assert!(reopened.children().unwrap()[0].is_clipping_path());
+    assert!(!reopened.children().unwrap()[1].is_clipping_path());
+    c.set_clipping_path(false);
+    assert!(!c.is_clipping_path() && c.extras_box().is_none());
+    // A path that carries the mark in its extras (made from another object) is marked, and taking
+    // it off clears it there too.
+    let mut q = (*rect(4, 0.0)).clone();
+    q.extras_mut().clipping = true;
+    assert!(q.is_clipping_path());
+    let back: Node = serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+    assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
+    q.set_clipping_path(false);
+    assert!(!q.is_clipping_path() && q.extras_box().is_none());
 }

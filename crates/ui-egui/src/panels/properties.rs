@@ -35,6 +35,8 @@ pub struct PropertiesUi {
     measure_pending: bool,
     /// The selection whose Transform field should take the focus when the panel shows it.
     focus_selection: Option<SelectionFocus>,
+    /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
+    stroke_popover_open: bool,
 }
 
 #[derive(Clone, Debug)]

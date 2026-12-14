@@ -423,6 +423,9 @@ impl Tool for MeshTool {
     fn options(&self) -> serde_json::Value {
         self.edit.options()
     }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.edit.selection())
+    }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
         if key == "meshPoints" {
