@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
+};
 use crate::*;
 
 #[test]
@@ -78,6 +80,67 @@ fn every_spec_matches_a_prefs_field_and_back() {
     for c in PREF_CATEGORIES {
         assert!(PREF_SPECS.iter().any(|s| s.category == *c), "category {c} is empty");
     }
+}
+
+#[test]
+fn set_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    for value in [true, false] {
+        let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
+        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains("does not change tab titles")), "the warning explains the effect: {result}");
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
+
+        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
+    }
+    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
+}
+
+#[test]
+fn list_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    s.prefs.regular_width_tab_titles = true;
+    let params = json!({});
+    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
+    assert_eq!(warned[0]["value"], json!(true));
+
+    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let rows = reply.as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
+    assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
+}
+
+#[test]
+fn import_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    let set_params = json!({"key": key, "value": true});
+    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    for value in [true, false] {
+        let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
+        let params = json!({"data": file});
+        for face_embedded in [false, true] {
+            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
+            assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
+            assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
+        }
+    }
+    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
+    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
 }
 
 #[test]

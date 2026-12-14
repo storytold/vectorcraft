@@ -461,7 +461,12 @@ fn import_preferences(app: &mut VectorcraftApp) {
             _ => return Ok(Value::Null),
         };
         match app.run("prefs.import", params) {
-            Ok(_) => app.status("Preferences imported."),
+            Ok(reply) => {
+                let has_warnings = reply["warnings"].as_array().is_some_and(|warnings| !warnings.is_empty());
+                if !has_warnings {
+                    app.status("Preferences imported.");
+                }
+            }
             Err(e) => app.status(e),
         }
         Ok(Value::Null)

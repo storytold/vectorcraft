@@ -187,6 +187,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   The interface font stack draws document tab titles in it, scaled to the x-height of the
   semibold face; the document font list leaves it out. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), tab titles draw in the semibold face.
+  Preferences › User Interface › Document Tabs › Regular-width Tab Titles (`regularWidthTabTitles`, off by default)
+  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide this preference row.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
   packages carry each embedded font's `OFL-<family>.txt`.

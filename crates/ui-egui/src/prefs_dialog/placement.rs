@@ -170,7 +170,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Appearance", &["uiBrightness", "uiColorScheme", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "uiToolIcons", "__taskBar"]),
-            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs"]),
+            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
             section("Language", &["interfaceLanguage", "uiDirection"]),
