@@ -89,6 +89,10 @@ const REPLAY_ONLY: [(&str, &str); 42] = [
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
+            if id == "document.editSvgSource" && m.contains_key("recorded") {
+                m.retain(|key, _| key == "recorded");
+                return;
+            }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
         }
     };

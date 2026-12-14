@@ -6,6 +6,7 @@ use craft_geom::{BezPath, PathData, Point};
 use craft_svg::path_data::parse_path_with_quads;
 use craft_svg::prefix_path::parse_path_data_bounded;
 use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
+use serde::{Deserialize, Serialize};
 use vectorcraft_doc::{Document as NativeDocument, MAX_COORD, NodeId, SvgSourceId};
 
 use crate::export::{object_id_name, sanitize_id};
@@ -27,6 +28,43 @@ pub struct SourceChanges {
     pub edits: Vec<SourceEdit>,
     /// The draft's emitted IDs, collected only after an ID change.
     pub ids: Option<HashMap<NodeId, String>>,
+    pub patches: Vec<SourcePatch>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SourceAttribute {
+    Id,
+    Class,
+    D,
+}
+
+impl SourceAttribute {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Class => "class",
+            Self::D => "d",
+        }
+    }
+
+    fn owner(self, element: Node<'_, '_>) -> Option<NodeId> {
+        match self {
+            Self::Id | Self::Class => key(element),
+            Self::D if element.tag_name().name() == "path" => key(element).or_else(|| path_owner(element)),
+            Self::D => None,
+        }
+    }
+}
+
+/// Attribute changes on a single projected object. Actions apply them to a fresh projection.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePatch {
+    node: NodeId,
+    attribute: SourceAttribute,
+    before: Option<String>,
+    after: Option<String>,
 }
 
 pub struct SourcePathEdit {
@@ -123,6 +161,7 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
     let mut parents = HashMap::new();
     let mut after = new.descendants().filter(|n| n.is_element());
     let mut changes: Vec<SourceEdit> = Vec::new();
+    let mut patches = Vec::new();
     let mut indices = HashMap::new();
     let mut remaining_path_elements = MAX_PATH_ELEMENTS;
     for a in old.descendants().filter(|n| n.is_element()) {
@@ -175,6 +214,16 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             })
             .transpose()?;
         if id.is_some() || class.is_some() || path.is_some() {
+            for (attribute, changed) in [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())] {
+                if changed {
+                    patches.push(SourcePatch {
+                        node,
+                        attribute,
+                        before: a.attribute(attribute.name()).map(str::to_owned),
+                        after: b.attribute(attribute.name()).map(str::to_owned),
+                    });
+                }
+            }
             let index = *indices.entry(node).or_insert(changes.len());
             if let Some(change) = changes.get_mut(index) {
                 change.id = id.or(change.id.take());
@@ -198,7 +247,68 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             })
             .collect()
     });
-    Ok(SourceChanges { edits: changes, ids })
+    Ok(SourceChanges { edits: changes, ids, patches })
+}
+
+/// Rebuild a draft from recorded attribute changes. Refuse missing, conflicting or ambiguous targets.
+/// The normal source validator still checks the result before the native document is changed.
+pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, String> {
+    let bytes = patches.iter().flat_map(|patch| [patch.before.as_deref(), patch.after.as_deref()]).flatten().map(str::len).sum::<usize>();
+    if patches.len() > 60_000 || bytes > 2 * MAX_BYTES {
+        return Err("The recorded SVG Source edit is too large".into());
+    }
+    let pending: HashMap<_, _> = patches.iter().map(|patch| ((patch.node, patch.attribute), patch)).collect();
+    if pending.len() != patches.len() {
+        return Err("The recorded SVG Source edit repeats a target attribute".into());
+    }
+    let document = parse(source)?;
+    let mut seen = HashSet::new();
+    let mut replacements = Vec::new();
+    for element in document.descendants().filter(|node| node.is_element()) {
+        for attribute in [SourceAttribute::Id, SourceAttribute::Class, SourceAttribute::D] {
+            let Some(target) = attribute.owner(element).map(|node| (node, attribute)) else { continue };
+            let Some(patch) = pending.get(&target) else { continue };
+            let name = attribute.name();
+            if !seen.insert(target) {
+                return Err("The recorded SVG Source target is ambiguous".into());
+            }
+            let current = element.attribute_node(name);
+            let value = current.map(|attr| attr.value());
+            if value == patch.after.as_deref() {
+                continue;
+            }
+            if value != patch.before.as_deref() {
+                return Err("A recorded SVG Source attribute has changed".into());
+            }
+            let range = match current {
+                Some(attr) => attr.range(),
+                None => {
+                    let start = element.range().start;
+                    let name_end = source[start..].find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>')).ok_or("Missing SVG tag end")?;
+                    let insertion = start + name_end;
+                    insertion..insertion
+                }
+            };
+            let replacement = patch.after.as_ref().map_or_else(String::new, |value| {
+                let space = if current.is_none() { " " } else { "" };
+                format!("{space}{name}=\"{}\"", craft_xml::esc_attr(value))
+            });
+            replacements.push((range, replacement));
+        }
+    }
+    if seen.len() != pending.len() {
+        return Err("A recorded SVG Source object is missing".into());
+    }
+    replacements.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut draft = String::with_capacity(source.len());
+    let mut last = 0;
+    for (range, replacement) in replacements {
+        draft.push_str(&source[last..range.start]);
+        draft.push_str(&replacement);
+        last = range.end;
+    }
+    draft.push_str(&source[last..]);
+    Ok(draft)
 }
 
 /// Records the emitted IDs with the name inputs that still own them after the edit.

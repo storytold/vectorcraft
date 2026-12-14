@@ -1,12 +1,28 @@
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::LazyLock;
+
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, SourceChanges, changes_with_ids, retain_ids};
+use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, SourceChanges, SourcePatch, changes_with_ids, replay_draft, retain_ids};
 use vectorcraft_svg::{ExportOptions, ImageMode};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 const QUERY: &str = "document.svgSource";
 const EDIT: &str = "document.editSvgSource";
+
+// Document IDs start again in a new process. A recording belongs to the original open drawing.
+static ACTION_SCOPE: LazyLock<String> = LazyLock::new(|| format!("{:016x}", RandomState::new().build_hasher().finish()));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedEdit {
+    scope: String,
+    uid: u64,
+    reverts: u64,
+    patches: Vec<SourcePatch>,
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -16,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, source} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. The source and revision come from document.svgSource. A stale revision, invalid XML or unsupported change leaves the art unchanged → {changed}",
+            "{uid, revision, source} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. The source and revision come from document.svgSource. A stale revision, invalid XML or unsupported change leaves the art unchanged. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -42,16 +58,45 @@ fn query(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(recorded) = p.get("recorded") {
+        if p.get("uid").is_none() && p.get("revision").is_none() && p.get("source").is_none() {
+            return edit_recorded(s, recorded);
+        }
+        if !s.replaying() {
+            return Err(bad(EDIT, "Use either the current SVG Source draft or a recorded edit"));
+        }
+    }
     let st = s.doc()?;
     if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("revision").and_then(Value::as_u64) != Some(st.revision) {
         return Err(bad(EDIT, "The document changed. Refresh SVG Source before editing."));
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
     let old = encode(st, EDIT)?;
-    let SourceChanges { edits, ids } = changes_with_ids(&old, source).map_err(|e| bad(EDIT, e))?;
+    let changes = changes_with_ids(&old, source).map_err(|e| bad(EDIT, e))?;
+    let recorded = json!({"scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts, "patches": &changes.patches});
+    let result = apply_changes(s, changes)?;
+    s.note_journal("recorded", recorded);
+    Ok(result)
+}
+
+fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
+    let recorded = RecordedEdit::deserialize(value).map_err(|e| bad(EDIT, e.to_string()))?;
+    let st = s.doc()?;
+    if recorded.scope != ACTION_SCOPE.as_str() || recorded.uid != st.uid || recorded.reverts != st.reverts {
+        return Err(bad(EDIT, "This SVG Source action belongs to its original open drawing"));
+    }
+    let old = encode(st, EDIT)?;
+    let draft = replay_draft(&old, &recorded.patches).map_err(|e| bad(EDIT, e))?;
+    let changes = changes_with_ids(&old, &draft).map_err(|e| bad(EDIT, e))?;
+    apply_changes(s, changes)
+}
+
+fn apply_changes(s: &mut Session, changes: SourceChanges) -> Result<Value> {
+    let SourceChanges { edits, ids, .. } = changes;
     if edits.is_empty() {
         return Ok(json!({"changed":0}));
     }
+    let st = s.doc()?;
     let editable = st.doc.editable();
     for change in &edits {
         let node = st.doc.node(change.node).filter(|n| editable(n.id)).ok_or_else(|| bad(EDIT, "An edited SVG object is locked or hidden"))?;
@@ -157,7 +202,7 @@ mod tests {
         let edited = add_named_path(&mut session, "Original", None);
         let original = session.execute(QUERY, &json!({})).unwrap();
         let source = original["source"].as_str().unwrap();
-        let draft = source.replace("id=\"Original\"", "id=\"Updated\"").replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
+        let draft = source.replace("id=\"Original\"", "id=\"Updated\" class=\"replayed\"").replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
         let recording = session.journal.len();
         assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
         let action = session.journal_for_action(recording);
@@ -172,10 +217,25 @@ mod tests {
         let current = session.execute(QUERY, &json!({})).unwrap();
         let replay = current["source"].as_str().unwrap();
         let element = marked_element(replay, edited);
-        assert!(element.contains("id=\"Updated\"") && element.contains("C20 10 30 70 50 10"), "{element}");
+        assert!(element.contains("id=\"Updated\"") && element.contains("class=\"replayed\"") && element.contains("C20 10 30 70 50 10"), "{element}");
         assert!(marked_element(replay, unrelated).contains("id=\"Unrelated\""));
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0, "repeating the applied edits does nothing");
         session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], before["source"]);
+
+        session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();
+        add_named_path(&mut session, "Original", None);
+        let other = session.execute(QUERY, &json!({})).unwrap();
+        let error = session.execute(command, params).unwrap_err().to_string();
+        assert!(error.contains("original open drawing"), "{error}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), other);
+
+        session.execute("document.activate", &json!({"index": 0})).unwrap();
+        session.execute("edit.clear", &json!({"ids": [edited.0]})).unwrap();
+        let missing = session.execute(QUERY, &json!({})).unwrap();
+        let error = session.execute(command, params).unwrap_err().to_string();
+        assert!(error.contains("object is missing"), "{error}");
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), missing);
     }
 
     #[test]
