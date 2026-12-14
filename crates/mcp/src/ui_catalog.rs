@@ -756,7 +756,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "tool.quickPen.flipArc",
         "Flip Arc",
         "",
-        "{} flip the last sharp-corner arc of the path the Quick Pen tool is drawing to the other side of its chord, as C and the toolbar's Flip Arc button do, as one undo step; first finishes any pending tool edit (which can change the document), then returns false, changing nothing more, when the Quick Pen tool is not active, no path is being drawn or the last piece is not a sharp-corner arc",
+        "{} flip the Quick Pen arc to the other side of its chord, as C and the toolbar's Flip Arc button do. The aimed arc takes precedence over the last placed arc. Sharp-corner arcs and continuous arcs without an incoming direction can flip. Flipping an aimed arc leaves the document alone. Flipping a held arc changes its tentative geometry until release, and flipping a placed arc adds one undo step. Finishes any pending tool edit first and returns false if no arc can flip",
     ),
     (
         "tool.quickPen.arcLarger",
@@ -1048,7 +1048,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "tool.switchSelectionTools",
         "Switch Selection Tools",
         "",
-        "{} choose Direct Selection while Selection is active, otherwise choose Selection; this is a persistent explicit tool choice, as selecting the tool from the toolbar, and can be assigned a key in Keyboard Shortcuts with no default key. Normal tool deactivation finishes pending work; returns the actual active {tool}",
+        "{} choose Direct Selection while Selection is active, otherwise choose Selection. Normal tool deactivation finishes pending work. With the opt-in Selection preference enabled, holding Cmd/Ctrl with a drawing tool switches the temporary selection tool until the modifier is released. Assign a key in Keyboard Shortcuts; there is no default key. Returns {tool}",
     ),
     (
         "tool.setOption",

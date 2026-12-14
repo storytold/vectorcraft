@@ -159,6 +159,8 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
+    pub(crate) lent_selection_override: Option<&'static str>,
     /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
     /// Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,

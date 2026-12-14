@@ -1088,13 +1088,19 @@ fn number(v: f32) -> f64 {
 
 /// The unit the type lengths show in.
 pub(crate) fn type_unit(app: &VectorcraftApp) -> DocUnit {
-    doc_unit(app.session.type_unit())
+    input_unit(app, app.session.type_unit())
 }
 
 /// `unit` as the controls' length unit: pixels are points in the document.
 pub(crate) fn doc_unit(unit: vectorcraft_doc::Unit) -> DocUnit {
     // PLAN: assumed canvas::rulers::unit_kind(Unit) -> UnitKind (canvas-w15).
     DocUnit::new(crate::canvas::rulers::unit_kind(unit), 72.0)
+}
+
+/// Apply the picas bare-number preference without changing the displayed unit.
+fn input_unit(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> DocUnit {
+    let unit = doc_unit(unit);
+    if app.session.prefs.numbers_without_units_are_points && unit.kind == UnitKind::Picas { unit.bare_in(UnitKind::Points) } else { unit }
 }
 
 /// How many of `unit` a point is.
@@ -1326,6 +1332,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
+        .leading_unit(input_unit(app, app.session.east_asian_type_unit()))
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
@@ -1744,7 +1751,8 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
-    let lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    let mut lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    lengths.bare = unit.bare;
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS
