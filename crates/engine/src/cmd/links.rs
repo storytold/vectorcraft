@@ -320,6 +320,39 @@ pub(crate) fn with_brush_art(d: &Document) -> Cow<'_, Document> {
     Cow::Owned(d)
 }
 
+/// Visit image references that are live or can be restored by canceling pattern editing.
+pub(super) fn visit_plate_images(d: &Document, mut visit: impl FnMut(&ImageObject)) {
+    let artwork = with_brush_art(d);
+    artwork.visit_images(|_, image| visit(image));
+    for art in d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()).flat_map(|pattern| &pattern.art) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+            if let NodeKind::Image(image) = &node.kind {
+                visit(image);
+            }
+        });
+    }
+}
+
+pub(super) fn mapped_plate_names(link: &LinkInfo) -> impl Iterator<Item = &str> {
+    link.plate_names.iter().filter(|(from, _)| !link.absent_plates.contains(*from)).map(|(_, to)| to.as_str())
+}
+
+pub(super) type SpotPlates = Vec<(String, [f32; 4])>;
+
+/// The stored TIFF plates and active link mappings of current and restorable image references.
+pub(super) fn document_plate_usage(d: &Document) -> (Vec<SpotPlates>, BTreeSet<String>) {
+    let mut keys = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    visit_plate_images(d, |image| {
+        keys.insert(image.key.clone());
+        if let Some(link) = &image.link {
+            names.extend(mapped_plate_names(link).map(str::to_owned));
+        }
+    });
+    let plates = keys.iter().filter_map(|key| d.images.get(key)).map(ImageBlob::spot_plates).filter(|plates| !plates.is_empty()).collect();
+    (plates, names)
+}
+
 /// `f` run on `d` with the art of its stored brushes set on it as [`with_brush_art`] sets it; the
 /// brushes whose art `f` changed are then written back into the library, the color masks of its
 /// images made for their pixels first. The ids it gives that art are the ones [`with_brush_art`]
