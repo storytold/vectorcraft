@@ -835,7 +835,7 @@ fn native_undo_and_redo_from_a_floating_window_change_the_document_once() {
             menu.0.borrow_mut().push(craft::menu::Event::Key(craft::menu::Chord::parse(chord).unwrap()));
             h.frame(vec![]);
             // The key-up reaches the window that has the keys.
-            let modifiers = egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() };
+            let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&h.ctx));
             frame_in(&mut h, viewport, vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
             h.frames(3);
             assert_eq!(present(&h), after, "{what}: {chord} changes the document once");

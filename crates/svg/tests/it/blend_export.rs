@@ -383,6 +383,38 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
     }
 }
 
+/// A masked group holding area type spans its mask's region when the filled type path has a
+/// visible stack or fill-row raster effect. Hidden effects do not add a spanning rectangle.
+#[test]
+fn a_masked_group_spans_its_region_for_type_path_raster_effects() {
+    for id in ["stylize.dropShadow", "blur.gaussian"] {
+        for row in [false, true] {
+            for visible in [false, true] {
+                let mut d = Document::new(100.0, 60.0);
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)) };
+                let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let fx = vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({"x": 5, "y": 10, "blur": 3, "radius": 3}), visible };
+                if row {
+                    ap.items[0].effects_mut().push(fx);
+                } else {
+                    ap.effects.push(fx);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+                let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                assert!(text.appearance.items.is_empty() && text.appearance.effects.is_empty());
+                let mut group = Node::group(d.alloc_id(), vec![text.into()]);
+                let art = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 60.0), [255, 255, 255]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+                add(&mut d, group);
+                let svg = export(&d, &ExportOptions::default());
+                assert_eq!(spanning_rects(&svg), (visible, visible), "{id}, row {row}, visible {visible}:\n{svg}");
+                assert_eq!(svg.contains("<filter "), visible, "{id}, row {row}, visible {visible}:\n{svg}");
+            }
+        }
+    }
+}
+
 /// In a knockout group, each element is drawn inside one mask of the elements above it. When the
 /// element inside a mask's group has a drop shadow, that group starts with the same hidden,
 /// unpainted rectangle over the region, the other groups don't, and import leaves it out.

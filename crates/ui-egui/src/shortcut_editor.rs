@@ -3012,15 +3012,20 @@ mod tests {
         assert_eq!(hold(&mut app), Value::Null, "a null hold removes it");
     }
 
-    /// A hold shortcut is a key that types a character, alone or with Shift; other keys, a clash
-    /// without `force` and a hold that is not a string are refused and change nothing.
+    /// A hold shortcut is a key that types a character, alone or with Alt, Shift or both; other keys,
+    /// a clash without `force` and a hold that is not a string are refused and change nothing.
     #[test]
     fn hold_shortcuts_refuse_keys_that_cannot_wait() {
         let (mut app, _ctx) = app();
         let sets = app.ui.shortcut_sets.clone();
-        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Alt+X", "Ctrl+X", "Left", "F5", "Enter", "Delete"] {
+        for bad in ["Space", "Shift+Space", "~", "Shift+~", "Cmd+X", "Ctrl+X", "Cmd+Alt+X", "Left", "F5", "Enter", "Delete"] {
             let r = app.run("shortcuts.set", json!({"id": "paint.swap", "hold": bad}));
             assert!(r.is_err(), "{bad}: {r:?}");
+        }
+        for good in ["Alt+X", "Alt+Shift+X"] {
+            let (mut fresh, _ctx) = self::app();
+            let r = fresh.run("shortcuts.set", json!({"id": "paint.swap", "hold": good}));
+            assert!(r.is_ok(), "{good}: {r:?}");
         }
         assert_eq!(app.run("shortcuts.set", json!({"id": "paint.swap", "hold": 5})), Err("`hold` must be a string".to_string()));
         assert_eq!(app.ui.shortcut_sets, sets);

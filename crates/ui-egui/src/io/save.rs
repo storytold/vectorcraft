@@ -1586,6 +1586,9 @@ pub(crate) fn ask_before_losing_then(
     let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(uid);
+    // The web build runs no save flows, so it has no hold on `uid` to free.
+    #[cfg(target_arch = "wasm32")]
+    let _ = uid;
     let (message, detail) = losing_question(path, &what);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))

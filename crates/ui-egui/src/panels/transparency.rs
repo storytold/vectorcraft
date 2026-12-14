@@ -81,7 +81,9 @@ pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<N
 /// Whether the object-only controls apply: while a mask is edited, or when editing a whole object
 /// instead of a dynamic symbol part or an Appearance fill or stroke.
 fn object_controls(app: &VectorcraftApp, editing: bool) -> bool {
-    editing || (app.session.appearance_item().is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some()))
+    editing
+        || (app.session.appearance_item().is_none()
+            && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some() || st.selection.is_type_paths()))
 }
 
 /// The key of one mask-row thumbnail: the masked object, the background it sits on and which picture it is.
@@ -248,7 +250,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Mixed target values show blank, and an empty selection shows the defaults for new art.
     let item = (!editing && !symbol_part).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
     let object = object_controls(app, editing);
+    let type_paths = app.session.active().is_some_and(|st| st.selection.is_type_paths());
+    let editable = has && (editing || symbol_part || !type_paths || item.is_some());
     let (op, blend) = match item {
+        None if type_paths && !editing => (None, None),
         Some((o, b)) => (Some(o), Some(b)),
         None if has => (info.opacity.map(|o| (o / 100.0) as f32), info.blend),
         None => (Some(1.0), Some(vectorcraft_color::BlendMode::Normal)),
@@ -260,7 +265,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().fill_width().show(ui, |ui, _| {
         Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries)
             .sizing(Sizing::FillWidth)
-            .enabled(has)
+            .enabled(editable)
             .show(ui);
         opacity = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
@@ -269,7 +274,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .unit_kind(UnitKind::Percent)
                     .range(0.0..=100.0)
                     .popup_slider(0.0..=100.0)
-                    .enabled(has)
+                    .enabled(editable)
                     .edit_target(&target)
                     .show(ui)
                     .edit
@@ -1060,5 +1065,110 @@ mod tests {
         let (blend, undo) = state(&panel);
         assert_ne!(blend, before.0, "Enter applies the blend mode");
         assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+    }
+    // Frame transparency regression fixtures.
+    fn frame_selection_app() -> (VectorcraftApp, Value) {
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "appearance.addFill", json!({"ids": [id]}));
+        run_cmd(&mut app, "select.typePath", json!({"ids": [id]}));
+        run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+        (app, id)
+    }
+
+    /// Frame transparency needs a paint row; clearing or rejecting a row choice preserves the document.
+    #[test]
+    fn type_path_review_transparency_controls_require_a_frame_row() {
+        let (app, id) = frame_selection_app();
+        let mut panel = Panel::new(app, show);
+        assert!(!panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(!panel.enabled("Blend Mode"));
+        assert!(!panel.enabled("Isolate Blending"));
+        assert!(current_transparency(&panel.app()).is_none());
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(panel.enabled("Blend Mode"));
+        assert!(!panel.enabled("Isolate Blending"));
+        let before = panel.app().session.active().unwrap().doc.clone();
+        assert!(panel.app().session.execute("appearance.setActiveItem", &json!({"index": 999})).is_err());
+        assert_eq!(panel.app().session.active().unwrap().doc, before);
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": null}));
+        panel.frame();
+        assert!(!panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [id]}));
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(panel.enabled("Isolate Blending"));
+    }
+
+    /// Equal row indices on characters and frames still name different editing targets.
+    #[test]
+    fn type_path_review_transparency_editor_resets_between_paint_owners() {
+        use egui::{Key, Modifiers};
+        let (mut app, id) = frame_selection_app();
+        run_cmd(&mut app, "appearance.setItem", json!({"ids": [id], "index": 0, "opacity": 50}));
+        run_cmd(&mut app, "appearance.setItem", json!({"index": 0, "opacity": 50}));
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        let mut panel = Panel::new(app, show);
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20+");
+        run_cmd(&mut panel.app(), "select.typePath", json!({"ids": [id]}));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let app = panel.app();
+        let n = app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { panic!("text") };
+        assert_eq!(n.appearance.items[0].opacity(), 0.5);
+        assert_eq!(t.type_path_paint.as_ref().unwrap().fill().unwrap().opacity, 0.01, "the new row receives 1%, not 20+1");
+    }
+
+    /// The Control bar also disables frame opacity until a paint row is active.
+    #[test]
+    fn type_path_review_control_bar_requires_a_frame_paint_row() {
+        use egui::{Key, Modifiers};
+        let (app, id) = frame_selection_app();
+        let mut panel = Panel::new(app, crate::chrome::control_bar);
+        panel.room(egui::vec2(2400.0, 120.0));
+        panel.frame();
+        assert!(!panel.enabled_role("Opacity:", Role::SPIN_BUTTON));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        panel.frame();
+        assert!(panel.enabled_role("Opacity:", Role::SPIN_BUTTON));
+        panel.click_role("Opacity:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let n = panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
+        let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { panic!("text") };
+        assert!(t.type_path_paint.as_ref().unwrap().fill().unwrap().opacity < n.opacity);
+        run_cmd(&mut panel.app(), "select.none", json!({}));
+        panel.frame();
+        assert!(!panel.enabled_role("Opacity:", Role::SPIN_BUTTON));
+    }
+
+    /// The Control bar reads the masked object even with a frame row active in its mask.
+    #[test]
+    fn review11_control_bar_mask_target() {
+        let (mut app, object) = frame_selection_app();
+        let mask = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Mask", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [object, mask]}));
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
+        run_cmd(&mut app, "transparency.editOpacityMask", json!({}));
+        let frame = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.typePath", json!({"ids": [frame]}));
+        run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        run_cmd(&mut app, "transparency.set", json!({"opacity": 40}));
+        let shown = crate::panels::current_transparency(&app).unwrap();
+        assert!((shown.0 - 0.4).abs() < 1e-6);
+        let info = app.session.transparency_info();
+        assert!((info.opacity.unwrap() - 40.0).abs() < 1e-6);
     }
 }
