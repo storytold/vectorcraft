@@ -1281,7 +1281,8 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until the document, the layers, the area or the plate change.
+/// The art of `area` as it prints ([`art_image`]), cached for the document, layers, area, plate,
+/// composite overprint simulation, and sheet orientation.
 fn art_texture(
     app: &mut VectorcraftApp,
     open: &mut Open,
@@ -1297,7 +1298,8 @@ fn art_texture(
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order);
+    let key: ArtKey =
+        (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
@@ -1312,7 +1314,7 @@ fn art_texture(
 
 /// The picture of `area` of `doc` as a sheet prints it: the layers that print, with the artboards' background colors
 /// behind them. With `plate` (the job's settings and an ink), the picture is that ink's plate, in the gray of its
-/// coverage.
+/// coverage. With `simulate`, composite art uses the print writer's overprint simulation.
 pub(super) fn art_image(
     doc: &vectorcraft_doc::Document,
     layers: PrintLayers,
@@ -1884,13 +1886,16 @@ mod plate_cache_tests {
             delta.clear();
             let egui::ImageData::Color(image) = &pictures[&picture.id];
             let [width, height] = image.size;
-            image.pixels[(height * 30 / 100) * width + width * 55 / 200]
+            (picture.id, image.pixels[(height * 30 / 100) * width + width * 55 / 200])
         };
-        let yellow = pixel("discard");
-        let green = pixel("simulate");
+        let (discard, yellow) = pixel("discard");
+        let (simulate, green) = pixel("simulate");
         assert!(yellow.r() > 192 && yellow.g() > 192 && yellow.b() < 64, "Discard shows the yellow foreground: {yellow:?}");
         let other_channels = green.r().max(green.b());
         assert!(green.g() > 128 && green.g().saturating_sub(other_channels) >= 80, "Simulate shows the green ink overlap: {green:?}");
+        assert_ne!(discard, simulate, "changing the overprint mode redraws the composite");
+        assert_eq!(pixel("simulate").0, simulate, "an unchanged overprint mode reuses its texture");
+        assert_eq!(pixel("discard").1, yellow, "switching back to Discard restores the yellow foreground");
     }
 
     #[test]
@@ -1953,6 +1958,15 @@ mod plate_cache_tests {
         let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, false, order).unwrap().id();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, None, true, order).is_none(),
+            "a different composite mode cannot reuse cached art when the new texture cannot upload"
+        );
+        assert_eq!(
+            art_texture(&mut app, &mut open, set.print_layers, area, None, false, order).unwrap().id(),
+            composite,
+            "the failed upload preserves the cached composite"
+        );
         assert!(
             art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), false, order).is_none(),
             "no context cannot upload a new plate"
