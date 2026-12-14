@@ -811,18 +811,20 @@ mod tests {
             let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
             catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
         };
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"), "Classic is the default");
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"), "Classic is the default");
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
         let classic = app.menus.catalog_generation();
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("dc-rect"));
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
         assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
         refresh(&mut app, &ctx);
-        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"));
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.
