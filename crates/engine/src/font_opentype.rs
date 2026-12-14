@@ -304,10 +304,10 @@ impl Features {
         crate::font_design::outline(path)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self, is_sample: bool) -> Result<std::collections::BTreeSet<char>, String> {
+    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
         for (base, master) in self.metric_masters()? {
-            if self.glyph_metrics.contains_key(&base) || (!is_sample && self.glyph_metrics.contains_key(&master)) {
+            if self.glyph_metrics.contains_key(&base) || self.glyph_metrics.contains_key(&master) {
                 preserved.extend([base, master]);
             }
         }
@@ -343,7 +343,7 @@ impl Features {
             letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0 = path;
         }
         // The bearing comparison needs compatible masters. Resolve their fills only after positioning them.
-        for ch in self.metric_contour_glyphs(true)?.intersection(&sampled) {
+        for ch in self.metric_contour_glyphs()?.intersection(&sampled) {
             let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
             let outline = craft_geom::PathData::from_bezpath(path);
             *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
