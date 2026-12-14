@@ -199,6 +199,40 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     ok()
 }
 
+/// Refresh clipping marks after edits that retain first-member mask order.
+pub(crate) fn refresh_positional_masks(before: &Document, doc: &mut Document) {
+    fn changes(original: &Document, before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<(NodeId, bool)>) {
+        for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
+            let Some(children) = node.children() else { continue };
+            let old = old.or_else(|| (node.id.0 < original.peek_next_id()).then(|| original.node_arc(node.id)).flatten());
+            if old.is_some_and(|n| Arc::ptr_eq(n, node)) {
+                continue;
+            }
+            let old_members = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+            let first_art = |members: &[Arc<Node>]| members.iter().find(|n| !n.is_ruler_guide()).map(|n| (n.id, n.is_clipping_path()));
+            let old_mask = old.filter(|n| n.clips()).and_then(|_| first_art(old_members));
+            let mask =
+                node.clips().then(|| first_art(children)).flatten().filter(|&(id, marked)| marked || old_mask != Some((id, false))).map(|(id, _)| id);
+            for child in children {
+                let marked = child.is_clipping_path();
+                let should_mark = mask == Some(child.id);
+                if marked != should_mark {
+                    out.push((child.id, should_mark));
+                }
+            }
+            changes(original, old_members, children, out);
+        }
+    }
+
+    let mut updates = Vec::new();
+    changes(before, &before.layers, &doc.layers, &mut updates);
+    for (id, marked) in updates {
+        if let Some(node) = doc.node_mut(id) {
+            node.set_clipping_path(marked);
+        }
+    }
+}
+
 /// Make `top` (a path, compound path or text object) the clipping path: it loses its paint (it
 /// stays unpainted after Release).
 pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Result<()> {
@@ -211,9 +245,7 @@ pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
         return Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()));
     }
     unpaint(c);
-    if let NodeKind::Path { clipping, .. } = &mut c.kind {
-        *clipping = true;
-    }
+    c.set_clipping_path(true);
     Ok(())
 }
 
@@ -249,6 +281,7 @@ fn as_clipping_group(g: &mut Node) -> Result<()> {
         unpaint(Arc::make_mut(c));
     }
     g.extras_mut().clip_intersect = true;
+    g.set_clipping_path(true);
     Ok(())
 }
 
@@ -258,13 +291,13 @@ fn as_clipping_group(g: &mut Node) -> Result<()> {
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
     n.set_clips(false);
-    let clip = n.children().and_then(|c| c.first()).map(|c| c.id);
-    let Some(c) = clip.and_then(|c| d.node_mut(c)) else { return };
-    if let NodeKind::Path { clipping, .. } = &mut c.kind {
-        *clipping = false;
-    }
-    if c.extras().clip_intersect {
-        c.extras_mut().clip_intersect = false;
+    let children = n.children_mut().into_iter().flatten();
+    for child in children.filter(|child| child.is_clipping_path() || child.extras().clip_intersect) {
+        let child = Arc::make_mut(child);
+        child.set_clipping_path(false);
+        if child.extras().clip_intersect {
+            child.extras_mut().clip_intersect = false;
+        }
     }
 }
 
@@ -304,9 +337,9 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
         let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
-                && let Some(NodeKind::Path { clipping, .. }) = d.node_mut(*id).map(|n| &mut n.kind)
+                && let Some(n) = d.node_mut(*id)
             {
-                *clipping = false;
+                n.set_clipping_path(false);
             }
             let apart = d.node(*id).is_some_and(|n| n.clips() && n.extras().clip_wrapper && !carries_own_look(n));
             release_clip(d, *id);
@@ -338,6 +371,7 @@ fn carries_own_look(n: &Node) -> bool {
     let fresh = Node::new(n.id, NodeKind::Group { children: Vec::new(), clip: true });
     let mut extras = n.extras().clone();
     extras.clip_wrapper = false;
+    extras.clipping = false;
     !n.visible
         || n.opacity != fresh.opacity
         || n.blend != fresh.blend
@@ -351,7 +385,7 @@ fn carries_own_look(n: &Node) -> bool {
 /// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a
 /// clip group or clipping layer. A paste made one before #9227; the path commands skip it.
 fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
-    let marked = d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. }));
+    let marked = d.node(id).is_some_and(Node::is_clipping_path);
     marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 

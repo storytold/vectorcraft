@@ -456,8 +456,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Collect for Export",
                     vec![
-                        cp("As Single Asset", "assets.add", json!({"multiple": false})),
-                        cp("As Multiple Assets", "assets.add", json!({"multiple": true})),
+                        cp("As Single Asset", "ui.collectForExport", json!({"multiple": false})),
+                        cp("As Multiple Assets", "ui.collectForExport", json!({"multiple": true})),
                     ],
                 ),
                 Sep,

@@ -713,9 +713,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
     }
-    // Cut is open with a send running: it stays open as it is, so the send keeps its progress and
-    // its result.
-    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+    // Keep an open dialog's progress and result while a send or panel request is running.
+    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
         return Ok(Value::Null);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;

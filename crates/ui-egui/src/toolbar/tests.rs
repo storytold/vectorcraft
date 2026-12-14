@@ -1552,3 +1552,144 @@ fn selecting_direct_selection_keeps_tool_icons_visible() {
     assert!((up.top() - top.top()).abs() < 0.5, "scrolling back up returns Fill and Stroke: {top:?}, then {up:?}");
     assert_slots_show_icons(&app, &nodes, &out, &tex, "one column scrolled back up");
 }
+
+thread_local! {
+    /// How many times this thread ran the rail's Color, Gradient and None chips ([`show_color_chips`]).
+    pub(super) static CHIP_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times this thread ran the rail's drawing mode and screen mode buttons ([`show_draw_modes`]).
+    pub(super) static MODE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread ran the Fill/Stroke proxy, the color chips and the mode buttons.
+fn control_runs() -> (u64, u64, u64) {
+    (crate::panels::PROXY_RUNS.with(std::cell::Cell::get), CHIP_RUNS.with(std::cell::Cell::get), MODE_RUNS.with(std::cell::Cell::get))
+}
+
+/// The height of a window whose Tools rail shows every control under the tools without scrolling.
+const TALL: f32 = 2000.0;
+
+/// A two-column Tools rail over a 200 by 200 point document in a [`TALL`] window, settled; returns the time of its
+/// last frame.
+fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    settled(app, ctx, 0.0, TALL);
+    0.1
+}
+
+/// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
+/// canvas included, and the replayed controls still show and still take clicks.
+#[test]
+fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    for i in 0..10 {
+        t += 0.05;
+        frame(&mut app, &ctx, t, vec![Event::PointerMoved(Pos2::new(700.0 + 7.0 * i as f32, 400.0))], TALL);
+    }
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert_eq!(control_runs(), before, "idle and canvas hover frames run none of the controls");
+    for label in ["Fill and Stroke", "Color (, or Shift+,)", "Draw Behind (Shift+D)", "Change Screen Mode (F)"] {
+        assert!(shown(&named_rect(&nodes, label)), "{label} still shows");
+    }
+    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
+    assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
+#[test]
+fn a_new_drawing_mode_runs_only_the_mode_buttons() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("view.drawMode", json!({ "mode": "behind" })).unwrap();
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.2 > before.2, "a new drawing mode runs the mode buttons");
+    assert_eq!((after.0, after.1), (before.0, before.1), "the proxy and the chips replay");
+    let pressed = |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).and_then(Node::toggled);
+    assert_eq!(pressed(&nodes, "Draw Behind (Shift+D)"), Some(Toggled::True));
+    assert_eq!(pressed(&nodes, "Draw Normal (Shift+D)"), Some(Toggled::False));
+    app.ui.toolbar_show.screen_mode = false;
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().2 > after.2, "a Show choice runs the mode buttons");
+    assert!(!nodes.iter().any(|n| n.label() == Some("Change Screen Mode (F)")), "a hidden button leaves");
+}
+
+/// A new last solid color runs the chips alone, and the Color chip paints it.
+#[test]
+fn a_new_last_color_runs_only_the_chips() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let t = settled_two_columns(&mut app, &ctx);
+    let painted = |app: &mut VectorcraftApp, time: f64| {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
+        let mut out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+        let nodes: Vec<Node> = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
+        let chip = named_rect(&nodes, "Color (, or Shift+,)");
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter(|s| chip.expand(0.01).contains_rect(s.visual_bounding_rect()))
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        fills
+    };
+    let old = painted(&mut app, t + 0.05);
+    let before = control_runs();
+    app.session.last_solid = vectorcraft_color::Color::rgb(0.2, 0.6, 0.9);
+    let new = painted(&mut app, t + 0.1);
+    let after = control_runs();
+    assert!(after.1 > before.1, "a new last color runs the chips");
+    assert_eq!((after.0, after.2), (before.0, before.2), "the proxy and the mode buttons replay");
+    assert_ne!(old, new, "the Color chip paints the new color");
+}
+
+/// A new fill or stroke, or a swap of the active proxy, runs the Fill/Stroke proxy alone.
+#[test]
+fn a_new_proxy_paint_runs_only_the_proxy() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("paint.swap", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.0 > before.0, "swapped paints run the proxy");
+    assert_eq!((after.1, after.2), (before.1, before.2), "the chips and the mode buttons replay");
+    app.run("paint.toggleActive", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().0 > after.0, "a new active proxy runs the proxy");
+}
+
+/// Another RGB profile changes how the same paints display, so assigning one runs the chips and the proxy. The active
+/// color settings are the whole process's, so the test runs in its own.
+#[test]
+fn a_new_color_profile_runs_the_chips_and_the_proxy() {
+    if !crate::testing::in_own_process("toolbar::tests::a_new_color_profile_runs_the_chips_and_the_proxy") {
+        return;
+    }
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let key = crate::panels::color_key();
+    let before = control_runs();
+    app.run("edit.assignProfile", json!({ "rgb": vectorcraft_color::cms::DISPLAY_P3 })).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert_ne!(crate::panels::color_key(), key, "the new profile changes the color settings the previews use");
+    let after = control_runs();
+    assert!(after.0 > before.0, "the proxy runs");
+    assert!(after.1 > before.1, "the chips run");
+    assert_eq!(after.2, before.2, "the mode buttons replay");
+}
