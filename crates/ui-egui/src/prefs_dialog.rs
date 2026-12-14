@@ -48,6 +48,8 @@ pub struct PrefsWindow {
     draft: SettingsDraft,
     /// The automatic thread count read on open and when Automatic Render Threads is turned off.
     automatic_threads: i64,
+    /// Whether turning Automatic Render Threads off started with an untouched Render Threads row.
+    restore_untouched_render_threads: bool,
     /// The draft as it was when the window opened or last applied: Apply is enabled while the draft differs.
     opened: SettingsDraft,
     /// Each row's value as the window last read it from the preferences, the document or the UI state. OK and Apply
@@ -117,6 +119,9 @@ impl PrefsWindow {
         self.draft.set(key, value);
         self.source.set(key, value);
         self.touched.remove(key);
+        if key == "renderThreads" {
+            self.restore_untouched_render_threads = false;
+        }
     }
 
     fn explicitly_edited(&self, key: &str) -> bool {
@@ -143,6 +148,9 @@ impl PrefsWindow {
     fn set_row(&mut self, key: &str, value: &Value) {
         self.draft.set(key, value);
         self.touched.insert(key.to_string());
+        if key == "renderThreads" && value.as_f64().is_some_and(|threads| threads < 0.0) {
+            self.restore_untouched_render_threads = false;
+        }
     }
 
     /// Reads the draft's text and choice values again, after any write to the draft.
@@ -254,6 +262,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         source,
         draft,
         automatic_threads: controls::automatic_threads(),
+        restore_untouched_render_threads: false,
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),

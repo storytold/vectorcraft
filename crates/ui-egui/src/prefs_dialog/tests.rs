@@ -457,6 +457,46 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     assert_eq!(a.session.prefs.render_threads, -1);
 }
 
+/// Turning Automatic Render Threads off and on again leaves a count a command set while the window is open.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_command_change() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    // The automatic count as an explicit value: the process-wide count other tests read stays the same.
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+}
+
+/// Turning Automatic Render Threads off and on again after Reset Section still writes the reset on Apply.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_section_reset() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    reset_section(&mut a, "Performance");
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, -1);
+}
+
 /// The short choices listed for segments show as segments while their labels fit beside each other, a wide character
 /// counting twice; the others stay drop-downs.
 #[test]

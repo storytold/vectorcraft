@@ -503,14 +503,17 @@ impl PreferencesModel for Live<'_> {
             if let PrefValue::Bool(on) = value
                 && on != self.threads_automatic()
             {
+                let restore_untouched = on && self.w.restore_untouched_render_threads;
                 let threads = if on {
                     controls::AUTO_THREADS
                 } else {
                     self.w.automatic_threads = controls::automatic_threads();
+                    self.w.restore_untouched_render_threads = !self.w.touched.contains("renderThreads");
                     self.w.automatic_threads.min(controls::MAX_THREADS)
                 };
                 let _ = self.w.put("renderThreads", &json!(threads));
-                if threads == i64::from(self.app.session.prefs.render_threads) && self.w.source.get::<i64>("renderThreads") == Some(threads) {
+                // Back at the value the window read, a row nothing else had changed is unchanged again.
+                if restore_untouched && self.w.source.get::<i64>("renderThreads") == Some(threads) {
                     self.w.touched.remove("renderThreads");
                 }
             }
@@ -744,6 +747,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
+        self.w.restore_untouched_render_threads = false;
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())
