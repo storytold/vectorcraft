@@ -94,6 +94,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectInsideUnfilledShapes",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
+                    "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
                     "reshapeKeepsHandleAngles",
                     "selectSameTintPercent",

@@ -7,6 +7,11 @@ use super::{
 use crate::kept_paths::{self, KeptPath};
 use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
+use crate::{AppearanceItem, FlatLayerBounds};
+
+// The shortcut pays for a second, contiguous copy of the boxes only in large layers, and
+// the one cached layer holds at most two MiB of boxes.
+const FLAT_LAYER_CHILDREN: std::ops::RangeInclusive<usize> = 2_048..=65_536;
 
 /// Cached frame background, character fills and character strokes of a clipping path.
 type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
@@ -42,6 +47,25 @@ fn subtree_needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| subtree_needs_three_d_bounds(symbols, child)))
 }
 
+/// Ordinary paths can have their cull bounds checked before visiting the child. Paths that
+/// keep an editable outline still go through the geometry cache on every visit.
+fn flat_layer_path(n: &Node) -> bool {
+    let NodeKind::Path { path, guide: false, clipping: false, live: None, .. } = &n.kind else { return false };
+    let extra = n.extras();
+    let plain_paint = |paint: &vectorcraft_color::Paint| matches!(paint, vectorcraft_color::Paint::None | vectorcraft_color::Paint::Solid { .. });
+    n.visible
+        && extra.mask.is_none()
+        && extra.dimension.is_none()
+        && extra.trace.is_none()
+        && !fx::has_fx(n)
+        && !fx::has_object_fx(n)
+        && path.subpaths.iter().map(|p| p.anchors.len()).sum::<usize>() < kept_paths::KEPT_ANCHORS
+        && n.appearance.items.iter().all(|item| match item {
+            AppearanceItem::Fill(f) => plain_paint(&f.paint),
+            AppearanceItem::Stroke(s) => s.brush.is_none() && plain_paint(&s.paint),
+        })
+}
+
 impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
@@ -57,8 +81,19 @@ impl Renderer {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
+        // Undo may restore a layer that still has cached parent geometry. Rebuild its
+        // child boxes once if this is the sole large layer and it has not been checked yet.
+        let collect_flat = matches!(&a.kind, NodeKind::Layer { children, clip: false, template: false, .. }
+            if FLAT_LAYER_CHILDREN.contains(&children.len()))
+            && self.flat_layer_bounds.is_none()
+            && patch.is_none()
+            && matches!(symbols.document().layers.as_slice(), [layer] if Arc::ptr_eq(layer, a))
+            && LayerMode::now().is_none_or(|mode| !mode.outline)
+            && !fx::has_object_fx(a)
+            && !effects::has_pathfinder(a);
         let key = geom_key(a);
-        if let Some(e) = self.geom.get_mut(&key)
+        if !collect_flat
+            && let Some(e) = self.geom.get_mut(&key)
             && Arc::ptr_eq(&e.node, a)
         {
             e.stamp = self.stamp;
@@ -71,13 +106,24 @@ impl Renderer {
         }
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
+                let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
                 for c in children {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let _mode = enter_layer(c);
-                        acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        let bounds = self.bounds_with_patch(symbols, c, patch);
+                        acc = craft_geom::union_opt(acc, bounds);
+                        if let Some(boxes_so_far) = &mut boxes {
+                            if let Some(b) = bounds.filter(kurbo::Rect::is_finite)
+                                && flat_layer_path(c)
+                            {
+                                boxes_so_far.push(b);
+                            } else {
+                                boxes = None;
+                            }
+                        }
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }
@@ -96,6 +142,10 @@ impl Renderer {
                     if patch.is_some_and(Frame::patch_rejected) {
                         return None;
                     }
+                }
+                if collect_flat {
+                    self.flat_layer_bounds =
+                        Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.filter(|b| b.len() == children.len()).map(Arc::from) });
                 }
                 acc
             }
@@ -249,6 +299,13 @@ impl Renderer {
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
+        if self
+            .flat_layer_bounds
+            .as_ref()
+            .is_some_and(|bounds| !matches!(doc.layers.as_slice(), [layer] if std::ptr::eq(bounds.layer.as_ptr(), Arc::as_ptr(layer))))
+        {
+            self.flat_layer_bounds = None;
+        }
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
@@ -739,7 +796,18 @@ impl Renderer {
                 self.draw_trace_view(ctx, f, children, (Self::trace_view(f, n), n.trace_split()), knockout)
             }
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                self.draw_children(ctx, f, children, knockout)
+                if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
+                    let pad = f.px * 2.0;
+                    for (bounds, child) in boxes.iter().zip(children) {
+                        if rects_overlap(bounds.inflate(pad, pad), f.visible) {
+                            self.draw_arc(ctx, f, child);
+                        } else {
+                            self.stats.culled += 1;
+                        }
+                    }
+                } else {
+                    self.draw_children(ctx, f, children, knockout);
+                }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
                 // Inside live type (a color glyph's clip box), the clipping path draws hollow and
@@ -898,6 +966,29 @@ impl Renderer {
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[Rect]>> {
+        let boxes = self.flat_layer_bounds.as_ref()?;
+        // Both the layer and its children are immutable for this identity. Options that change
+        // which children draw, or contexts that can reject a patch, use the ordinary traversal.
+        let opts = f.opts;
+        if !std::ptr::eq(boxes.layer.as_ptr(), n)
+            || !matches!(f.doc.layers.as_slice(), [layer] if std::ptr::eq(Arc::as_ptr(layer), n))
+            || f.patch.is_some()
+            || opts.outline
+            || opts.trim
+            || opts.overprint_preview
+            || opts.proof.is_some()
+            || !opts.hidden.is_empty()
+            || opts.isolated.is_some()
+            || f.doc.pattern_edit.is_some()
+            || f.doc.symbol_edit.is_some()
+            || f.doc.mask_edit.is_some()
+        {
+            return None;
+        }
+        boxes.children.clone()
     }
 
     /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic
