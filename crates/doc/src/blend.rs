@@ -9,8 +9,8 @@
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
 //!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A key that is a single
-//!   point takes the other key's fill or stroke wherever only one of the two paints it, and the
-//!   steps of a blend to a point are plain paths.
+//!   point takes the other key's fills and strokes, keeping its own painted ones where both keys
+//!   paint, and the steps of a blend to a point are plain paths.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
 //!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
 //!   is a plain path.
@@ -1560,11 +1560,50 @@ fn is_point_key(n: &Node) -> bool {
     }
 }
 
-/// Whether `key`, or any object in it, is a single point ([`is_point_key`]).
-pub(crate) fn has_point_key(key: &Node) -> bool {
-    let mut any = false;
-    key.walk(&mut |n| any |= is_point_key(n));
-    any
+/// A conservative box for the reach of steps near single point keys ([`is_point_key`]).
+/// Groups pair child by child as in [`Lerp::new`] when their clip flags match and clipping groups
+/// have the same child count. Each child pair inherits the widest outset of the enclosing paired
+/// groups. Clipping paths are measured unclipped; content pairs count only inside the box of the
+/// two clipping paths. When exactly one object is a point, its geometric box grows by the larger
+/// of the inherited outset and the widest stroke outset in either subtree, including text strokes
+/// and, when `symbols` is supplied, symbol art. When both are points, their boxes are united and grown
+/// by the widest inherited or own appearance outset, or contribute nothing when that outset is
+/// zero. Pairs with neither object a point contribute nothing.
+pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
+    point_pair_reach_with(a, b, symbols, 0.0)
+}
+
+fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>, extra: f64) -> Option<Rect> {
+    match (&a.kind, &b.kind) {
+        (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
+            let extra = extra.max(a.appearance.outset()).max(b.appearance.outset());
+            let reach = |pairs: usize| {
+                ca.iter().zip(cb).skip(pairs).fold(None, |acc, (x, y)| craft_geom::union_opt(acc, point_pair_reach_with(x, y, symbols, extra)))
+            };
+            if !*k1 {
+                return reach(0);
+            }
+            let (Some(ma), Some(mb)) = (ca.first(), cb.first()) else { return None };
+            let masks = craft_geom::union_opt(ma.geometric_bounds(), mb.geometric_bounds());
+            let content = reach(1).zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
+            craft_geom::union_opt(point_pair_reach_with(ma, mb, symbols, extra), content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1))
+        }
+        _ => {
+            let reach = |point: &Node| {
+                let o = extra.max(crate::live::max_outset(&[a.clone(), b.clone()], symbols));
+                point.geometric_bounds().map(|r| r.inflate(o, o))
+            };
+            match (is_point_key(a), is_point_key(b)) {
+                (true, false) => reach(a),
+                (false, true) => reach(b),
+                (true, true) => {
+                    let o = extra.max(a.appearance.outset()).max(b.appearance.outset());
+                    craft_geom::union_opt(a.geometric_bounds(), b.geometric_bounds()).filter(|_| o > 0.0).map(|r| r.inflate(o, o))
+                }
+                (false, false) => None,
+            }
+        }
+    }
 }
 
 /// Whether appearance item `i` draws: shown, with a paint other than none and an opacity above 0,
@@ -1581,30 +1620,20 @@ fn paints(i: &AppearanceItem) -> bool {
 }
 
 /// The appearance of a key that is a single point (`point`) made to show what the other key
-/// (`shape`) shows: each fill and stroke that paints on one key and not on the other is copied from
-/// `shape`, so a stroked shape blends to a point in stroked steps and none of them gains the
-/// point's fill. Fills and strokes that paint on both keys keep the point's, so their colors and
-/// weights still interpolate. When the two stacks differ in structure, `point` takes `shape`'s
-/// items, and the first fill and the first stroke of `shape` that paint become the point's first
-/// fill and first stroke that paint, where it has them.
+/// (`shape`) shows: `point` takes `shape`'s fills and strokes, so a stroked shape blends to a point
+/// in stroked steps and none of them gains the point's fill. Where both keys paint fills (or
+/// strokes), the point's painted ones replace `shape`'s painted ones in order (its first painted
+/// stroke the first painted stroke of `shape`, and so on), so their colors and weights still
+/// interpolate.
 fn paint_like(point: &mut Appearance, shape: &Appearance) {
-    let same = point.items.len() == shape.items.len() && point.items.iter().zip(&shape.items).all(|(p, s)| p.is_fill() == s.is_fill());
-    if same {
-        for (p, s) in point.items.iter_mut().zip(&shape.items) {
-            if paints(p) != paints(s) {
-                *p = s.clone();
-            }
-        }
-        return;
-    }
-    let own = |fill: bool| point.items.iter().find(|i| i.is_fill() == fill && paints(i)).cloned();
-    let (fill, stroke) = (own(true), own(false));
-    point.items = shape.items.clone();
-    for (kind, mine) in [(true, fill), (false, stroke)] {
-        if let (Some(slot), Some(m)) = (point.items.iter_mut().find(|i| i.is_fill() == kind && paints(i)), mine) {
-            *slot = m;
+    let mut items = shape.items.clone();
+    for fill in [true, false] {
+        let own = point.items.iter().filter(|i| i.is_fill() == fill && paints(i));
+        for (slot, mine) in items.iter_mut().filter(|i| i.is_fill() == fill && paints(i)).zip(own) {
+            *slot = mine.clone();
         }
     }
+    point.items = items;
 }
 
 fn center_of(n: &Node) -> Point {
@@ -1645,7 +1674,14 @@ impl Lerp {
                 Shape::LiveRect(Box::new(parts))
             }
             _ => match (node_path(a), node_path(b)) {
-                (Some((pa, ra, ma)), Some((pb, rb, mb))) => {
+                (Some((mut pa, ra, ma)), Some((mut pb, rb, mb))) => {
+                    // A key that is a single point, blended to one that is not, keeps one of its
+                    // contours, so the steps hold the other key's contours and no extra collapsed ones.
+                    match (is_point_key(a), is_point_key(b)) {
+                        (true, false) => pa.subpaths.truncate(1),
+                        (false, true) => pb.subpaths.truncate(1),
+                        _ => {}
+                    }
                     let total = pa.subpaths.len().max(pb.subpaths.len());
                     let compatible = |node: &Node, own: usize| {
                         let heads = node
@@ -3503,6 +3539,34 @@ mod tests {
         assert!(subpaths.last().unwrap().anchors[0].p.y > subpaths[0].anchors[0].p.y, "{subpaths:?}");
     }
 
+    #[test]
+    fn a_point_key_of_several_contours_leaves_both_arrowheads_on_the_line() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 100.0, &[0.0])), arrowed(Some(Arrowhead::Triangle), Some(Arrowhead::Triangle)));
+        // Two closed contours of no size at one place: a point drawn twice.
+        let p = Point::new(200.0, 10.0);
+        let dot = SubPath::polyline(&[p, p, p], true);
+        let b = Node::path(NodeId(2), PathData::new(vec![dot.clone(), dot]), Appearance::basic(Paint::None, Paint::None, 0.0));
+        for t in [0.25, 0.75] {
+            let step = Lerp::new(&a, &b, (None, None)).at(t);
+            assert_eq!(step.path_data().unwrap().subpaths.len(), 1, "the step at {t} holds the line only");
+            assert_eq!(arrowheads(&step).len(), 2, "the step at {t} draws both heads");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_points_keeps_every_contour() {
+        // An open lone anchor and a closed one at the same place, in both keys.
+        let key = |x: f64, id: u64| {
+            let p = Point::new(x, 0.0);
+            let path = PathData::new(vec![SubPath::polyline(&[p], false), SubPath::polyline(&[p, p], true)]);
+            Node::path(NodeId(id), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0))
+        };
+        let step = Lerp::new(&key(0.0, 1), &key(100.0, 2), (None, None)).at(0.5);
+        let subpaths = &step.path_data().unwrap().subpaths;
+        assert_eq!(subpaths.len(), 2, "{subpaths:?}");
+        assert!(subpaths[1].closed, "the closed contour that draws the dot stays: {subpaths:?}");
+    }
+
     /// A compound path whose members hold open lines from `x0` to `x1`, one at each y of `groups`.
     fn compound_lines(x0: f64, x1: f64, groups: &[&[f64]], ap: Appearance) -> Node {
         let children = groups.iter().map(|ys| Arc::new(Node::path(NodeId(0), PathData::new(lines(x0, x1, ys)), Appearance::default()))).collect();
@@ -5261,6 +5325,132 @@ mod tests {
         // Clicks at two places draw more than one point: that key keeps its own paint.
         let step = Lerp::new(&square, &clicks(&[(200.0, 0.0), (220.0, 0.0)]), (None, None)).at(0.75);
         assert_eq!(step.appearance.fill_paint(), Paint::solid(Color::BLACK));
+    }
+
+    #[test]
+    fn a_point_key_stroked_in_another_slot_still_interpolates_its_stroke() {
+        // Both keys hold two strokes: the square paints the lower one black and the point the upper
+        // one red. The steps blend the two painted strokes.
+        let stack = |lower: Paint, upper: Paint, width: f64| {
+            let mut ap = Appearance::basic(Paint::None, lower, width);
+            ap.items.push(AppearanceItem::Stroke(crate::appearance::StrokeLayer::new(upper, width)));
+            ap
+        };
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, Paint::None, 0.0);
+        square.appearance = stack(Paint::solid(Color::BLACK), Paint::None, 2.0).into();
+        let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false));
+        let point = Node::path(NodeId(2), click, stack(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 6.0));
+        let step = Lerp::new(&square, &point, (None, None)).at(0.5);
+        let painted: Vec<&crate::appearance::StrokeLayer> = step
+            .appearance
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                AppearanceItem::Stroke(s) if paints(i) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted.len(), 1, "{:?}", step.appearance.items);
+        assert!((painted[0].width - 4.0).abs() < 1e-9, "the weight lies between 2 and 6: {}", painted[0].width);
+        let Some([r, _, _]) = painted[0].paint.color().map(|c| c.to_rgb()) else { panic!("a solid stroke") };
+        assert!(r > 0.2 && r < 0.8, "the color lies between black and red: {r}");
+    }
+
+    #[test]
+    fn a_point_key_keeps_its_fills_beside_a_stroke_in_another_slot() {
+        // Two painted fills in matching slots, and strokes painted in different slots: the second
+        // fill still blends from white to blue.
+        let stack = |fills: [Color; 2], lower: Paint, upper: Paint| {
+            let mut ap = Appearance::basic(Paint::solid(fills[0]), lower, 2.0);
+            ap.items.insert(1, AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(fills[1]))));
+            ap.items.push(AppearanceItem::Stroke(crate::appearance::StrokeLayer::new(upper, 2.0)));
+            ap
+        };
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, Paint::None, 0.0);
+        square.appearance = stack([Color::BLACK, Color::WHITE], Paint::solid(Color::BLACK), Paint::None).into();
+        let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false));
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let point = Node::path(NodeId(2), click, stack([Color::BLACK, blue], Paint::None, Paint::solid(Color::BLACK)));
+        let step = Lerp::new(&square, &point, (None, None)).at(0.5);
+        let fills: Vec<Paint> = step.appearance.items.iter().filter(|i| i.is_fill()).map(|i| i.paint().clone()).collect();
+        assert_eq!(fills.len(), 2, "{:?}", step.appearance.items);
+        let Some([r, _, b]) = fills[1].color().map(|c| c.to_rgb()) else { panic!("a solid fill") };
+        assert!(r > 0.2 && r < 0.8 && b > 0.9, "the second fill lies between white and blue: {r} {b}");
+    }
+
+    #[test]
+    fn paired_groups_carry_their_own_strokes_to_a_point() {
+        let point = Arc::new(Node::path(
+            NodeId(0),
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)),
+            Appearance::basic(Paint::None, Paint::None, 0.0),
+        ));
+        let line = Arc::new(Node::path(
+            NodeId(1),
+            PathData::single(SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(140.0, 0.0)], false)),
+            Appearance::basic(Paint::None, Paint::None, 0.0),
+        ));
+        let group = |child| {
+            let mut n = Node::group(NodeId(2), vec![child]);
+            n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0).into();
+            Arc::new(n)
+        };
+        let Some(r) = point_pair_reach(&group(point), &group(line), None) else { panic!("the groups stroke the steps near the point") };
+        assert!(r.x0 <= -20.0 && r.y0 <= -20.0 && r.x1 >= 20.0 && r.y1 >= 20.0, "{r:?}");
+    }
+
+    #[test]
+    fn a_point_paired_with_a_group_keeps_its_child_stroke_reach() {
+        let point = Arc::new(Node::path(
+            NodeId(0),
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)),
+            Appearance::basic(Paint::None, Paint::None, 0.0),
+        ));
+        let square = Arc::new(Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(400.0, 0.0, 440.0, 40.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0),
+        ));
+        let group = Arc::new(Node::group(NodeId(2), vec![square]));
+        for (a, b) in [(&point, &group), (&group, &point)] {
+            let Some(r) = point_pair_reach(a, b, None) else { panic!("the group's stroke reaches past the point") };
+            assert!(r.x0 <= -75.0 && r.y0 <= -75.0 && r.x1 >= 75.0 && r.y1 >= 75.0, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn two_points_keep_the_wider_stroke_reach_only_when_stroked() {
+        let point = |x, width| {
+            Arc::new(Node::path(
+                NodeId(0),
+                PathData::single(SubPath::polyline(&[Point::new(x, 0.0)], false)),
+                Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width),
+            ))
+        };
+        let Some(r) = point_pair_reach(&point(0.0, 1.0), &point(200.0, 60.0), None) else { panic!("the points draw stroked steps") };
+        for x in [0.0, 200.0] {
+            assert!(r.x0 <= x - 30.0 && r.y0 <= -30.0 && r.x1 >= x + 30.0 && r.y1 >= 30.0, "{r:?}");
+        }
+        assert_eq!(point_pair_reach(&point(0.0, 0.0), &point(200.0, 0.0), None), None);
+    }
+
+    #[test]
+    fn a_point_in_clipping_groups_reaches_only_inside_the_clipping_paths() {
+        let mask = |x: f64| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), Appearance::default()));
+        let click = PathData::single(SubPath::polyline(&[Point::new(0.0, 300.0)], false));
+        let point = Arc::new(Node::path(NodeId(0), click, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let square = Arc::new(Node::path(
+            NodeId(0),
+            shapes::rectangle(Rect::new(400.0, 280.0, 440.0, 320.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0),
+        ));
+        let group = |children: Vec<Arc<Node>>, clip: bool| Arc::new(Node::new(NodeId(1), NodeKind::Group { children, clip }));
+        // Without a clip the steps next to the point draw the square's stroke around it.
+        let open = point_pair_reach(&group(vec![mask(0.0), point.clone()], false), &group(vec![mask(400.0), square.clone()], false), None);
+        let Some(r) = open else { panic!("the point pairs with a stroked square") };
+        assert!(r.x0 <= -10.0 && r.x1 >= 10.0 && r.y0 <= 290.0 && r.y1 >= 310.0 && r.y0 > 40.0, "{r:?}");
+        // Inside clipping paths far from the point, that stroke is hidden.
+        assert_eq!(point_pair_reach(&group(vec![mask(0.0), point], true), &group(vec![mask(400.0), square], true), None), None);
     }
 
     #[test]

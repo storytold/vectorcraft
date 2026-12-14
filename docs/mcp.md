@@ -19451,8 +19451,8 @@ a recording counts as half pressure, half tilt, 0° and the wheel half way, as b
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
 kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). A key
-that is a single point (a one-click path) takes the other key's fill or stroke wherever only one of the two paints it,
-so a stroked shape blended to a point gives stroked steps without the point's fill, and its steps are plain paths even
+that is a single point (a one-click path) takes the other key's fills and strokes, keeping its own painted ones where
+both keys paint, so a stroked shape blended to a point gives stroked steps without the point's fill, and its steps are plain paths even
 when the keys are compound paths. Groups pair their members in stacking order (members only
 one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
 path), and type, symbol instances and

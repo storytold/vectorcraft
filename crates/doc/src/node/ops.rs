@@ -585,11 +585,11 @@ impl Node {
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
                 let o = crate::live::max_outset(children, symbols);
-                // A key that is a single point takes its neighbors' strokes, so the steps next to it
-                // draw those strokes past it: its box grows by its neighbors' widest outset.
-                let b = children.iter().enumerate().filter(|(_, c)| crate::blend::has_point_key(c)).fold(b, |acc, (i, c)| {
-                    let pad = crate::live::max_outset(&children[i.saturating_sub(1)..children.len().min(i + 2)], symbols);
-                    craft_geom::union_opt(acc, c.geometric(symbols).map(|r| r.inflate(pad, pad)))
+                // A key that is a single point takes the strokes of the object it pairs with, so the
+                // steps next to it draw those strokes past it.
+                let b = children.windows(2).fold(b, |acc, w| match w {
+                    [x, y] => craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols)),
+                    _ => acc,
                 });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }

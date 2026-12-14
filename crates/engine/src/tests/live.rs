@@ -571,6 +571,28 @@ fn a_blend_to_a_point_measures_the_stroke_its_steps_carry() {
 }
 
 #[test]
+fn a_blend_to_a_stroked_point_measures_the_strokes_between_both_keys() {
+    // The square's stroke is 1 pt and the point's 60 pt: the steps' strokes lie between the two.
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", Some("#000000"), false);
+    s.edit("Widen", |d, _| {
+        d.node_mut(point).unwrap().appearance.stroke_mut().unwrap().width = 60.0;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[shape, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 20})).unwrap());
+    let bounds = node(&s, g).visual_bounds().unwrap().inflate(1e-6, 1e-6);
+    let steps = steps_of(&s, g);
+    assert_eq!(steps.len(), 22, "two keys and twenty steps");
+    assert!(steps[20].appearance.stroke_width() > 30.0, "the step nearest the point is wide");
+    for (i, step) in steps.iter().enumerate() {
+        let r = step.visual_bounds().unwrap();
+        assert!(r.x0 >= bounds.x0 && r.y0 >= bounds.y0 && r.x1 <= bounds.x1 && r.y1 <= bounds.y1, "step {i} {r:?} lies in the blend's {bounds:?}");
+    }
+}
+
+#[test]
 fn a_blend_without_a_point_key_measures_its_keys_strokes_only() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0, 40.0));
@@ -607,6 +629,33 @@ fn a_point_key_is_measured_by_its_neighbors_strokes_only() {
     .unwrap();
     let keys = [wide, plain, point].iter().map(|id| node(&s, *id).visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
     sel(&mut s, &[wide, plain, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys));
+}
+
+#[test]
+fn points_paired_with_points_in_grouped_keys_are_not_measured_by_strokes() {
+    // Each key groups an unstroked point with a square that has a 20 pt stroke. The points pair
+    // with each other and the squares with each other, so no step draws a stroke past the keys.
+    let mut s = session();
+    let group = |s: &mut Session, x: f64| {
+        let point = id_of(&s.execute("path.create", &json!({"d": format!("M{x} 300")})).unwrap());
+        fill(s, point, "#000000");
+        s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap();
+        let square = rect(s, x, 0.0, 40.0, 40.0);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "color": "#000000"})).unwrap();
+        s.edit("Widen", |d, _| {
+            d.node_mut(square).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+            Ok(())
+        })
+        .unwrap();
+        sel(s, &[point, square]);
+        id_of(&s.execute("object.group", &json!({})).unwrap())
+    };
+    let (a, b) = (group(&mut s, 0.0), group(&mut s, 400.0));
+    let keys = node(&s, a).visual_bounds().unwrap().union(node(&s, b).visual_bounds().unwrap());
+    assert!(keys.y1 >= 300.0, "the keys reach their points: {keys:?}");
+    sel(&mut s, &[a, b]);
     let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
     assert_eq!(node(&s, g).visual_bounds(), Some(keys));
 }
