@@ -1176,8 +1176,13 @@ fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::Pla
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = std::collections::BTreeSet::new();
     let mut enqueue = |node: &Node, pending: &mut std::collections::BTreeSet<String>| {
-        for item in &node.appearance.items {
+        let type_path = match &node.kind {
+            NodeKind::Text(text) => text.type_path_paint.as_deref(),
+            _ => None,
+        };
+        for item in node.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
             if let AppearanceItem::Stroke(stroke) = item
+                && stroke.visible
                 && stroke.brush_placement.is_none()
                 && let Some(name) = &stroke.brush
                 && seen.insert(name.clone())
@@ -1565,7 +1570,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
         let map = doc.symbol_slice_map(symbol, *xf);
         let generated = map.map_or_else(|| source.count_with_masks() as u64, |map| map.most_placed(source, doc));
         let most = if map.is_some() { generated } else { source.count() as u64 };
-        if depth >= vectorcraft_doc::MAX_DEPTH
+        if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH
             || budget.used.saturating_add(most) > budget.limit
             || generated > vectorcraft_doc::MAX_SYMBOL_NODES
             || !vectorcraft_doc::live::charge_generated(generated as usize)

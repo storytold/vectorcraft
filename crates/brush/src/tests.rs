@@ -3027,6 +3027,30 @@ fn pieces_leave_out_what_draws_a_brushed_stroke_by_name() {
     }
 }
 
+#[test]
+fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
+    let mut doc = Document::new(20.0, 20.0);
+    doc.setup.discard_white_overprint = true;
+    let mut stamp = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut symbols = std::collections::BTreeMap::new();
+    for depth in (0..=vectorcraft_doc::MAX_DEPTH).rev() {
+        let symbol = depth.to_string();
+        symbols.insert(symbol.clone(), Arc::new(stamp));
+        stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+    }
+    let plate = vectorcraft_doc::BrushPlate::with_source_symbols(|_| {}, Some(vectorcraft_doc::overprint::DiscardWhite::of(&doc)), symbols);
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget { used: &mut used, limit: vectorcraft_doc::MAX_SYMBOL_NODES, left_out: false };
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+
+    let mut art = &stamp;
+    for _ in 0..=vectorcraft_doc::MAX_DEPTH {
+        assert!(art.visible);
+        art = &art.children().unwrap()[0];
+    }
+    assert!(art.visible && art.path_data().is_some());
+}
+
 /// A symbol instance at the root of an opacity mask is filtered like one among the children: when
 /// its symbol draws a brushed stroke the mask goes (it would run the brush again from inside the
 /// mask, without end), and a mask whose root symbol is plain stays.
@@ -3501,6 +3525,48 @@ fn expanding_applies_object_transparency_once_to_the_whole_replacement() {
             assert_eq!(n.appearance.fill().unwrap().visible, !hidden, "expansion leaves the source intact");
         }
     }
+}
+
+#[test]
+fn brush_dependencies_follow_visible_strokes_on_paths_and_mask_text_frames() {
+    use vectorcraft_doc::placed_document::PageBox;
+    use vectorcraft_doc::{LinkInfo, OpacityMask, PlacedDocument, TextKind, TextObject};
+
+    let mut doc = Document::new(20.0, 20.0);
+    let tip = PlacedDocument {
+        link: LinkInfo::new("tip.vectorcraft"),
+        key: "tip".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let art = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(tip.clone())));
+    store(&mut doc, &[Brush { name: "Linked".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+
+    let frame = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut path = Node::path(NodeId(1), frame.clone(), Appearance::default_art());
+    let mut linked = stroke(1.0);
+    linked.brush = Some("Linked".into());
+    linked.visible = false;
+    path.appearance.items.push(AppearanceItem::Stroke(linked.clone()));
+    assert!(brush_dependencies(&doc, &[&path]).is_empty());
+
+    linked.visible = true;
+    *path.appearance.items.last_mut().unwrap() = AppearanceItem::Stroke(linked);
+    let dependencies = brush_dependencies(&doc, &[&path]);
+    assert_eq!(dependencies, [tip]);
+
+    let mut appearance = Appearance::default();
+    appearance.items.push(path.appearance.items.pop().unwrap());
+    let mut text = TextObject::point(Point::ZERO, "", Default::default());
+    text.kind = TextKind::Area { frame };
+    text.type_path_paint = Some(Box::new(appearance));
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    path.extras_mut().mask = Some(Box::new(OpacityMask::new(text, true)));
+    assert_eq!(brush_dependencies(&doc, &[&path]), dependencies);
 }
 
 #[test]

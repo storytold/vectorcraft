@@ -774,7 +774,11 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
             extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(paint);
         }
         if let Some(owner) = &brush_owner {
-            for item in &mut n.appearance.items {
+            let type_path = match &mut n.kind {
+                NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+                _ => None,
+            };
+            for item in n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items)) {
                 if let AppearanceItem::Stroke(stroke) = item
                     && stroke.brush.is_some()
                 {
@@ -1106,6 +1110,30 @@ mod tests {
         host.images.insert(invalid.key.clone(), blob);
         host.mount_placed_resources([invalid.clone()]);
         assert!(invalid.mounted_art(&host).is_none());
+    }
+
+    #[test]
+    fn mounted_type_path_strokes_use_the_linked_brush_owner() {
+        let mut host = Document::new(40.0, 20.0);
+        let frame = host.artboards[0].rect;
+        let p = placed("mounted-type-path-brush");
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.kind = crate::TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
+        let mut appearance = crate::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        appearance.stroke_mut().unwrap().brush = Some("Scatter".into());
+        text.type_path_paint = Some(Box::new(appearance));
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let owner = |node: &Node| node.type_path_shape().unwrap().appearance.stroke().unwrap().brush_placement.clone();
+        assert!(owner(&art).is_none());
+
+        let blob = ImageBlob::new("application/json", b"mounted-type-path-brush".to_vec());
+        prime(&p, blob.bytes.clone(), (host.clone(), art, frame));
+        host.images.insert(p.key.clone(), blob);
+        host.scope_placed_brushes(|_, _| Vec::new());
+        host.mount_placed_resources([p.clone()]);
+
+        let (art, _, _) = p.mounted_art(&host).unwrap();
+        assert_eq!(owner(&art).as_deref(), Some(p.key.as_str()));
     }
 
     #[test]

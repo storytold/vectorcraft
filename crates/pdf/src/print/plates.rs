@@ -899,7 +899,11 @@ fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
     if let Some(mask) = &node.extras().color_mask {
         taken.insert(mask.key.clone());
     }
-    for item in &node.appearance.items {
+    let type_path = match &node.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref(),
+        _ => None,
+    };
+    for item in node.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
         if let AppearanceItem::Stroke(stroke) = item
             && let Some(brush) = &stroke.brush
         {
@@ -954,7 +958,11 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     for paint in vectorcraft_doc::swatches::node_paints_mut(node) {
         masks.paint(paint);
     }
-    for item in &mut node.appearance.items {
+    let type_path = match &mut node.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    for item in node.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items)) {
         if let AppearanceItem::Stroke(stroke) = item
             && let Some(brush) = &mut stroke.brush
         {
@@ -1131,6 +1139,46 @@ mod mask_tests {
         let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Black");
         assert_ne!(plate.unknown[DOC_KEY][1], raw[1], "the masked brush was prepared");
         assert_eq!(plate.unknown[DOC_KEY][0], raw[0], "the other brush is unchanged");
+    }
+
+    #[test]
+    fn opacity_mask_text_frame_uses_a_private_image_brush() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::{NodeId, OpacityMask, TextKind, TextObject};
+
+        let mut doc = separation_report("/DeviceGray", 2, 8, "", "0080", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+        let mut image = None;
+        doc.walk(|node| {
+            if matches!(node.kind, NodeKind::Image(_)) {
+                image = Some(node.clone());
+            }
+        });
+        let mut image = image.unwrap();
+        image.id = NodeId(0);
+        let NodeKind::Image(im) = &image.kind else { panic!("brush image") };
+        let source_key = im.key.clone();
+        let brush = Brush { name: "Image brush".into(), kind: BrushKind::Scatter(Scatter { art: image, ..Default::default() }) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+
+        let id = doc.alloc_id();
+        let mut visible = brush_line(id, Paint::solid(Color::BLACK), "Image brush");
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        text.type_path_paint = Some(Box::new((*visible.appearance).clone()));
+        let frame = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        visible.extras_mut().mask = Some(Box::new(OpacityMask::new(frame, true)));
+        doc.insert(doc.default_layer(), 0, visible).unwrap();
+
+        let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Black");
+        let visible = plate.node(id).unwrap();
+        assert_eq!(visible.appearance.stroke().unwrap().brush.as_deref(), Some("Image brush"));
+        let frame = visible.extras().mask.as_ref().unwrap().art.type_path_shape().unwrap();
+        let private = frame.appearance.stroke().unwrap().brush.as_deref().unwrap();
+        assert_ne!(private, "Image brush");
+        let brush = vectorcraft_brush::find(&plate, private).unwrap();
+        let NodeKind::Image(im) = &brush.art()[0].kind else { panic!("private brush image") };
+        assert_ne!(im.key, source_key);
+        assert_eq!(plate.images[&im.key], doc.images[&source_key]);
     }
 
     #[test]
