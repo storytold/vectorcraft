@@ -174,6 +174,9 @@ An entry contains an integer `advance` from 0 to 16,000 and an integer
 `leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
 override fitted margins for those glyphs. Reset the metrics to use fitted
 margins again.
+An import stores `features.trueTypeBearings` so the other export formats
+can preserve the same horizontal placement. TrueType measures from the stored
+points of the glyph. CFF measures from the visible edge of its outline.
 
 ### OpenType features
 
@@ -183,7 +186,7 @@ the saved rules for the operation. Use `{}` to export without the features
 and use the artboard widths or fitted margins. Copy `glyphMetrics` into
 the override to keep the saved advances and bearings.
 When calling `document.setFontSettings`, include the existing
-`features.glyphMetrics` to retain imported advances and bearings.
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
 Omitting `features` or `glyphMetrics` clears those saved values.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all

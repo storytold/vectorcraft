@@ -172,13 +172,13 @@ pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
     Ok(Bbox { x_min: b.x0 as i16, y_min: b.y0 as i16, x_max: b.x1 as i16, y_max: b.y1 as i16 })
 }
 
-pub(crate) fn cff_outline(path: &BezPath, bearing: Option<i16>) -> Result<std::borrow::Cow<'_, BezPath>, String> {
-    let Some(bearing) = bearing else { return Ok(std::borrow::Cow::Borrowed(path)) };
-    let mut rounded = rounded_cubic(path);
-    let offset = f64::from(bearing) - rounded.bounding_box().x0.floor();
-    rounded.apply_affine(craft_geom::Affine::translate((offset, 0.)));
-    crate::font_design::validate_coordinates(&rounded)?;
-    Ok(std::borrow::Cow::Owned(rounded))
+pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borrow::Cow<'_, BezPath>, String> {
+    if offset == 0 {
+        return Ok(std::borrow::Cow::Borrowed(path));
+    }
+    let path = craft_geom::Affine::translate((f64::from(offset), 0.)) * path;
+    crate::font_design::validate_coordinates(&path)?;
+    Ok(std::borrow::Cow::Owned(path))
 }
 
 pub(crate) fn cff_data(letters: &Letters, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
@@ -190,7 +190,7 @@ pub(crate) fn cff_data(letters: &Letters, family: &str, bbox: [i16; 4]) -> Resul
     for (&ch, (p, w)) in letters.iter() {
         charset.extend((391 + names.len() as u16).to_be_bytes());
         names.push(glyph_name(ch).into_bytes());
-        let path = cff_outline(p, letters.plan.bearings.get(&ch).copied())?;
+        let path = position_outline(p, letters.plan.bearing_offset(ch))?;
         programs.push(charstring(&path, *w).map_err(|e| format!("{e}\n{ch}"))?);
     }
     let strings = index(&names)?;
@@ -250,14 +250,6 @@ fn glif(path: &BezPath) -> String {
     out
 }
 
-fn source_outline(path: &BezPath, bearing: Option<i16>) -> Result<std::borrow::Cow<'_, BezPath>, String> {
-    let Some(bearing) = bearing else { return Ok(std::borrow::Cow::Borrowed(path)) };
-    let offset = f64::from(bearing) - path.bounding_box().x0;
-    let path = craft_geom::Affine::translate((offset, 0.)) * path;
-    crate::font_design::validate_coordinates(&path)?;
-    Ok(std::borrow::Cow::Owned(path))
-}
-
 fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
     let ascent = letters.baseline;
     let descent = ascent - 1000;
@@ -272,7 +264,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
             r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#
         );
         for (&ch, (path, width)) in letters.iter() {
-            let path = source_outline(path, letters.plan.bearings.get(&ch).copied())?;
+            let path = position_outline(path, letters.plan.bearing_offset(ch))?;
             let _ =
                 write!(svg, r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}" d="{}"/>"#, ch as u32, glyph_name(ch), path.to_svg());
         }
@@ -298,7 +290,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
     for (&ch, (path, width)) in letters.iter() {
-        let path = source_outline(path, letters.plan.bearings.get(&ch).copied())?;
+        let path = position_outline(path, letters.plan.bearing_offset(ch))?;
         let name = glyph_name(ch);
         let _ = write!(contents, "<key>{name}</key><string>{name}.glif</string>");
         put(

@@ -258,7 +258,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
         let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
-        features.apply_kerning_metrics(&mut letters, &sample, auto_space).map_err(|e| bad(cmd, e))?;
+        features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
         }
@@ -457,11 +457,11 @@ fn collect_outlines(
         shapes.entry(ch).or_default().push((pd, rule));
     }
     let preserve_metric_contours =
-        if sample.is_some() && !auto_space && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
+        if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
             [(p, FillRule::NonZero)]
-                if !auto_space && (sample.is_none() || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
+                if ((!auto_space && sample.is_none()) || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
             {
                 p.to_bezpath()
             }

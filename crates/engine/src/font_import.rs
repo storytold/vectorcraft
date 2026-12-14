@@ -152,7 +152,8 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     let layer = doc.layers.first().ok_or("The drawing has no layer.")?.id;
     let mut x = 0.;
     let mut y = 0.;
-    let mut features = Features::default();
+    let true_type_bearings = !bytes.starts_with(b"OTTO");
+    let mut features = Features { true_type_bearings: Some(true_type_bearings), ..Features::default() };
     for (index, (ch, mut path, bounds)) in glyphs.into_iter().enumerate() {
         let (advance, left) = metrics[&ch];
         let advance = (advance * scale).round();
@@ -169,13 +170,17 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
                 .to_bezpath();
         }
         let bearing = left as i16;
-        let positioned = if bytes.starts_with(b"OTTO") {
-            crate::font_formats::cff_outline(&normalized, Some(bearing)).and_then(|placed| {
+        let positioned = if true_type_bearings {
+            crate::font_design::outline(&normalized).and_then(|glyph| {
+                let offset = crate::font_design::bearing_translation(&glyph, bearing);
+                crate::font_design::translate_glyph(glyph, offset).map(|_| ())
+            })
+        } else {
+            crate::font_formats::cubic_bounds(&normalized).and_then(|bounds| {
+                let placed = crate::font_formats::position_outline(&normalized, i32::from(bearing) - i32::from(bounds.x_min))?;
                 crate::font_formats::cubic_bounds(&placed)?;
                 crate::font_formats::charstring(&placed, advance as u16).map(|_| ())
             })
-        } else {
-            crate::font_design::outline(&normalized).and_then(|glyph| crate::font_design::place_bearing(glyph, Some(&bearing))).map(|_| ())
         };
         positioned.map_err(|error| format!("The imported glyph cannot be exported with its original metrics.\n{ch} {error}"))?;
         if index % 16 == 0 && index > 0 {
@@ -314,6 +319,33 @@ mod tests {
                 assert!(import(&bytes, "A").is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_cff_bearing_uses_the_visible_curve_edge() -> Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 C-96,310 -96,90 0,0 Z").map_err(|error| error.to_string())?;
+        let source = Letters::from([('A', (path, 610))]);
+        let bytes = export(&source, "CFF Proof", "", "otf")?;
+        let doc = import(&bytes, "A")?;
+        let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+        assert_eq!(features.true_type_bearings, Some(false));
+        assert_eq!(features.glyph_metrics[&'A'].left_bearing, -72);
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        session.execute("document.setFontSettings", &doc.unknown[KEY]).map_err(|error| error.to_string())?;
+        let mut letters = collect(&doc, "", 800)?;
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "CFF Proof", "", "otf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let glyph = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!((face.glyph_hor_advance(glyph), face.glyph_hor_side_bearing(glyph)), (Some(610), Some(-72)));
+        assert_eq!(face.glyph_bounding_box(glyph).map(|bounds| bounds.x_min), Some(-72));
+        let svg = String::from_utf8(export(&letters, "CFF Proof", "", "svg")?).map_err(|error| error.to_string())?;
+        let svg_path = svg.split_once(r#" d=""#).and_then(|(_, tail)| tail.split_once('"')).ok_or("Missing SVG outline")?.0;
+        let path = BezPath::from_svg(svg_path).map_err(|error| error.to_string())?;
+        assert!((path.bounding_box().x0 + 72.0).abs() < 0.01);
+        assert!((path.control_box().x0 + 96.0).abs() < 0.01);
         Ok(())
     }
 }
