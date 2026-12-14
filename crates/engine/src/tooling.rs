@@ -339,7 +339,7 @@ impl Session {
     /// Whether Switch Selection Tools was handled as a temporary choice. The command returns the
     /// drawing tool while it borrows a selection tool. A pointer gesture already underway keeps
     /// the tool that started it.
-    pub fn switch_lent_selection_tool(&mut self, mods: &Mods) -> Option<&'static str> {
+    pub fn switch_lent_selection_tool(&mut self, mods: &Mods, hold_is_current: bool) -> Option<&'static str> {
         if !self.prefs.keep_drawing_tool_during_selection_hold || !mods.cmd || self.active().is_none() {
             return None;
         }
@@ -348,7 +348,7 @@ impl Session {
             return None;
         }
         let current = self.lent_tool(drawing, mods)?;
-        if !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
+        if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
             self.lent_selection_override = Some(if current == "directSelection" { "selection" } else { "directSelection" });
             self.hover_lent = None;
         }

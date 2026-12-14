@@ -851,7 +851,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.switchSelectionTools" => {
             if app.session.prefs.keep_drawing_tool_during_selection_hold
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
-                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx))
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
             {
                 return Some(Ok(json!({"tool": tool})));
             }

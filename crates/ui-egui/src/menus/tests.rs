@@ -2288,6 +2288,38 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     frame(&mut app, hold, vec![]);
     assert_eq!(toggle(&mut app), json!({"tool": "directSelection"}), "{os:?}: explicit Selection still switches permanently");
     assert_eq!(app.session.active().unwrap().history.undo.len(), before, "switching tools leaves artwork history intact");
+
+    let shortcut = if mac_cmd { "Cmd+Shift+F9" } else { "Ctrl+Shift+F9" };
+    app.run("shortcuts.set", json!({"id": "tool.switchSelectionTools", "shortcut": shortcut})).unwrap();
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
+    assert!(app.session.tool_busy(), "there is an unfinished Pen path to protect");
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::F9,
+        physical_key: Some(egui::Key::F9),
+        pressed,
+        repeat: false,
+        modifiers: shift_hold,
+    };
+    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    frame(
+        &mut app,
+        hold,
+        vec![
+            egui::Event::ModifiersChanged(shift_hold),
+            key(true),
+            key(false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::ModifiersChanged(hold),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
+    assert!(app.session.tool_busy(), "the same Pen path remains open");
 }
 
 #[test]
