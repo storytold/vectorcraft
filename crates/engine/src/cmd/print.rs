@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (matches file.print)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
             has_doc,
             preview
         ),
@@ -231,7 +231,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
     let (laid, ppd) = laid_out(C, set.clone())?;
-    let mut pv = preview_printed_art(C, doc, &laid)?;
+    let mut pv = preview_printed_art(C, doc, &laid, p)?;
     if laid.advanced.print_as_bitmap && laid.advanced.bitmap_resolution > 0.0 {
         // Print as Bitmap renders placed documents' art and the artboards' background colors too.
         let (full, _) = super::place::document::full_documents(doc);
@@ -251,9 +251,9 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The print job counts backgrounds as artwork when finding blank pages or the bounds of all art.
-fn preview_printed_art(cmd: &str, doc: &Document, set: &PrintSettings) -> Result<PrintPreview> {
-    let filled = doc.with_artboard_fills(0..doc.artboards.len());
-    vectorcraft_pdf::preview(filled.as_ref().unwrap_or(doc), set).map_err(|e| pdf_error(cmd, e))
+fn preview_printed_art(cmd: &str, doc: &Document, set: &PrintSettings, params: &Value) -> Result<PrintPreview> {
+    let filled = super::fileio::with_artboard_fills(doc, params, 0..doc.artboards.len()).map_err(|e| bad(cmd, e))?;
+    vectorcraft_pdf::preview(&filled, set).map_err(|e| pdf_error(cmd, e))
 }
 
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
@@ -269,7 +269,7 @@ pub(super) fn preflight_context(s: &Session, indices: &[usize]) -> Result<Prefli
         json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &s.doc()?.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
-    let mut pv = preview_printed_art("document.preflight", &s.doc()?.doc, &set)?;
+    let mut pv = preview_printed_art("document.preflight", &s.doc()?.doc, &set, &settings)?;
     let pages = pv
         .sheets
         .iter()

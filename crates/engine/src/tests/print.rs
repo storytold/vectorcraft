@@ -41,6 +41,11 @@ fn print_preview_counts_an_artboard_background_as_printed_art() {
     let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
     assert_eq!(preflight["artboards"], json!([0]));
 
+    let exclude = json!({"settings": {"skipBlank": true}, "includeArtboardFill": false});
+    let blank = s.execute("print.preview", &exclude).expect_err("a preview excluding the only background fill is blank");
+    assert!(blank.to_string().contains("every artboard picked is blank"), "{blank}");
+    assert!(s.execute("file.print", &exclude).is_err(), "the blank job is also rejected by file.print");
+
     s.execute("artboard.setProps", &json!({"index": 0, "color": null})).unwrap();
     let blank = s.execute("print.preview", &json!({"settings": {"skipBlank": true}})).unwrap_err();
     assert!(blank.to_string().contains("every artboard picked is blank"));
