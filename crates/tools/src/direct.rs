@@ -1729,21 +1729,21 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
         let mut points = vec![];
         walk_pickable(cx.doc, cx.isolation, |node| {
             if let Some(path) = node.path_data() {
-                points.extend(path.subpaths.iter().filter_map(|part| match part.anchors.as_slice() {
-                    [anchor] => Some((node.id, anchor.p)),
-                    _ => None,
-                }));
+                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
             }
         });
         points.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
         points.into()
     });
+    let first = lone.partition_point(|(_, a)| a.x.total_cmp(&(p.x - tol)).is_lt());
+    let last = lone.partition_point(|(_, a)| !a.x.total_cmp(&(p.x + tol)).is_gt());
+    if first == last {
+        return painted;
+    }
     let editable = cx.doc.editable();
-    let first = lone.partition_point(|(_, a)| a.x < p.x - tol);
-    lone[first..]
+    lone[first..last]
         .iter()
         .copied()
-        .take_while(|(_, a)| a.x <= p.x + tol)
         .filter(|(id, a)| {
             a.distance(p) <= tol
                 && editable(*id)
