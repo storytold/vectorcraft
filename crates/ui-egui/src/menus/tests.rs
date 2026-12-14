@@ -2314,6 +2314,15 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
     assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
     assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+
+    app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"));
+    assert_eq!(toggle(&mut app), json!({"tool": "rectangle"}));
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "Group Selection has the same switch direction as an explicit choice");
+    frame(&mut app, egui::Modifiers::NONE, vec![]);
+    frame(&mut app, hold, vec![]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
 }
 
 #[test]

@@ -349,7 +349,7 @@ impl Session {
         }
         let current = self.lent_tool(drawing, mods)?;
         if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
-            self.lent_selection_override = Some(if current == "directSelection" { "selection" } else { "directSelection" });
+            self.lent_selection_override = Some(if current == "selection" { "directSelection" } else { "selection" });
             self.hover_lent = None;
         }
         Some(drawing)
