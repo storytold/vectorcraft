@@ -11145,11 +11145,21 @@ path's last point, drawn with the tool's `action` option:
   and bulges to the left of the direction drawn, meeting the path before it at a corner.
 
 Alt (Option on macOS) pressed and let go with no other key, click or wheel turn in between switches to the next action:
-Line, Continuous Arc, Sharp Corner Arc, and back to Line. C flips the last piece, while it is a sharp-corner arc, to
-the other side of its chord. `[` and `]` make the arc size 15° smaller or larger, for the last sharp-corner arc and the
+Line, Continuous Arc, Sharp Corner Arc, and back to Line. C flips a sharp-corner arc or a continuous arc with no
+incoming direction to the other side of its chord. It flips the arc being aimed or dragged first, including with the
+rubber band off. After placing an arc, press C before moving the pointer again to flip the placed arc as one undo step.
+If you have already aimed another arc, select Straight Line briefly to target the placed arc again.
+Up and Down choose the upper and lower sides of the chord. On a nearly vertical chord, Up chooses left and Down
+chooses right. In the desktop app, use Shift+Arrow to nudge while aiming an arc. Headless `press_key` does not
+nudge with Shift+Arrow while Quick Pen is active; use `object.nudge {"dx": 0, "dy": -1, "big": true}` to move the
+selected artwork by ten keyboard increments along the constrained up axis (`constrainAngle` rotates that axis).
+The side chosen while aiming or holding an arc stays until the path ends, and applies relative to the direction
+each arc is drawn. Flipping a placed arc leaves the upcoming side unchanged.
+`[` and `]` make the arc size 15° smaller or larger, for the last sharp-corner arc and the
 arcs after it, as `tool.quickPen.arcSmaller {}` and `tool.quickPen.arcLarger {}` do (each first finishes any pending
-tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active or the step would leave 1° to
-359°). `tool.quickPen.arcSmaller` and `tool.quickPen.arcLarger` run in the desktop app (`--connect`). Ctrl with a
+tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active, the step would leave 1° to
+359°, or the resized arc would leave the canvas). Rejected arc edits keep the accepted piece and tool options.
+`tool.quickPen.arcSmaller` and `tool.quickPen.arcLarger` run in the desktop app (`--connect`). Ctrl with a
 scroll on a touchpad over the canvas (the Control key on macOS too) changes the arc size as well, as
 [Quick Pen tool keyboard shortcuts](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/quick-pen-tool-keyboard-shortcuts.html)
 lists: the touchpad makes one step for each wheel line of its motion, and motion that goes on after the fingers lift
@@ -11188,9 +11198,9 @@ protractor, its 15° step and the tick snapping are VectorCraft's own behavior. 
 wherever the protractor shows; the cross is VectorCraft's own behavior too.
 
 Selecting the tool shows its toolbar on the canvas: Straight Line, Continuous Arc and Sharp Corner Arc set `action`,
-Flip Arc flips the last sharp-corner arc as C does (`tool.quickPen.flipArc {}`, which first finishes any pending tool edit,
-which can change the document, then returns false and changes nothing more when the Quick Pen tool is not active
-or the last piece is not a sharp-corner arc), and More Options (…) has Hide
+Flip Arc flips the same arc as C (`tool.quickPen.flipArc {}`, which first finishes any pending tool edit and returns
+false if no arc can flip). Flipping an aimed arc leaves the document alone; flipping a held arc changes its
+tentative geometry until release. More Options (…) has Hide
 Toolbar (`window.quickPenToolbar`, which toggles; the toolbar stays hidden until the tool is selected again) and Reset
 Toolbar Position (`window.quickPenToolbar.reset`), as the help page describes.
 The handle at its left end drags it. While a path is being drawn, the toolbar sits beside the path's last point, 24
