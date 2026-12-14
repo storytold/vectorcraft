@@ -882,6 +882,8 @@ fn opening_summary_does_not_encode_pdf_pages_on_the_ui_thread() {
 /// Gives `app` a host whose jobs wait until the test runs them. Each frame installs the app's own host in the
 /// window, so the held jobs go on that host.
 fn holding_jobs(app: &mut VectorcraftApp) -> std::sync::Arc<HeldJobs> {
+    // Wait for the installed fonts scan so its generation change cannot discard a held check between pumps.
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
     let jobs = std::sync::Arc::new(HeldJobs::default());
     app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
     jobs
