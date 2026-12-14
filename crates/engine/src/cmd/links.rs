@@ -1015,7 +1015,9 @@ pub(super) fn output_linked_images<'a>(
     if !recovered.is_empty() {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
-            use_raster_sources(doc, &recovered, base, matches!(art, OutputArt::AllWithReadableLinks));
+            // A verified placed document may have moved with its assets. Preserve the local SVG
+            // href policy only for the document being exported, not for recovered placements.
+            use_raster_sources(doc, &recovered, base, !verify_primary && matches!(art, OutputArt::AllWithReadableLinks));
             for (key, recovered) in recovered {
                 if recovered.unread {
                     super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());

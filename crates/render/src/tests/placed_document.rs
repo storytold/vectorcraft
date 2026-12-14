@@ -1924,6 +1924,7 @@ fn the_depth_limit_draws_the_saved_preview_beside_full_bytes() {
     }
     let layer = inner.layers[0].id;
     inner.insert(Some(layer), 0, leaf).unwrap();
+    let _reads = inner.use_prepared_placed_reads();
     let shown = render(&inner, false);
     assert_eq!(&shown.pixel(25, 20)[..3], &[0, 200, 0]);
     assert_eq!(&shown.pixel(95, 95)[..3], &[255, 255, 255]);
