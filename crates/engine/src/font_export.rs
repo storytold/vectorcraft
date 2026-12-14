@@ -506,6 +506,7 @@ fn collect_outlines(
         let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
         let in_sample = sampled.as_deref().is_none_or(|sample| sample.contains(ch));
         let fit = auto_space && in_sample && !features.glyph_metrics.contains_key(&ch);
+        let cubic_reference = auto_space && features.true_type_bearings == Some(false) && features.glyph_metrics.contains_key(&ch);
         let resolve_fill = || {
             let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
             craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
@@ -517,7 +518,7 @@ fn collect_outlines(
             // reference used once the glyph has explicit metrics. Fit the visible fill
             // and move the source contours by the same amount, including for weight masters.
             [(p, FillRule::NonZero)] if metric_defaults || preserve_metric_contours.contains(&ch) => {
-                (p.to_bezpath(), fit.then(resolve_fill).transpose()?)
+                (p.to_bezpath(), (fit || cubic_reference).then(resolve_fill).transpose()?)
             }
             [(p, FillRule::NonZero)] if !auto_space && !matches!(use_for, OutlineUse::Kerning(_)) && p.to_bezpath().area() != 0. => {
                 (p.to_bezpath(), None)
@@ -535,6 +536,13 @@ fn collect_outlines(
                 };
                 *glyph = fitted.map_err(|e| format!("{e}\n{ch}"))?;
                 continue;
+            }
+            // Match the fractional origin of the fitted contour before CFF rounds it and
+            // applies the custom bearing. The explicit advance is still applied separately.
+            if cubic_reference
+                && let Ok((fitted, _)) = crate::font_spacing::spacing_from_visible(&outline, visible_for_fit.as_ref().unwrap_or(&outline), margin)
+            {
+                outline = fitted;
             }
             // An unsampled board is retained only to compare its outline with a measured master.
             // Center an out-of-range outline horizontally without fitting an advance.
@@ -607,8 +615,7 @@ mod tests {
         session.add_document(doc, None);
         let mut ink = |features: &Features| {
             let result = session.execute(command, &json!({"format":"otf","family":"Fractional","autoSpace":true,"margin":50,"features":features}))?;
-            let bytes =
-                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
             let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
             visible_ink_metrics(&face, 'A')
         };
