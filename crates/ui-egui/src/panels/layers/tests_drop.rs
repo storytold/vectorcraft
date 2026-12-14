@@ -227,6 +227,37 @@ fn an_object_row_dropped_on_an_open_layers_lower_edge_goes_above_its_first_child
     assert_eq!(rig.inside(rig.one), [rig.lower, rig.sub, rig.upper]);
 }
 
+/// A guide is listed before the layer's art: a drop at the lower edge enters the layer rather than moving beside it.
+#[test]
+fn an_object_row_dropped_on_a_guide_first_layers_lower_edge_goes_inside() {
+    let mut rig = Rig::with(|app, three| {
+        run(app, "guide.add", json!({"vertical": false, "pos": 40, "layer": three.0}));
+    });
+    let (layer, guide) = (rig.panel.rect_role("Three", Role::TREE_ITEM), rig.panel.rect_role("<Horizontal Guide>", Role::TREE_ITEM));
+    let before = rig.steps();
+    let original = rig.inside(rig.three);
+    let mark = rig.drop_row("Upper", rig.at("Three", 0.9));
+    assert!(
+        matches!(mark, Some(DropMark::Line { from, to, .. })
+            if from.y > layer.center().y && to.y > layer.center().y && from.y < guide.center().y && to.y < guide.center().y),
+        "the line is between the layer and its guide: {mark:?}"
+    );
+    assert_eq!(rig.parent(rig.upper), Some(rig.three));
+    let art: Vec<NodeId> = {
+        let app = rig.panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let children = doc.node(rig.three).unwrap().children().unwrap();
+        children.iter().rev().filter(|node| !node.is_ruler_guide()).map(|node| node.id).collect()
+    };
+    assert_eq!(art, [rig.upper]);
+    assert_eq!(rig.inside(rig.three).len(), original.len() + 1);
+    assert_eq!(rig.panel.app().session.active().unwrap().doc.ruler_guides()[0].layer, Some(rig.three));
+    assert_eq!(rig.steps(), before + 1);
+    rig.undo();
+    assert_eq!(rig.parent(rig.upper), Some(rig.one));
+    assert_eq!(rig.inside(rig.three), original);
+}
+
 /// In the empty space under the list an object goes into the bottom layer, an empty one here, and a dragged layer goes
 /// below it.
 #[test]
