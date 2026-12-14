@@ -6,12 +6,12 @@
 
 // PLAN: the framework import paths are assumed as in `path_ops`.
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
 
 use super::form;
-use super::host::open_held;
+use super::host::{HeldOk, open_held};
 use crate::VectorcraftApp;
 
 const KEY: &str = "object.pathfinder.options";
@@ -34,19 +34,23 @@ pub fn open(app: &mut VectorcraftApp) {
         app.status("There is no window to show the dialog in.");
         return;
     };
+    let (dialog, ok) = dialog(app, &ctx);
+    if open_held(app, dialog, ok).is_none() {
+        app.status("There is no window to show the dialog in.");
+    }
+}
+
+/// The dialog with the current options, and what its OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, HeldOk<ParamResult>) {
     let current = match json!(app.session.prefs.pathfinder) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let dialog = HostedParamDialog::new(&ctx, KEY, form::fields_of(&params(), &current), |f| {
+    let dialog = HostedParamDialog::new(ctx, KEY, form::fields_of(&params(), &current), |f| {
         ParamDialog::new(KEY, tl!("Pathfinder Options"), params()).values(Bind::bound(f))
     });
-    let ok = |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
-        app.run(KEY, Value::Object(form::json_of(&params(), &result.fields))).map(drop)
-    };
-    if open_held(app, dialog, ok).is_none() {
-        app.status("There is no window to show the dialog in.");
-    }
+    let ok = |app: &mut VectorcraftApp, result: &ParamResult| app.run(KEY, Value::Object(form::json_of(&params(), &result.fields))).map(drop);
+    (dialog, Box::new(ok))
 }
 
 /// The Pathfinder Options that `effect.apply` gives a new Pathfinder effect, as its params.
