@@ -96,7 +96,8 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
                 };
                 if let Some(colors) = layers.get(&id.0) {
                     for (layer, color) in colors.iter() {
-                        place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, *color);
+                        let color = letters.plan.palette_color(features.preview_palette, *color);
+                        place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, color);
                     }
                 } else {
                     place(id, [0, 0, 0]);
@@ -257,7 +258,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
         let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
-        features.apply_kerning_metrics(&mut letters, &sample, auto_space).map_err(|e| bad(cmd, e))?;
+        features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
         }
@@ -456,11 +457,11 @@ fn collect_outlines(
         shapes.entry(ch).or_default().push((pd, rule));
     }
     let preserve_metric_contours =
-        if sample.is_some() && !auto_space && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
+        if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
             [(p, FillRule::NonZero)]
-                if !auto_space && (sample.is_none() || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
+                if ((!auto_space && sample.is_none()) || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
             {
                 p.to_bezpath()
             }
@@ -514,11 +515,37 @@ mod tests {
         }
         let mut session = crate::Session::new();
         session.add_document(doc, None);
-        let result = session.execute(
-            "document.suggestKerning",
-            &json!({"sample":"AV", "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
-        )?;
-        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")));
+        for auto_space in [false, true] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features {
+            layers: "A=A#FF0000".into(),
+            palettes: vec![std::collections::BTreeMap::from([("FF0000".into(), [0, 128, 255])])],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Palette Proof", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        assert_eq!(face.color_palettes().map(std::num::NonZeroU16::get), Some(2));
+        let cpal = face.raw_face().table(ttf_parser::Tag::from_bytes(b"CPAL")).ok_or("Missing palette table.")?;
+        let offset = u32::from_be_bytes(cpal[8..12].try_into().map_err(|_| "Invalid palette offset.")?) as usize;
+        assert_eq!(&cpal[offset..offset + 8], &[0, 0, 255, 255, 255, 128, 0, 255]);
+        let original = proof(&bytes, "A", &letters, &features)?;
+        assert!(original.data().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        features.preview_palette = 1;
+        let alternate = proof(&bytes, "A", &letters, &features)?;
+        assert!(alternate.data().as_chunks::<4>().0.contains(&[0, 128, 255, 255]));
         Ok(())
     }
     use craft_geom::{Rect, Shape, shapes};

@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Artboard",
             [],
             None,
-            "{index | indices: [index…], dx, dy, moveArt?: bool, copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art on them: fully inside, within the bleed, or partly on an artboard that holds its center or, its center on none, overlaps it most, the art Alt-drag copies; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked. With moveArt, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
+            "{index | indices: [index…], dx, dy, moveArt?: bool, matchedArt?: id (additional artwork carried by the first artboard when moveArt is true and copy is false, subject to the same lock protections), copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art on them: fully inside, within the bleed, or partly on an artboard that holds its center or, its center on none, overlaps it most, the art Alt-drag copies; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked. With moveArt, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
             has_doc,
             artboard_move
         ),
@@ -684,7 +684,30 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     }
     // Each artboard takes its art once and its own eligible screen print marks group.
-    let arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
+    let mut arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
+    if move_art
+        && !copy
+        && let Some(value) = p.get("matchedArt")
+    {
+        let id = NodeId(value.as_u64().ok_or_else(|| bad("artboard.move", "matchedArt must be an object id"))?);
+        let d = &s.doc()?.doc;
+        let n = d.node(id).ok_or_else(|| bad("artboard.move", "matchedArt must name existing artwork"))?;
+        if n.is_layer() || n.is_ruler_guide() {
+            return Err(bad("artboard.move", "matchedArt must name artwork"));
+        }
+        let locks = d.locked_artboards_except(indices[0]);
+        // A group member shares its containing layer object's locked-artboard protection.
+        let eligible = d.ancestry(id).is_some_and(|a| a.iter().all(|id| d.node(*id).is_some_and(|n| n.rides_with_artboard(locked_art))))
+            && (locked_art || !locks.holds_id(id))
+            // Managed members travel only through the group collected for its owner above.
+            && d.screen_print_marks_owner(id).is_none();
+        if eligible && !arts.iter().any(|(_, art)| art.iter().any(|other| d.ancestry(id).is_some_and(|a| a.contains(other)))) {
+            // An object already carried directly or through an ancestor must move only once.
+            if let Some((_, art)) = arts.first_mut() {
+                art.push(id);
+            }
+        }
+    }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {

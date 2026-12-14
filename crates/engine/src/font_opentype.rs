@@ -14,6 +14,13 @@ pub struct Features {
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+    /// Imported fonts retain their source convention. New metrics use TrueType point bounds by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub true_type_bearings: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub palettes: Vec<BTreeMap<String, [u8; 3]>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preview_palette: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -21,6 +28,10 @@ pub struct Features {
 pub struct GlyphMetrics {
     pub advance: u16,
     pub left_bearing: i16,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Default for Features {
@@ -33,6 +44,9 @@ impl Default for Features {
             preview_weight: 400,
             preview_alternate: 0,
             glyph_metrics: BTreeMap::new(),
+            true_type_bearings: None,
+            palettes: Vec::new(),
+            preview_palette: 0,
         }
     }
 }
@@ -43,7 +57,8 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
-    pub bearings: BTreeMap<char, i16>,
+    bearing_offsets: BTreeMap<char, i32>,
+    pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
 }
 
 use write_fonts::{
@@ -61,9 +76,25 @@ use write_fonts::{
 };
 
 impl Plan {
+    pub(crate) fn bearing_offset(&self, character: char) -> i32 {
+        self.bearing_offsets.get(&character).copied().unwrap_or_default()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty() && self.alternates.is_empty() && self.layers.is_empty() && self.masters.is_empty()
     }
+
+    pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
+        palette.checked_sub(1).and_then(|i| self.palettes.get(i)).and_then(|colors| colors.get(&color)).copied().unwrap_or(color)
+    }
+}
+
+fn parse_color(code: &str) -> Option<[u8; 3]> {
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(code, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
 }
 
 fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
@@ -84,6 +115,43 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
 }
 
 impl Features {
+    pub fn move_color_layer(&mut self, character: char, from: usize, to: usize) -> Result<bool, String> {
+        let mut rows: Vec<_> = rules(&self.layers)?.into_iter().map(|(base, layers)| (base, layers.split('+').collect::<Vec<_>>())).collect();
+        let key = character.to_string();
+        if rows.iter().filter(|(base, _)| *base == key).take(2).count() > 1 {
+            return Err("Remove duplicate color layer rules before reordering.".into());
+        }
+        let layers = rows.iter_mut().find(|(base, _)| *base == key).ok_or("Choose a glyph with color layers.")?;
+        if from >= layers.1.len() || to >= layers.1.len() {
+            return Err("Choose a valid layer position.".into());
+        }
+        if layers.1[from.min(to)..=from.max(to)].iter().all(|layer| layer.trim() == layers.1[from].trim()) {
+            return Ok(false);
+        }
+        let layer = layers.1.remove(from);
+        layers.1.insert(to, layer);
+        self.layers = rows.into_iter().map(|(base, layers)| format!("{base}={}", layers.join("+"))).collect::<Vec<_>>().join(",");
+        Ok(true)
+    }
+
+    pub fn color_layer_rows(&self) -> impl Iterator<Item = (char, Vec<&str>)> {
+        rules(&self.layers).unwrap_or_default().into_iter().filter_map(|(base, layers)| {
+            let mut chars = base.chars();
+            let ch = chars.next()?;
+            chars.next().is_none().then(|| (ch, layers.split('+').collect()))
+        })
+    }
+
+    pub fn layer_colors(&self) -> Vec<(String, [u8; 3])> {
+        let colors: std::collections::BTreeSet<_> = rules(&self.layers)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(_, layers)| layers.split('+'))
+            .filter_map(|layer| parse_color(layer.split_once('#')?.1))
+            .collect();
+        colors.into_iter().map(|[r, g, b]| (format!("{r:02X}{g:02X}{b:02X}"), [r, g, b])).collect()
+    }
+
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
@@ -135,11 +203,7 @@ impl Features {
             for part in values.split('+') {
                 let invalid = "Enter color layers as A=B#FF0000+C#0044FF.";
                 let (layer, hex) = part.split_once('#').ok_or(invalid)?;
-                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(invalid.into());
-                }
-                let [_, r, g, b] = u32::from_str_radix(hex, 16).map_err(|_| invalid)?.to_be_bytes();
-                layers.push((glyph(layer)?, [r, g, b]));
+                layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
             }
             if plan.layers.insert(base, layers).is_some() {
                 return Err("Enter one color layer list per character.".into());
@@ -151,24 +215,49 @@ impl Features {
                 return Err("Map each regular glyph to one different heavy glyph.".into());
             }
         }
-        self.apply_metrics(letters)?;
-        plan.bearings.extend(self.glyph_metrics.iter().map(|(&ch, metric)| (ch, metric.left_bearing)));
+        if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
+            return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
+        }
+        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        for palette in &self.palettes {
+            let mut replacements = BTreeMap::new();
+            for (key, &rgb) in palette {
+                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                if replacements.insert(source, rgb).is_some() {
+                    return Err("Enter each source color once per palette.".into());
+                }
+            }
+            plan.palettes.push(replacements);
+        }
+        self.validate_metrics(letters)?;
+        for (&ch, metric) in &self.glyph_metrics {
+            // Saving settings checks the artboard mapping before any outlines are collected.
+            if letters[&ch].0.is_empty() {
+                continue;
+            }
+            let reference = self.bearing_reference(letters, ch, &plan.masters)?;
+            plan.bearing_offsets.insert(ch, i32::from(metric.left_bearing) - i32::from(reference));
+        }
+        self.apply_advances(letters);
         letters.plan = plan;
         Ok(())
     }
 
-    fn apply_metrics(&self, letters: &mut Letters) -> Result<(), String> {
+    fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {
         for (&character, metric) in &self.glyph_metrics {
             if !letters.contains_key(&character) || metric.advance > 16000 || !(-16000..=16000).contains(&metric.left_bearing) {
                 return Err(format!("Use a mapped glyph and metrics within 16,000 font units.\n{character}"));
             }
         }
+        Ok(())
+    }
+
+    fn apply_advances(&self, letters: &mut Letters) {
         for (&character, metric) in &self.glyph_metrics {
             if let Some((_, advance)) = letters.glyphs.get_mut(&character) {
                 *advance = metric.advance;
             }
         }
-        Ok(())
     }
 
     pub(crate) fn metric_masters(&self) -> Result<BTreeMap<char, char>, String> {
@@ -182,8 +271,14 @@ impl Features {
     }
 
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
+        self.bearing_reference(letters, ch, &self.metric_masters()?)
+    }
+
+    fn bearing_reference(&self, letters: &Letters, ch: char, masters: &BTreeMap<char, char>) -> Result<i16, String> {
         let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
-        let masters = self.metric_masters()?;
+        if self.true_type_bearings == Some(false) {
+            return Ok(crate::font_formats::cubic_bounds(path)?.x_min);
+        }
         let outline = if let Some((heavy, _)) = masters.get(&ch).and_then(|master| letters.get(master)) {
             crate::font_design::masters(path, heavy)?.0
         } else {
@@ -198,8 +293,9 @@ impl Features {
         Ok(measured.clone().chain(measured.filter_map(|ch| masters.get(&ch).copied())).collect())
     }
 
-    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str, auto_space: bool) -> Result<(), String> {
-        self.apply_metrics(letters)?;
+    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+        self.validate_metrics(letters)?;
+        self.apply_advances(letters);
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
         for &ch in &sampled {
             let Some(metric) = self.glyph_metrics.get(&ch) else { continue };
@@ -207,7 +303,8 @@ impl Features {
             let offset = f64::from(metric.left_bearing) - f64::from(bearing);
             letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0.apply_affine(craft_geom::Affine::translate((offset, 0.)));
         }
-        if !auto_space && !self.glyph_metrics.is_empty() {
+        // The bearing comparison needs compatible masters. Resolve their fills only after positioning them.
+        if !self.glyph_metrics.is_empty() {
             for ch in self.metric_contour_glyphs()?.intersection(&sampled) {
                 let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
                 let outline = craft_geom::PathData::from_bezpath(path);
@@ -235,8 +332,8 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
         return Err(format!("Match the winding of corresponding weight contours.\n{base}={master}"));
     }
     let (a, b) = crate::font_design::masters(a, b)?;
-    let a = crate::font_design::place_bearing(a, letters.plan.bearings.get(&base))?;
-    let b = crate::font_design::place_bearing(b, letters.plan.bearings.get(&master))?;
+    let a = crate::font_design::translate_glyph(a, letters.plan.bearing_offset(base))?;
+    let b = crate::font_design::translate_glyph(b, letters.plan.bearing_offset(master))?;
     if a.contours.len() != b.contours.len() {
         return Err(invalid());
     }
@@ -366,14 +463,25 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         let mut records = Vec::new();
         for (base, layers) in &plan.layers {
             bases.push(BaseGlyph::new(id(base), records.len() as u16, layers.len() as u16));
-            for (ch, [r, g, b]) in layers {
+            for (ch, rgb) in layers {
                 records.push(Layer::new(id(ch), colors.len() as u16));
-                colors.push(ColorRecord::new(*b, *g, *r, 255));
+                colors.push(*rgb);
             }
         }
-        let n = colors.len() as u16;
-        font.add_table(&Cpal::new(n, 1, n, Some(colors), vec![0])).map_err(|e| e.to_string())?;
-        font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), n)).map_err(|e| e.to_string())?;
+        let entries = colors.len() as u16;
+        let count = plan.palettes.len() as u16 + 1;
+        let mut color_records = Vec::new();
+        for index in 0..count {
+            for &rgb in &colors {
+                let [r, g, b] = plan.palette_color(usize::from(index), rgb);
+                color_records.push(ColorRecord::new(b, g, r, 255));
+            }
+        }
+        let total = u16::try_from(color_records.len()).map_err(|_| "Use fewer colors or palettes.")?;
+        let starts = (0..count).map(|index| index * entries).collect();
+        font.add_table(&Cpal::new(entries, count, total, Some(color_records), starts)).map_err(|e| e.to_string())?;
+        let layers = records.len() as u16;
+        font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if !plan.masters.is_empty() {
         if cff {

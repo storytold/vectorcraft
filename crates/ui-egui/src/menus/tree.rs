@@ -349,7 +349,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Blend",
                     vec![
-                        c("Make", "object.blend.make"),
+                        c("Make…", "object.blend.make"),
                         c("Release", "object.blend.release"),
                         Sep,
                         c("Blend Options…", "object.blend.options"),

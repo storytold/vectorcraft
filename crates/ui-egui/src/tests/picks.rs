@@ -869,6 +869,63 @@ fn file_open_reports_an_unreadable_file_and_opens_the_others() {
     assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string()), Some("/art/c.svg".to_string())]);
 }
 
+/// Two PDFs picked together in File › Open each get their own Import PDF prompt, showing that
+/// file with fresh page options, and the pages chosen in each prompt open from that file (#11373).
+#[test]
+fn file_open_keeps_each_pdf_import_question_with_its_file() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut app = app();
+    let a = "/art/a.pdf";
+    let b = "/art/b.pdf";
+    let make = |width| pdf(&[PdfPage::new(width, 100.0, "0 0 10 10 re f"), PdfPage::new(width + 20.0, 100.0, "0 0 10 10 re f")], None);
+    let first = make(100.0);
+    let second = make(200.0);
+    app.services.read = Some(Box::new(move |path: &str| match path {
+        path if path == a => Ok(first.clone()),
+        path if path == b => Ok(second.clone()),
+        _ => Err("unexpected test path".into()),
+    }));
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    picker.answer(&[a, b]);
+    settle(&mut app);
+    crate::opening::poll(&mut app);
+
+    let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, first_dialog).expect("the first prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(a));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert!(app.session.documents().is_empty());
+    answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
+    let doc = app.session.active().expect("the first PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(a));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
+    assert!(open_dialogs(&app).is_empty(), "the first prompt closes before the next file is polled");
+
+    crate::opening::poll(&mut app);
+    let second_dialog = find(&app, "importPdf").expect("the second PDF asks after the first");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, second_dialog).expect("the second prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(b));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert_eq!(fields["allPages"], json!(true), "the second prompt starts with fresh page options");
+    assert_eq!(fields["range"], json!(""), "the second prompt does not keep the first file's range");
+    assert_eq!(app.session.documents().len(), 1, "the second document waits for its own answer");
+    answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
+    let doc = app.session.active().expect("the second PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(b));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
+    assert!(open_dialogs(&app).is_empty(), "the second prompt also closes after its answer");
+    let sources: Vec<_> = app.session.documents().iter().map(|doc| doc.links_from.as_deref()).collect();
+    assert_eq!(sources, [Some(a), Some(b)]);
+}
+
 /// Save Changes' Save, answered by its Save panel, saves and closes the document it asked about,
 /// even when an earlier document closed meanwhile, then asks about the next one.
 #[test]
