@@ -237,7 +237,7 @@ impl Features {
             }
             plan.palettes.push(replacements);
         }
-        self.validate_metrics(letters)?;
+        self.validate_metrics(letters, None)?;
         for (&ch, metric) in &self.glyph_metrics {
             // Saving settings checks the artboard mapping before any outlines are collected.
             if letters[&ch].0.is_empty() {
@@ -257,8 +257,11 @@ impl Features {
         Ok(())
     }
 
-    fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {
+    fn validate_metrics(&self, letters: &Letters, inherited_sample: Option<&str>) -> Result<(), String> {
         for (&character, metric) in &self.glyph_metrics {
+            if !letters.contains_key(&character) && inherited_sample.is_some_and(|sample| !sample.contains(character)) {
+                continue;
+            }
             if !letters.contains_key(&character) || metric.advance > 16000 || !(-16000..=16000).contains(&metric.left_bearing) {
                 return Err(format!("Use a mapped glyph and metrics within 16,000 font units.\n{character}"));
             }
@@ -314,8 +317,8 @@ impl Features {
         Ok(preserved)
     }
 
-    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
-        self.validate_metrics(letters)?;
+    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str, inherit_metrics: bool) -> Result<(), String> {
+        self.validate_metrics(letters, inherit_metrics.then_some(sample))?;
         self.apply_advances(letters);
         if self.glyph_metrics.is_empty() {
             return Ok(());

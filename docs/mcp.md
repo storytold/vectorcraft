@@ -135,8 +135,9 @@ filled area after rounding to font units.
    For glyphs using artboard metrics, move artwork horizontally to adjust the
    side bearings, or select **Fit margins to visible outlines** and adjust
    **Margin on each side**. A saved custom or imported left bearing sets
-   the exported position. Change it in **Glyph metrics**, or reset that
-   glyph to use the artboard position or fitted margins again.
+   the exported position. Edit the left bearing in **Glyph metrics** to
+   move the outline and keep its advance. Reset removes both custom values
+   and restores the artboard width and position, or the fitted margins.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text

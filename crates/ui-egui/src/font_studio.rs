@@ -212,7 +212,7 @@ impl Studio {
             let mut chars = self.metric_character.chars();
             let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
             let glyphs =
-                collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+                collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ch)?;
             let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
             if outline.is_empty() {
                 return Err("Draw the glyph before setting custom metrics.".to_owned());
