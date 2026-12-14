@@ -204,6 +204,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
 
 /// Other words people search for a setting by, in English.
 const SYNONYMS: &[(&str, &str)] = &[
+    ("doubleClickToIsolate", "double click"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
     ("historyStates", "undo redo memory"),
     ("snapToPointTolerance", "snap snapping"),

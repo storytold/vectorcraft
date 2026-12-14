@@ -316,12 +316,12 @@ impl Live<'_> {
             }
             // Under Automatic Render Threads: dimmed while it is on, showing the count it gives.
             PrefKind::Int { max, .. } if key == "renderThreads" => {
-                let threads = match self.num_of(key) {
-                    Some(n) if n >= 0.0 => n.round() as i64,
-                    _ => self.w.automatic_threads,
+                let (threads, max) = match self.num_of(key) {
+                    Some(n) if n >= 0.0 => (n.round() as i64, max),
+                    // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
+                    _ => (self.w.automatic_threads, max.max(self.w.automatic_threads)),
                 };
-                // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
-                RowKind::int(threads, 0..=max.max(threads))
+                RowKind::int(threads, 0..=max)
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
@@ -391,7 +391,17 @@ impl Live<'_> {
             .iter()
             .map(|section| {
                 let title = (!section.title.is_empty()).then(|| tl!(section.title));
-                GroupSpec::new(title, section.keys.iter().filter_map(|&key| self.placed_row(key)).collect())
+                let mut rows: Vec<_> = section.keys.iter().filter_map(|&key| self.placed_row(key)).collect();
+                let mut threads = rows.iter_mut().filter(|row| matches!(row.key, controls::AUTO_THREADS_KEY | "renderThreads"));
+                if let (Some(automatic), Some(manual)) = (threads.next(), threads.next()) {
+                    let keywords = intern(
+                        [automatic.label, automatic.keywords, automatic.help.unwrap_or(""), manual.label, manual.keywords, manual.help.unwrap_or("")]
+                            .join("\n"),
+                    );
+                    automatic.keywords = keywords;
+                    manual.keywords = keywords;
+                }
+                GroupSpec::new(title, rows)
             })
             .collect();
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).

@@ -394,7 +394,8 @@ fn threads_rows(a: &mut VectorcraftApp) -> (bool, bool, i64) {
     });
     let (enabled, value) = built_row(a, "renderThreads", |r| match r.kind {
         RowKind::Int { value, ref range, .. } => {
-            assert_eq!(range, &(0..=controls::MAX_THREADS.max(value)), "the field takes 0 to 64, or shows a larger automatic count");
+            let max = if auto { controls::MAX_THREADS.max(value) } else { controls::MAX_THREADS };
+            assert_eq!(range, &(0..=max));
             (r.enabled, value)
         }
         _ => panic!("Render Threads is an integer field"),
@@ -409,7 +410,7 @@ fn threads_rows(a: &mut VectorcraftApp) -> (bool, bool, i64) {
 fn automatic_render_threads_is_a_box_over_the_threads_field() {
     use craft::ui::patterns::preferences::PrefValue;
     assert_eq!(spec("renderThreads").map(|s| s.label), Some("Render Threads"));
-    for saved in [-1, 0, 64] {
+    for saved in [-1, 0, 64, 96] {
         let mut a = app();
         // Set in the session only: `prefs.set` would change the renderers' count for the whole process.
         a.session.prefs.render_threads = saved;
@@ -425,7 +426,7 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     let mut a = app();
     open(&mut a, Some("Performance"));
     let in_use = i64::from(vectorcraft_render::automatic_default_threads());
-    let cached = in_use + 1;
+    let cached = controls::MAX_THREADS + 1;
     a.prefs.as_mut().unwrap().automatic_threads = cached;
     assert_eq!(threads_rows(&mut a), (true, false, cached));
     let manual = in_use.min(controls::MAX_THREADS);
@@ -2481,12 +2482,18 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert!(!mouse.iter().any(|(_, k)| k == "keyboardIncrement"), "{mouse:?}");
     for (query, page, key) in [
         ("autosave", "File Handling", "autosaveInterval"),
+        ("double click", "General", "doubleClickToIsolate"),
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
+    }
+    for query in ["worker threads", controls::AUTO_THREADS_KEY] {
+        let hits = found(&mut a, query);
+        let performance: Vec<&str> = hits.iter().filter(|(page, _)| page == "Performance").map(|(_, key)| key.as_str()).collect();
+        assert_eq!(performance, [controls::AUTO_THREADS_KEY, "renderThreads"], "{query}");
     }
     let task_bar = found(&mut a, "Enable Contextual Task Bar");
     let pages: Vec<&str> = task_bar.iter().filter(|(_, k)| k == "__taskBar").map(|(p, _)| p.as_str()).collect();
