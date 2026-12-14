@@ -54,6 +54,8 @@ use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
+mod marked_preview;
+
 pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
 
 /// The default print settings as JSON: what a field an agent left out reads as.
@@ -122,6 +124,7 @@ struct Open {
     editing: String,
     /// The picture of the art, with what it was made for.
     art: Option<(ArtKey, egui::TextureHandle)>,
+    marked: Option<marked_preview::Picture>,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -475,6 +478,7 @@ fn start(
         preset,
         editing,
         art: None,
+        marked: None,
         preview: None,
         preview_failed: None,
         driver,
@@ -1158,7 +1162,8 @@ fn egui_rect(r: &DRect) -> egui::Rect {
 /// The sheet the preview shows: sheet `index` (clamped to the pages there are) of the `print.preview` reply `pv`.
 fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usize, settings: &Value) -> Option<PrintSheet> {
     let sheets = pv["sheets"].as_array()?;
-    let sheet = sheets.get(index.min(sheets.len().checked_sub(1)?))?;
+    let index = index.min(sheets.len().checked_sub(1)?);
+    let sheet = sheets.get(index)?;
     let paper = egui::vec2(sheet["width"].as_f64().unwrap_or(0.0) as f32, sheet["height"].as_f64().unwrap_or(0.0) as f32);
     if !(paper.x.is_finite() && paper.y.is_finite() && paper.x > 0.0 && paper.y > 0.0) {
         return None;
@@ -1174,7 +1179,10 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let texture = art_texture(app, open, layers, area, plate)?;
+    let (image, texture) = marked_preview::picture(app, open, &pv["settings"], index, image, |doc| {
+        art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)))
+    })
+    .or_else(|| art_texture(app, open, layers, area, plate).map(|texture| (image, texture)))?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1806,6 +1814,40 @@ mod plate_cache_tests {
     use super::*;
     use crate::Services;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn print_preview_paints_trim_marks_outside_the_art() {
+        use craft::print::ui::SheetContent;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        for enabled in [true, false] {
+            let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": enabled}});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let trim = egui_rect(&rect_of(&preview["sheets"][0]["trim"]).unwrap());
+            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
+            let SheetContent::Image { image, picture, .. } = sheet.content else { panic!("the print preview shows a picture") };
+            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+            let texture = delta
+                .set
+                .iter()
+                .find(|(id, _)| **id == picture.id)
+                .and_then(|(_, deltas)| deltas.last())
+                .expect("the preview uploads the changed picture");
+            let egui::ImageData::Color(colors) = texture.image.clone();
+            delta.clear();
+            let [width, height] = colors.size;
+            let dark_outside_trim = colors.pixels.iter().enumerate().any(|(pixel, color)| {
+                let x = (pixel % width) as f32 / width as f32;
+                let y = (pixel / width) as f32 / height as f32;
+                let point = image.min + egui::vec2(x * image.width(), y * image.height());
+                !trim.expand(1.0).contains(point) && color.a() > 128 && color.r().max(color.g()).max(color.b()) < 180
+            });
+            assert_eq!(dark_outside_trim, enabled, "trim marks are visible outside the finished art when selected");
+        }
+    }
 
     #[test]
     fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {

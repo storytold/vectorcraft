@@ -250,6 +250,13 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
+/// Printer's marks for the selected sheet of a Print dialog preview, using the same paper as `print.preview`.
+pub fn preview_marks(doc: &Document, settings: PrintSettings, sheet: usize) -> Result<Option<vectorcraft_pdf::PreviewMarks>> {
+    const C: &str = "print.preview";
+    let (laid, _) = laid_out(C, settings)?;
+    vectorcraft_pdf::preview_marks(doc, &laid, sheet).map_err(|e| pdf_error(C, e))
+}
+
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
 /// printing, writing a file or duplicating its type warnings.
 pub(super) struct PreflightContext {
