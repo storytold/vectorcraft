@@ -693,7 +693,7 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
 }

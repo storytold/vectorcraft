@@ -230,6 +230,79 @@ fn layer_reopen_keeps_nested_plain_group_art_hidden() {
     assert!(results.iter().all(|(_, red_visible, warned)| !red_visible && *warned), "{results:?}");
 }
 
+/// Hidden art blocks reopening when it routes to a visible layer directly, including through a
+/// form, or through a clip first claimed by a tag in hidden content that routes to a visible layer.
+#[test]
+fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
+    let a = first_extra(1);
+    let (b, form, member, unrouted_member) = (a + 1, a + 2, a + 3, a + 4);
+    let (hidden, _) = view_off_group(b);
+    let catalog = format!("/OCProperties << /OCGs [{a} 0 R {b} 0 R] /D << /AS [<< /Event /View /Category [/View] /OCGs [{b} 0 R] >>] >> >>");
+    let shown = "<< /Type /OCG /Name (Shown) >>";
+    let membership = format!("<< /Type /OCMD /OCGs [{a} 0 R] /P /AllOff >>");
+    let unrouted_membership = "<< /Type /OCMD /OCGs [] /P /AllOn >>";
+    let resources = format!(
+        "/Properties << /A {a} 0 R /B {b} 0 R /M {member} 0 R /Unrouted {unrouted_member} 0 R >> \
+         /XObject << /Form {form} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+    );
+    let blue = "0 0 1 rg 10 10 4 4 re f";
+    let clip = "0 0 12 12 re W n";
+    let visible_clip = format!("EMC q 0 0 20 20 re W n /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC {blue} EMC Q /OC /B BDC");
+    let unrouted_form = format!("/OC /Unrouted BDC {blue} EMC");
+    let mut results = Vec::new();
+    for (draw, form_content, blocked) in [
+        // An empty visible tag, and one that only sets a color.
+        (format!("/OC /A BDC EMC {blue}"), "", false),
+        (format!("/OC /A BDC 1 0 0 rg EMC {blue}"), "", false),
+        // Text operators that show no glyphs, in a form drawn in the visible group.
+        (format!("/OC /A BDC /Form Do EMC {blue}"), "BT () Tj [-250] TJ ET", false),
+        // A form drawn in the hidden content, with art in the visible group or without any.
+        (format!("/Form Do {blue}"), "/OC /A BDC 1 0 0 rg 5 5 4 4 re f EMC", true),
+        (format!("/Form Do {blue}"), "/OC /A BDC EMC", false),
+        ("/Form Do".into(), unrouted_form.as_str(), false),
+        // A clip that cuts through hidden art, claimed first by an empty visible tag, by a
+        // membership that hides it in an all-on copy too, or by the hidden art itself.
+        (format!("q {clip} /OC /A BDC EMC {blue} Q"), "", true),
+        (format!("q {clip} /OC /M BDC EMC {blue} Q"), "", true),
+        (format!("q {clip} {blue} /OC /A BDC EMC Q"), "", false),
+        // A page-covering clip first claimed in visible content keeps each child's layer.
+        (visible_clip.clone(), "", false),
+        // The glyph clips the blue rectangle, and the empty visible tag claims the clip.
+        (format!("q BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET /OC /A BDC EMC {blue} Q"), "", true),
+        // These operators can leave the enclosing clip open and unclaimed.
+        (format!("q {clip} q 0 0 20 20 re W n /OC /A BDC EMC Q {blue} Q"), "", true),
+        (format!("q {clip} q BT 7 Tr ET /OC /A BDC EMC Q {blue} Q"), "", true),
+        (format!("q {clip} S /OC /A BDC EMC {blue} Q"), "", true),
+    ] {
+        let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", form_content);
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(20.0, 20.0, &format!("0 1 0 rg 0 0 4 4 re f /OC /B BDC {draw} EMC")) };
+        let bytes = pdf_with_catalog(&[page], &[shown, &hidden, &wrapper, &membership, unrouted_membership], &catalog, None);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        if draw == visible_clip {
+            assert!(
+                report
+                    .document
+                    .layers
+                    .iter()
+                    .any(|layer| { layer.visible && layer.name.as_deref() == Some("Shown") && colors(layer) == [Color::rgb(0.0, 1.0, 0.0)] })
+            );
+        }
+        // Whether red or blue is on a visible layer, and whether blue is on a hidden one.
+        let (mut shows_hidden_art, mut recovered) = (false, false);
+        for layer in &report.document.layers {
+            layer.walk(&mut |node| {
+                let color = node.appearance.fill_paint().color();
+                shows_hidden_art |= layer.visible && (color == Some(Color::rgb(1.0, 0.0, 0.0)) || color == Some(Color::rgb(0.0, 0.0, 1.0)));
+                recovered |= !layer.visible && color == Some(Color::rgb(0.0, 0.0, 1.0));
+            });
+        }
+        let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
+        results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
+    }
+    assert_eq!(results.len(), 14, "{results:?}");
+    assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
+}
+
 #[test]
 fn layer_reopen_preserves_visible_xobject_memberships() {
     let group = first_extra(1);

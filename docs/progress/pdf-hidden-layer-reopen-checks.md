@@ -1,0 +1,1 @@
+PDF import keeps the art of hidden layers when a visible layer's group is tagged inside hidden content but draws nothing there. The check now also reads forms drawn inside hidden content, and clips that a visible layer's tag takes before any art is drawn in them. When either would show hidden art, the import leaves that art out and warns, as before.
