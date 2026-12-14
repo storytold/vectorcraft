@@ -837,18 +837,19 @@ fn effect_menu_follows_the_appearance_target() {
             is_on("effect.dialog", Some("blur.gaussian")),
             is_on("effect.applyLast", None),
             is_on("effect.last", None),
+            is_on("ui.effectGalleryDialog", None),
         ]
     };
-    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+    assert_eq!(states(&app), [false; 5], "an empty selection has no effect target");
 
     let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
     app.run("layer.target", json!({"id": layer})).unwrap();
     assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
-    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+    assert_eq!(states(&app), [true; 5], "targeting a layer makes the effects available");
 
     let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [art]})).unwrap();
-    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+    assert_eq!(states(&app), [true; 5], "ordinary artwork can take effects");
 }
 
 /// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
