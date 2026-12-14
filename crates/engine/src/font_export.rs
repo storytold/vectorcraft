@@ -357,7 +357,7 @@ fn map_artboards(
     let sampled = sample.map(|text| if text.is_empty() { letters.keys().take(80).collect::<String>() } else { text.chars().take(80).collect() });
     if let Some(sampled) = &sampled {
         let mut used = sampled.clone();
-        if !features.glyph_metrics.is_empty() {
+        if features.true_type_bearings != Some(false) && !features.glyph_metrics.is_empty() {
             let masters = features.metric_masters()?;
             let helpers: String = used.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).filter_map(|ch| masters.get(&ch)).collect();
             used.push_str(&helpers);

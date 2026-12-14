@@ -79,6 +79,7 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     }
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
     let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
+    let true_type_bearings = !bytes.starts_with(b"OTTO");
     let outlines = font.outline_glyphs();
     let glyf_tables = font.loca(None).ok().zip(font.glyf().ok());
     let family: String = face
@@ -115,8 +116,11 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             return Err("Import fewer or simpler glyphs.".into());
         }
         let mut path = BezPath::new();
+        let mut removed_contour = false;
         for contour in outline.path.subpaths() {
-            if !contour.bounding_box().is_zero_area() {
+            if contour.bounding_box().is_zero_area() {
+                removed_contour = true;
+            } else {
                 path.extend(contour.iter().copied());
             }
         }
@@ -138,7 +142,9 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         let (advance, bearing) = if inherits_metrics {
             (adjusted.advance_width.map_or_else(|| f64::from(raw_advance), f64::from), path.control_box().x0)
         } else {
-            (f64::from(raw_advance), f64::from(raw_bearing))
+            // Keep the retained ink at its original position if a removed point set the left edge.
+            let bearing_shift = if true_type_bearings && removed_contour { path.control_box().x0 - outline.path.control_box().x0 } else { 0. };
+            (f64::from(raw_advance), f64::from(raw_bearing) + bearing_shift)
         };
         metrics.insert(ch, (advance, bearing));
         glyphs.push((ch, path, bounds));
@@ -160,7 +166,6 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     let layer = doc.layers.first().ok_or("The drawing has no layer.")?.id;
     let mut x = 0.;
     let mut y = 0.;
-    let true_type_bearings = !bytes.starts_with(b"OTTO");
     let mut features = Features { true_type_bearings: Some(true_type_bearings), ..Features::default() };
     for (index, (ch, mut path, bounds)) in glyphs.into_iter().enumerate() {
         let (advance, left) = metrics[&ch];
