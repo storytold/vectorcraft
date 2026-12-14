@@ -350,6 +350,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let fit_axis = linked_axis.or(auto_height_axis);
     let gp = craft_geom::reference_point(g, refi);
     let sp = craft_geom::reference_point(vs, refi);
+    let spans = || Spans::measure(d, &ids, &frame, strokes).map_err(|_| symbol_geometry_limit());
     let closed_fit = |sx, sy| {
         let scale = about(rp, Affine::scale_non_uniform(sx, sy));
         // The geometric reference moves with the art. The scaling margins grow by the strokes'
@@ -390,7 +391,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 || preview && (drawn() || !roots().all(|n| uniform_span_fits(n, strokes, to_local)));
             if preview && !measure_art {
                 // Reuse the measured margins at every trial scale, including a minimum-scale clamp.
-                uniform_spans = Some(Spans::measure(d, &ids, &frame, strokes));
+                uniform_spans = Some(spans()?);
             }
             if measure_art || uniform_spans.is_some() {
                 let target = drawn_size(size, scaling, fixed, strokes).abs();
@@ -448,7 +449,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 let free = std::array::from_fn(scalable_axis);
                 fit_drawn_size(measure, refi, size, v, free, least, closed).unwrap_or(closed)
             } else if preview_fit {
-                Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], closed).unwrap_or(closed)
+                spans()?.refit(rp, refi, [w, h], closed).unwrap_or(closed)
             } else {
                 closed
             }

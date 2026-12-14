@@ -1,3 +1,4 @@
+use super::effects::preview::BoundsWorkLimit;
 use super::shape::scale_across;
 use super::{Affine, Appearance, Document, Node, NodeId, NodeKind, OrientedBox, Point, Rect};
 
@@ -38,8 +39,8 @@ impl Spans {
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
-    /// margin stays.
-    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Self {
+    /// margin stays. The fit cannot use these spans if transformed symbol geometry ran out of work.
+    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
         let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
         let to_local = frame.to_doc().inverse();
         let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
@@ -94,7 +95,7 @@ impl Spans {
             out.x.push(Span { lo: g.x0, hi: g.x1, scaling: [g.x0 - vs.x0, vs.x1 - g.x1], kept: [vs.x0 - v.x0, v.x1 - vs.x1] });
             out.y.push(Span { lo: g.y0, hi: g.y1, scaling: [g.y0 - vs.y0, vs.y1 - g.y1], kept: [vs.y0 - v.y0, v.y1 - vs.y1] });
         }
-        out
+        if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(out) }
     }
 
     /// The visual box after a scale by `sx`, `sy` about `c`.
