@@ -800,6 +800,56 @@ impl Document {
         }
     }
 
+    /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
+    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
+    pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut renamed = std::collections::HashMap::new();
+        let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+        while let Some((source, copy)) = pairs.pop() {
+            // Placement can repeat a source ID on clipped pieces. Only a unique copy
+            // represents an entire source object.
+            renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
+            if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+                pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+        fn restore(source: &Node, node: &mut Node, renamed: &std::collections::HashMap<NodeId, Option<NodeId>>) -> bool {
+            let mut found = false;
+            if renamed.get(&source.id) == Some(&Some(node.id))
+                && let Some(mut connector) = source.extras().connector
+            {
+                let was_fully_bound = connector.start.is_some() && connector.end.is_some();
+                for binding in [&mut connector.start, &mut connector.end] {
+                    *binding = binding.and_then(|mut b| {
+                        b.object = renamed.get(&b.object).copied().flatten()?;
+                        Some(b)
+                    });
+                }
+                connector.keep_copied_route =
+                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                node.extras_mut().connector = Some(connector);
+                found = true;
+            }
+            if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
+                for (source, copy) in a.iter().zip(b) {
+                    found |= restore(source, Arc::make_mut(copy), renamed);
+                }
+            }
+            found
+        }
+        for (source, copy) in parts.iter().zip(&mut copies) {
+            self.connectors |= restore(source, copy, &renamed);
+        }
+        copies
+    }
+
+    /// Copy one artwork tree, preserving connector bindings within that tree.
+    pub fn reid_with_connectors(&mut self, node: &Node) -> Node {
+        // A one-element input always produces one copy.
+        self.reid_connector_parts(&[Arc::new(node.clone())]).pop().unwrap_or_else(|| self.reid(node))
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
@@ -829,6 +879,10 @@ impl Document {
         {
             dimension.source = None;
         }
+        // The copied curve keeps its appearance. A copied binding could point to an unrelated id.
+        if let Some(e) = n.extras_if_any() {
+            e.connector = None;
+        }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
         if let NodeKind::Text(t) = &mut n.kind
@@ -841,7 +895,7 @@ impl Document {
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid(&art));
+            let art = Arc::new(self.reid_with_connectors(&art));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }
