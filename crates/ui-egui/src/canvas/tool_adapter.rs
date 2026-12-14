@@ -46,7 +46,13 @@ const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
 
 /// The modifiers of an egui key event, as the engine's tools read them.
 pub fn mods(m: egui::Modifiers, space: bool) -> Mods {
-    Mods { shift: m.shift, alt: m.alt, cmd: m.command, ctrl: m.ctrl, space }
+    held_tool_mods(m, crate::keymap::platform(), space)
+}
+
+/// The tools also retain the physical Control flag when Windows reports it as the command key.
+pub(super) fn held_tool_mods(raw: egui::Modifiers, platform: craft::keymap::Platform, space: bool) -> Mods {
+    let normalized = craft::keymap::Mods::from_egui(&raw, platform);
+    Mods { ctrl: raw.ctrl, ..tool_mods(normalized, space) }
 }
 
 pub(super) fn tool_mods(m: craft::keymap::Mods, space: bool) -> Mods {
