@@ -775,8 +775,8 @@ mod tests {
         doc.artboards.push(board);
         let layer = doc.layers[0].id;
         for (index, shift) in [0., 16100.].into_iter().enumerate() {
-            let mut outline = Rect::new(shift + 10., 100., shift + 210., 300.).to_path(0.1);
-            let canceled = Rect::new(shift + 15950., 100., shift + 16000., 300.).to_path(0.1);
+            let mut outline = Rect::new(shift + 10., 500., shift + 210., 700.).to_path(0.1);
+            let canceled = Rect::new(shift + 15950., 500., shift + 16000., 700.).to_path(0.1);
             outline.extend(canceled.iter());
             outline.extend(canceled.reverse_subpaths());
             let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&outline), Appearance::default_art());
