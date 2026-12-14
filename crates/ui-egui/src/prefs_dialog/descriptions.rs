@@ -160,6 +160,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
     ),
     (
+        "highlightSimilarObjects",
+        "Before Global Edit starts, with the Selection tool active and one object selected, the other objects Start Global Edit would take are outlined, except while a drag edits the document; off, they are outlined only while Global Edit is on.",
+    ),
+    (
         "snapToPointTolerance",
         "How near, in pixels, a point must come to an anchor or ruler guide for Snap to Point to snap it; with Smart Guides on, Smart Guides' Snapping Tolerance applies instead.",
     ),

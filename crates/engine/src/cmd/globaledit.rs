@@ -36,7 +36,8 @@
 //!   before the rotation.
 //! - Selecting one of the repeated objects with the Selection tool highlights the similar objects
 //!   at once, before Global Edit starts. Here they are the objects Start Global Edit would take
-//!   with the current Global Edit Options ([`similar`]).
+//!   with the current Global Edit Options ([`similar`]), while Selection & Anchor Display ›
+//!   Highlight Similar Objects is on (the default).
 //! - While Global Edit is on, an edit made to one of the found objects is made to all of them,
 //!   each in proportion to its own size: halving the height of a 100 pt object halves a 20 pt
 //!   match to 10 pt. Stop Global Edit (or Escape) ends it.
@@ -1066,7 +1067,7 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// no selected object and sit inside no selected object, in their layer's colour: the canvas
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
-/// ([`similar`]).
+/// ([`similar`]), or none with Highlight Similar Objects off.
 pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
@@ -1097,12 +1098,16 @@ pub struct Similar {
 
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
-/// shows them as soon as the object is selected. None while an interaction (a drag) is in
+/// shows them as soon as the object is selected. None while Selection & Anchor Display ›
+/// Highlight Similar Objects is off (without a walk), while an interaction (a drag) is in
 /// progress, or when fewer than two objects would be taken. Kept per document revision and
 /// options, as finding them walks the whole document. After an edit that replaced only the
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
 pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
+    if !s.prefs.highlight_similar_objects {
+        return NO_HIGHLIGHTS.clone();
+    }
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
