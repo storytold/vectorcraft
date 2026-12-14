@@ -772,8 +772,10 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     let pass = ui.ctx().cumulative_pass_nr();
     let kept = ui.data(|d| d.get_temp::<(Option<StyleOpener>, u64)>(slot));
     let mut opener = kept.filter(|&(_, shown)| shown.saturating_add(1) >= pass).and_then(|(opener, _)| opener);
-    let link = super::option_link(tl!("Style:")).show(ui);
-    let Some(chip) = style_chip(app, ui) else {
+    // Both controls report the state the popover had when the pass began; a pass that changes it asks for another.
+    let declared = opener.is_some();
+    let link = super::option_link(tl!("Style:")).popup(PopupKind::Dialog).expanded(declared).show(ui);
+    let Some(chip) = style_chip(app, ui, declared) else {
         ui.data_mut(|d| d.remove::<(Option<StyleOpener>, u64)>(slot));
         return;
     };
@@ -796,20 +798,15 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .opener_anchor(Anchor::Rect(pair))
         })
         .show(ui, |ui, _| popover(app, ui));
-    for id in [link.response.id, chip.response.id] {
-        if ui.ctx().has_accesskit_node(id) {
-            ui.ctx().accesskit_node_builder(id, |node| {
-                node.set_has_popup(egui::accesskit::HasPopup::Dialog);
-                node.set_expanded(open);
-            });
-        }
+    if open != declared {
+        ui.ctx().request_repaint();
     }
     ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
 }
 
 /// The Style chip: the thumbnail of the style the selection is linked to, white while it is linked to none, beside the
-/// dropdown arrow. `None` without a document.
-fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<ButtonOutput> {
+/// dropdown arrow, which reports whether the popover it opens is `open`. `None` without a document.
+fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<ButtonOutput> {
     let doc = app.session.active().map(|d| d.doc.clone())?;
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -825,7 +822,9 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<ButtonOutput> {
         .painted("")
         .picture(ThumbAspect::SQUARE, face)
         .trailing_icon(IconId::new("chevron-down"))
-        .frame(ButtonFrame::Dropdown);
+        .frame(ButtonFrame::Dropdown)
+        .popup(PopupKind::Dialog)
+        .expanded(open);
     let chip = match linked {
         Some(name) => chip.description(name),
         None => chip,

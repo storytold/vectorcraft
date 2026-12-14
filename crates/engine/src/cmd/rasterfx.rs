@@ -643,13 +643,18 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
                 (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
                 (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
                 (e.compound_shape, e.type_outlines) = (false, false);
+                // Nor does it clip by its members' overlap or come apart on Release.
+                (e.clip_intersect, e.clip_wrapper) = (false, false);
             }
         }
         if matches!(image.kind, NodeKind::Group { .. }) {
             // Its images don't knock each other out.
             v.knockout = Default::default();
         }
-        return Node { kind: image.kind, appearance: Default::default(), ..v };
+        let mut n = Node { kind: image.kind, appearance: Default::default(), ..v };
+        // A clip group's marks do not carry over to an image or a group of images.
+        n.drop_marks_of_other_kinds();
+        return n;
     }
     v.appearance = Default::default();
     v.set_clips(false);
@@ -662,8 +667,9 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 }
 
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
-/// a group or layer (after a layer's clipping path), anything else is grouped with it under its
-/// id, name and transparency.
+/// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
+/// is grouped with the image under its id, name and transparency, and the clip group's clipping
+/// path does not clip the image.
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
@@ -679,6 +685,8 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             inner.knockout_shape = false;
             m.appearance = Default::default();
             m.kind = NodeKind::Group { children: vec![Arc::new(image), Arc::new(inner)], clip: false };
+            // A clip group's or an image's own marks stay with `inner`.
+            m.drop_marks_of_other_kinds();
         }
     }
 }
