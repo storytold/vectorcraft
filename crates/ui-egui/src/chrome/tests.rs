@@ -4338,12 +4338,13 @@ fn style_bar() -> Shown {
     bar
 }
 
-/// The Style chip after the "Style:" link: the control named Graphic Styles that is not its popover.
+/// The Style chip after the "Style:" link: the button named Graphic Styles, not its popover or the panel and the style
+/// browser inside it, which carry the same name.
 fn style_chip(bar: &Shown) -> Target {
     let tree = bar.tree();
     tree.keys()
         .into_iter()
-        .filter(|key| tree.name_of(*key) == Some("Graphic Styles") && tree.role_of(*key) != Some(Role::DIALOG))
+        .filter(|key| tree.name_of(*key) == Some("Graphic Styles") && tree.role_of(*key) == Some(Role::BUTTON))
         .find_map(|key| bar.fixture.target(key))
         .expect("the Style chip is shown")
 }
@@ -4447,6 +4448,23 @@ fn both_style_controls_announce_the_same_open_state() {
     assert_state(&bar, true);
     bar.key(egui::Key::Escape).advance(1.0).settle();
     assert_state(&bar, false);
+}
+
+/// AccessKit Collapse on either Style control closes the popover, whichever control opened it.
+#[test]
+fn collapse_on_either_style_control_closes_the_popover() {
+    use craft::ui::testing::focus::AccessActionKind;
+    let mut bar = style_bar();
+    for (opens, collapses) in [("link", "chip"), ("chip", "link"), ("link", "link"), ("chip", "chip")] {
+        let control = |bar: &Shown, name: &str| if name == "link" { caption(bar, "Style:").expect("the Style: link") } else { style_chip(bar) };
+        let opener = control(&bar, opens);
+        bar.click_on(&opener).settle();
+        assert_eq!(style_popovers(&bar).len(), 1, "a click on the {opens} opens the popover");
+        let target = control(&bar, collapses);
+        bar.fixture.access(AccessActionKind::Collapse, &target);
+        bar.advance(1.0).settle();
+        assert!(style_popovers(&bar).is_empty(), "Collapse on the {collapses} closes the popover the {opens} opened");
+    }
 }
 
 /// The Graphic Styles popover is as tall as its styles and footer: a taller window leaves its height alone. A style
