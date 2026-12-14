@@ -46,6 +46,8 @@ const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os
 pub struct PrefsWindow {
     state: PreferencesState,
     draft: SettingsDraft,
+    /// The automatic thread count read on open and when Automatic Render Threads is turned off.
+    automatic_threads: i64,
     /// The draft as it was when the window opened or last applied: Apply is enabled while the draft differs.
     opened: SettingsDraft,
     /// Each row's value as the window last read it from the preferences, the document or the UI state. OK and Apply
@@ -251,6 +253,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         opened: draft.clone(),
         source,
         draft,
+        automatic_threads: controls::automatic_threads(),
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),

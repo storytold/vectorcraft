@@ -409,14 +409,13 @@ fn threads_rows(a: &mut VectorcraftApp) -> (bool, bool, i64) {
 fn automatic_render_threads_is_a_box_over_the_threads_field() {
     use craft::ui::patterns::preferences::PrefValue;
     assert_eq!(spec("renderThreads").map(|s| s.label), Some("Render Threads"));
-    let in_use = controls::automatic_threads();
     for saved in [-1, 0, 64] {
         let mut a = app();
         // Set in the session only: `prefs.set` would change the renderers' count for the whole process.
         a.session.prefs.render_threads = saved;
         let before = a.session.prefs.to_json();
         open(&mut a, Some("Performance"));
-        let shown = if saved < 0 { in_use } else { i64::from(saved) };
+        let shown = if saved < 0 { i64::from(vectorcraft_render::automatic_default_threads()) } else { i64::from(saved) };
         assert_eq!(threads_rows(&mut a), (saved < 0, saved >= 0, shown), "{saved}");
         apply(&mut a).unwrap();
         assert_eq!(a.session.prefs.to_json(), before, "{saved}: Apply without an edit keeps it");
@@ -425,6 +424,10 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     }
     let mut a = app();
     open(&mut a, Some("Performance"));
+    let in_use = i64::from(vectorcraft_render::automatic_default_threads());
+    let cached = in_use + 1;
+    a.prefs.as_mut().unwrap().automatic_threads = cached;
+    assert_eq!(threads_rows(&mut a), (true, false, cached));
     let manual = in_use.min(controls::MAX_THREADS);
     set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
     assert!(same(&field(&a, "renderThreads"), &json!(manual)));

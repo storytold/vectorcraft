@@ -26,12 +26,6 @@ pub(super) fn number(key: &str) -> (u8, Option<f64>) {
     NUMBERS.iter().find(|n| n.0 == key).map_or((DECIMALS, None), |n| (n.1, n.2))
 }
 
-/// The number rows [`NUMBERS`] lists.
-#[cfg(test)]
-pub(super) fn numbers() -> impl Iterator<Item = &'static str> {
-    NUMBERS.iter().map(|n| n.0)
-}
-
 /// What the integer row `key` counts, shown after its field.
 pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
     match key {
@@ -51,12 +45,6 @@ const SEGMENT_WIDTH: usize = 24;
 /// Whether the choice `key`, whose options read `labels` in the interface's language, is drawn as segments.
 pub(super) fn segmented<'l>(key: &str, labels: impl IntoIterator<Item = &'l str>) -> bool {
     SEGMENTED.contains(&key) && labels.into_iter().map(width).sum::<usize>() <= SEGMENT_WIDTH
-}
-
-/// The choices [`SEGMENTED`] lists.
-#[cfg(test)]
-pub(super) fn segmented_keys() -> impl Iterator<Item = &'static str> {
-    SEGMENTED.iter().copied()
 }
 
 /// The width of `text` in characters, a wide character counting as two.
@@ -107,9 +95,19 @@ pub(super) const AUTO_THREADS: i64 = -1;
 /// The most worker threads Render Threads takes.
 pub(super) const MAX_THREADS: i64 = 64;
 
-/// The count Automatic Render Threads gives: the field shows it while the box is on, and starts from it, at most
-/// [`MAX_THREADS`], when the box is turned off. Read from the system once, not on each pass of the window.
+/// Reads the renderer's current automatic thread count.
 pub(super) fn automatic_threads() -> i64 {
-    static COUNT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *COUNT.get_or_init(|| i64::from(vectorcraft_render::automatic_default_threads()))
+    i64::from(vectorcraft_render::automatic_default_threads())
+}
+
+/// The number rows [`NUMBERS`] lists.
+#[cfg(test)]
+pub(super) fn numbers() -> impl Iterator<Item = &'static str> {
+    NUMBERS.iter().map(|n| n.0)
+}
+
+/// The choices [`SEGMENTED`] lists.
+#[cfg(test)]
+pub(super) fn segmented_keys() -> impl Iterator<Item = &'static str> {
+    SEGMENTED.iter().copied()
 }

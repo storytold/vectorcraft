@@ -318,7 +318,7 @@ impl Live<'_> {
             PrefKind::Int { max, .. } if key == "renderThreads" => {
                 let threads = match self.num_of(key) {
                     Some(n) if n >= 0.0 => n.round() as i64,
-                    _ => controls::automatic_threads(),
+                    _ => self.w.automatic_threads,
                 };
                 // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
                 RowKind::int(threads, 0..=max.max(threads))
@@ -378,7 +378,7 @@ impl Live<'_> {
             script_access::KEY => (tl!("Script File Access"), "Script File Access revoke read write file folder", RowKind::CustomRows),
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
-            controls::AUTO_THREADS_KEY => (tl!(controls::AUTO_THREADS_LABEL), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
+            controls::AUTO_THREADS_KEY => (tl!("Automatic Render Threads"), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
@@ -488,7 +488,12 @@ impl PreferencesModel for Live<'_> {
             if let PrefValue::Bool(on) = value
                 && on != self.threads_automatic()
             {
-                let threads = if on { controls::AUTO_THREADS } else { controls::automatic_threads().min(controls::MAX_THREADS) };
+                let threads = if on {
+                    controls::AUTO_THREADS
+                } else {
+                    self.w.automatic_threads = controls::automatic_threads();
+                    self.w.automatic_threads.min(controls::MAX_THREADS)
+                };
                 let _ = self.w.put("renderThreads", &json!(threads));
             }
             return;
