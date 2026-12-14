@@ -18,6 +18,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
+use super::state::why_off_with_graph_selection;
 use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
@@ -565,15 +566,18 @@ fn toolbar_item_states(app: &VectorcraftApp, states: &mut CommandStates, checks:
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks(std::collections::HashMap<String, Option<Option<String>>>);
+struct Checks {
+    by_command: std::collections::HashMap<String, Option<Option<String>>>,
+    graph_selection: Option<bool>,
+}
 
 impl Checks {
     fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
-        if let Some(why) = self.0.get(id) {
+        if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
-        let why = why_off(app, id);
-        self.0.insert(id.to_owned(), why.clone());
+        let why = why_off_with_graph_selection(app, id, &mut self.graph_selection);
+        self.by_command.insert(id.to_owned(), why.clone());
         why
     }
 }
@@ -1014,6 +1018,57 @@ mod tests {
             assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
             assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
         }
+    }
+
+    #[test]
+    fn a_rebuild_shares_the_graph_selection_across_graph_rows() {
+        let (mut app, ctx) = app_with_document();
+        let rows = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+        let check = |app: &mut VectorcraftApp, walks, enabled| {
+            super::super::state::GRAPH_SELECTION_WALKS.set(0);
+            refresh(app, &ctx);
+            assert_eq!(super::super::state::GRAPH_SELECTION_WALKS.get(), walks);
+            for id in rows {
+                let row = app.menus.states.get(&CommandRef::new(id)).unwrap();
+                assert_eq!(row.is_enabled(), enabled, "{id}");
+            }
+        };
+
+        let rectangle = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        check(&mut app, 1, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("select a graph".into())));
+
+        let graph = app
+            .run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 120, "height": 100, "rows": [[3, 2], [5, 4]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        check(&mut app, 1, true);
+        let series = app
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .node(vectorcraft_doc::NodeId(graph))
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .find(|child| child.extras().series_index == Some(1))
+            .unwrap()
+            .id;
+        app.run("select.set", json!({"ids": [rectangle, series.0]})).unwrap();
+        check(&mut app, 1, true);
+        let mixed = vectorcraft_engine::graph_type_subject(&app.session).unwrap();
+        assert_eq!(mixed.id.0, graph);
+        assert!(mixed.series.is_empty());
+        app.run("select.set", json!({"ids": [series.0]})).unwrap();
+        check(&mut app, 1, true);
+        assert_eq!(vectorcraft_engine::graph_type_subject(&app.session).unwrap().series, [1]);
+
+        app.run("select.none", json!({})).unwrap();
+        check(&mut app, 0, false);
+        assert_eq!(why_off(&app, "graph.setData"), Some(Some("nothing selected".into())));
     }
 
     /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.
