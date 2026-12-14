@@ -594,9 +594,14 @@ fn glyph_artboard_parameters(doc: &vectorcraft_doc::Document, ch: char) -> Resul
 
 fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<serde_json::Value, String> {
     let uid = app.session.active().ok_or("Open a document first.")?.uid;
-    // A pending tool edit can move artwork before the artboard command runs.
+    let document_changed = "The active document changed. Add the glyph artboard again.";
+    // Finish tool work and keep typing before reading the artwork bounds.
     app.wait_for_tool_edit("artboard.new");
-    let state = app.session.active().filter(|state| state.uid == uid).ok_or("The active document changed. Add the glyph artboard again.")?;
+    if app.session.active().is_none_or(|state| state.uid != uid) {
+        return Err(document_changed.into());
+    }
+    app.keep_typing()?;
+    let state = app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
     let params = glyph_artboard_parameters(&state.doc, ch)?;
     app.run("artboard.new", params)
 }
