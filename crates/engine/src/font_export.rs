@@ -559,6 +559,73 @@ mod tests {
     }
 
     #[test]
+    fn kern_suggestions_do_not_fit_the_advance_of_an_unsampled_weight_master() -> crate::Result<()> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (name, x, artboard_width, glyph_width)) in
+            [("A", 0., 600., 320.), ("B", 640., 16000., 15900.), ("V", 16680., 600., 240.)].into_iter().enumerate()
+        {
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + artboard_width, 1000.);
+            doc.artboards.push(board);
+            let path = shapes::rectangle(Rect::new(x + 20., 150., x + 20. + glyph_width, 700.));
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B", "glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let result = session.execute("document.suggestKerning", &json!({"sample":"AV","autoSpace":true,"margin":100,"features":features}))?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+
+        for (command, params) in [
+            ("document.suggestKerning", json!({"sample":"BV","autoSpace":true,"margin":100,"features":features})),
+            ("document.exportFont", json!({"format":"ttf","family":"Proof bearings","autoSpace":true,"margin":100,"features":features})),
+        ] {
+            let error = session.execute(command, &params).expect_err("B needs a fitted advance in this output");
+            assert!(error.to_string().contains("margins"), "{command}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variable_heavy_outline_uses_its_requested_left_bearing() -> Result<(), String> {
+        use crate::font_opentype::GlyphMetrics;
+
+        let curve = |x, upper, lower| {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            path.line_to((200., 0.));
+            path.line_to((200., 400.));
+            path.line_to((0., 400.));
+            path.curve_to((x, upper), (x, lower), (0., 0.));
+            path.close_path();
+            (path, 600)
+        };
+        let mut letters = Letters::from([('A', curve(-5., 300., 100.)), ('B', curve(-20., 380., 20.))]);
+        let features = Features {
+            weight_masters: "A=B".into(),
+            glyph_metrics: std::collections::BTreeMap::from([('B', GlyphMetrics { advance: 600, left_bearing: 30 })]),
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof bearings", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        for (character, weight) in [('B', 400.), ('A', 900.)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            let glyph = face.glyph_index(character).ok_or("Missing glyph")?;
+            let mut pen = Pen(tiny_skia::PathBuilder::new());
+            face.outline_glyph(glyph, &mut pen).ok_or("Missing outline")?;
+            let left = pen.0.finish().ok_or("Empty outline")?.bounds().left();
+            assert_eq!(left, 30., "the outline of {character} at weight {weight}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
         let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
         let mut letters = Letters::from([('A', (rect, 500))]);
