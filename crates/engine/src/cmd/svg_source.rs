@@ -152,6 +152,33 @@ mod tests {
     }
 
     #[test]
+    fn recorded_svg_source_edits_replay_after_undo_and_an_unrelated_edit() {
+        let mut session = editing_session();
+        let edited = add_named_path(&mut session, "Original", None);
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let draft = source.replace("id=\"Original\"", "id=\"Updated\"").replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
+        let recording = session.journal.len();
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(recording);
+        assert_eq!(action.len(), 1, "a single source edit records one action step");
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        let unrelated = add_named_path(&mut session, "Unrelated", None);
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        assert_ne!(before["revision"], original["revision"]);
+        let (command, params) = &action[0];
+        session.execute(command, params).expect("the recorded SVG action should replay after the revision changes");
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let replay = current["source"].as_str().unwrap();
+        let element = marked_element(replay, edited);
+        assert!(element.contains("id=\"Updated\"") && element.contains("C20 10 30 70 50 10"), "{element}");
+        assert!(marked_element(replay, unrelated).contains("id=\"Unrelated\""));
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], before["source"]);
+    }
+
+    #[test]
     fn simplifying_a_projected_path_keeps_its_geometry_editable() {
         let mut session = editing_session();
         let id = add_named_path(&mut session, "Editable", None);
