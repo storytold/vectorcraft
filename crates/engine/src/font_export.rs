@@ -36,23 +36,22 @@ fn proof_instance(
     letters: &Letters,
     features: &Features,
 ) -> Result<harfrust::ShaperInstance, String> {
-    let mut variations = Vec::new();
+    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
     if !letters.plan.masters.is_empty() {
         let weight = f32::from(features.preview_weight);
         let coordinate = ((weight - 400.) * 16384. / 500.).round();
         let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
-        variations.push((*b"wght", weight));
+        set_variation(b"wght", weight)?;
     }
     if features.width_axis {
-        variations.push((*b"wdth", f32::from(features.preview_width)));
+        set_variation(b"wdth", f32::from(features.preview_width))?;
     }
     if features.slant_axis {
-        variations.push((*b"slnt", f32::from(features.preview_slant)));
+        set_variation(b"slnt", f32::from(features.preview_slant))?;
     }
-    for (tag, value) in &variations {
-        face.set_variation(ttf_parser::Tag::from_bytes(tag), *value).ok_or("A variation axis is missing.")?;
-    }
-    Ok(harfrust::ShaperInstance::from_variations(hb, variations.into_iter().map(|(tag, value)| (harfrust::Tag::new(&tag), value))))
+    // Use the outline parser's normalized coordinates in axis order for shaping, too.
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
+    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
 }
 
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
@@ -490,8 +489,10 @@ mod tests {
             features.preview_slant = slant;
             let instance = proof_instance(&mut face, &hb, &letters, &features)?;
             let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
-            let shaping: Vec<_> = instance.coords().iter().map(|coord| coord.to_bits()).collect();
             assert_eq!(outlines.len(), 2);
+            // HarfRust represents an all-default instance with no coordinate entries.
+            let coords = instance.coords();
+            let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
             assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
         }
         Ok(())
