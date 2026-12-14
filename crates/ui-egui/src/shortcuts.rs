@@ -79,6 +79,26 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    // Changing only the borrowed tool is safe between a drawing tool's clicks. Use the
+    // firing chord so a Cmd/Ctrl release before dispatch cannot turn it into a permanent switch.
+    if fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && command.id == "tool.switchSelectionTools"
+        && fired.mods.cmd
+        && app.session.prefs.keep_drawing_tool_during_selection_hold
+    {
+        let mods = vectorcraft_tools::Mods { cmd: true, ctrl: fired.mods.ctrl, shift: fired.mods.shift, alt: fired.mods.alt, space: false };
+        let hold_is_current = ctx.input(|input| {
+            input.focused
+                && input.modifiers.command
+                && !input.events.iter().skip(fired.place.map_or(0, |place| place.saturating_add(1))).any(selection_hold_ended)
+        });
+        if app.session.switch_lent_selection_tool(&mods, hold_is_current && fired.phase == FirePhase::Press).is_some() {
+            app.canvas.hover_cursor = None;
+            ctx.request_repaint();
+            return;
+        }
+    }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did.
@@ -153,6 +173,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+    }
+}
+
+/// A physical release or loss of focus ends the current temporary selection-tool choice.
+pub(crate) fn selection_hold_ended(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::WindowFocused(false) => true,
+        egui::Event::ModifiersChanged(mods) => !mods.command,
+        _ => false,
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node};
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (matches file.print)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (matches file.print)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings} without printing",
             has_doc,
             preview
         ),
@@ -270,24 +270,44 @@ pub(super) fn preflight_context(s: &Session, indices: &[usize]) -> Result<Prefli
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &s.doc()?.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let mut pv = preview_printed_art("document.preflight", &s.doc()?.doc, &set, &settings)?;
-    let pages = pv
-        .sheets
-        .iter()
-        .filter_map(|p| {
-            let to_page = Affine::new(p.transform);
-            on_page(Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]), to_page, (p.width, p.height)).map(|area| (area, to_page))
-        })
-        .collect();
+    let pages = printed_areas_with_transforms(&pv);
     pv.warnings.extend(pv.setting_notes);
     Ok(PreflightContext { layers: set.print_layers, pages, warnings: pv.warnings })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
 fn areas(pv: &PrintPreview) -> Vec<Rect> {
-    pv.sheets
-        .iter()
-        .filter_map(|p| on_page(Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]), Affine::new(p.transform), (p.width, p.height)))
-        .collect()
+    printed_areas_with_transforms(pv).into_iter().map(|(area, _)| area).collect()
+}
+
+/// Visible document regions and their transforms, including later copies when a grid is offset.
+fn printed_areas_with_transforms(pv: &PrintPreview) -> Vec<(Rect, Affine)> {
+    let mut pages = Vec::with_capacity(pv.sheets.len());
+    for sheet in &pv.sheets {
+        let [x0, y0, x1, y1] = sheet.area;
+        let area = Rect::new(x0, y0, x1, y1);
+        let to_page = Affine::new(sheet.transform);
+        let first = sheet.copies.first().copied().unwrap_or_default();
+        let later = sheet.copies.iter().skip(1).map(|copy| Affine::translate((copy[0] - first[0], copy[1] - first[1])) * to_page);
+        let placements = std::iter::once(to_page).chain(later);
+        collect_copy_areas(&mut pages, area, (sheet.width, sheet.height), placements);
+    }
+    pages
+}
+
+/// Add the visible regions and transforms of one sheet's placements.
+fn collect_copy_areas(pages: &mut Vec<(Rect, Affine)>, area: Rect, paper: (f64, f64), placements: impl Iterator<Item = Affine>) {
+    let start = pages.len();
+    for to_copy in placements {
+        let Some(visible) = on_page(area, to_copy, paper) else { continue };
+        if visible == area {
+            // Every copy has the same scale, so a complete one covers any partial copies.
+            pages.truncate(start);
+            pages.push((visible, to_copy));
+            break;
+        }
+        pages.push((visible, to_copy));
+    }
 }
 
 /// The part of `area` (document space) that lands on a `w` × `h` page placed by `to_page`
@@ -510,7 +530,14 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(w.clone());
         }
     }
-    let areas: Vec<Rect> = plan.sheets.iter().filter_map(|sh| on_page(sh.area, sh.view * sh.place, sh.size)).collect();
+    let mut areas = vec![];
+    for sheet in &plan.sheets {
+        let moves = if sheet.copies.is_empty() { &[Vec2::ZERO][..] } else { &sheet.copies };
+        // The writer translates each copy in drawing space before putting it on the paper.
+        let placements = moves.iter().map(|m| sheet.view * Affine::translate(*m) * sheet.place);
+        collect_copy_areas(&mut areas, sheet.area, sheet.size, placements);
+    }
+    let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     warnings.extend(type_warnings(&full, which, &areas));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
         if !warnings.contains(w) && !setting_notes.contains(w) {

@@ -4,7 +4,7 @@ use crate::cmd::{
 };
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
-pub use crate::font_opentype::Features;
+pub use crate::font_opentype::{Features, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -416,12 +416,28 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
-fn proof_face<'a>(bytes: &'a [u8], letters: &Letters, features: &Features) -> Result<ttf_parser::Face<'a>, String> {
-    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+fn proof_instance(
+    face: &mut ttf_parser::Face<'_>,
+    hb: &harfrust::FontRef<'_>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<harfrust::ShaperInstance, String> {
+    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
     if !letters.plan.masters.is_empty() {
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(features.preview_weight)).ok_or("The weight axis is missing.")?;
+        let weight = f32::from(features.preview_weight);
+        let coordinate = ((weight - 400.) * 16384. / 500.).round();
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        set_variation(b"wght", weight)?;
     }
-    Ok(face)
+    if features.width_axis {
+        set_variation(b"wdth", f32::from(features.preview_width))?;
+    }
+    if features.slant_axis {
+        set_variation(b"slnt", f32::from(features.preview_slant))?;
+    }
+    // Use the outline parser's normalized coordinates in axis order for shaping, too.
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
+    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
 }
 
 struct Placement<'a> {
@@ -450,18 +466,16 @@ fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> std::c
 }
 
 fn shape_proof(
-    bytes: &[u8],
+    hb: &harfrust::FontRef<'_>,
+    instance: &harfrust::ShaperInstance,
     sample: &str,
     face: &ttf_parser::Face<'_>,
     features: &Features,
     mut visit: impl FnMut(Placement<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut x = 0;
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-    let data = harfrust::ShaperData::new(&hb);
-    let coords = face.variation_coordinates().iter().map(|coordinate| harfrust::NormalizedCoord::from_bits(coordinate.get()));
-    let weight = harfrust::ShaperInstance::from_coords(&hb, coords);
-    let shaper = data.shaper(&hb).instance(Some(&weight)).build();
+    let data = harfrust::ShaperData::new(hb);
+    let shaper = data.shaper(hb).instance(Some(instance)).build();
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
     for paragraph in &bidi.paragraphs {
@@ -527,7 +541,9 @@ fn shape_proof(
 }
 
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
-    let face = proof_face(bytes, letters, features)?;
+    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let mut left = 0.0_f32;
@@ -536,7 +552,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
     let layers = proof_layers(letters, &face);
-    shape_proof(bytes, sample, &face, features, |placement| {
+    shape_proof(&hb, &instance, sample, &face, features, |placement| {
         let origin = placement.x as f32;
         let offset = placement.y as f32;
         let mut place = |glyph, color| {
@@ -622,20 +638,17 @@ fn filled_layer_bounds(face: &ttf_parser::Face<'_>, layer: ttf_parser::GlyphId) 
 }
 
 pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Vec<SpacingGlyph>, String> {
-    let face = proof_face(bytes, letters, features)?;
+    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
     let layers = proof_layers(letters, &face);
-    let default_face = if face.is_variable() && face.tables().hvar.is_none() {
-        let mut defaults = features.clone();
-        defaults.preview_weight = 400;
-        Some(proof_face(bytes, letters, &defaults)?)
-    } else {
-        None
-    };
+    let default_face =
+        if face.is_variable() && face.tables().hvar.is_none() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
     let lines = proof_lines(sample, false)?;
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
     for (index, line) in lines.into_iter().enumerate() {
-        shape_proof(bytes, line, &face, features, |placement| {
+        shape_proof(&hb, &instance, line, &face, features, |placement| {
             let glyph = placement.glyph;
             let advance = placement.nominal_advance;
             let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
@@ -1103,6 +1116,30 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_shaping_and_outlines_share_width_and_slant_coordinates() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof Axes", "", "ttf")?;
+        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+
+        for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
+            features.preview_width = width;
+            features.preview_slant = slant;
+            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
+            assert_eq!(outlines.len(), 2);
+            // HarfRust represents an all-default instance with no coordinate entries.
+            let coords = instance.coords();
+            let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
+            assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn glyph_artboard_neighbors_keep_priority_and_allow_edge_contact() {

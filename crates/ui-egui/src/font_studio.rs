@@ -12,7 +12,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::table::Table;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, collect_spaced, export, glyph_artboards,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_spaced, export, glyph_artboards,
     glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_png_sample,
 };
 
@@ -73,6 +73,10 @@ pub(crate) struct Studio {
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
     palette_focus: Option<(char, usize, bool)>,
+    #[serde(skip)]
+    instance_weight: Option<u16>,
+    #[serde(skip)]
+    instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
 }
@@ -335,7 +339,8 @@ impl Studio {
         } else if ext == "csv" {
             spacing_csv_request()
         } else {
-            PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext])
+            let style = self.features.style.label().replace(' ', "");
+            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
         };
         if app.files_host().files().browser_saves() {
             let bytes = if ext == "png" {
@@ -618,6 +623,91 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let sample_label = ui.label(tr("Sample"));
         changed |= ui.add(egui::TextEdit::multiline(&mut s.sample).desired_rows(2)).labelled_by(sample_label.id).changed();
         changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+        ui.collapsing(tr("Family style"), |ui| {
+            let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
+            let style =
+                Select::new(tr("Style"), Bind::given(s.features.style), &entries).show(ui).events.committed().copied().unwrap_or(s.features.style);
+            if style != s.features.style {
+                s.features.style = style;
+                if matches!(style, Style::Regular | Style::Bold) {
+                    s.features.italic_angle = 0;
+                }
+                changed = true;
+            }
+            if matches!(style, Style::Italic | Style::BoldItalic) {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Italic angle in degrees"));
+                    changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
+                });
+            }
+            if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
+                ui.label(tr("Named weight instances"));
+                let weight = s.instance_weight.get_or_insert(700);
+                ui.horizontal(|ui| {
+                    let weight_label = ui.label(tr("Weight"));
+                    ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
+                    let name_label = ui.label(tr("Style name"));
+                    ui.push_id((s.uid, "instance-name"), |ui| {
+                        ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
+                    });
+                    if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
+                        s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
+                        changed = true;
+                    }
+                });
+                if (401..900).contains(weight) {
+                    let mut rules = s.features.intermediate_masters.get(weight).cloned().unwrap_or_default();
+                    let label = ui.label(tr("Intermediate master rules at this weight (A=B)"));
+                    let editor = ui.push_id((s.uid, *weight), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                    if editor.inner.changed() {
+                        if rules.trim().is_empty() {
+                            s.features.intermediate_masters.remove(weight);
+                        } else {
+                            s.features.intermediate_masters.insert(*weight, rules);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            let mut remove = None;
+            for (weight, name) in &s.features.weight_instances {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{weight} {name}"));
+                    if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
+                        remove = Some(*weight);
+                    }
+                });
+            }
+            if let Some(weight) = remove {
+                s.features.weight_instances.remove(&weight);
+                changed = true;
+            }
+            let mut remove_master = None;
+            for (weight, rules) in &s.features.intermediate_masters {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{weight} {rules}"));
+                    if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
+                        remove_master = Some(*weight);
+                    }
+                });
+            }
+            if let Some(weight) = remove_master {
+                s.features.intermediate_masters.remove(&weight);
+                changed = true;
+            }
+            changed |= ui.checkbox(&mut s.features.width_axis, tr("Width axis")).changed();
+            if s.features.width_axis {
+                changed |= ui.add(egui::Slider::new(&mut s.features.preview_width, 75..=100).text(tr("Preview width (%)"))).changed();
+            }
+            let upright = matches!(s.features.style, Style::Regular | Style::Bold);
+            changed |= ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
+            if !upright {
+                ui.label(tr("The slant axis requires upright base outlines."));
+            }
+            if s.features.slant_axis {
+                changed |= ui.add(egui::Slider::new(&mut s.features.preview_slant, -12..=0).text(tr("Preview slant (degrees)"))).changed();
+            }
+        });
         changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
         if s.auto_space {
             changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();
@@ -973,7 +1063,7 @@ mod tests {
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
         studio.perform_action(&mut app, "otf");
-        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable weights.");
+        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable fonts.");
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
 
