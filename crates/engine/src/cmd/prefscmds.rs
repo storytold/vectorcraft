@@ -82,6 +82,16 @@ pub const UNITS: &[(&str, &str)] = &[
     ("yards", "Yards"),
     ("feet", "Feet"),
 ];
+/// The Type preference and workspace choices, including the unit for Japanese font sizes.
+pub const TYPE_UNITS: &[(&str, &str)] = &{
+    let mut out = [(Unit::Q.key(), Unit::Q.label()); UNITS.len() + 1];
+    let mut i = 0;
+    while i < UNITS.len() {
+        out[i] = UNITS[i];
+        i += 1;
+    }
+    out
+};
 /// What Units › East Asian Type offers, as (`Unit::key`, `Unit::label`): [`Unit::EAST_ASIAN`].
 pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     let mut out = [("", ""); Unit::EAST_ASIAN.len()];
@@ -237,7 +247,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
-    p!("unitsType", "Units", "", "Type", choice(UNITS)),
+    p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
