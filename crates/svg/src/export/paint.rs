@@ -377,6 +377,7 @@ impl Writer<'_> {
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         self.depth = 3;
+        let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
@@ -385,6 +386,7 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.depth = saved_depth;

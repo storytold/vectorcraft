@@ -178,7 +178,7 @@ fn snapped_box(
 fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
-            && !(areas && resize_type_area(n, xf))
+            && !(areas && resize_type_area(n, xf, sc.patterns))
         {
             transform_node(n, xf, sc, true);
         }
@@ -273,7 +273,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
         roots().fold(None, |acc, n| {
             let mut n = n.clone();
-            if !(resize_areas && resize_type_area(&mut n, xf)) {
+            if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns)) {
                 n.transform(xf, sc);
             }
             craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, how))
