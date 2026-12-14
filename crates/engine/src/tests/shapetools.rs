@@ -463,3 +463,634 @@ fn the_selection_tool_moves_an_unfilled_shape_from_its_centre_point() {
     assert_eq!(undo_steps(&s), steps, "a marquee changes no art");
     assert!(s.doc().unwrap().selection.objects.is_empty(), "the marquee took nothing");
 }
+
+/// A new 400 × 400 pt document with a 30 × 25 pt rectangle at (20, 20) selected, and Select Newly
+/// Drawn Objects as `select_new`: the session and the rectangle.
+fn seeded(select_new: bool) -> (Session, NodeId) {
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+    s.prefs.placeholder_text = false;
+    let seed = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap());
+    (s, seed)
+}
+
+/// The newest object of the first layer.
+fn newest(s: &Session) -> NodeId {
+    s.doc().unwrap().doc.layers[0].children().and_then(|c| c.last()).map(|n| n.id).expect("an object")
+}
+
+fn selected(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().selection.objects.clone()
+}
+
+/// The Spiral, Arc, Pencil, Blob Brush and Rectangular Grid tools (drags that preview a drawing command, a
+/// freehand stroke, a stroke that runs its command at the release, and a drag that previews a group) select
+/// what they draw by default; with Select Newly Drawn Objects off the selection from before stays,
+/// in one undo step whose Undo and Redo keep it, with Real-time Drawing and Editing on or off.
+#[test]
+fn drawing_tools_keep_the_prior_selection_when_select_newly_drawn_objects_is_off() {
+    use PointerKind::{Down, Drag, Up};
+    let stroke = [(Down, 100.0, 100.0), (Drag, 130.0, 120.0), (Drag, 160.0, 150.0), (Drag, 200.0, 180.0), (Up, 200.0, 180.0)];
+    for real_time in [true, false] {
+        for tool in ["spiral", "arc", "pencil", "blobBrush", "rectangularGrid"] {
+            for select_new in [true, false] {
+                let (mut s, seed) = seeded(select_new);
+                s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+                s.select_tool(tool, view()).unwrap();
+                if tool == "blobBrush" {
+                    // Its own Keep Selected option is off by default; the preference off wins over it on.
+                    s.set_tool_option("keepSelected", &json!(true));
+                }
+                let steps = undo_steps(&s);
+                gesture(&mut s, NONE, &stroke);
+                let what = format!("{tool}: real time {real_time}, select new {select_new}");
+                assert_eq!(objects(&s), 2, "{what}: the gesture draws");
+                let drawn = newest(&s);
+                let picked = if select_new { drawn } else { seed };
+                assert_eq!(selected(&s), [picked], "{what}");
+                assert_eq!(undo_steps(&s), steps + 1, "{what}");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!((objects(&s), selected(&s)), (1, vec![seed]), "{what}: Undo");
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!((objects(&s), selected(&s)), (2, vec![picked]), "{what}: Redo");
+            }
+        }
+    }
+}
+
+/// A Flare tool Alt-click runs `shape.flare` at once: with the preference off the flare is left
+/// unselected, on it is selected.
+#[test]
+fn a_flare_alt_click_follows_select_newly_drawn_objects() {
+    let alt = Mods { alt: true, ..NONE };
+    for select_new in [true, false] {
+        let (mut s, seed) = seeded(select_new);
+        s.select_tool("flare", view()).unwrap();
+        gesture(&mut s, alt, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+        assert_eq!(objects(&s), 2, "select new {select_new}: the click draws a flare");
+        let flare = newest(&s);
+        assert_eq!(selected(&s), [if select_new { flare } else { seed }], "select new {select_new}");
+    }
+}
+
+/// With nothing selected and the preference off, a drawing tool leaves nothing selected; the
+/// journal records the command with `select: false`, and playing it back draws it the same way.
+#[test]
+fn a_drawing_tool_with_nothing_selected_leaves_nothing_selected_and_replays_the_same() {
+    let (mut s, _) = seeded(false);
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("spiral", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Drag, 260.0, 230.0), (PointerKind::Up, 260.0, 230.0)]);
+    assert_eq!(objects(&s), 2);
+    assert!(selected(&s).is_empty(), "the new spiral is left unselected");
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!((cmd.as_str(), &params["select"]), ("shape.spiral", &json!(false)));
+
+    let (mut replay, seed) = seeded(true);
+    replay.replay(&cmd, &params).unwrap();
+    assert_eq!((objects(&replay), selected(&replay)), (2, vec![seed]), "playback keeps the selection whatever the preference");
+}
+
+/// `select: false` on a drawing command keeps the selection; `select` that is not true or false is an
+/// error, and nothing is drawn or recorded.
+#[test]
+fn drawing_commands_take_select_false_and_refuse_other_values() {
+    let (mut s, seed) = seeded(true);
+    let spiral = |select: Value| json!({"cx": 200, "cy": 200, "radius": 40, "select": select});
+    s.execute("shape.spiral", &spiral(json!(false))).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (2, vec![seed]));
+    let steps = undo_steps(&s);
+    for bad in [json!("no"), json!(0), json!(null)] {
+        assert!(s.execute("shape.spiral", &spiral(bad.clone())).is_err(), "{bad}");
+        assert_eq!((objects(&s), undo_steps(&s), selected(&s)), (2, steps, vec![seed]), "{bad}");
+    }
+    let grid = json!({"x": 100, "y": 100, "width": 80, "height": 60, "select": false});
+    s.execute("shape.rectangularGrid", &grid).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (3, vec![seed]));
+    s.execute("shape.rectangularGrid", &json!({"x": 100, "y": 200, "width": 80, "height": 60})).unwrap();
+    assert_eq!(selected(&s), [newest(&s)], "select is true when left out");
+    s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+    s.execute("brush.freehand", &json!({"points": [[100, 300], [150, 320], [200, 300]], "select": false})).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (5, vec![seed]), "brush.freehand takes it as path.freehand does");
+}
+
+/// `select: false` keeps the current layer the command drew on, though the selection it gives back
+/// is on another layer, and a direct selection of anchors comes back as it was.
+#[test]
+fn select_false_keeps_the_current_layer_and_the_selected_anchors() {
+    let (mut s, seed) = seeded(true);
+    s.execute("select.anchors", &json!({"id": seed.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let anchors = s.doc().unwrap().selection.clone();
+    let layer = NodeId(s.execute("layer.new", &json!({"name": "Front"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.setCurrent", &json!({"id": layer.0})).unwrap();
+    s.doc_mut().unwrap().selection = anchors.clone();
+    let spiral = NodeId(s.execute("shape.spiral", &json!({"cx": 200, "cy": 200, "radius": 40, "select": false})).unwrap()["id"].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layer_containing(spiral), Some(layer), "drawn on the current layer");
+    assert_eq!(st.active_layer, Some(layer), "the current layer stays");
+    assert_eq!(st.selection.objects, anchors.objects);
+    assert_eq!(st.selection.anchors, anchors.anchors, "the anchors come back");
+}
+
+/// A blob reshaped by a `select: false` stroke stays selected whole and loses its key anchor.
+#[test]
+fn select_false_drops_the_key_anchor_of_a_reshaped_whole_path() {
+    let mut s = new_doc();
+    let blob = s.execute("path.blob", &json!({"points": [[100, 100], [150, 100]], "keepSelected": true})).unwrap()["id"].clone();
+    let id = NodeId(blob.as_u64().unwrap());
+    s.doc_mut().unwrap().selection.key_anchor = Some((id, (0, 0)));
+    assert!(s.doc().unwrap().selection.anchors.is_empty());
+    let before = bounds(&s, id);
+    let stroke = json!({"points": [[125, 100], [200, 100]], "mergeOnlySelection": true, "keepSelected": true, "select": false});
+    assert_eq!(s.execute("path.blob", &stroke).unwrap()["id"], blob, "the stroke merges into the selected blob");
+    assert!(bounds(&s, id).x1 > before.x1, "the merge extends the blob");
+    assert_eq!(selected(&s), [id]);
+    let sel = &s.doc().unwrap().selection;
+    assert!(sel.anchors.is_empty());
+    assert_eq!(sel.key_anchor, None);
+}
+
+/// A blob that `select: false` merged into and stretched onto a locked artboard does not come back
+/// selected: the selection filters apply to the selection given back.
+#[test]
+fn select_false_does_not_restore_a_blob_extended_onto_a_locked_artboard() {
+    let mut s = new_doc();
+    s.execute("artboard.new", &json!({"x": 450, "y": 0, "width": 200, "height": 400})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let blob = s.execute("path.blob", &json!({"points": [[300, 100], [350, 100]], "keepSelected": true})).unwrap()["id"].clone();
+    let id = NodeId(blob.as_u64().unwrap());
+    assert_eq!(selected(&s), [id]);
+    let stroke = json!({"points": [[325, 100], [500, 100]], "mergeOnlySelection": true, "keepSelected": true, "select": false});
+    assert_eq!(s.execute("path.blob", &stroke).unwrap()["id"], blob, "the stroke merges into the selected blob");
+    assert!(s.doc().unwrap().doc.on_locked_artboard(id));
+    assert!(selected(&s).is_empty());
+}
+
+/// Pen clicks `points` from the Pen tool.
+fn pen_clicks(s: &mut Session, points: &[(f64, f64)]) {
+    for &(x, y) in points {
+        gesture(s, NONE, &[(PointerKind::Down, x, y), (PointerKind::Up, x, y)]);
+    }
+}
+
+/// The Pen keeps the path it draws selected while it draws it, so the next click goes on with it.
+/// With the preference off, ending the path with Escape, or closing it, selects again what was
+/// selected before it; with the preference on the path stays selected. A path the Pen goes on with
+/// was not new, and stays selected. Escape and switching tools also restore an open path selected
+/// before a deferred Pen click.
+#[test]
+fn the_pen_selects_the_prior_selection_again_when_a_new_path_is_finished() {
+    for select_new in [true, false] {
+        for close in [false, true] {
+            let (mut s, seed) = seeded(select_new);
+            s.select_tool("pen", view()).unwrap();
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+            let path = newest(&s);
+            assert_eq!(selected(&s), [path], "select new {select_new}: the path being drawn is selected");
+            pen_clicks(&mut s, &[(200.0, 200.0)]);
+            assert_eq!(s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).map(|p| p.anchor_count()), Some(3), "the path goes on");
+            if close {
+                pen_clicks(&mut s, &[(100.0, 100.0)]);
+            } else {
+                s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+            }
+            let picked = if select_new { path } else { seed };
+            assert_eq!(selected(&s), [picked], "select new {select_new}, close {close}");
+            assert_eq!(objects(&s), 2);
+        }
+    }
+    // Going on with an open path selected before: Escape leaves it selected.
+    let (mut s, _) = seeded(false);
+    let open = NodeId(s.execute("path.create", &json!({"anchors": [{"x": 100, "y": 300}, {"x": 200, "y": 300}]})).unwrap()["id"].as_u64().unwrap());
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(200.0, 300.0), (250.0, 350.0)]);
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!(selected(&s), [open]);
+    // Anchors selected before the new path come back as anchors.
+    let (mut s, seed) = seeded(false);
+    s.execute("select.anchors", &json!({"id": seed.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 200.0), (200.0, 250.0)]);
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!((selected(&s), &s.doc().unwrap().selection.anchors), (vec![seed], &anchors));
+    // With Real-time Drawing and Editing off, the release still sees the previously selected open path.
+    for switch_tool in [false, true] {
+        let (mut s, _) = seeded(false);
+        let path = json!({"anchors": [{"x": 100, "y": 300}, {"x": 200, "y": 300}]});
+        let open = NodeId(s.execute("path.create", &path).unwrap()["id"].as_u64().unwrap());
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 200.0)]);
+        assert_eq!(objects(&s), 3, "the click makes a path");
+        assert_eq!(selected(&s), [newest(&s)], "the new path is selected while drawing");
+        if switch_tool {
+            s.select_tool("selection", view()).unwrap();
+        } else {
+            s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        }
+        assert_eq!(selected(&s), [open]);
+    }
+}
+
+/// Escape preserves a Pen path targeted in the Layers panel while drawing.
+#[test]
+fn finishing_a_new_pen_path_keeps_its_explicit_target() {
+    let (mut s, _) = seeded(false);
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    let path = newest(&s);
+    s.execute("layer.target", &json!({"id": path.0})).unwrap();
+    assert_eq!(selected(&s), [path]);
+
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [path]);
+    assert_eq!(selection.target, Some(path));
+}
+
+/// Closing a targeted Pen path keeps it selected in both drawing modes.
+#[test]
+fn closing_a_new_pen_path_keeps_it_selected_when_explicitly_targeted() {
+    for real_time in [true, false] {
+        let (mut s, _) = seeded(false);
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0)]);
+        let path = newest(&s);
+        s.execute("layer.target", &json!({"id": path.0})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.target, Some(path));
+
+        pen_clicks(&mut s, &[(100.0, 100.0)]);
+
+        let st = s.doc().unwrap();
+        assert!(st.doc.node(path).and_then(|n| n.path_data()).is_some_and(|p| p.subpaths[0].closed), "real time {real_time}: the path closes");
+        assert_eq!(st.selection.objects, [path], "real time {real_time}");
+    }
+}
+
+/// Switching tools during a live Pen close keeps the path targeted at the press selected.
+#[test]
+fn switching_tools_during_a_pen_close_keeps_the_explicitly_targeted_path_selected() {
+    let (mut s, _) = seeded(false);
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0)]);
+    let path = newest(&s);
+    s.execute("layer.target", &json!({"id": path.0})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.target, Some(path));
+
+    gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0)]);
+    assert_eq!(s.doc().unwrap().selection.target, None);
+    s.select_tool("selection", view()).unwrap();
+
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(path).and_then(|n| n.path_data()).is_some_and(|p| p.subpaths[0].closed));
+    assert_eq!(st.selection.objects, [path]);
+}
+
+/// Finishing a new Pen path restores only the prior picks that are still editable.
+#[test]
+fn finishing_a_new_pen_path_leaves_out_hidden_or_locked_prior_picks() {
+    for mut props in [json!({"visible": false}), json!({"locked": true})] {
+        let (mut s, seed) = seeded(false);
+        let other = s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.segments", &json!({"id": other, "segments": [[0, 0]]})).unwrap();
+        s.execute("select.anchors", &json!({"id": seed.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+        s.execute("select.key", &json!({"id": other})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.key, Some(NodeId(other)));
+        let seed_anchors = s.doc().unwrap().selection.anchors[&seed].clone();
+
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+        let path = newest(&s);
+        props["id"] = json!(other);
+        s.execute("object.setProps", &props).unwrap();
+        assert_eq!(selected(&s), [path]);
+        s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+        let sel = &s.doc().unwrap().selection;
+        assert_eq!(sel.objects, [seed]);
+        assert_eq!(sel.anchors.len(), 1);
+        assert_eq!(sel.anchors.get(&seed), Some(&seed_anchors));
+        assert!(sel.segments.is_empty());
+        assert_eq!(sel.key, None);
+    }
+}
+
+/// Finishing a new Pen path restores reshaped paths as whole objects.
+#[test]
+fn finishing_a_new_pen_path_drops_picks_on_reshaped_paths() {
+    let (mut s, seed) = seeded(false);
+    let other = s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.segments", &json!({"id": other, "segments": [[0, 0]]})).unwrap();
+    s.execute("select.anchors", &json!({"id": seed.0, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("select.key", &json!({"id": seed.0, "anchor": [0, 1]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.key_anchor, Some((seed, (0, 1))));
+    assert!(s.doc().unwrap().selection.segments.contains_key(&NodeId(other)));
+
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    let path = newest(&s);
+    // Reversing the paths leaves the picked indices in range but changes what they refer to.
+    assert_eq!(s.execute("path.reverse", &json!({"ids": [seed.0, other]})).unwrap()["changed"], 2);
+    assert_eq!(selected(&s), [path]);
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!(sel.objects, [NodeId(other), seed]);
+    assert!(sel.anchors.is_empty());
+    assert!(sel.segments.is_empty());
+    assert_eq!(sel.key_anchor, None);
+}
+
+/// A selected compound's open child does not interrupt a new deferred Pen path.
+#[test]
+fn a_deferred_pen_path_restores_the_selected_compound_when_finished() {
+    let (mut s, seed) = seeded(false);
+    let path = json!({"anchors": [{"x": 100, "y": 300}, {"x": 200, "y": 300}]});
+    let open = s.execute("path.create", &path).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [seed.0, open]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(selected(&s), [compound]);
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    s.select_tool("pen", view()).unwrap();
+
+    pen_clicks(&mut s, &[(100.0, 100.0)]);
+    let drawn = newest(&s);
+    assert_ne!(drawn, compound);
+    assert_eq!(selected(&s), [drawn]);
+    pen_clicks(&mut s, &[(200.0, 100.0)]);
+    assert_eq!(objects(&s), 2, "the second click continues the new path");
+    assert_eq!(s.doc().unwrap().doc.node(drawn).and_then(|n| n.path_data()).map(|p| p.anchor_count()), Some(2));
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!(selected(&s), [compound]);
+}
+
+/// With Real-time Drawing and Editing off, choosing another tool while the first Pen press is held
+/// makes the path, and with the preference off the selection from before comes back.
+#[test]
+fn switching_tools_during_the_first_deferred_pen_press_restores_the_prior_selection() {
+    for select_new in [false, true] {
+        let (mut s, seed) = seeded(select_new);
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+        s.select_tool("pen", view()).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 200.0)]);
+        assert_eq!(objects(&s), 1, "the first press is still queued");
+        s.select_tool("selection", view()).unwrap();
+        assert_eq!(objects(&s), 2, "switching tools commits the path");
+        assert_eq!(selected(&s), [if select_new { newest(&s) } else { seed }]);
+    }
+}
+
+/// Switching documents ends the new Pen path; the journal records the selection given back in the
+/// document left, so a recorded action plays back the same selection there.
+#[test]
+fn switching_documents_records_the_pen_reselection_in_the_departing_document() {
+    let setup = |select_new| {
+        let (mut s, seed) = seeded(select_new);
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        (s, seed)
+    };
+    let (mut s, seed) = setup(false);
+    let start = s.journal.len();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    assert_eq!(selected(&s), [newest(&s)]);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(s.documents()[0].selection.objects, [seed]);
+
+    let (mut replay, seed) = setup(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.active_index(), Some(1));
+    assert_eq!(replay.documents()[0].selection.objects, [seed]);
+    assert!(selected(&replay).is_empty(), "the arriving document's selection stays empty");
+}
+
+/// The Curvature tool: Enter, or a click on the first point that closes the path, ends the path;
+/// with the preference off the selection from before it comes back.
+#[test]
+fn the_curvature_tool_selects_the_prior_selection_again_when_a_new_path_is_finished() {
+    for select_new in [true, false] {
+        for close in [false, true] {
+            let (mut s, seed) = seeded(select_new);
+            s.select_tool("curvature", view()).unwrap();
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+            let path = newest(&s);
+            assert_eq!(selected(&s), [path], "select new {select_new}: the path being drawn is selected");
+            if close {
+                pen_clicks(&mut s, &[(100.0, 100.0)]);
+                assert!(s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).is_some_and(|p| p.subpaths[0].closed), "the path closes");
+            } else {
+                s.tool_key(ToolKey::Enter, NONE, view()).unwrap();
+            }
+            assert_eq!(selected(&s), [if select_new { path } else { seed }], "select new {select_new}, close {close}");
+        }
+    }
+}
+
+/// Finishing a new path preserves a ruler guide added to the selection while drawing.
+#[test]
+fn finishing_a_new_path_keeps_a_guide_selected_while_drawing() {
+    for (tool, finish) in [("pen", ToolKey::Escape), ("curvature", ToolKey::Enter)] {
+        let (mut s, _) = seeded(false);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 350.0})).unwrap();
+        s.select_tool(tool, view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+        let st = s.doc().unwrap();
+        let [path] = st.selection.objects.as_slice() else { panic!("{tool}: expected one selected path") };
+        let path = *path;
+        assert!(st.doc.node(path).and_then(|n| n.path_data()).is_some(), "{tool}: the selected object is a path");
+        s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+        assert_eq!((selected(&s), super::selected_guides(&s)), (vec![path], vec![0]), "{tool}: while drawing");
+
+        s.tool_key(finish, NONE, view()).unwrap();
+        assert_eq!((selected(&s), super::selected_guides(&s)), (vec![path], vec![0]), "{tool}: after finishing");
+    }
+}
+
+/// Ending a new type edit with Escape or switching to the Eyedropper with no highlighted range
+/// restores the prior selection when the preference is off.
+#[test]
+fn type_tools_select_the_prior_selection_again_when_new_type_is_finished() {
+    for select_new in [true, false] {
+        for eyedropper in [false, true] {
+            let (mut s, seed) = seeded(select_new);
+            s.select_tool("type", view()).unwrap();
+            gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+            s.tool_text("Hi", view()).unwrap();
+            let text = newest(&s);
+            assert!(matches!(s.doc().unwrap().doc.node(text).map(|n| &n.kind), Some(NodeKind::Text(_))));
+            assert_eq!(selected(&s), [text], "select new {select_new}: the type being typed is selected");
+            if eyedropper {
+                s.select_tool("eyedropper", view()).unwrap();
+            } else {
+                s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+            }
+            assert_eq!(objects(&s), 2, "the type stays");
+            assert_eq!(selected(&s), [if select_new { text } else { seed }], "select new {select_new}, eyedropper {eyedropper}");
+        }
+    }
+    // Point type left empty is discarded; with the preference off the selection from before comes back.
+    let (mut s, seed) = seeded(false);
+    s.select_tool("type", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (1, vec![seed]));
+}
+
+/// The stopEditing option ends the edit and discards the pending selection restoration.
+#[test]
+fn stopping_a_new_type_edit_drops_its_pending_reselection() {
+    let (mut s, _) = seeded(false);
+    s.select_tool("type", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+    s.tool_text("Hi", view()).unwrap();
+    let text = newest(&s);
+
+    s.set_tool_option_cmd(&json!({"key": "stopEditing", "value": true})).unwrap();
+
+    assert!(!s.tool_wants_text());
+    assert!(s.tool.replace_text_reselection(None).is_none());
+    s.select_tool("selection", view()).unwrap();
+    assert_eq!(selected(&s), [text]);
+}
+
+/// Split Text ends editing and leaves the replacement pieces selected.
+#[test]
+fn splitting_new_type_keeps_the_pieces_selected_when_auto_selection_is_off() {
+    let (mut s, _) = seeded(false);
+    s.select_tool("type", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+    s.tool_text("Hi there", view()).unwrap();
+    let text = newest(&s);
+    s.set_tool_option("select", &json!({"start": 3, "end": 3}));
+
+    let split = s.execute("addon.cleanup.splitText", &json!({})).unwrap();
+
+    let pieces: Vec<u64> = serde_json::from_value(split["ids"].clone()).unwrap();
+    assert_eq!(pieces.len(), 2);
+    assert!(s.doc().unwrap().doc.node(text).is_none());
+    assert!(!s.tool_wants_text());
+    s.select_tool("selection", view()).unwrap();
+    assert_eq!(selected(&s), pieces.into_iter().map(NodeId).collect::<Vec<_>>());
+}
+
+/// Finishing Area Type restores the layer target after its selected path is consumed.
+#[test]
+fn finishing_area_type_restores_the_target_of_the_consumed_paths_layer() {
+    let (mut s, path) = seeded(false);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    assert_eq!(selected(&s), [path]);
+    assert_eq!(s.doc().unwrap().selection.target, Some(layer));
+
+    let frame = bounds(&s, path);
+    let (x, y) = (frame.center().x, frame.y0);
+    s.select_tool("areaType", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, x, y), (PointerKind::Up, x, y)]);
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(path).is_none());
+    assert!(matches!(st.doc.node(newest(&s)).map(|n| &n.kind), Some(NodeKind::Text(_))));
+
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+    let selection = &s.doc().unwrap().selection;
+    assert!(selection.objects.is_empty());
+    assert_eq!(selection.target, Some(layer));
+}
+
+/// The Eyedropper samples into new type's highlighted range, and the resumed edit restores the
+/// prior selection when it ends with Select Newly Drawn Objects off.
+#[test]
+fn new_type_keeps_its_highlighted_range_when_handed_to_the_eyedropper() {
+    for select_new in [false, true] {
+        let (mut s, seed) = seeded(select_new);
+        let source = s.execute("text.create", &json!({"x": 300, "y": 100, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setStyle", &json!({"size": 30, "fill": "#00ff00"})).unwrap();
+        s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+        s.select_tool("type", view()).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+        s.tool_text("Hi there", view()).unwrap();
+        let text = newest(&s);
+        s.set_tool_option("select", &json!({"start": 0, "end": 2}));
+
+        s.select_tool("eyedropper", view()).unwrap();
+        assert_eq!(selected(&s), [text]);
+        s.execute("appearance.copyFrom", &json!({"source": source})).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.runs.len(), 2);
+        assert_eq!(t.runs[0].text, "Hi");
+        assert_eq!(t.runs[0].style.fill.color().unwrap().to_hex(), "#00ff00");
+        assert_eq!(t.runs[1].text, " there");
+        let range = s.tool_options();
+        assert_eq!((range["editing"].as_u64(), range["start"].as_u64(), range["end"].as_u64()), (Some(text.0), Some(0), Some(2)));
+
+        s.select_tool("type", view()).unwrap();
+        assert_eq!(selected(&s), [text]);
+        assert!(s.tool_wants_text());
+        let range = s.tool_options();
+        assert_eq!((range["editing"].as_u64(), range["start"].as_u64(), range["end"].as_u64()), (Some(text.0), Some(0), Some(2)));
+        s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        assert_eq!(selected(&s), [if select_new { text } else { seed }]);
+    }
+}
+
+/// Leaving the Eyedropper for Selection restores the prior selection only when the preference
+/// is off and the new type is still the sole selection.
+#[test]
+fn leaving_the_eyedropper_for_selection_finishes_new_type() {
+    for (select_new, add_to_selection) in [(false, false), (true, false), (false, true)] {
+        let (mut s, seed) = seeded(select_new);
+        s.select_tool("type", view()).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+        s.tool_text("Hi there", view()).unwrap();
+        let text = newest(&s);
+        s.set_tool_option("select", &json!({"start": 0, "end": 2}));
+
+        s.select_tool("eyedropper", view()).unwrap();
+        assert_eq!(selected(&s), [text]);
+        let range = s.tool_options();
+        assert_eq!((range["editing"].as_u64(), range["start"].as_u64(), range["end"].as_u64()), (Some(text.0), Some(0), Some(2)));
+        if add_to_selection {
+            s.execute("select.add", &json!({"ids": [seed.0]})).unwrap();
+            assert_eq!(selected(&s), [text, seed]);
+        }
+        let expected = if select_new || add_to_selection { selected(&s) } else { vec![seed] };
+        s.select_tool("selection", view()).unwrap();
+        assert_eq!(selected(&s), expected, "select new {select_new}, add to selection {add_to_selection}");
+    }
+}
+
+/// A dropped press on other type puts the edit of the new type back with the selection it is to
+/// give back, so Escape then selects what was selected before the type was made.
+#[test]
+fn dropping_a_press_on_other_type_keeps_the_prior_selection_for_the_resumed_edit() {
+    let (mut s, seed) = seeded(false);
+    let other = s.execute("text.create", &json!({"x": 80, "y": 100, "text": "Other text", "size": 20})).unwrap();
+    let other = NodeId(other["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+    let at = {
+        let NodeKind::Text(target) = &s.doc().unwrap().doc.node(other).unwrap().kind else { panic!("expected text") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), target);
+        let (a, b) = vectorcraft_text::caret_position(&layout, 3);
+        target.xf * a.midpoint(b)
+    };
+    s.select_tool("type", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+    s.tool_text("Hi", view()).unwrap();
+    let text = newest(&s);
+    assert_eq!(selected(&s), [text]);
+
+    gesture(&mut s, NONE, &[(PointerKind::Down, at.x + 0.1, at.y)]);
+    assert_eq!(selected(&s), [other]);
+    s.drop_tool_press(view()).unwrap();
+    assert_eq!(selected(&s), [text]);
+    assert!(s.tool_wants_text());
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (3, vec![seed]));
+}

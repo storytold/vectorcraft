@@ -58,7 +58,9 @@ pub mod typewidget;
 pub mod value_box;
 pub mod xform;
 
-use craft_geom::{BezPath, Point, Rect, Vec2};
+use std::collections::BTreeSet;
+
+use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
@@ -188,6 +190,10 @@ pub trait Tool: Send {
     }
     /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+    /// Move the pending selection restoration along with a Type or Eyedropper text range.
+    fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
 
@@ -485,6 +491,55 @@ pub(crate) const PREVIEW_ALL_UNTIL: usize = 1000;
 /// Whether a drag that made the stroke `n` samples long previews it ([`PREVIEW_ALL_UNTIL`]).
 pub(crate) fn previews_at(n: usize) -> bool {
     n <= PREVIEW_ALL_UNTIL || n.is_multiple_of(n / PREVIEW_ALL_UNTIL)
+}
+
+/// The selection before drawing and the subpaths its point and segment picks refer to.
+#[derive(Clone)]
+pub struct DrawingSelection {
+    selection: Selection,
+    subpaths: Vec<(NodeId, Vec<SubPath>)>,
+}
+
+impl DrawingSelection {
+    fn new(doc: &Document, selection: Selection) -> Self {
+        let ids: BTreeSet<_> =
+            selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
+        let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();
+        Self { selection, subpaths }
+    }
+
+    fn clear_path_picks(selection: &mut Selection, id: NodeId) {
+        selection.anchors.remove(&id);
+        selection.segments.remove(&id);
+        if selection.key_anchor.is_some_and(|(path, _)| path == id) {
+            selection.key_anchor = None;
+        }
+    }
+
+    fn reselect(self, doc: &Document) -> Action {
+        let mut selection = self.selection;
+        for (id, subpaths) in self.subpaths {
+            if doc.node(id).and_then(|n| n.path_data()).is_none_or(|path| path.subpaths != subpaths) {
+                Self::clear_path_picks(&mut selection, id);
+            }
+        }
+        Action::Reselect(selection)
+    }
+}
+
+/// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
+/// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
+/// None while the preference is on, when another object selection was made, or when the current
+/// selection includes a ruler guide or Layers panel target absent from `before`.
+pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId) -> Option<Action> {
+    if cx.select_new_art
+        || cx.selection.objects != [made]
+        || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))
+        || cx.selection.target.is_some_and(|id| before.selection.target != Some(id))
+    {
+        return None;
+    }
+    Some(before.reselect(cx.doc))
 }
 
 pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
@@ -786,6 +841,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            select_new_art: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,

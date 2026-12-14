@@ -43,7 +43,7 @@ use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, T
 use vectorcraft_text::{FontDb, TextLayout, edit};
 
 use crate::guides::DrawSnap;
-use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
 
 mod missing;
 mod plain;
@@ -257,6 +257,9 @@ pub struct TypeTool {
     edit_session: u64,
     /// The point type a click just placed (edited now): discarded if empty when editing ends.
     fresh: Option<NodeId>,
+    /// What was selected before the tool made the type object being edited, selected again when
+    /// editing ends while Select Newly Drawn Objects is off ([`crate::reselect_after_drawing`]).
+    before_new: Option<DrawingSelection>,
     /// Caret and selection anchor (byte offsets into the plain text).
     caret: usize,
     anchor: usize,
@@ -311,6 +314,7 @@ pub struct TypeTool {
 struct BeforePress {
     editing: Option<NodeId>,
     fresh: Option<NodeId>,
+    before_new: Option<DrawingSelection>,
     caret: usize,
     anchor: usize,
 }
@@ -512,11 +516,17 @@ impl TypeTool {
     /// since its click (`text.discardEmpty`).
     fn finish(&mut self, cx: &ToolContext) -> Vec<Action> {
         let mut out = self.commit();
+        let before = self.before_new.take();
         if let Some(id) = self.fresh.take()
             && self.editing == Some(id)
             && Self::text(cx, id).is_some_and(|t| matches!(t.kind, TextKind::Point) && edit::runs_len(&t.runs) == 0)
         {
             out.push(Action::Exec("text.discardEmpty".into(), json!({"id": id.0})));
+        }
+        // Type the tool made, now finished or discarded, leaves the selection from before it with
+        // the preference off.
+        if let (Some(before), Some(id)) = (before, self.editing) {
+            out.extend(crate::reselect_after_drawing(cx, before, id));
         }
         self.editing = None;
         self.story.clear();
@@ -1045,6 +1055,28 @@ impl TypeTool {
         if was_editing && area.is_none() {
             return out;
         }
+        // What is selected when the new type is made: what ending the last edit selected again, or else
+        // the selection now, without point type that ending the edit discards.
+        self.before_new = Some(DrawingSelection::new(
+            cx.doc,
+            out.iter()
+                .rev()
+                .find_map(|a| match a {
+                    Action::Reselect(selection) => Some(selection.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    let discarded = out.iter().find_map(|a| match a {
+                        Action::Exec(c, p) if c == "text.discardEmpty" => p["id"].as_u64().map(NodeId),
+                        _ => None,
+                    });
+                    let mut selection = cx.selection.clone();
+                    if let Some(id) = discarded {
+                        selection.remove(id);
+                    }
+                    selection
+                }),
+        ));
         // A click on a path: type in it or along it.
         if drag.is_none()
             && let Some((pid, on_path)) = Self::in_path(cx, start, mode)

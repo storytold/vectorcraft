@@ -3,7 +3,7 @@
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, LiveShape, MAX_COORD, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, MAX_COORD, Node, NodeKind, TextObject};
 
 use super::newart::NewArt;
 use super::{
@@ -31,6 +31,56 @@ pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&
     s.doc_mut()?.isolation = isolation;
     s.draw_mode = mode;
     result
+}
+
+fn subpaths_changed(before: &Document, after: &Document, id: NodeId) -> bool {
+    let before = before.node(id).and_then(Node::path_data).map(|path| &path.subpaths);
+    let after = after.node(id).and_then(Node::path_data).map(|path| &path.subpaths);
+    match (before, after) {
+        (Some(before), Some(after)) => !std::ptr::eq(before, after) && before != after,
+        _ => before.is_some() != after.is_some(),
+    }
+}
+
+/// Runs drawing command `cmd` ([`crate::DRAWS_NEW_ART`]). With `select: false` the selection from
+/// before the command comes back once it has drawn, in the same undo step, so what it drew is left
+/// unselected; a `select` that is not true or false is an error, and nothing is drawn. The current
+/// layer stays the one the command drew on. Objects the command removed (blobs it merged) leave the
+/// selection, and a path whose geometry the command changed (a stroke that extended or redrew it)
+/// comes back selected whole rather than by anchor numbers that may no longer match.
+pub(crate) fn unselected_if_asked(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    if switch_or(p, "select", true, cmd)? {
+        return run(s);
+    }
+    let (uid, mut before, doc_before) = {
+        let st = s.doc()?;
+        (st.uid, st.selection.clone(), st.doc.clone())
+    };
+    let appearance_item = s.active_appearance_item.clone();
+    let result = run(s)?;
+    let menu = s.menu.clone();
+    let st = s.document_mut(uid).ok_or(EngineError::NoDocument)?;
+    let key_path = before.key_anchor.map(|(id, _)| id).filter(|id| !before.anchors.contains_key(id));
+    let reshaped: Vec<NodeId> = before.anchors.keys().copied().chain(key_path).filter(|id| subpaths_changed(&doc_before, &st.doc, *id)).collect();
+    for id in reshaped {
+        before.anchors.remove(&id);
+        before.segments.remove(&id);
+        if before.key_anchor.is_some_and(|(path, _)| path == id) {
+            before.key_anchor = None;
+        }
+    }
+    let (objects, new_art) = (before.objects.clone(), before.new_art.clone());
+    before.prune(&st.doc);
+    crate::deselect_hidden(&menu, &st.doc, &mut before);
+    let made = std::mem::replace(&mut st.selection, before);
+    st.protect_locked_artboards(&objects, &new_art, None);
+    if st.selection != made {
+        st.selection_record = None;
+        st.revision += 1;
+        st.selections = st.selections.wrapping_add(1);
+    }
+    s.active_appearance_item = appearance_item;
+    Ok(result)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -85,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes)} → {id}",
+            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -130,7 +180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Spiral",
             [],
             None,
-            "{cx, cy, radius, decay=80 (%), segments=10, clockwise?, rotation?: deg clockwise about (cx, cy)} (0: outer end at (cx + radius, cy)) → {id}",
+            "{cx, cy, radius, decay=80 (%), segments=10, clockwise?, rotation?: deg clockwise about (cx, cy), select?: bool = true (false keeps the prior selection)} (0: outer end at (cx + radius, cy)) → {id}",
             has_doc,
             spiral
         ),
@@ -139,7 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), select?: bool = true (false keeps the prior selection)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), select?: bool = true (false keeps the prior selection)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -148,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -157,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangular Grid",
             [],
             None,
-            "{x, y, width, height, rows=5, columns=5 (whole numbers; at most 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright)} → {id}",
+            "{x, y, width, height, rows=5, columns=5 (whole numbers; at most 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rect_grid
         ),
@@ -166,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polar Grid",
             [],
             None,
-            "{x, y, width, height, concentric=5, radial=5 (whole numbers; at most 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright)} → {id}",
+            "{x, y, width, height, concentric=5, radial=5 (whole numbers; at most 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polar_grid
         ),

@@ -599,7 +599,9 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     if let Some(options) = &options {
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create(kind).as_ref(), options)?;
     }
-    if !app.session.prefs.select_newly_drawn_objects &&vectorcraft_engine::DRAWS_SHAPE.contains(&id) {
+    if !app.session.prefs.select_newly_drawn_objects
+        && (vectorcraft_engine::DRAWS_SHAPE.contains(&id) || vectorcraft_engine::DRAWS_NEW_ART.contains(&id))
+    {
         params["select"] = json!(false);
     }
     // On the active plane while the perspective grid shows, sized in plane units from the click; else along
@@ -713,6 +715,22 @@ mod tests {
         assert!(!is_open(&app, "rectangle"));
         assert_eq!(drawn(&app), 2);
         assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "the dialog keeps the prior selection");
+    }
+
+    /// The Spiral and Rectangular Grid size dialogs follow Select Newly Drawn Objects as well.
+    #[test]
+    fn spiral_and_grid_clicks_respect_the_new_object_selection_preference() {
+        for kind in ["spiral", "rectangularGrid"] {
+            let (mut app, mut fx) = shown();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+            super::super::open_tool_dialog(&mut app, kind, json!({"x": 180.0, "y": 60.0}));
+            press_ok(&mut app, &mut fx, kind);
+            assert!(!is_open(&app, kind), "{kind}");
+            assert_eq!(drawn(&app), 2, "{kind}: the dialog draws");
+            assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "{kind}: the dialog keeps the prior selection");
+        }
     }
 
     #[test]

@@ -239,6 +239,9 @@ impl Session {
         let mesh_points = (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id()))
             .then(|| self.tool.options().get("meshPoints").cloned())
             .flatten();
+        // Transfer the pending restoration with the range. Without a handoff, deactivation
+        // can restore the prior selection.
+        let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
         self.deactivate_tool(view)?;
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
@@ -247,6 +250,7 @@ impl Session {
         self.freeform_point_pick = None;
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
+            self.tool.replace_text_reselection(before_text);
         }
         if let Some(points) = mesh_points {
             self.tool.set_option("meshPoints", &points);
@@ -677,6 +681,7 @@ impl Session {
             slices_hidden: self.menu.slices_hidden,
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
+            select_new_art: self.prefs.select_newly_drawn_objects,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
@@ -2213,7 +2218,12 @@ impl Session {
                         ui.push(UiRequest::Status(warnings.join("; ")));
                     }
                 }
-                Action::Exec(cmd, p) => {
+                Action::Exec(cmd, mut p) => {
+                    // A click that draws (the Flare tool's, a shape the Shaper recognizes) leaves the
+                    // selection as it was while Select Newly Drawn Objects is off.
+                    if !self.prefs.select_newly_drawn_objects {
+                        keep_selection_on_shape_draw(&cmd, &mut p);
+                    }
                     // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
                     // status bar too.
                     if let Some(w) = self.execute(&cmd, &p)?.get("warning").and_then(Value::as_str) {
@@ -2224,6 +2234,13 @@ impl Session {
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
                 Action::Status(msg) => ui.push(UiRequest::Status(msg)),
+                Action::Reselect(mut selection) => {
+                    let st = self.doc()?;
+                    let uid = st.uid;
+                    selection.prune(&st.doc);
+                    selection.deselect_uneditable(&st.doc);
+                    self.restore_tool_selection(uid, selection)?;
+                }
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
@@ -2351,15 +2368,17 @@ impl Session {
     }
 }
 
-/// Preserve the pre-gesture selection for a single basic shape, flat or in perspective.
-fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
+/// Preserve the pre-gesture selection for a single drawing command ([`crate::DRAWS_SHAPE`] or
+/// [`crate::DRAWS_NEW_ART`]), flat or in perspective: `select: false` goes into its params. False
+/// when `cmd` is no such command or already has `select: false`.
+pub(crate) fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
     fn preserve(params: &mut Value) -> bool {
         let Some(fields) = params.as_object_mut() else { return false };
         fields.insert("select".into(), Value::Bool(false)) != Some(Value::Bool(false))
     }
 
     fn is_shape(cmd: &str) -> bool {
-        crate::DRAWS_SHAPE.contains(&cmd)
+        crate::DRAWS_SHAPE.contains(&cmd) || crate::DRAWS_NEW_ART.contains(&cmd)
     }
 
     fn step(params: &mut Value) -> bool {

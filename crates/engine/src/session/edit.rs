@@ -403,7 +403,20 @@ impl Session {
     /// not load its paints, as `symbol.instance.selectPart` and
     /// `object.objectsOnPath.selectMember` do not), so a recorded action replays as it ran.
     pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
-        let active = self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none()) && self.depth == 0;
+        self.restore_selection_impl(uid, selection, self.depth == 0)
+    }
+
+    /// A tool can finish inside a top-level command, before it switches documents. Record the
+    /// restored selection while the departing document is still active, just as a tool commit
+    /// records its edit before the command.
+    pub(crate) fn restore_tool_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+        // Previews and nested commands manage their own replay steps.
+        let journal = self.depth == 0 || (self.depth == 1 && !self.previewing);
+        self.restore_selection_impl(uid, selection, journal)
+    }
+
+    fn restore_selection_impl(&mut self, uid: u64, selection: Selection, journal: bool) -> Result<()> {
+        let active = journal && self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none());
         let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
         let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;

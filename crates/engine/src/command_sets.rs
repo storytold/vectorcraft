@@ -33,6 +33,22 @@ pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitTo
 /// ([`crate::Session::take_shape_drawn`]).
 pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
 
+/// The commands that the Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
+/// Paintbrush and Blob Brush tools and their dialogs run to draw. Each takes `select: false`, which
+/// gives back the selection from before the command once it has drawn, in the same undo step.
+/// [`DRAWS_SHAPE`]'s commands take it as well.
+pub const DRAWS_NEW_ART: [&str; 9] = [
+    "shape.arc",
+    "shape.threePointArc",
+    "shape.spiral",
+    "shape.rectangularGrid",
+    "shape.polarGrid",
+    "shape.flare",
+    "path.freehand",
+    "brush.freehand",
+    "path.blob",
+];
+
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
 /// (dates from the clock: `cmd::clock_date`; the artboards the app passes to the
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the

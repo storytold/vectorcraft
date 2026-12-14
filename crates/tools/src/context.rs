@@ -318,6 +318,10 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
+    /// and the type tools select again what was selected before a new path or type object once it
+    /// is finished.
+    pub select_new_art: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,

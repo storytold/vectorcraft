@@ -282,4 +282,8 @@ pub enum Action {
     /// nothing); an empty message clears the status bar. It changes nothing in the document and
     /// records no undo step.
     Status(String),
+    /// Select again a selection the document had: anchors, segments and the key included, without
+    /// the objects that are gone since (e.g. what was selected before the Pen started a new path,
+    /// once the path is finished while Select Newly Drawn Objects is off). It records no undo step.
+    Reselect(vectorcraft_doc::Selection),
 }

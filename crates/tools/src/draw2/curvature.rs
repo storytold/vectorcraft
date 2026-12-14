@@ -26,7 +26,7 @@ use vectorcraft_doc::{NodeId, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -47,6 +47,10 @@ pub struct CurvatureTool {
     /// The end the last click on a selected path placed.
     placed: Option<Placed>,
     snap: DrawSnap,
+    /// What was selected when the click that started the path being drawn came, selected again
+    /// when Escape or Enter ends the path while Select Newly Drawn Objects is off
+    /// ([`crate::reselect_after_drawing`]).
+    before: Option<DrawingSelection>,
 }
 
 /// What a press grabbed for a drag.
@@ -613,6 +617,15 @@ impl CurvatureTool {
         self.current = None;
         self.placed = None;
         self.snap.clear();
+        self.before = None;
+    }
+
+    /// Ends the path being drawn: with Select Newly Drawn Objects off, the action that selects again
+    /// what was selected before it ([`crate::reselect_after_drawing`]).
+    fn finish_path(&mut self, cx: &ToolContext) -> Option<Action> {
+        let drawn = self.active(cx);
+        let before = self.before.take();
+        before.zip(drawn).and_then(|(before, id)| crate::reselect_after_drawing(cx, before, id))
     }
 
     /// The path the next click goes on (left out of the snap targets, its anchors still pulling)
@@ -711,7 +724,9 @@ impl Tool for CurvatureTool {
                         }
                         if i == 0 && !self.closed && self.pts.len() >= 3 {
                             self.closed = true;
-                            return vec![Action::Exec("path.curvature".into(), self.params())];
+                            // Closing finishes the path.
+                            let reselect = self.finish_path(cx);
+                            return std::iter::once(Action::Exec("path.curvature".into(), self.params())).chain(reselect).collect();
                         }
                         // The point dragged and the curve through it move: the rest pull.
                         hold_targets(&mut self.snap, cx, id, 0, &[i]);
@@ -732,6 +747,7 @@ impl Tool for CurvatureTool {
                 }
                 // Start a new path.
                 self.reset();
+                self.before = Some(DrawingSelection::new(cx.doc, cx.selection.clone()));
                 let p = self.snap.press(cx, p, &[], None);
                 self.pts.push((p, ev.mods.alt));
                 self.current = Some(0);
@@ -814,13 +830,14 @@ impl Tool for CurvatureTool {
             ToolKey::Escape | ToolKey::Enter => {
                 let dragging = self.drag.is_some_and(|d| d.2);
                 let drawing = self.active(cx).is_some();
+                let reselect = self.finish_path(cx);
                 self.reset();
                 if dragging {
-                    return vec![Action::Cancel];
+                    return std::iter::once(Action::Cancel).chain(reselect).collect();
                 }
                 // A selected path's current point goes: clicks no longer go on from it.
                 if drawing || current_point(cx).is_none() {
-                    return vec![];
+                    return reselect.into_iter().collect();
                 }
                 vec![Action::Exec("select.set".into(), json!({"ids": crate::json_ids(&cx.selection.objects)}))]
             }
@@ -839,10 +856,12 @@ impl Tool for CurvatureTool {
             _ => vec![],
         }
     }
-    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         let dragging = self.drag.is_some_and(|d| d.2);
+        let reselect = self.finish_path(cx);
         self.reset();
-        if dragging { vec![Action::Commit] } else { vec![] }
+        let commit = dragging.then_some(Action::Commit);
+        commit.into_iter().chain(reselect).collect()
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();

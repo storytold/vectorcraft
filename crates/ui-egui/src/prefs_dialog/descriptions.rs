@@ -65,7 +65,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
     (
         "selectNewlyDrawnObjects",
-        "Select new rectangles, rounded rectangles, ellipses, polygons, stars and line segments after drawing or confirming their size dialog. Turn this off to keep the previous selection instead.",
+        "Select what the drawing and type tools make: shapes, arcs, spirals, grids, flares, Pencil, Paintbrush and Blob Brush strokes, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
     ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
