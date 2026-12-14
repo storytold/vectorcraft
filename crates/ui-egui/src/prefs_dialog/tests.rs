@@ -2228,6 +2228,31 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
 }
 
+/// The folder rows drawn with Browse… are found by their translated field label, which their own control draws.
+#[test]
+fn search_finds_folder_picker_rows_by_translated_field_label() {
+    use crate::i18n::{self, Lang};
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{RowKind, matches};
+
+    let de = Lang::from_code("de").unwrap();
+    let folder = Folder::new("de");
+    let (mut a, _picker) = with_picker("General");
+    let previous = i18n::current();
+    i18n::set_current(de);
+    with_pages(&mut a, |pages| {
+        for (key, _, english) in FOLDER_ROWS {
+            let label = i18n::tr(de, english);
+            assert_ne!(label, english, "German translates {english}");
+            let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key).unwrap();
+            assert!(matches!(row.kind, RowKind::Custom), "{key}");
+            assert!(matches(&Matcher::new(&folder, label), "", row.keywords, ""), "{key}: {}", row.keywords);
+        }
+    });
+    i18n::set_current(previous);
+}
+
 /// One frame of the whole app with `events`, as the hosts run it → its accessibility tree.
 fn app_tree(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
     let ctx = a.ui_ctx.clone().expect("a window context");

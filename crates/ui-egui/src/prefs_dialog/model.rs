@@ -313,7 +313,11 @@ impl Live<'_> {
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
             // The folder rows: typed, or picked where the host has a folder picker (not on the web).
             PrefKind::Text if FOLDER_ROWS.contains(&key) && crate::file_asks::can(self.app, PickKind::Folder) => {
-                return self.row(key, "", sp.label, RowKind::Custom);
+                let mut row = custom("");
+                if label != sp.label {
+                    row.keywords = intern(format!("{} {label}", row.keywords));
+                }
+                return row;
             }
             PrefKind::Text if FOLDER_ROWS.contains(&key) => {
                 return self.row(key, label, sp.label, RowKind::Text(self.text_of(key))).placeholder(self.folder_hint(key));
