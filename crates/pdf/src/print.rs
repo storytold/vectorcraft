@@ -547,7 +547,7 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
 /// Print layout and setting notes for PDF or, when `postscript` is true, PostScript.
 pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, postscript)?;
-    let sheets = job
+    let mut sheets: Vec<_> = job
         .sheets
         .iter()
         .filter_map(|(l, plate)| {
@@ -568,6 +568,9 @@ pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool)
             })
         })
         .collect();
+    if set.reverse {
+        sheets.reverse();
+    }
     Ok(PrintPreview {
         pages: job.sheets.len() * set.copies.max(1) as usize,
         sheets,

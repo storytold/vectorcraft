@@ -620,6 +620,27 @@ fn for_a_queue_that_makes_the_copies_the_pdf_holds_one() {
 }
 
 #[test]
+fn print_preview_shows_reversed_sheets_in_actual_print_order() {
+    let (mut s, _) = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 100, "height": 200})).unwrap();
+    for reverse in [false, true] {
+        let settings = json!({"reverse": reverse, "copies": 3, "collate": false, "media": "letter"});
+        let (ps, printed) = print(&mut s, json!({"settings": settings, "format": "postscript"}));
+        let pages: Vec<_> = std::str::from_utf8(&ps).unwrap().lines().filter_map(|line| line.strip_prefix("%%PageBoundingBox: 0 0 ")).collect();
+        let expected = if reverse { ["612 792", "792 612"] } else { ["792 612", "612 792"] };
+        assert_eq!(pages, [expected[0]; 3].into_iter().chain([expected[1]; 3]).collect::<Vec<_>>());
+
+        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        assert_eq!(preview["pages"], printed["pages"]);
+        let sheets = preview["sheets"].as_array().unwrap();
+        assert_eq!(sheets.len(), 2, "preview lists each sheet only once");
+        let sizes =
+            sheets.iter().map(|sheet| format!("{} {}", sheet["width"].as_f64().unwrap(), sheet["height"].as_f64().unwrap())).collect::<Vec<_>>();
+        assert_eq!(sizes, expected, "preview should start with the first printed sheet (reverse={reverse})");
+    }
+}
+
+#[test]
 fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
     let (mut s, _) = session();
     s.execute("swatch.new", &json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
