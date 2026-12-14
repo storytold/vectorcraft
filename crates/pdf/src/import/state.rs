@@ -208,6 +208,7 @@ pub(super) struct Builder<'p> {
     /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
     pub(super) nested: u32,
+    pub(super) pattern_scope: Option<u128>,
     /// Reading an alpha soft mask's art: images are read white with their own alpha, so the
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).

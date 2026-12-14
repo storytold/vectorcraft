@@ -275,12 +275,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 let key = resolved_space
                     .as_ref()
                     .map_or(key, |space| crate::import_scan::hash128(&(key, craft::pdf::interpret::CacheKey::cache_key(space))));
-                let nested_resource = self.nested > 0
-                    && cs.is_some_and(|space| matches!(space, craft::pdf::syntax::object::Object::Name(_)))
-                    && crate::import_image::resource_name(st).is_some();
+                let nested_resource = self.nested > 0 && crate::import_image::resource_name(st).is_some();
                 if ambiguous && !white {
                     self.warn("an image has an unresolved or conflicting resource color space; its inks could not be preserved");
-                } else if nested_resource && !white && crate::import_image::draws_mixed_inks(&r) {
+                } else if nested_resource
+                    && !white
+                    && (self
+                        .pattern_scope
+                        .and_then(|scope| self.scan.pattern_mixed_images.get(&scope))
+                        .is_some_and(|images| images.contains(&crate::import_scan::image_key(st)))
+                        || crate::import_image::draws_mixed_inks(&r))
+                {
                     self.warn("mixed DeviceN images with unsupported graphics state use their alternate appearance");
                 }
                 let indexed = crate::import_image::is_indexed(cs);

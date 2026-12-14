@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -671,6 +671,33 @@ fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &
     Ok(RasterInks { aliases, images: renamed_images })
 }
 
+/// Store edited rasters independently of the source file's content key.
+fn map_renamed_raster_keys(
+    dst: &Document,
+    src: &Document,
+    renamed_images: &BTreeMap<&str, ImageBlob>,
+    images: &mut Renames,
+    cmd: &str,
+) -> Result<()> {
+    // An edited TIFF must not occupy the source's content key: placing the original later
+    // would otherwise reuse these renamed plates through the raster placement cache.
+    for (source_key, blob) in renamed_images {
+        let key = blob.content_key();
+        let conflicts = dst.images.get(&key).is_some_and(|other| !other.is_proxy() && other.bytes != blob.bytes)
+            || images.iter().any(|(old, (target, _))| {
+                old.as_str() != *source_key
+                    && target.as_deref() == Some(key.as_str())
+                    && renamed_images.get(old.as_str()).or_else(|| src.images.get(old)).is_some_and(|other| other.bytes != blob.bytes)
+            });
+        if conflicts {
+            return Err(super::super::bad(cmd, "renamed image plates conflict with existing image data"));
+        }
+        let copy = dst.images.get(&key).is_none_or(ImageBlob::is_proxy);
+        images.insert(source_key.to_string(), (Some(key), copy));
+    }
+    Ok(())
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
@@ -701,13 +728,14 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     };
 
     let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
-    let images = names(
+    let mut images = names(
         &used.images,
         |key| renamed_images.get(key).or_else(|| src.images.get(key)),
         |key| dst.images.get(key),
         |a, b| a == b,
         |key| dst.images.contains_key(key),
     );
+    map_renamed_raster_keys(dst, src, &renamed_images, &mut images, cmd)?;
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
     // draws: placing the same file again shares what the first placement brought.
     let mut symbols = names(
@@ -866,12 +894,13 @@ mod separated_image_tests {
         let mut source = Document::new(10.0, 10.0);
         let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
         let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
-        source.images.insert("image".into(), blob);
+        let source_key = blob.content_key();
+        source.images.insert(source_key.clone(), blob);
         source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
         let mut art = Node::new(
             NodeId(0),
             NodeKind::Image(Box::new(ImageObject {
-                key: "image".into(),
+                key: source_key.clone(),
                 width: 1,
                 height: 1,
                 xf: craft_geom::Affine::IDENTITY,
@@ -895,7 +924,9 @@ mod separated_image_tests {
         .unwrap();
         let check = |s: &crate::Session, name: &str| {
             let d = &s.doc().unwrap().doc;
-            let separated = d.images["image"].separated().unwrap();
+            let NodeKind::Image(image) = &d.layers[0].children().unwrap()[0].kind else { panic!("placed image") };
+            assert_eq!(image.key, d.images[&image.key].content_key());
+            let separated = d.images[&image.key].separated().unwrap();
             assert_eq!(separated.plates[0].name, name);
             assert_eq!(separated.plates[0].data, [128]);
             assert!(d.swatch(name).unwrap().spot);
@@ -905,5 +936,35 @@ mod separated_image_tests {
         check(&s, "Print Ink");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Ink 2");
+    }
+
+    #[test]
+    fn editable_placement_refuses_conflicting_renamed_raster_storage() {
+        let mut source = Document::new(10.0, 10.0);
+        let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
+        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+        let key = blob.content_key();
+        source.images.insert(key.clone(), blob.clone());
+        source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        let mut art = [Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key,
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )];
+        let mut target = Document::new(10.0, 10.0);
+        target.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        let renamed = blob.with_spot_plate_names(&BTreeMap::from([("Ink".into(), "Ink 2".into())])).unwrap();
+        target.images.insert(renamed.content_key(), blob);
+        let before = target.images.clone();
+        assert!(adopt(&mut target, &source, &mut art, "file.place").is_err());
+        assert_eq!(target.images, before);
+        assert!(target.swatch("Ink 2").is_none());
     }
 }

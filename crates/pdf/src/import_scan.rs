@@ -292,6 +292,9 @@ pub(crate) struct Scan<'p> {
     /// Named image spaces resolved in their resource scopes, by stream key. A conflicting
     /// resolution is left to the interpreter rather than preserving inks from the wrong scope.
     pub image_spaces: HashMap<u128, Option<Object<'p>>>,
+    /// Mixed images drawn by each tiling cell, resolved in the cell and form resource scopes.
+    /// Diagnostic only: these readings never enter the page's paint or image caches.
+    pub pattern_mixed_images: HashMap<u128, HashSet<u128>>,
     /// An Indexed color space is incomplete, possibly preventing any image callback.
     pub incomplete_indexed_images: bool,
     /// Images require transfer-aware decoding on this page.
@@ -499,6 +502,9 @@ pub(crate) struct Walker<'w, 'p> {
     max_form_bytes: usize,
     /// The bytes of form content walked so far ([`MAX_FORM_CONTENT`]).
     form_content: usize,
+    /// Separate budgets keep optional pattern diagnostics out of the page alignment walk.
+    pattern_content: usize,
+    pattern_ops: usize,
     out: Scan<'p>,
     /// A form XObject hidden by its own optional content was met.
     hidden_form: bool,
@@ -636,10 +642,93 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// The ink pattern `name` paints in (`scn`, `SCN`): a shading pattern's (a dictionary, where a
-    /// tiling pattern is a stream) is its shading's.
-    fn pattern_ink(&mut self, name: &Name<'_>, res: &Resources<'_>) -> Option<u32> {
-        let Object::Dict(p) = res.get_pattern(name)? else { return None };
-        self.shading_ink(&p.get::<Object<'_>>(b"Shading")?)
+    /// tiling pattern is a stream) is its shading's. Tiling cells are inspected only for image
+    /// diagnostics, without adding their paint operations to the page sequence.
+    fn pattern_ink(&mut self, name: &Name<'_>, res: &Resources<'p>) -> Option<u32> {
+        match res.get_pattern(name)? {
+            Object::Dict(p) => self.shading_ink(&p.get::<Object<'_>>(b"Shading")?),
+            Object::Stream(p) => {
+                self.pattern_images(&p, res, 0);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Inspect only image declarations in a tiling cell. Do not decode image samples or masks,
+    /// and do not add the cell's paint operations to the page's alignment sequence.
+    fn pattern_images(&mut self, pattern: &Stream<'p>, parent: &Resources<'p>, depth: u32) {
+        let key = pattern.cache_key();
+        if self.out.pattern_mixed_images.contains_key(&key) || self.out.pattern_mixed_images.len() >= MAX_INKS {
+            return;
+        }
+        // Insert before following nested patterns so a self-reference cannot recurse forever.
+        self.out.pattern_mixed_images.insert(key, HashSet::new());
+        let resources = Resources::from_scope(Some(pattern.dict().get::<Dict<'_>>(b"Resources").unwrap_or_default()), parent.clone());
+        let mut images = HashSet::new();
+        self.pattern_stream_images(pattern, &resources, depth, &mut images);
+        self.out.pattern_mixed_images.insert(key, images);
+    }
+
+    fn pattern_stream_images(&mut self, stream: &Stream<'p>, res: &Resources<'p>, depth: u32, images: &mut HashSet<u128>) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let remaining = MAX_FORM_CONTENT.saturating_sub(self.pattern_content).min(self.max_form_bytes);
+        let Ok(data) = stream.decoded_within(remaining) else {
+            return;
+        };
+        // Unfiltered streams can borrow their full bytes even when the decode limit is smaller.
+        if data.len() > remaining {
+            return;
+        }
+        self.pattern_content = self.pattern_content.saturating_add(data.len());
+        let mut iter = TypedIter::new(&data);
+        while let Some(op) = iter.next() {
+            self.pattern_ops += 1;
+            if self.pattern_ops > self.max_ops {
+                return;
+            }
+            match op {
+                TypedInstruction::InlineImage(i) => Self::pattern_image_inks(i.0, res, images),
+                TypedInstruction::XObject(x) => {
+                    let Some(st) = res.get_x_object(x.0) else { continue };
+                    match st.dict().get::<Name<'_>>(b"Subtype").as_deref() {
+                        Some(b"Image") => {
+                            Self::pattern_image_inks(&st, res, images);
+                        }
+                        Some(b"Form") => {
+                            let inner = Resources::from_scope(st.dict().get::<Dict<'_>>(b"Resources"), res.clone());
+                            self.pattern_stream_images(&st, &inner, depth + 1, images);
+                        }
+                        _ => {}
+                    }
+                }
+                TypedInstruction::NonStrokeColorNamed(c) => {
+                    if let Some(name) = c.1
+                        && let Some(Object::Stream(pattern)) = res.get_pattern(name)
+                    {
+                        self.pattern_images(&pattern, res, depth + 1);
+                    }
+                }
+                TypedInstruction::StrokeColorNamed(c) => {
+                    if let Some(name) = c.1
+                        && let Some(Object::Stream(pattern)) = res.get_pattern(name)
+                    {
+                        self.pattern_images(&pattern, res, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pattern_image_inks(st: &Stream<'_>, res: &Resources<'p>, images: &mut HashSet<u128>) {
+        let name = crate::import_image::resource_name(st);
+        let space = name.as_ref().and_then(|name| res.get_color_space(name));
+        if crate::import_image::mixed_ink_space(space.as_ref()).is_some() {
+            images.insert(image_key(st));
+        }
     }
 
     /// The ink of a shading (a dictionary or a stream): its color space's.
@@ -1259,6 +1348,8 @@ pub(crate) fn walk_page<'w, 'p>(
         max_ops: max_ops(),
         max_form_bytes,
         form_content: 0,
+        pattern_content: 0,
+        pattern_ops: 0,
         out: Scan::default(),
         hidden_form: false,
         states: vec![State::default()],

@@ -115,6 +115,7 @@ impl<'p> Builder<'p> {
             unsure: false,
             marked: vec![],
             nested: 0,
+            pattern_scope: None,
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
@@ -1053,10 +1054,12 @@ impl<'p> Builder<'p> {
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
+        let scope = self.pattern_scope.replace(t.cache_key());
         let art = self.nested(Rect::ZERO, BlendMode::Normal, |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
+        self.pattern_scope = scope;
         self.white_images = white;
         let art = art?;
         let sig = paints(&art);

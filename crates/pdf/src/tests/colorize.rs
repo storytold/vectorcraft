@@ -1767,3 +1767,139 @@ fn private_keys_outside_application_data_do_not_hide_color_overrides() {
         }
     }
 }
+
+/// A cell's aliases belong to its own resources, independently of page aliases and image decoding.
+#[test]
+fn named_pattern_images_report_plate_loss_before_decoding_masks() {
+    let base = first_extra(1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    for (space, samples, mask, mixed) in [
+        (format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 1), "FF0000FF", "0080", true),
+        (format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 1), "FF0000FF", "", true),
+        (format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 1), "", "0080", true),
+        ("/DeviceRGB".into(), "FF000000FF00", "0080", false),
+    ] {
+        for form in [false, true] {
+            let image = format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /CellInk /BitsPerComponent 8 /Filter /ASCIIHexDecode /SMask {} 0 R /Length {} >>\nstream\n{samples}>\nendstream",
+                base + 2,
+                samples.len() + 1
+            );
+            let alpha = format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{mask}>\nendstream",
+                mask.len() + 1
+            );
+            let cell_resources = format!("/ColorSpace << /CellInk {space} >> /XObject << /Im {base} 0 R >>");
+            let drawing = "q 10 0 0 10 0 0 cm /Im Do Q";
+            let form_object = format!(
+                "<< /Subtype /Form /BBox [0 0 10 10] /Resources << {cell_resources} >> /Length {} >>\nstream\n{drawing}\nendstream",
+                drawing.len()
+            );
+            let (resources, content) = if form { (format!("/XObject << /Fm {} 0 R >>", base + 4), "/Fm Do") } else { (cell_resources, drawing) };
+            let pattern = format!(
+                "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << {resources} >> /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            );
+            let page = PdfPage {
+                // The page's same-named alias deliberately disagrees with the cell's alias.
+                resources: format!("/ColorSpace << /CellInk /DeviceGray >> /Pattern << /P {} 0 R >>", base + 3),
+                ..PdfPage::new(100.0, 100.0, "/Pattern cs /P scn 0 0 20 20 re f")
+            };
+            let r =
+                import_with_report(&pdf_with(&[page], &[&image, &tint, &alpha, &pattern, &form_object], None), &ImportOptions::default()).unwrap();
+            assert_eq!(
+                r.warnings.iter().any(|w| w.contains("mixed DeviceN") && w.contains("alternate appearance")),
+                mixed,
+                "form={form}, samples={samples}, mask={mask}: {:?}",
+                r.warnings
+            );
+            assert!(r.document.swatch("SpotRed").is_none());
+            assert_eq!(r.document.patterns.len(), 1);
+            if !samples.is_empty() && mask == "0080" {
+                let mut alpha = Vec::new();
+                for node in &r.document.patterns[0].art {
+                    node.walk(&mut |node| {
+                        if let NodeKind::Image(image) = &node.kind {
+                            let blob = &r.document.images[&image.key];
+                            assert!(!blob.is_separated());
+                            let rgba = image::load_from_memory(&blob.bytes).unwrap().to_rgba8();
+                            alpha.extend(rgba.pixels().map(|pixel| pixel.0[3]));
+                        }
+                    });
+                }
+                assert_eq!(alpha, [0, 128], "the RGB fallback keeps the image's alpha");
+            }
+        }
+    }
+}
+
+#[test]
+fn pattern_ink_diagnostics_cache_cells_and_bound_failed_reads() {
+    let base = first_extra(1);
+    let image = "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
+    let content = "/Im Do /Pattern cs /P scn 0 0 1 1 re f";
+    let pattern = format!(
+        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /ColorSpace << /Ink [/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R] >> /XObject << /Im {base} 0 R >> /Pattern << /P {} 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+        base + 2,
+        base + 1,
+        content.len()
+    );
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let page = PdfPage {
+        resources: format!("/Pattern << /P {} 0 R >>", base + 1),
+        ..PdfPage::new(10.0, 10.0, "/Pattern cs /P scn 0 0 1 1 re f /P scn 1 1 1 1 re f")
+    };
+    let pdf = Pdf::new(Arc::new(pdf_with(&[page], &[image, &pattern, &tint], None))).unwrap();
+    for (budget, found) in [(1, false), (1024, true)] {
+        let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+        let mut fonts = crate::import_scan::FontNames::new();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+        assert_eq!(scan.pattern_mixed_images.len(), 1, "repeated and recursive selections share one diagnostic entry");
+        assert_eq!(scan.pattern_mixed_images.values().any(|images| !images.is_empty()), found);
+        assert_eq!(scan.paints.len(), 2, "cell operations never change page alignment");
+    }
+}
+
+#[test]
+fn pattern_ink_diagnostics_bound_the_number_of_cached_cells() {
+    let count = 4097;
+    let base = first_extra(1);
+    let mut resources = String::from("/Pattern << ");
+    let mut content = String::from("/Pattern cs ");
+    let mut objects = Vec::new();
+    for i in 0..count {
+        resources.push_str(&format!("/P{i} {} 0 R ", base + i));
+        content.push_str(&format!("/P{i} scn "));
+        objects.push(format!(
+            "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {} 1] /XStep 1 /YStep 1 /Resources << >> /Length 0 >>\nstream\n\nendstream",
+            i + 1
+        ));
+    }
+    resources.push_str(">>");
+    let page = PdfPage { resources, ..PdfPage::new(10.0, 10.0, &content) };
+    let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+    let pdf = Pdf::new(Arc::new(pdf_with(&[page], &objects, None))).unwrap();
+    let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+    let mut fonts = crate::import_scan::FontNames::new();
+    let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+    assert!(!scan.pattern_mixed_images.is_empty());
+    assert!(scan.pattern_mixed_images.len() < count);
+    assert!(scan.paints.is_empty());
+}
+
+#[test]
+fn conflicting_duotone_colorants_alternates_and_tint_functions_remain_distinct() {
+    let base = first_extra(1);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let other_tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    for conflict in [
+        format!("[/DeviceN [/SpotRed /Black] /DeviceCMYK {} 0 R]", base + 1),
+        format!("[/DeviceN [/Black /SpotRed] /DeviceRGB {} 0 R]", base + 1),
+        format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 3),
+    ] {
+        let r = separation_report(&space, 2, 8, "", "FF0000FF", &[&tint, &conflict, &other_tint], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        assert!(!image_blobs(&r.document)[0].0.is_separated(), "{conflict}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{conflict}: {:?}", r.warnings);
+    }
+}
