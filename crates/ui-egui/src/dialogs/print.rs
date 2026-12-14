@@ -1919,6 +1919,15 @@ mod plate_cache_tests {
 
     #[test]
     fn composite_print_preview_shows_simulated_overprints() {
+        check_composite_preview(false);
+    }
+
+    #[test]
+    fn composite_print_preview_simulates_overprints_in_every_copy() {
+        check_composite_preview(true);
+    }
+
+    fn check_composite_preview(copies_per_sheet: bool) {
         use craft::print::ui::SheetContent;
 
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
@@ -1934,30 +1943,48 @@ mod plate_cache_tests {
         app.run("file.print", json!({})).unwrap();
         let mut open = app.print_dialog.open.take().unwrap();
         let mut pictures = std::collections::HashMap::new();
-        let mut pixel = |overprints| {
-            let settings = json!({"advanced": {"overprints": overprints}});
+        let mut pixels = |overprints| {
+            let settings = json!({
+                "media": "custom", "width": 420, "height": 120, "autoRotate": false,
+                "copiesPerSheet": copies_per_sheet, "gutter": 10, "advanced": {"overprints": overprints},
+            });
             let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
             let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
-            let SheetContent::Image { picture, .. } = sheet.content else { panic!("the preview shows the art") };
+            let SheetContent::Image { image: bounds, picture, .. } = sheet.content else { panic!("the preview shows the art") };
             let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
-            for (id, deltas) in &delta.set {
-                if let Some(last) = deltas.last() {
-                    pictures.insert(*id, last.image.clone());
-                }
+            if let Some(last) = delta.set.get(&picture.id).and_then(|deltas| deltas.last()) {
+                pictures.insert(picture.id, last.image.clone());
             }
             delta.clear();
             let egui::ImageData::Color(image) = &pictures[&picture.id];
             let [width, height] = image.size;
-            (picture.id, image.pixels[(height * 30 / 100) * width + width * 55 / 200])
+            let copies = match preview["sheets"][0]["copies"].as_array() {
+                Some(copies) => copies.iter().map(|copy| egui_rect(&rect_of(copy).unwrap())).collect::<Vec<_>>(),
+                None => vec![bounds],
+            };
+            assert_eq!(copies.len(), if copies_per_sheet { 2 } else { 1 });
+            let samples = copies
+                .iter()
+                .map(|copy| {
+                    let overlap = copy.min + egui::vec2(copy.width() * 55.0 / 200.0, copy.height() * 30.0 / 100.0);
+                    assert!(bounds.contains(overlap), "the texture covers the overlap in every copy");
+                    let x = ((overlap.x - bounds.min.x) / bounds.width() * width as f32) as usize;
+                    let y = ((overlap.y - bounds.min.y) / bounds.height() * height as f32) as usize;
+                    image.pixels[y * width + x]
+                })
+                .collect::<Vec<_>>();
+            (picture.id, samples)
         };
-        let (discard, yellow) = pixel("discard");
-        let (simulate, green) = pixel("simulate");
-        assert!(yellow.r() > 192 && yellow.g() > 192 && yellow.b() < 64, "Discard shows the yellow foreground: {yellow:?}");
-        let other_channels = green.r().max(green.b());
-        assert!(green.g() > 128 && green.g().saturating_sub(other_channels) >= 80, "Simulate shows the green ink overlap: {green:?}");
+        let (discard, yellow) = pixels("discard");
+        let (simulate, green) = pixels("simulate");
+        for (&yellow, &green) in yellow.iter().zip(&green) {
+            assert!(yellow.r() > 192 && yellow.g() > 192 && yellow.b() < 64, "Discard shows the yellow foreground: {yellow:?}");
+            let other_channels = green.r().max(green.b());
+            assert!(green.g() > 128 && green.g().saturating_sub(other_channels) >= 80, "Simulate shows the green ink overlap: {green:?}");
+        }
         assert_ne!(discard, simulate, "changing the overprint mode redraws the composite");
-        assert_eq!(pixel("simulate").0, simulate, "an unchanged overprint mode reuses its texture");
-        assert_eq!(pixel("discard").1, yellow, "switching back to Discard restores the yellow foreground");
+        assert_eq!(pixels("simulate").0, simulate, "an unchanged overprint mode reuses its texture");
+        assert_eq!(pixels("discard").1, yellow, "switching back to Discard restores the yellow foreground");
     }
 
     #[test]
