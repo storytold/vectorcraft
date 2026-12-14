@@ -775,7 +775,13 @@ impl Renderer {
             }
             bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
         };
-        let Some(e) = read_placed(p, blob).or_else(read_again) else {
+        let saved_preview = || {
+            if blob.is_proxy() {
+                return None;
+            }
+            vectorcraft_doc::placed_document::read_saved_preview(p, blob)
+        };
+        let Some(e) = read_placed(p, blob).or_else(read_again).or_else(saved_preview) else {
             // Only the preview: drawn scaled into the box.
             if blob.is_proxy()
                 && let Some(im) = p.preview_image(&blob.bytes)

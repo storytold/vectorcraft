@@ -519,6 +519,17 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
     (out, warnings)
 }
 
+/// SVG link output keeps readable hrefs even if another link supplies the verified shared pixels.
+pub(crate) fn full_documents_for_svg_links(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
+    use super::super::links::{OutputArt, output_linked_images};
+
+    let base = LinkBase::default();
+    let art = OutputArt::AllWithReadableLinks;
+    let (mut out, mut warnings) = output_linked_images(d, d, base, false, art);
+    recover_placed(&mut out, d, d, base, &mut warnings, None, art);
+    (out, warnings)
+}
+
 /// Resolve the preview keys needed by `d` using links throughout `sources`. Fallback warnings
 /// are collected from the sheets after layout.
 pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
@@ -608,7 +619,7 @@ fn recover_placed(
     }
     if !previews.is_empty() {
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All) {
+        if art.includes_all() {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }

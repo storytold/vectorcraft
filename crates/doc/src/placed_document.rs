@@ -582,6 +582,12 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     Some(e)
 }
 
+/// Read the saved preview, whether its bytes are stored directly or beside the full file.
+pub fn read_saved_preview(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
+    let preview = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
+    read_preview(p, preview)
+}
+
 /// `p`'s preview (`bytes`) read as art: one image filling the box.
 fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     if let Some(e) = cache().get(&p.key, true, Some(bytes)) {
@@ -725,16 +731,17 @@ impl Document {
     /// art, up to [`MAX_DEPTH`] deep. Borrowed when there is none. (The renderer draws them from
     /// [`read`] instead.)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS))
+        self.collect_placed_art(Some(MAX_PLACED_READS), None).0
     }
 
-    /// Collect the resources used by bitmap rendering, which limits placement depth but has no
-    /// cumulative vector expansion limit.
-    pub fn with_bitmap_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(None)
+    /// Prepare artwork for bitmap print warning inspection. The returned flag indicates that
+    /// inspection reached its cumulative nested placement limit. Bitmap drawing reads directly.
+    pub fn with_bitmap_placed_art(&self) -> (Cow<'_, Document>, bool) {
+        const MAX_BITMAP_INSPECTION_PLACEMENTS: usize = 4096;
+        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS))
     }
 
-    fn collect_placed_art(&self, nested_limit: Option<usize>) -> Cow<'_, Document> {
+    fn collect_placed_art(&self, nested_read_limit: Option<usize>, nested_inspection_limit: Option<usize>) -> (Cow<'_, Document>, bool) {
         let mut queue: Vec<(PlacedDocument, usize)> = vec![];
         let mut seen = BTreeSet::new();
         self.visit_placed(|_, p| {
@@ -743,7 +750,7 @@ impl Document {
             }
         });
         if queue.is_empty() {
-            return Cow::Borrowed(self);
+            return (Cow::Borrowed(self), false);
         }
         let mut d = self.clone();
         let mut found = BTreeMap::new();
@@ -751,19 +758,20 @@ impl Document {
         // file placed in itself, or many times in a file placed many times, read again in every
         // branch: past [`MAX_PLACED_READS`] reads, the rest show their previews.
         let mut reads = 0usize;
+        let mut nested_placements = 0;
+        let mut incomplete = false;
         while let Some((p, depth)) = queue.pop() {
             let Some(blob) = d.images.get(&p.key).cloned() else { continue };
             // Top-level placements are distinct already (by key): only reads nested inside placed
             // documents count, so a catalogue placing many files still reads each of them.
-            let read_full = depth < MAX_DEPTH && (depth == 0 || nested_limit.is_none_or(|limit| reads < limit));
+            let read_full = depth < MAX_DEPTH && (depth == 0 || nested_read_limit.is_none_or(|limit| reads < limit));
             reads += usize::from(read_full && depth > 0);
             let full = if read_full { full_bytes(&p, &blob) } else { None };
             let e = full.and_then(|b| read(&p, &b)).or_else(|| {
                 // A full read cached for another caller (one allowed to read the file) must not
                 // stand in for the one refused or not tried here: the preview shows instead.
                 cache().remove(&p.key, false);
-                let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-                preview.and_then(|bytes| read_preview(&p, &bytes))
+                read_saved_preview(&p, &blob)
             });
             // What the art (`PlacedDocument::art`) will show.
             let Some(e) = e else { continue };
@@ -780,12 +788,25 @@ impl Document {
                 .chain(e.doc.mounted_art.iter().map(|(n, _)| n));
             // Even when full reads have stopped, collect the previews of exposed children.
             for root in inner {
+                if incomplete {
+                    break;
+                }
                 walk_all(root, &mut |n| {
+                    if incomplete {
+                        return;
+                    }
                     if let NodeKind::PlacedDocument(q) = &n.kind {
                         let key = format!("{prefix}{}", q.key);
-                        if seen.insert(key.clone()) {
-                            queue.push((PlacedDocument { key, ..(**q).clone() }, depth + 1));
+                        if seen.contains(&key) {
+                            return;
                         }
+                        if nested_inspection_limit.is_some_and(|limit| nested_placements >= limit) {
+                            incomplete = true;
+                            return;
+                        }
+                        seen.insert(key.clone());
+                        queue.push((PlacedDocument { key, ..(**q).clone() }, depth + 1));
+                        nested_placements += 1;
                     }
                 });
             }
@@ -803,7 +824,7 @@ impl Document {
                 reads.collected = Some(found);
             }
         });
-        Cow::Owned(d)
+        (Cow::Owned(d), incomplete)
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
@@ -1056,7 +1077,13 @@ mod tests {
         assert_eq!(previews, 1);
         assert_eq!(output.placed_preview_read_limit.len(), 1);
 
-        let bitmap = d.with_bitmap_placed_art();
+        let (capped, incomplete) = d.collect_placed_art(None, Some(12));
+        assert!(incomplete);
+        assert!(capped.placed_preview_read_limit.is_empty());
+        assert_eq!(children.iter().filter(|child| capped.images.contains_key(&format!("{}pixel", prefix(&child.key)))).count(), 12);
+
+        let (bitmap, incomplete) = d.with_bitmap_placed_art();
+        assert!(!incomplete);
         assert!(bitmap.placed_preview_read_limit.is_empty());
         for child in &children {
             let key = format!("{}pixel", prefix(&child.key));

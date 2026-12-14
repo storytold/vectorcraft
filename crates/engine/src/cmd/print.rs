@@ -335,6 +335,7 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
 pub(super) struct PreflightContext<'a> {
     pub art: Cow<'a, Document>,
     pub layers: PrintLayers,
+    pub bitmap: bool,
     pub pages: Vec<(Rect, Affine)>,
     pub warnings: Vec<String>,
 }
@@ -351,7 +352,8 @@ pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize]) -> Result
     let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;
     let pages = printed_areas_with_transforms(&pv);
     pv.warnings.append(&mut pv.setting_notes);
-    Ok(PreflightContext { art: Cow::Owned(full), layers: set.print_layers, pages, warnings: pv.warnings })
+    let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    Ok(PreflightContext { art: Cow::Owned(full), layers: set.print_layers, bitmap, pages, warnings: pv.warnings })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
@@ -402,12 +404,22 @@ fn on_page(area: Rect, to_page: Affine, (w, h): (f64, f64)) -> Option<Rect> {
 }
 
 /// The fallback and type warnings for artwork that reaches the printed sheets.
+pub(super) fn inspect_print_placements(doc: &Document, bitmap: bool) -> (Cow<'_, Document>, Option<&'static str>) {
+    if bitmap {
+        let (art, incomplete) = doc.with_bitmap_placed_art();
+        (art, incomplete.then_some("Bitmap print warnings checked only part of the placed artwork because the inspection reached its limit."))
+    } else {
+        (doc.with_placed_art(), None)
+    }
+}
+
 fn art_warnings(doc: &Document, which: PrintLayers, areas: &[Rect], bitmap: bool) -> (Vec<String>, Vec<String>) {
-    let doc = if bitmap { doc.with_bitmap_placed_art() } else { doc.with_placed_art() };
+    let (doc, incomplete) = inspect_print_placements(doc, bitmap);
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, which);
     let printed = super::fonts::printed_art(&doc, &layers, areas);
-    let fallbacks = fallback_warnings(&printed.fallbacks);
+    let mut fallbacks = fallback_warnings(&printed.fallbacks);
+    fallbacks.extend(incomplete.map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
     let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
     (fallbacks, typed)

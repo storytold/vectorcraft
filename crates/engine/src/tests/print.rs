@@ -187,6 +187,58 @@ fn print_fallback_warnings_follow_the_selected_sheets() {
 }
 
 #[test]
+fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+    let (mut s, _) = session();
+    let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let placement = |key: String| PlacedDocument {
+        key,
+        link: LinkInfo::new("/missing/vectorcraft-print-preflight-fixture.vectorcraft"),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::translate((10.0, 10.0)),
+        bounding: false,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let preview = Arc::new(crate::tests_links::png(2, 2, crate::tests_links::RED));
+    let data = ImageBlob::new("application/json", b"verified-test-placement".to_vec());
+    let mut parent = Document::new(40.0, 40.0);
+    let mut children = Vec::new();
+    for i in 0..=MAX_PLACED_READS {
+        let child = placement(format!("preflight-policy-child-{i}"));
+        let id = NodeId(1000 + i as u64);
+        parent.images.insert(child.key.clone(), ImageBlob { proxy: Some(preview.clone()), ..data.clone() });
+        let art = Node::group(id, vec![]);
+        parent.keep_placed_read(&child, data.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
+        children.push(Arc::new(Node::new(id, NodeKind::PlacedDocument(Box::new(child)))));
+    }
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let root = placement("preflight-policy-root".into());
+    let art = Node::group(NodeId(800), children);
+    doc.keep_placed_read(&root, data.bytes.clone(), (parent, art, frame));
+    doc.images.insert(root.key.clone(), data);
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(root)))).unwrap();
+    for bitmap in [false, true] {
+        let settings = json!({"advanced": {"printAsBitmap": bitmap}});
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        for output in [&preflight["outputWarnings"], &preview["warnings"]] {
+            assert_eq!(output.to_string().contains("source search reached its read limit"), !bitmap, "{output}");
+        }
+    }
+}
+
+#[test]
 fn printing_recovers_shared_raster_art_from_an_excluded_layer() {
     use crate::tests_links::{BLUE, Folder, RED, image, open, place, png, save, session, write};
 

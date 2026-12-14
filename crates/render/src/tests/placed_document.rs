@@ -1898,6 +1898,38 @@ fn a_document_that_places_itself_draws_a_few_levels_deep_then_stops() {
 }
 
 #[test]
+fn the_depth_limit_draws_the_saved_preview_beside_full_bytes() {
+    let _serial = serial();
+    let pixels =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0, 200, 0, 255])
+            .unwrap();
+    let preview = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let mut leaf = placed_node(50, "depth-saved-preview-leaf", 40.0, 20.0, Affine::IDENTITY);
+    let mut inner = Document::new(40.0, 20.0);
+    let mut blob = ImageBlob::new("application/json", b"bad".to_vec());
+    blob.proxy = Some(Arc::new(preview.to_vec()));
+    inner.images.insert("depth-saved-preview-leaf".into(), blob);
+    for level in (0..vectorcraft_doc::placed_document::MAX_DEPTH).rev() {
+        let key = format!("depth-saved-preview-{level}");
+        let mut outer = Document::new(100.0, 100.0);
+        let xf = if level == 0 { Affine::translate((10.0, 10.0)) } else { Affine::IDENTITY };
+        let node = placed_node(51 + level as u64, &key, 40.0, 20.0, xf);
+        let NodeKind::PlacedDocument(place) = &node.kind else { unreachable!() };
+        let blob = ImageBlob::new("application/json", b"depth-test".to_vec());
+        outer.keep_placed_read(place, blob.bytes.clone(), (inner, leaf, frame));
+        outer.images.insert(key, blob);
+        leaf = node;
+        inner = outer;
+    }
+    let layer = inner.layers[0].id;
+    inner.insert(Some(layer), 0, leaf).unwrap();
+    let shown = render(&inner, false);
+    assert_eq!(&shown.pixel(25, 20)[..3], &[0, 200, 0]);
+    assert_eq!(&shown.pixel(95, 95)[..3], &[255, 255, 255]);
+}
+
+#[test]
 fn placed_output_budget_exhaustion_keeps_conservative_bounds() {
     let _serial = serial();
     let d = doc_with("placed-output-work-budget", b"blank-result");

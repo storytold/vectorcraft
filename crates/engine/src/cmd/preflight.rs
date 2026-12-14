@@ -46,15 +46,22 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
-        super::print::PreflightContext { art: std::borrow::Cow::Borrowed(&st.doc), layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
+        super::print::PreflightContext {
+            art: std::borrow::Cow::Borrowed(&st.doc),
+            layers: vectorcraft_pdf::PrintLayers::Visible,
+            bitmap: false,
+            pages,
+            warnings,
+        }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
     let _reads = (output == "print").then(|| context.art.use_prepared_placed_reads());
-    let doc = context.art.with_placed_art();
+    let (doc, incomplete) = super::print::inspect_print_placements(&context.art, context.bitmap);
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
     let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
     let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
+    output_warnings.extend(incomplete.map(str::to_owned));
     output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();

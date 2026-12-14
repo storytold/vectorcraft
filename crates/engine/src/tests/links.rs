@@ -2036,10 +2036,12 @@ fn svg_export_keeps_restored_links_that_share_saved_pixels() {
     assert!(s.doc().unwrap().doc.images[&key].is_proxy());
 
     write(&a, &pixels);
-    write(&b, &pixels);
-    let output = svg_text(&s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap());
-    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
-    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
+    for second_pixels in [&pixels, &png(600, 300, BLUE)] {
+        write(&b, second_pixels);
+        let output = svg_text(&s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap());
+        assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
+        assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
+    }
 }
 
 /// The half of opening that the desktop app runs on a thread of its own (`read_for_open`) reads

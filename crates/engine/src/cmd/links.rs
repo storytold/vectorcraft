@@ -850,12 +850,17 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: 
 #[derive(Clone, Copy)]
 pub(super) enum OutputArt {
     All,
+    AllWithReadableLinks,
     Visible,
 }
 
 impl OutputArt {
+    pub(super) fn includes_all(self) -> bool {
+        !matches!(self, Self::Visible)
+    }
+
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
-        matches!(self, Self::All) || (mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template())
+        self.includes_all() || (mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template())
     }
 }
 
@@ -1001,7 +1006,7 @@ pub(super) fn output_linked_images<'a>(
     if !recovered.is_empty() {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
-            use_raster_sources(doc, &recovered, base);
+            use_raster_sources(doc, &recovered, base, matches!(art, OutputArt::AllWithReadableLinks));
             for (key, recovered) in recovered {
                 if recovered.unread {
                     super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
@@ -1012,7 +1017,7 @@ pub(super) fn output_linked_images<'a>(
         });
     }
     let mut warnings = vec![];
-    if matches!(art, OutputArt::All) {
+    if art.includes_all() {
         warn_image_previews(keys.len(), &mut warnings);
     }
     (out, warnings)
@@ -1039,7 +1044,7 @@ struct RecoveredImage {
     unread: bool,
 }
 
-fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>, base: LinkBase<'_>) {
+fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>, base: LinkBase<'_>, preserve_readable_links: bool) {
     let pick = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && sources.contains_key(&im.key));
     let previews: BTreeMap<_, _> = sources.keys().filter_map(|key| d.images.get(key).map(|blob| (key, blob.bytes.clone()))).collect();
     let mut readable = BTreeMap::new();
@@ -1054,7 +1059,13 @@ fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImag
                     watch_output_file(&path);
                     found_at(path)
                 });
-                file.is_some_and(|file| read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal).is_some())
+                file.is_some_and(|mut file| {
+                    if preserve_readable_links {
+                        file.read().is_ok()
+                    } else {
+                        read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal).is_some()
+                    }
+                })
             });
         if !kept && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
