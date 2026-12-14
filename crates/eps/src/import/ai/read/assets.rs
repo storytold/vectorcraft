@@ -20,6 +20,8 @@ const MAX_ASSETS: usize = 10_000;
 const MAX_ARTS: usize = 10_000;
 /// Most objects whose ids are kept.
 const MAX_TAGGED: usize = 1_000_000;
+/// The note when a limit above cuts the collection short.
+const CUT: &str = "the Asset Export collection has more assets, art or ids than VectorCraft reads: the assets past its limits are left out or hold less of their art";
 
 /// An asset of the collection.
 #[derive(Debug)]
@@ -53,18 +55,26 @@ impl Reader<'_> {
             return;
         }
         let Some(list) = super::document::find_entry(o, ASSETS_KEY, 0) else { return };
+        let mut cut = list.entries.len() > MAX_ASSETS;
         for (key, vals) in list.entries.iter().take(MAX_ASSETS) {
             let Some(asset) = vals.iter().find_map(super::V::obj) else { continue };
             let name = self.names.entry(asset, "AssetDict/AssetNameKey").unwrap_or_default();
             let Some(arts) = asset.obj("AssetDict/ArtsKey") else { continue };
+            cut |= arts.entries.len() > MAX_ARTS;
+            // An id listed twice is the same art: it is looked up once.
+            let mut seen = HashSet::new();
             let arts = arts
                 .entries
                 .iter()
                 .take(MAX_ARTS)
                 .filter(|(_, v)| matches!(v.as_slice(), [super::V::Num(on), super::V::Name(t)] if *on == 1.0 && t == "Bool"))
                 .filter_map(|(k, _)| k.as_deref()?.trim().parse::<f64>().ok().and_then(id_of))
+                .filter(|id| seen.insert(*id))
                 .collect();
             self.assets.records.push(Record { key: key.clone().unwrap_or_default(), name, arts });
+        }
+        if cut {
+            self.warn(CUT);
         }
     }
 
@@ -73,6 +83,7 @@ impl Reader<'_> {
         let Some(id) = o.nums("artId").first().copied().and_then(id_of) else { return };
         let Some(node) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id) else { return };
         if self.assets.tagged >= MAX_TAGGED {
+            self.warn(CUT);
             return;
         }
         self.assets.tagged += 1;

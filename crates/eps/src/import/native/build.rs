@@ -563,6 +563,7 @@ pub(super) fn build_weighing(
     fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled);
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
+    assets_follow_slots(&mut doc, &filled);
     made.sort();
     let threads = threads_of(&made);
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
@@ -703,6 +704,19 @@ pub(super) fn build_weighing(
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     Ok((doc, notes))
+}
+
+/// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
+/// type, or the page's art for it.
+fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>) {
+    for a in &mut doc.assets {
+        if !a.nodes.iter().any(|id| filled.contains_key(id)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let nodes = a.nodes.iter().flat_map(|id| filled.get(id).map_or_else(|| vec![*id], |f| f.objects.clone()));
+        a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
 }
 
 /// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed

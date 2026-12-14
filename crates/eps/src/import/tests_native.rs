@@ -2405,6 +2405,27 @@ fn a_text_variable_bound_to_its_story_binds_the_type() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
 }
 
+/// An asset of the Asset Export collection that holds type holds the type made from the text
+/// document, which takes the place of the object the editing data read (#9231).
+#[test]
+fn an_asset_holding_type_holds_the_type_made_from_the_text_document() {
+    let art_id = |id: u32| format!("%_/ArtDictionary :\n%_{id} /Real (artId) ,\n%_;\n%_\n");
+    let record = "%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n%_/Dictionary :\n\
+                  %_(Title) /UnicodeString (AssetDict/AssetNameKey) ,\n%_/Dictionary :\n%_1 /Bool (2) ,\n%_; (AssetDict/ArtsKey) ,\n\
+                  %_; (1) ,\n%_; (DocumentDict/ExportableAssetsKey) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n";
+    let spare = format!("{}{}{}", text_object(0), art_id(2), text_object(1));
+    let doc = text_document(&[("Name\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("23\r", 0, (8200.0, 8150.0), (0.0, 0.0), 0.0)]);
+    // A layer that shows and doesn't print, which the page doesn't draw: the type is made from the text document.
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(record.to_string() + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let types: Vec<vectorcraft_doc::NodeId> =
+        r.document.layers[1].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    assert_eq!(types.len(), 2, "{:?}", r.warnings);
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Title", vec![types[0]])], "{:?}", r.warnings);
+}
+
 /// A story's XML id that another object's `AI10_ArtUID` also has, one on `%_` lines and one plain in
 /// either order, names neither: the variable bound to it is left out with the bindings note, not
 /// bound to the plain one.
