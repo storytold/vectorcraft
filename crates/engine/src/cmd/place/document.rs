@@ -677,21 +677,24 @@ fn recover_file(
     sources.layers = a.source_layers;
     source.layers.push(Arc::new(group(a.nodes, a.clip)));
 
-    let candidates = verified_copy_paths(copies, &link.path, &bytes, base, remaining);
-    let copies = RefCell::new((Vec::new(), candidates.fuse()));
-    let alternate = |index| {
-        let (verified, candidates) = &mut *copies.borrow_mut();
-        if index == verified.len()
-            && let Some(path) = candidates.next()
-        {
-            verified.push(path);
-        }
-        verified.get(index).cloned()
+    let prepared = {
+        let candidates = verified_copy_paths(copies, &link.path, &bytes, base, remaining);
+        let copies = RefCell::new((Vec::new(), candidates.fuse()));
+        let alternate = |index| {
+            let (verified, candidates) = &mut *copies.borrow_mut();
+            if index == verified.len()
+                && let Some(path) = candidates.next()
+            {
+                verified.push(path);
+            }
+            verified.get(index).cloned()
+        };
+        let base = LinkBase { alternate: Some(&alternate), ..LinkBase::file(Some(&link.path)) };
+        let (mut prepared, image_warnings) = output_linked_images(&source, &sources, base, true, art);
+        warnings.extend(image_warnings);
+        recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
+        prepared
     };
-    let base = LinkBase { alternate: Some(&alternate), ..LinkBase::file(Some(&link.path)) };
-    let (mut prepared, image_warnings) = output_linked_images(&source, &sources, base, true, art);
-    warnings.extend(image_warnings);
-    recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
     let mut source = match prepared {
         Cow::Borrowed(_) => source,
         Cow::Owned(prepared) => prepared,
