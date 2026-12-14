@@ -442,24 +442,29 @@ fn curve_intervals(mut distance: [f64; 7], start: f64, end: f64, depth: u8, out:
     curve_intervals(right, mid, end, depth + 1, out);
 }
 
-/// Split only the portions of the path inside the brush. Entry and exit points keep the
-/// undeformed part of each segment in place. The original anchors keep their origin mapping.
-fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParams, c: Point, spacing: f64) {
+/// Split the portions of the path inside the brush and return the segments to leave in place.
+/// A segment's handles may enter the brush even when its curve does not.
+fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParams, c: Point, spacing: f64) -> Vec<usize> {
     let bb = prm.brush_bounds(c);
     let (rx, ry) = prm.radii();
     let normalize = Affine::scale_non_uniform(rx.recip(), ry.recip()) * Affine::rotate(-prm.angle.to_radians());
     let mut intervals = Vec::new();
+    let mut outside = Vec::new();
     let mut seg = 0;
-    while seg < sp.segment_count() && sp.anchors.len() < MAX_ANCHORS {
+    while seg < sp.segment_count() {
         let mut cub = sp.segment(seg);
         let straight = sp.segment_is_line(seg);
         let hull = [cub.p1, cub.p2, cub.p3].iter().fold(Rect::from_points(cub.p0, cub.p0), |b, p| b.union_pt(*p));
         let length_bound = cub.p0.distance(cub.p1) + cub.p1.distance(cub.p2) + cub.p2.distance(cub.p3);
-        if !length_bound.is_finite() || hull.x0 > bb.x1 || hull.x1 < bb.x0 || hull.y0 > bb.y1 || hull.y1 < bb.y0 || length_bound <= spacing {
+        if !length_bound.is_finite() || hull.x0 > bb.x1 || hull.x1 < bb.x0 || hull.y0 > bb.y1 || hull.y1 < bb.y0 {
             seg += 1;
             continue;
         }
         let local = |p: Point| normalize * (Point::ZERO + (p - c));
+        if length_bound <= spacing && [cub.p0, cub.p1, cub.p2, cub.p3].iter().all(|p| local(*p).to_vec2().hypot2() <= 1.0) {
+            seg += 1;
+            continue;
+        }
         intervals.clear();
         if straight {
             intervals.extend(line_interval(local(cub.p0), local(cub.p3)));
@@ -473,10 +478,13 @@ fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParam
             }
         }
         let mut last = 0.0;
+        let mut covered_to = 0.0;
         let mut cur = seg;
         for &(start, end) in &intervals {
             let boundaries = usize::from(start > last) + usize::from(end < 1.0);
-            let Some(interior) = (MAX_ANCHORS - sp.anchors.len()).checked_sub(boundaries) else { continue };
+            let available = MAX_ANCHORS.saturating_sub(sp.anchors.len());
+            let Some(interior) = available.checked_sub(boundaries) else { continue };
+            covered_to = end;
             let partial = start > 0.0 || end < 1.0;
             let length = cub.subsegment(start..end).arclen(1e-3);
             // Reserve the brush entry and exit first, so the last displaced interior
@@ -487,8 +495,8 @@ fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParam
                 if t <= last || t >= 1.0 {
                     continue;
                 }
-                if sp.anchors.len() >= MAX_ANCHORS {
-                    return;
+                if j == 0 {
+                    outside.push(cur);
                 }
                 if straight && last == 0.0 {
                     let n = sp.anchors.len();
@@ -500,8 +508,12 @@ fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParam
                 last = t;
             }
         }
+        if covered_to < 1.0 {
+            outside.push(cur);
+        }
         seg = cur + 1;
     }
+    outside
 }
 
 /// Displace one point (`which`: 0 anchor, 1 in-handle, 2 out-handle).
@@ -546,8 +558,10 @@ fn displace(prm: &LiquifyParams, c: Point, prev: Point, dab: u64, key: u64, q: P
 }
 
 /// Apply one dab to a subpath (after subdivision).
-fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: u64, salt: u64) -> bool {
+fn apply_dab(sp: &mut SubPath, outside: &[usize], prm: &LiquifyParams, c: Point, prev: Point, dab: u64, salt: u64) -> bool {
     let bb = prm.brush_bounds(c);
+    let segments = sp.segment_count();
+    let closed = sp.closed;
     let mut changed = false;
     for (ai, a) in sp.anchors.iter_mut().enumerate() {
         if !bb.contains(a.p) && !bb.contains(a.h_in) && !bb.contains(a.h_out) {
@@ -555,9 +569,15 @@ fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: 
         }
         let key = hash(salt ^ (ai as u64).wrapping_mul(0x9e37_79b9));
         let old = *a;
-        let np = if prm.affect_anchors { displace(prm, c, prev, dab, key, old.p, None, old.p) } else { old.p };
+        let keep_in =
+            ai.checked_sub(1).or_else(|| closed.then(|| segments.saturating_sub(1))).is_some_and(|previous| outside.binary_search(&previous).is_ok());
+        let keep_out = outside.binary_search(&ai).is_ok();
+        let np = if prm.affect_anchors && !keep_in && !keep_out { displace(prm, c, prev, dab, key, old.p, None, old.p) } else { old.p };
         let moved = np - old.p;
-        let handle = |h: Point, affect: bool, k: u64| -> Point {
+        let handle = |h: Point, keep: bool, affect: bool, k: u64| -> Point {
+            if keep {
+                return h;
+            }
             if h.distance(old.p) < 1e-12 {
                 return np;
             }
@@ -569,8 +589,8 @@ fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: 
                 _ => displace(prm, c, prev, dab, key ^ k, h, None, old.p),
             }
         };
-        let hi = handle(old.h_in, prm.affect_in, 1);
-        let ho = handle(old.h_out, prm.affect_out, 2);
+        let hi = handle(old.h_in, keep_in, prm.affect_in, 1);
+        let ho = handle(old.h_out, keep_out, prm.affect_out, 2);
         if np != old.p || hi != old.h_in || ho != old.h_out {
             changed = true;
             *a = Anchor {
@@ -700,8 +720,8 @@ fn dab_on(path: &mut PathData, from: &mut Origins, di: usize, d: Dab, prev: Poin
         if !touches(sp, bb) {
             continue;
         }
-        subdivide(sp, from, &prm, d.c, spacing);
-        changed |= apply_dab(sp, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
+        let outside = subdivide(sp, from, &prm, d.c, spacing);
+        changed |= apply_dab(sp, &outside, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
     }
     changed
 }
@@ -1123,6 +1143,22 @@ mod tests {
         assert!((9.0..10.0).contains(&outside.p0.x), "{outside:?}");
         assert_eq!(outside.p3, Point::new(1000.0, 2.0));
         assert_eq!([outside.p0.y, outside.p1.y, outside.p2.y, outside.p3.y], [2.0; 4]);
+    }
+
+    #[test]
+    fn crystallize_preserves_an_outside_curve_whose_handle_reaches_into_the_brush() {
+        let curve = CubicBez::new(Point::new(-180.0, -20.0), Point::new(100.0, 20.0), Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        let mut sp = SubPath::polyline(&[curve.p0, curve.p3], false);
+        sp.anchors[0].h_out = curve.p1;
+        sp.anchors[1].h_in = curve.p2;
+        let mut path = PathData::single(sp);
+        let brush = LiquifyParams { width: 20.0, height: 20.0, ..prm(LiquifyKind::Crystallize) };
+        assert!(apply_stroke(&mut path, &[Point::ZERO], &brush, 41));
+        let sp = &path.subpaths[0];
+        let tail = sp.segment(sp.segment_count() - 1);
+        let expected = curve.subsegment(0.5..1.0);
+        let close = |a: Point, b: Point| a.distance(b) < 1e-4;
+        assert!(close(tail.p0, expected.p0) && close(tail.p1, expected.p1) && close(tail.p2, expected.p2) && close(tail.p3, expected.p3), "{tail:?}");
     }
 
     #[test]
