@@ -731,6 +731,13 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
     let live = dialogs.with(|h| {
         h.get_mut_by_id::<ColorPickerDialog>(open.id).map(|d| {
             d.screen_busy(busy);
+            // A row's opening is settled on the picker's first pass, when it restores Only Web
+            // Colors. Keep native opening values separately so an actual CMYK or Lab edit still applies.
+            if open.row.is_some()
+                && let Some(opening) = d.opening()
+            {
+                open.start = opening.color;
+            }
             (d.current(), d.take_screen_pick())
         })
     });

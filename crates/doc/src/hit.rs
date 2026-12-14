@@ -2136,6 +2136,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             }
             n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
             match &n.kind {
+                NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
                 NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
                 _ => Some(HitKind::Bounds),
             }
@@ -2285,6 +2286,24 @@ fn on_type_path(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
         path = crate::live::map_nonlinear(&path, piece, project);
     }
     stroke_contains(&path.to_bezpath(), 0.0, tol, p)
+}
+
+/// Point type takes hits inside the transformed text box and within the document-space
+/// tolerance of its edges. The page-bounds check in `hit_leaf` has already passed.
+fn within_point_type(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
+    let [a, b, c, d, ..] = t.xf.as_coeffs();
+    let determinant = t.xf.determinant();
+    if ((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) || determinant == 0.0 || n.projection().is_some() {
+        return true;
+    }
+    let bounds = t.local_bounds();
+    if bounds.contains(t.xf.inverse() * p) {
+        return true;
+    }
+    let corners =
+        [Point::new(bounds.x0, bounds.y0), Point::new(bounds.x1, bounds.y0), Point::new(bounds.x1, bounds.y1), Point::new(bounds.x0, bounds.y1)]
+            .map(|point| t.xf * point);
+    corners.into_iter().zip(corners.into_iter().cycle().skip(1)).any(|(a, b)| Line::new(a, b).nearest(p, 1e-9).distance_sq <= tol * tol)
 }
 
 /// Is `p` on area type `t` (in `n`) where it is drawn: within `tol` of its frame's edge or inside

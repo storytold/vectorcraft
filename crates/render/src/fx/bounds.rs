@@ -953,8 +953,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             let a = live_content_reach(symbols, n);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
-        // A radial or mirror repeat rotates or reflects each copy before applying the source's
-        // geometry effects.
+        // Repeat instances are placed before their source's geometry effects run.
         NodeKind::Repeat(_) => {
             let b = n.visual_bounds_with(symbols)?;
             let a = live_content_reach(symbols, n);
@@ -1202,19 +1201,24 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     })
 }
 
-/// A radial or mirror repeat's copies or a spine-aligned blend's steps, measured after they are
-/// rotated or reflected. Geometry effects run on the placed shapes, so their reach on the source
+/// A radial, mirror or Repeater layout's copies or a spine-aligned blend's steps, measured after
+/// placement. Geometry effects run on the placed shapes, so their reach on the source
 /// need not cover what they paint.
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
 /// steps; `n`'s own effects run on the placed whole and are measured by the caller.
 fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match &n.kind {
         NodeKind::Blend { spec, .. } if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath => {}
-        NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Radial { .. } | vectorcraft_doc::RepeatKind::Mirror { .. }) => {}
+        NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => return None,
+        NodeKind::Repeat(r)
+            if matches!(
+                r.kind,
+                vectorcraft_doc::RepeatKind::Radial { .. } | vectorcraft_doc::RepeatKind::Mirror { .. } | vectorcraft_doc::RepeatKind::Repeater(_)
+            ) => {}
         _ => return None,
     }
     let mut has_effects = false;
-    n.walk(&mut |c| {
+    n.walk_art(&mut |c| {
         has_effects |= !std::ptr::eq(c, n)
             && (has_fx(c)
                 || has_object_fx(c)
@@ -1244,13 +1248,16 @@ fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
 /// art ([`art_effects_reach`]), how far brush art can paint ([`crate::brush_fx::pad`]) and how far
 /// a path's own effects paint past it ([`path_effects_reach`]), on the farthest side; for a path
 /// whose live-effect plug-ins paint their pieces, how far its pieces and their brush art reach past
-/// it ([`painted_cull_bounds`]). 0 for any other kind of object.
+/// it ([`painted_cull_bounds`]). 0 for a clipped Repeater, whose source effects cannot escape
+/// its boundary, and for any other kind of object.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    if !vectorcraft_doc::live::is_live(n) {
+    if !vectorcraft_doc::live::is_live(n)
+        || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
+    {
         return 0.0;
     }
     let mut reach = 0.0f64;
-    n.walk(&mut |c| {
+    n.walk_art(&mut |c| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -1320,5 +1327,70 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node) -> f64 
     match (art, r.visual_bounds_with(symbols)) {
         (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::shapes;
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    #[test]
+    fn repeater_revision_clipped_effects_skip_placement() {
+        let doc = Document::new(200.0, 200.0);
+        let mut source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        source.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x":200,"y":0,"blur":0}), visible: true });
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let symbols = doc.symbol_boxes();
+        let live = Node::new(NodeId(3), NodeKind::Repeat(spec.clone()));
+        assert!(placed_live_effect_bounds(&symbols, &live).is_none());
+        assert_eq!(cull_bounds(&symbols, &live), live.visual_bounds_with(&symbols));
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("a Repeater grid") };
+        g.clipped = false;
+        assert!(placed_live_effect_bounds(&symbols, &Node::new(NodeId(4), NodeKind::Repeat(spec.clone()))).is_some());
+        spec.source.clear();
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("a Repeater grid") };
+        g.clipped = true;
+        let empty = Node::new(NodeId(5), NodeKind::Repeat(spec));
+        assert!(placed_live_effect_bounds(&symbols, &empty).is_none());
+        assert!(cull_bounds(&symbols, &empty).is_none());
+    }
+
+    #[test]
+    fn repeater_review_boundary_effects_do_not_expand_painted_art() {
+        let doc = Document::new(200.0, 200.0);
+        let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        boundary.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x":200,"y":0,"blur":0}), visible: true });
+        let spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let symbols = doc.symbol_boxes();
+        let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        assert!(placed_live_effect_bounds(&symbols, &live).is_none());
+        assert_eq!(live_content_reach(&symbols, &live), 0.0);
+    }
+
+    #[test]
+    fn repeater_bounds_include_the_sources_effect_on_each_copy() {
+        let doc = Document::new(200.0, 200.0);
+        let mut source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        source.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 20, "y": 0, "blur": 0}), visible: true });
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        let expanded = Node::group(NodeId(4), spec.expand(Some(&doc)).into_iter().map(Arc::new).collect());
+        let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        let symbols = doc.symbol_boxes();
+        let plain = live.visual_bounds_with(&symbols).unwrap();
+        let expanded_bounds = cull_bounds(&symbols, &expanded).unwrap();
+        assert!(expanded_bounds.x1 > plain.x1, "the copies' shadows reach past their shapes");
+        let placed = placed_live_effect_bounds(&symbols, &live).expect("the copies' effects are measured");
+        assert!(placed.contains_rect(expanded_bounds), "{placed:?} holds the expanded art's {expanded_bounds:?}");
+        let culled = cull_bounds(&symbols, &live).unwrap();
+        assert!(culled.contains_rect(expanded_bounds), "{culled:?} holds the expanded art's {expanded_bounds:?}");
     }
 }

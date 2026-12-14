@@ -462,13 +462,13 @@ struct Naming {
 
 impl Naming {
     /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
-    fn of(o: &ScreenParams, title: &str) -> Result<Self> {
+    fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
         let folders = Folders::of(o)?;
         // A prefix names files, not folders.
         let prefix = file_part(o.prefix.as_deref().unwrap_or(""));
         let when = match o.date.as_deref() {
             Some(d) => naming::parse_date(d).ok_or_else(|| bad(C, format!("date `{d}`: YYYY-MM-DD")))?,
-            None => vectorcraft_doc::metadata::output_time().map_or([1970, 1, 1, 0, 0, 0], vectorcraft_doc::metadata::civil),
+            None => default_time.map_or([1970, 1, 1, 0, 0, 0], vectorcraft_doc::metadata::civil),
         };
         let per_file = match o.counter_per.as_deref() {
             None | Some("item") => false,
@@ -483,6 +483,13 @@ impl Naming {
         let filename = safe_name(&super::file_stem(title)).unwrap_or_else(|| "Untitled".into());
         let pattern = o.name.clone().filter(|n| !n.trim().is_empty());
         Ok(Self { pattern, prefix, filename, when, counter_start: o.counter_start.unwrap_or(1), per_file, folders, single_pdf })
+    }
+
+    fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
+        use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
+
+        let clock = || s.recovery.host_time().or_else(now_unix);
+        Self::of(o, title, output_time_with_clock(clock))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -916,7 +923,7 @@ fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result
 
 /// Validates the naming parameters shared by Export for Screens and its presets.
 pub fn validate_naming(params: &Value) -> Result<()> {
-    Naming::of(&ScreenParams::of(params)?, "").map(drop)
+    Naming::of(&ScreenParams::of(params)?, "", None).map(drop)
 }
 
 /// The longest export preset name kept (characters), as for asset names (`assets::MAX_NAME`).
@@ -1206,7 +1213,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&st.doc.title))?;
+    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&st.doc.title), s)?;
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
@@ -1535,7 +1542,7 @@ pub fn first_file(s: &Session, p: &Value) -> Result<String> {
     if selection == Some(true) {
         selected = selected.into_iter().find(|id| export_crop(doc, &[*id]).is_some()).into_iter().collect();
     }
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title))?;
+    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
     let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
     let (sub, file) = naming.file(item, 0, 0, r);
@@ -1739,6 +1746,34 @@ pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
 mod tests {
     use super::super::access::naming_in_message;
     use super::{Output, ScreenSize, safe_file_name};
+
+    #[test]
+    fn the_filename_pattern_uses_the_hosts_clock_for_export_and_preview() {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use vectorcraft_doc::metadata::{civil, output_time_with_clock};
+
+        let time = 1_023_235_200;
+        let store = Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
+        store.set_now(time);
+        let mut s = crate::Session::new();
+        s.recovery.set_store(store);
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x":10,"y":10,"width":20,"height":30})).unwrap();
+
+        let [year, month, day, ..] = civil(output_time_with_clock(|| Some(time)).unwrap());
+        let expected = format!("Proof-{year:04}{month:02}{day:02}.svg");
+        let mut params = json!({"name":"Proof-<date>","formats":[{"format":"svg"}]});
+        assert_eq!(super::first_file(&s, &params).unwrap(), expected, "the example uses the host clock");
+        let files = s.execute("document.exportForScreens", &params).unwrap();
+        let files = files["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], expected, "the exported file uses the same date");
+
+        params["date"] = json!("2010-02-03");
+        assert_eq!(super::first_file(&s, &params).unwrap(), "Proof-20100203.svg", "an explicit date takes precedence");
+    }
 
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.

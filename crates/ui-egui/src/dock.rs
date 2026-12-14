@@ -100,6 +100,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "paragraph"
                 | "pathfinder"
                 | "patternOptions"
+                | "repeater"
                 | "stroke"
                 | "tabs"
                 | "transform"
