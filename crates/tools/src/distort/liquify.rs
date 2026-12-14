@@ -475,10 +475,13 @@ fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParam
         let mut last = 0.0;
         let mut cur = seg;
         for &(start, end) in &intervals {
-            let available = MAX_ANCHORS - sp.anchors.len();
+            let boundaries = usize::from(start > last) + usize::from(end < 1.0);
+            let Some(interior) = (MAX_ANCHORS - sp.anchors.len()).checked_sub(boundaries) else { continue };
             let partial = start > 0.0 || end < 1.0;
             let length = cub.subsegment(start..end).arclen(1e-3);
-            let pieces = ((length / spacing).ceil() as usize).max(if partial { 2 } else { 1 }).min(available + 1);
+            // Reserve the brush entry and exit first, so the last displaced interior
+            // anchor never becomes the endpoint of a segment extending away from the dab.
+            let pieces = ((length / spacing).ceil() as usize).max(if partial { 2 } else { 1 }).min(interior + 1);
             for j in 0..=pieces {
                 let t = if j == pieces { end } else { start + (end - start) * (j as f64 / pieces as f64) };
                 if t <= last || t >= 1.0 {
@@ -1104,6 +1107,22 @@ mod tests {
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
         let d = dabs(&[Point::new(0.0, 0.0), Point::new(f64::MAX, f64::MAX)], 1.0);
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
+    }
+
+    #[test]
+    fn crystallize_preserves_the_brush_exit_with_three_anchor_slots_left() {
+        let points: Vec<_> =
+            std::iter::once(Point::new(-1000.0, 2.0)).chain((0..MAX_ANCHORS - 4).map(|i| Point::new(1000.0 + i as f64, 2.0))).collect();
+        let mut path = PathData { subpaths: vec![SubPath::polyline(&points, false)] };
+        let brush = LiquifyParams { width: 20.0, height: 20.0, ..prm(LiquifyKind::Crystallize) };
+        assert!(apply_stroke(&mut path, &[Point::ZERO], &brush, 41));
+        let line = &path.subpaths[0];
+        assert_eq!(line.anchors.len(), MAX_ANCHORS);
+        assert!(line.anchors[2].p.y > 2.0, "the available interior anchor moves");
+        let outside = line.segment(3);
+        assert!((9.0..10.0).contains(&outside.p0.x), "{outside:?}");
+        assert_eq!(outside.p3, Point::new(1000.0, 2.0));
+        assert_eq!([outside.p0.y, outside.p1.y, outside.p2.y, outside.p3.y], [2.0; 4]);
     }
 
     #[test]
