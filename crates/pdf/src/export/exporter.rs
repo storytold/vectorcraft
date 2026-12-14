@@ -59,6 +59,7 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref(),
+            mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,

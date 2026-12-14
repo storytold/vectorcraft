@@ -242,7 +242,7 @@ impl Renderer {
         let tb = t.xf.transform_rect_bbox(g.bounds);
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
-        let overprints = proof::overprints(f.opts);
+        let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
                 ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
@@ -354,7 +354,7 @@ impl Renderer {
         if f.reject_patch() {
             return true;
         }
-        if proof::overprints(f.opts) && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) {
+        if (f.brush_plate.is_some() || proof::overprints(f.opts)) && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) {
             return false;
         }
         let normal = vectorcraft_color::BlendMode::Normal;

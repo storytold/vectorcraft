@@ -76,6 +76,8 @@ pub(crate) struct Exporter<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Source offset removed from the geometry of the current linked file.
+    mounted_origin: craft_geom::Vec2,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.

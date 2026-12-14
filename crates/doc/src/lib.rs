@@ -185,15 +185,25 @@ pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_on
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
-pub struct BrushPlate(Arc<dyn Fn(&mut Node) + Send + Sync>);
+pub struct BrushPlate(Arc<BrushPlateData>);
+
+struct BrushPlateData {
+    convert: Box<dyn Fn(&mut Node) + Send + Sync>,
+    discard_white: Option<overprint::DiscardWhite>,
+}
 
 impl BrushPlate {
-    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(convert))
+    /// Keep the ink conversion and source-ink overprint policy for deferred strokes.
+    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: Option<overprint::DiscardWhite>) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white }))
+    }
+
+    pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
+        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
     }
 
     pub fn convert(&self, piece: &mut Node) {
-        (self.0)(piece);
+        (self.0.convert)(piece);
     }
 }
 

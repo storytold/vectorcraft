@@ -935,6 +935,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
             let StrokeLayer {
                 source_inks: _,
                 plate_source: _,
+                brush_placement: _,
                 paint,
                 width,
                 cap,

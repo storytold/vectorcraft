@@ -234,19 +234,23 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
             *p = mixed;
         }
     };
+    let mix_plate = |p: &mut Paint| {
+        if let Some(stain) = plate_stain
+            && let Some(color) = p.color()
+        {
+            *p = Paint::solid(color.lerp(&stain, amount));
+        }
+    };
     for it in &mut n.appearance.items {
         match it {
             AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
             AppearanceItem::Stroke(s) => {
-                if let Some(stain) = plate_stain
-                    && let Some(color) = s.plate_source.as_deref().and_then(Paint::color)
-                {
-                    s.plate_source = Some(Box::new(Paint::solid(color.lerp(&stain, amount))));
-                }
+                s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut s.paint, &mut s.source_inks);
             }
         }
     }
+    n.extras_if_any().and_then(|extras| extras.plate_stain.as_deref_mut()).into_iter().for_each(mix_plate);
     if let NodeKind::Text(t) = &mut n.kind {
         for r in &mut t.runs {
             mix(&mut r.style.fill, &mut r.style.fill_source_inks);
@@ -291,6 +295,31 @@ mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
     use craft_geom::{Rect, shapes};
+
+    #[test]
+    fn enclosing_stain_updates_nested_brush_plate_stain() {
+        let stain = |id, paint, retained, opacity| {
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Brush".into(), xf: craft_geom::Affine::IDENTITY });
+            n.appearance.set_fill(Paint::solid(paint));
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n.extras_mut().plate_stain = Some(Box::new(Paint::solid(retained)));
+            n
+        };
+        let inner = stain(2, Color::WHITE, Color::BLACK, 1.0);
+        let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::WHITE), 1.0);
+        stroke.brush = Some("Pen".into());
+        stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        let mut path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        path.appearance.items.push(AppearanceItem::Stroke(stroke));
+
+        for (opacity, expected) in [(1.0, Color::WHITE), (0.0, Color::BLACK)] {
+            let outer = stain(1, Color::WHITE, Color::WHITE, opacity);
+            let nested = instance_art(&inner, &outer);
+            let art = instance_art(&path, &nested);
+            assert_eq!(art.appearance.stroke().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
+        }
+        assert_eq!(inner.extras().plate_stain.as_deref(), Some(&Paint::solid(Color::BLACK)));
+    }
 
     fn square(id: u64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))

@@ -560,17 +560,18 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let at = (region, (px, px), true);
     let images = (false, true, false);
     let opts = RenderOptions::default();
+    let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
         let (cmy, k) = with_tile_renderer(|r| {
-            let (cmy, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..Default::default() }, images, <Vec<u8> as FramePixels>::finish);
-            let (k, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..Default::default() }, images, <Vec<u8> as FramePixels>::finish);
+            let (cmy, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
+            let (k, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
             (cmy, k)
         })?;
         P::from_bytes(crate::ink::compose(&cmy, &k, &[], &opts, 0).0)
     } else {
-        with_tile_renderer(|r| rasterize_as(r, doc, def, at, TileDraw::default(), images, P::finish))?.0
+        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(), images, P::finish))?.0
     };
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }

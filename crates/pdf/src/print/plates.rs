@@ -13,12 +13,13 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
 use vectorcraft_doc::overprint::{
-    DiscardWhite, colorized_shown_key, darken_overprints, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image, refuses_colorize,
+    DiscardWhite, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image,
+    refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, Symbol, cancel,
+    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
@@ -187,7 +188,7 @@ impl<'a> Separator<'a> {
         self.colors.node(self.doc, plate, n);
     }
 
-    fn brush_plate(&self, plate: &str) -> vectorcraft_doc::BrushPlate {
+    fn brush_plate(&self, plate: &str, discard_white: DiscardWhite) -> vectorcraft_doc::BrushPlate {
         let colors = self.colors.clone();
         let swatches = self
             .brush_swatches
@@ -200,7 +201,7 @@ impl<'a> Separator<'a> {
             })
             .clone();
         let plate = plate.to_owned();
-        vectorcraft_doc::BrushPlate::new(move |piece| colors.node(&swatches, &plate, piece))
+        vectorcraft_doc::BrushPlate::new(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white))
     }
 
     /// Whether paint `p` puts none of ink `plate` down: a solid color, a gradient whose every stop
@@ -286,7 +287,7 @@ impl<'a> Separator<'a> {
     /// draws, the PostScript writer leaves out the image's paper-white pixels and draws the row.
     /// A colorized image that does not overprint as a whole, or whose pixels don't take its color
     /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate.
-    fn clear_inkless_overprints(&self, plate: &str, a: &mut Arc<Node>, discard_white: &DiscardWhite, brushes: Option<(&Document, &BrushLookup)>) {
+    fn clear_inkless_overprints(&self, plate: &str, a: &mut Arc<Node>, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
         let inkless = |overprint: bool, p: &Paint| overprint && !p.is_none() && !discard_white.discards(p) && self.no_ink(plate, p);
         let n = Arc::make_mut(a);
         let whole = image_overprints_whole(n, discard_white, &self.doc.images);
@@ -295,11 +296,10 @@ impl<'a> Separator<'a> {
         }
         let image = whole && n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p));
         for it in &mut n.appearance.items {
-            // The stroke paint alone cannot tell whether the generated brush lays down ink.
+            // Symbol overrides and live blends can change the brush's source ink before it draws.
             if let AppearanceItem::Stroke(st) = it
                 && st.overprint
-                && let Some(name) = st.brush.as_deref()
-                && brushes.is_some_and(|(doc, lookup)| lookup.get(doc, name).is_some())
+                && defer_stroke(st)
             {
                 continue;
             }
@@ -336,7 +336,7 @@ impl<'a> Separator<'a> {
             }
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.clear_inkless_overprints(plate, c, discard_white, brushes);
+            self.clear_inkless_overprints(plate, c, discard_white, defer_stroke);
         }
     }
 
@@ -363,17 +363,16 @@ impl<'a> Separator<'a> {
         let mut colorized = BTreeMap::new();
         let mut masks = MaskArt::new(&source, mask_brushes);
         let brushes = BrushLookup::default();
-        let deferred_brushes = (!self.postscript).then_some((source.as_ref(), &brushes));
+        let defer_stroke = |st: &StrokeLayer| !self.postscript && brushes.stroke(&source, st).is_some();
         let nodes = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
         for n in nodes {
             keep_mask_pixels(n, &mut masks);
-            self.clear_inkless_overprints(plate, n, &discard_white, deferred_brushes);
-            darken_overprints(n, &discard_white, &d.images);
-            let node = Arc::make_mut(n);
-            if deferred_brushes.is_some() {
-                keep_brush_paints(node);
+            if !self.postscript {
+                keep_brush_paints(Arc::make_mut(n), false);
             }
-            self.node(plate, node);
+            self.clear_inkless_overprints(plate, n, &discard_white, &defer_stroke);
+            darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
+            self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
         // A colorized image's pixels say where its color prints, on every plate, and a mask's say
@@ -427,17 +426,18 @@ impl<'a> Separator<'a> {
         masks.finish(&mut d);
         // The separated artwork uses RGB gray values. Masks retain their source colors.
         d.color_mode = ColorMode::Rgb;
-        d.brush_plate = (!self.postscript).then(|| self.brush_plate(plate));
+        d.brush_plate = (!self.postscript).then(|| self.brush_plate(plate, discard_white));
         d
     }
 }
 
 /// Retain inputs to brush colorization before the plate converts them.
-fn keep_brush_paints(node: &mut Node) {
-    if node.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())) {
+fn keep_brush_paints(node: &mut Node, blend_key: bool) {
+    // A plain key can supply its paint to a generated stroke that uses the other key's brush.
+    if blend_key || node.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())) {
         for item in &mut node.appearance.items {
             if let AppearanceItem::Stroke(st) = item
-                && st.brush.is_some()
+                && (blend_key || st.brush.is_some())
                 && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
             {
                 st.plate_source = Some(Box::new(st.paint.clone()));
@@ -454,8 +454,9 @@ fn keep_brush_paints(node: &mut Node) {
             node.extras_mut().plate_stain = Some(Box::new(node.appearance.fill_paint()));
         }
     }
+    let blend_key = blend_key || matches!(node.kind, NodeKind::Blend { .. });
     for child in node.children_mut().into_iter().flatten() {
-        keep_brush_paints(Arc::make_mut(child));
+        keep_brush_paints(Arc::make_mut(child), blend_key);
     }
 }
 
@@ -890,6 +891,7 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     }
     for item in &mut node.appearance.items {
         if let AppearanceItem::Stroke(stroke) = item
+            && stroke.brush_placement.is_none()
             && let Some(brush) = &mut stroke.brush
         {
             masks.brush(brush);
@@ -1441,6 +1443,406 @@ mod mask_tests {
                 assert_eq!(sample, pixels.over_white(5, 40), "{ink_on} plate matches native artwork with the same ink at y={y}");
                 assert_eq!(sample[0] > 192, ink_on == "Black", "{ink_on} plate at y={y}: {sample:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_plain_blend_key_supplies_source_paint_to_a_brushed_step() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::blend::{blend_expand, lerp_paint};
+        use vectorcraft_doc::{Appearance, StrokeLayer};
+        let mut d = Document::new(100.0, 100.0);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let mut key = |source, brush: Option<&str>, y| {
+            let mut style = StrokeLayer::new(source, 2.0);
+            style.brush = brush.map(str::to_owned);
+            style.overprint = true;
+            let path = PathData::single(SubPath::polyline(&[(10.0, y).into(), (90.0, y).into()], false));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance { items: vec![AppearanceItem::Stroke(style)], ..Default::default() }))
+        };
+        let children = vec![key(cyan.clone(), Some("3 pt. Round"), 10.0), key(magenta.clone(), None, 90.0)];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        let id = blend.id;
+        d.insert(d.default_layer(), 0, blend).unwrap();
+        let plate = crate::print::plate_document(&d, &process_plate("Cyan"), "Cyan");
+        let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+        let steps = blend_expand(children, spec);
+        let first = steps[1].appearance.stroke().unwrap();
+        assert!(first.brush.is_some());
+        assert_eq!(first.plate_source.as_deref(), Some(&lerp_paint(&cyan, &magenta, 0.25)));
+        assert!(steps[3].appearance.stroke().unwrap().brush.is_none());
+        assert_eq!(steps.last().unwrap().appearance.stroke().unwrap().plate_source.as_deref(), Some(&magenta));
+    }
+
+    #[test]
+    fn mounted_pdf_keeps_tiny_paths_at_large_source_offsets() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, NodeId};
+        let mut d = Document::new(100.0, 100.0);
+        let frame = Rect::new(100_000.0, 100_000.0, 100_000.001, 100_000.001);
+        let art = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0));
+        let mask_rect = Rect::new(frame.x0, frame.y0, frame.center().x, frame.y1);
+        let mask_art = Node::path(NodeId(2), shapes::rectangle(mask_rect), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut mask = vectorcraft_doc::OpacityMask::new(mask_art, true);
+        mask.linked = false;
+        let masked = art.clone().with_mask(Some(Box::new(mask)));
+        for (index, (key, offset, art)) in [("tiny-distant-placement", 10.0, art), ("tiny-distant-masked", 30.0, masked)].into_iter().enumerate() {
+            let source = (Document::new(100.0, 100.0), art, frame);
+            let mut placed = place_brush_file(&mut d, key, Affine::translate((offset, 10.0)), source);
+            let NodeKind::PlacedDocument(link) = &mut placed.kind else { panic!("placed artwork") };
+            link.width = 8.0;
+            link.height = 8.0;
+            d.insert(d.default_layer(), index, placed).unwrap();
+        }
+        let settings = process_plate("Black");
+        let pdf = crate::print(&d, &crate::PrintOptions { settings, ..Default::default() }).unwrap();
+        let imported = crate::import(&pdf.bytes).unwrap();
+        let pixels = vectorcraft_testkit::raster::render_artboard(&imported);
+        let paper = pixels.over_white(5, 5)[0];
+        let square = pixels.over_white(14, 14)[0];
+        let masked = pixels.over_white(32, 14)[0];
+        let clipped = pixels.over_white(36, 14)[0];
+        assert!(paper.saturating_sub(square) > 128, "the linked square keeps its area: square {square}, paper {paper}");
+        assert!(paper.saturating_sub(masked) > 128, "the unlinked mask shares the artwork's rebased coordinates: {masked}");
+        assert_eq!(clipped, paper, "the unlinked mask still clips the artwork");
+    }
+
+    #[test]
+    fn mounted_symbol_masks_follow_the_artboard_rebase() {
+        use craft_geom::{Affine, Point, Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::{Appearance, EnvelopeKind, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        let frame = Rect::new(1_000.0, 2_000.0, 1_020.0, 2_020.0);
+        let rect = |id, bounds, color| Node::path(NodeId(id), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let instance = |id, name: &str, xf| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf });
+
+        let mut linked = Document::new(20.0, 20.0);
+        let mut mask = OpacityMask::new(rect(1, Rect::new(frame.x0, frame.y0, frame.x0 + 10.0, frame.y1), Color::WHITE), true);
+        mask.linked = false;
+        let masked = rect(2, Rect::new(0.0, 0.0, 20.0, 20.0), black).with_mask(Some(Box::new(mask)));
+        linked.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(masked.clone()), dynamic: false });
+        linked.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(instance(3, "Inner", Affine::IDENTITY)), dynamic: false });
+        let art = instance(4, "Outer", Affine::translate(frame.origin().to_vec2()));
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![Arc::new(art.clone())],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            },
+        );
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.runs = vec![TextRun::inline(InlineArt::new("Inner"), vectorcraft_doc::CharStyle { size: frame.height(), ..Default::default() })];
+        let resolved = linked.inline_resolved(&text);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+        let inline_origin = layout.inlines[0].xf * Point::ZERO;
+        text.xf = Affine::translate(frame.origin() - inline_origin);
+        let inline = Node::new(NodeId(6), NodeKind::Text(Box::new(text)));
+
+        let brush = Brush {
+            name: "Masked strip".into(),
+            kind: BrushKind::Art(ArtBrush { art: masked, colorization: Colorization::None, ..Default::default() }),
+        };
+        vectorcraft_brush::store(&mut linked, &[brush]);
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(black), 1.0);
+        stroke.stroke_mut().unwrap().brush = Some("Masked strip".into());
+        let brush_art = Node::path(NodeId(7), shapes::line((frame.x0, frame.center().y).into(), (frame.x1, frame.center().y).into()), stroke);
+        for (index, (kind, art)) in [("instance", art), ("envelope", envelope), ("inline", inline), ("brush", brush_art)].into_iter().enumerate() {
+            let pos = Affine::translate((10.0 + 20.0 * index as f64, 10.0));
+            let placed = place_brush_file(&mut d, &format!("rebased-mounted-mask-{kind}"), pos, (linked.clone(), art, frame));
+            d.insert(d.default_layer(), index, placed).unwrap();
+        }
+
+        let printed = printed_plate(&d, process_plate("Black"));
+        let pixels = vectorcraft_testkit::raster::render_artboard(&printed);
+        let paper = pixels.over_white(5, 5)[0];
+        for (i, kind) in ["instance", "envelope", "inline", "brush"].into_iter().enumerate() {
+            let masked = pixels.over_white(15 + 20 * i as u32, 20)[0];
+            assert!(paper.saturating_sub(masked) > 128, "{kind}: the unlinked mask covers the rebased left half: {masked}");
+            assert_eq!(pixels.over_white(25 + 20 * i as u32, 20)[0], paper, "{kind}: the right half stays clipped");
+        }
+    }
+
+    #[test]
+    fn mounted_symbol_patterns_keep_the_phase_of_direct_art() {
+        use craft_geom::{Affine, Point, Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::{Appearance, EnvelopeKind, InlineArt, NodeId, TextObject, TextRun};
+        let mut d = Document::new(100.0, 150.0);
+        let frame = Rect::new(1004.0, 2000.0, 1028.0, 2024.0);
+        let local = Rect::new(0.0, 0.0, frame.width(), frame.height());
+        let rect = |id, bounds, fill| Node::path(NodeId(id), shapes::rectangle(bounds), Appearance::basic(fill, Paint::None, 0.0));
+        let stripe = rect(1, Rect::new(0.0, 0.0, 4.0, 8.0), Paint::solid(Color::BLACK));
+        let mut tile = PatternDef::new("Stripe", vec![Arc::new(stripe)]);
+        tile.tile = Rect::new(0.0, 0.0, 8.0, 8.0);
+        let paint = vectorcraft_doc::pattern::pattern_paint("Stripe");
+        let mut linked = Document::new(24.0, 24.0);
+        linked.patterns.push(tile);
+        linked.symbols.push(Symbol { name: "Stripe box".into(), art: Arc::new(rect(2, local, paint.clone())), dynamic: false });
+        let direct = rect(3, frame, paint.clone());
+        let instance =
+            Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Stripe box".into(), xf: Affine::translate(frame.origin().to_vec2()) });
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![Arc::new(instance.clone())],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            },
+        );
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.runs = vec![TextRun::inline(InlineArt::new("Stripe box"), vectorcraft_doc::CharStyle { size: frame.height(), ..Default::default() })];
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &linked.inline_resolved(&text));
+        text.xf = Affine::translate(frame.origin() - layout.inlines[0].xf * Point::ZERO);
+        let inline = Node::new(NodeId(6), NodeKind::Text(Box::new(text)));
+
+        let ribbon = Brush {
+            name: "Patterned ribbon".into(),
+            kind: BrushKind::Art(ArtBrush { art: rect(7, local, paint.clone()), colorization: Colorization::None, ..Default::default() }),
+        };
+        let calligraphic = vectorcraft_brush::find(&linked, "3 pt. Round").unwrap();
+        vectorcraft_brush::store(&mut linked, &[ribbon, calligraphic]);
+        let stroke = |id, key, brush: &str| {
+            let line = shapes::line((frame.x0, frame.center().y).into(), (frame.x1, frame.center().y).into());
+            let mut appearance = Appearance::basic(Paint::None, key, 1.0);
+            appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            Node::path(NodeId(id), line, appearance)
+        };
+        let ribbon = stroke(8, Paint::solid(Color::BLACK), "Patterned ribbon");
+        let calligraphic = stroke(9, paint, "3 pt. Round");
+        for (index, art) in [direct, instance, envelope, inline, ribbon, calligraphic].into_iter().enumerate() {
+            let pos = Affine::translate((10.0, 5.0 + 24.0 * index as f64));
+            let placed = place_brush_file(&mut d, &format!("rebased-mounted-pattern-{index}"), pos, (linked.clone(), art, frame));
+            d.insert(d.default_layer(), index, placed).unwrap();
+        }
+        let printed = printed_plate(&d, process_plate("Black"));
+        let pixels = vectorcraft_testkit::raster::render_artboard(&printed);
+        let sample = |row: u32| [12, 16, 20, 24].map(|x| pixels.over_white(x, 17 + 24 * row)[0] < 128);
+        let expected = sample(0);
+        assert_ne!(expected[0], expected[1], "the direct art shows both bands of the pattern");
+        for (row, kind) in [(1, "symbol"), (2, "envelope"), (3, "inline symbol"), (4, "art brush"), (5, "calligraphic brush")] {
+            assert_eq!(sample(row), expected, "{kind}: its pattern has the same phase as the direct art");
+        }
+    }
+
+    #[test]
+    fn repainted_brushes_apply_white_overprint_to_the_final_paint() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::Appearance;
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+        let mut d = Document::new(100.0, 100.0);
+        let background = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        d.insert(d.default_layer(), 0, background).unwrap();
+        let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        for (index, (name, source, final_paint, dy)) in
+            [("White to cyan", white.clone(), cyan.clone(), 0.0), ("Cyan to white", cyan.clone(), white.clone(), 30.0)].into_iter().enumerate()
+        {
+            let mut stroke = brush_line(d.alloc_id(), source, "3 pt. Round");
+            stroke.appearance.stroke_mut().unwrap().overprint = true;
+            let art = Node::group(d.alloc_id(), vec![Arc::new(stroke)]);
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+            let mut symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((0.0, dy)) });
+            symbol.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], stroke: Some(final_paint), ..Default::default() }];
+            d.insert(d.default_layer(), index + 1, symbol).unwrap();
+        }
+        let mut key = |paint, y| {
+            let mut stroke = brush_line(d.alloc_id(), paint, "3 pt. Round");
+            let style = stroke.appearance.stroke_mut().unwrap();
+            style.width = 1.0; // Keep the key and intermediate strokes from overlapping.
+            style.overprint = true;
+            stroke.transform(Affine::translate((0.0, y - 30.0)), false);
+            Arc::new(stroke)
+        };
+        let children = vec![key(white, 75.0), key(cyan, 95.0)];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        d.insert(d.default_layer(), 3, blend).unwrap();
+
+        for discard in [true, false] {
+            d.setup.discard_white_overprint = discard;
+            let printed = printed_plate(&d, process_plate("Black"));
+            let pixels = vectorcraft_testkit::raster::render_artboard(&printed);
+            let backdrop = pixels.over_white(5, 30);
+            assert_eq!(pixels.over_white(50, 30), backdrop, "the recolored cyan brush leaves the Black ink underneath");
+            assert_eq!(pixels.over_white(50, 60)[0] > 128, discard, "the recolored white brush knocks out only when requested");
+            assert_eq!(pixels.over_white(50, 75)[0] > 128, discard, "the white blend key knocks out only when requested");
+            assert_eq!(pixels.over_white(50, 80), backdrop, "cyan from the other blend key leaves the Black ink underneath");
+        }
+    }
+
+    #[test]
+    fn white_stroke_paint_does_not_knock_out_ink_from_an_uncolorized_brush() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
+        use vectorcraft_doc::Appearance;
+        let mut d = Document::new(100.0, 100.0);
+        let rectangle = |id, bounds, ink| Node::path(id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(ink), Paint::None, 0.0));
+        let background = rectangle(d.alloc_id(), Rect::new(0.0, 0.0, 100.0, 100.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        d.insert(d.default_layer(), 0, background).unwrap();
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let art = rectangle(d.alloc_id(), Rect::new(0.0, 0.0, 8.0, 8.0), cyan);
+        vectorcraft_brush::store(
+            &mut d,
+            &[
+                Brush {
+                    name: "Ribbon".into(),
+                    kind: BrushKind::Art(ArtBrush { art: art.clone(), colorization: Colorization::None, ..Default::default() }),
+                },
+                Brush { name: "Scatter".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) },
+            ],
+        );
+        for (index, name) in ["Ribbon", "Scatter"].into_iter().enumerate() {
+            let mut stroke = brush_line(d.alloc_id(), Paint::solid(Color::WHITE), name);
+            stroke.appearance.stroke_mut().unwrap().overprint = true;
+            stroke.transform(craft_geom::Affine::translate((0.0, 30.0 * index as f64)), false);
+            d.insert(d.default_layer(), index + 1, stroke).unwrap();
+        }
+        for (ink, dark) in [("Black", true), ("Cyan", false)] {
+            let settings = process_plate(ink);
+            let printed = printed_plate(&d, settings.clone());
+            let preview = crate::print::plate_document(&d, &settings, ink);
+            for (kind, doc) in [("PDF", &printed), ("preview", &preview)] {
+                let pixels = vectorcraft_testkit::raster::render_artboard(doc);
+                let backdrop = pixels.over_white(5, 30)[0];
+                assert_eq!(backdrop < 128, dark, "{kind} {ink}: background");
+                for y in [30, 60] {
+                    let darkest = (20..80).map(|x| pixels.over_white(x, y)[0]).min().unwrap();
+                    let lightest = (20..80).map(|x| pixels.over_white(x, y)[0]).max().unwrap();
+                    if dark {
+                        assert_eq!(lightest, backdrop, "{kind} {ink}: brush at y={y} preserves the backdrop");
+                    } else {
+                        assert!(darkest < 128, "{kind} {ink}: brush at y={y} lays down cyan");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painted_brush_clipping_paths_keep_overprinting() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::Appearance;
+
+        let white = Paint::solid(Color::gray(0.0));
+        let black = Paint::solid(Color::gray(1.0));
+        let backdrop = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 1.0));
+        let rectangle = |id, bounds, look| Node::path(id, shapes::rectangle(bounds), look);
+        let inked_fill = Appearance::basic(black.clone(), Paint::None, 0.0);
+        for (case, look, member, inked_edge, opacity) in [
+            ("unpainted", Appearance::default(), None, false, 1.0),
+            ("white fill", Appearance::basic(white.clone(), Paint::None, 0.0), None, false, 1.0),
+            ("inked fill", inked_fill.clone(), None, true, 1.0),
+            ("inked stroke", Appearance::basic(Paint::None, black.clone(), 2.0), None, true, 1.0),
+            ("translucent inked stroke", Appearance::basic(Paint::None, black.clone(), 2.0), None, true, 0.75),
+            ("unpainted compound", Appearance::default(), Some(inked_fill.clone()), false, 1.0),
+            ("white compound", Appearance::basic(white.clone(), Paint::None, 0.0), Some(inked_fill), false, 1.0),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            d.setup.discard_white_overprint = true;
+            let background = rectangle(d.alloc_id(), d.artboards[0].rect, Appearance::basic(backdrop.clone(), Paint::None, 0.0));
+            d.insert(d.default_layer(), 0, background).unwrap();
+            let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+            let cyan_patch = rectangle(d.alloc_id(), Rect::new(55.0, 10.0, 80.0, 50.0), Appearance::basic(cyan, Paint::None, 0.0));
+            d.insert(d.default_layer(), 1, cyan_patch).unwrap();
+            let bounds = Rect::new(0.0, 0.0, 8.0, 8.0);
+            let mut clip = if let Some(member) = member {
+                let child = rectangle(d.alloc_id(), bounds, member);
+                let mut compound =
+                    Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(child)], rule: craft_geom::FillRule::NonZero });
+                compound.appearance = look.into();
+                compound
+            } else {
+                rectangle(d.alloc_id(), bounds, look)
+            };
+            clip.set_clipping_path(true);
+            let body = rectangle(d.alloc_id(), bounds.inflate(0.0, -2.0), Appearance::basic(Paint::solid(Color::gray(0.25)), Paint::None, 0.0));
+            let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(body)], clip: true });
+            // Tints and Shades maps the light-gray body to the white key and keeps the black endpoint.
+            let brush = Brush {
+                name: "Clipped".into(),
+                kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::TintsAndShades, ..Default::default() }),
+            };
+            let mut stroke = brush_line(d.alloc_id(), white.clone(), &brush.name);
+            let style = stroke.appearance.stroke_mut().unwrap();
+            style.overprint = true;
+            style.opacity = opacity;
+            vectorcraft_brush::store(&mut d, &[brush]);
+            d.insert(d.default_layer(), 2, stroke).unwrap();
+
+            for ink in ["Black", "Cyan"] {
+                let settings = process_plate(ink);
+                let printed = printed_plate(&d, settings.clone());
+                let preview = crate::print::plate_document(&d, &settings, ink);
+                for (output, doc) in [("PDF", &printed), ("preview", &preview)] {
+                    let pixels = vectorcraft_testkit::raster::render_artboard(doc);
+                    assert!(pixels.over_white(5, 30)[0] < 128, "{output} {ink} {case}: the background prints");
+                    assert!(pixels.over_white(50, 30)[0] > 128, "{output} {ink} {case}: the white center knocks out");
+                    if inked_edge {
+                        assert!(pixels.over_white(65, 16)[0] < 128, "{output} {ink} {case}: the edge prints Black over Cyan");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paper_white_brushes_knock_out_only_with_discard_white_overprint() {
+        use craft_geom::{Affine, PathData, Rect, SubPath, shapes};
+        use vectorcraft_doc::{Appearance, NodeId, StrokeLayer};
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut d = Document::new(100.0, 100.0);
+        let background =
+            Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0));
+        d.insert(d.default_layer(), 0, background).unwrap();
+        let stroke = |id, y, paint: Color, brush: &str| {
+            let mut style = StrokeLayer::new(Paint::solid(paint), 2.0);
+            style.brush = Some(brush.into());
+            style.overprint = true;
+            Node::path(
+                id,
+                PathData::new(vec![SubPath::polyline(&[(10.0, y).into(), (90.0, y).into()], false)]),
+                Appearance { items: vec![AppearanceItem::Stroke(style)], ..Default::default() },
+            )
+        };
+        let white = stroke(d.alloc_id(), 20.0, Color::WHITE, "3 pt. Round");
+        let white_id = white.id;
+        d.insert(d.default_layer(), 1, white).unwrap();
+        let cyan = stroke(d.alloc_id(), 40.0, Color::cmyk(1.0, 0.0, 0.0, 0.0), "3 pt. Round");
+        d.insert(d.default_layer(), 2, cyan).unwrap();
+        let missing = stroke(d.alloc_id(), 60.0, Color::WHITE, "Missing");
+        d.insert(d.default_layer(), 3, missing).unwrap();
+        let linked = (Document::new(100.0, 100.0), stroke(NodeId(1), 80.0, Color::WHITE, "3 pt. Round"), bounds);
+        let placement = place_brush_file(&mut d, "white-overprint-brush", Affine::IDENTITY, linked);
+        d.insert(d.default_layer(), 4, placement).unwrap();
+
+        for discard in [false, true] {
+            d.setup.discard_white_overprint = discard;
+            let settings = process_plate("Black");
+            let plate = crate::print::plate_document(&d, &settings, "Black");
+            assert!(plate.node(white_id).unwrap().appearance.stroke().unwrap().overprint);
+            let pdf = crate::print(&d, &crate::PrintOptions { settings, ..Default::default() }).unwrap();
+            let imported = crate::import(&pdf.bytes).unwrap();
+            let pixels = vectorcraft_testkit::raster::render_artboard(&imported);
+            for y in [20, 60, 80] {
+                assert_eq!(pixels.over_white(50, y)[0] > 128, discard, "white stroke at y={y}");
+            }
+            assert!(pixels.over_white(50, 40)[0] < 32, "cyan has no Black ink and leaves the backdrop");
         }
     }
 

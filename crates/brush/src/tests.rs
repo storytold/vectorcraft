@@ -43,6 +43,44 @@ fn all_points(n: &Node, out: &mut Vec<Point>) {
 }
 
 #[test]
+fn mounted_brush_gradients_follow_the_output_origin_once() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+
+    let origin = Vec2::new(400.0, 800.0);
+    let tile = Rect::new(0.0, 0.0, 20.0, 8.0);
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]));
+    paint.pin(tile + origin);
+    let art = Node::path(NodeId(1), shapes::rectangle(tile), Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+    let doc = Document::new(100.0, 100.0);
+    let mut curved = BezPath::new();
+    curved.move_to((0.0, 10.0));
+    curved.curve_to((10.0, 15.0), (20.0, 15.0), (30.0, 10.0));
+    let straight = line(0.0, 10.0, 30.0, 10.0);
+    for (kind, path) in [
+        (BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }), &curved),
+        (BrushKind::Pattern(PatternBrush { side: art.clone(), ..Default::default() }), &curved),
+        (BrushKind::Pattern(PatternBrush { side: art, ..Default::default() }), &straight),
+    ] {
+        let brush = Brush { name: "Positioned".into(), kind };
+        let stroke = stroke(1.0);
+        let source = stroke_pieces(&doc, &brush, &(Affine::translate(origin) * path), &stroke);
+        let (rebased, _) = drawing_pieces_at(&doc, &brush, path, &stroke, None, origin);
+        assert!(!source.is_empty());
+        assert_eq!(source.len(), rebased.len());
+        for (source, rebased) in source.iter().zip(&rebased) {
+            let geom = |n: &Node| {
+                let Paint::Gradient(g) = &n.appearance.fill().unwrap().paint else { panic!("gradient fill") };
+                g.geom.unwrap()
+            };
+            let want = geom(source);
+            let got = geom(rebased);
+            assert!(got.start.distance(want.start - origin) < 1e-6, "gradient start: {got:?} vs {want:?}");
+            assert!(got.end.distance(want.end - origin) < 1e-6, "gradient end: {got:?} vs {want:?}");
+        }
+    }
+}
+
+#[test]
 fn calligraphic_vertical_nib_is_full_width_across_horizontal_stroke() {
     let out = stroke_pieces(&Document::new(1.0, 1.0), &calli(90.0, 20.0, 10.0), &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0));
     assert_eq!(out.len(), 1);
@@ -3494,15 +3532,55 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     let blob = ImageBlob::new("application/json", vec![4, 2]);
     prime(&original, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![]), frame));
     doc.images.insert(original.key.clone(), blob);
+    let mut host = calli(0.0, 100.0, 40.0);
+    host.name = "placed:lookup-mask/Pen 3".into();
+    let mut fallback = host.clone();
+    fallback.name = "Missing".into();
+    store(&mut doc, &[host.clone(), fallback]);
     crate::scope_placed_brushes(&mut doc);
     doc.mount_placed_resources([original.clone()]);
     doc.mount_placed_aliases(&doc.clone(), [(original.key, alias)]);
     let lookup = BrushLookup::default();
-    assert!(lookup.get(&doc, "3 pt. Round").is_some());
+    assert_eq!(lookup.get(&doc, &host.name).unwrap().kind, host.kind);
     assert!(lookup.mounted.borrow().is_empty(), "a host brush leaves both mounted libraries untouched");
-    let name = "placed:lookup-mask/Pen 3";
-    let brush = lookup.get(&doc, name).unwrap();
+
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some("Pen 3".into());
+    stroke.brush_placement = Some(Arc::from("lookup-mask"));
+    let brush = lookup.stroke(&doc, &stroke).unwrap();
     assert_eq!(brush.kind, large.kind);
-    assert!(Arc::ptr_eq(&brush, &lookup.get(&doc, name).unwrap()));
-    assert_eq!(lookup.mounted.borrow().keys().collect::<Vec<_>>(), [name], "only the requested brush is retained");
+    assert!(Arc::ptr_eq(&brush, &lookup.stroke(&doc, &stroke).unwrap()));
+    assert_eq!(lookup.mounted.borrow()["lookup-mask"].len(), 1, "only the requested brush is retained");
+
+    stroke.brush = Some("Missing".into());
+    assert!(lookup.stroke(&doc, &stroke).is_none(), "a missing linked brush cannot fall back to the host");
+    assert!(lookup.mounted.borrow()["lookup-mask"]["Missing"].is_none());
+    stroke.brush_placement = Some(Arc::from("missing-placement"));
+    assert!(lookup.stroke(&doc, &stroke).is_none());
+    stroke.brush_placement = None;
+    assert!(lookup.stroke(&doc, &stroke).is_some());
+}
+
+#[test]
+fn rebased_brushes_preserve_random_seeds() {
+    let d = Document::new(100.0, 100.0);
+    let p = line(5.0, 5.0, 95.0, 5.0);
+    let origin = craft_geom::Vec2::new(100_000.0, -20_000.0);
+    let remote = craft_geom::Affine::translate(origin) * p.clone();
+    let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(scatter) = &mut brush.kind else { panic!("scatter brush") };
+    scatter.scatter = (15.0, 100.0);
+    let at = |path, offset| drawing_pieces_at(&d, &brush, path, &stroke, None, offset).0;
+    let original = at(&remote, craft_geom::Vec2::ZERO);
+    let rebased = at(&p, origin);
+    let changed = at(&p, craft_geom::Vec2::ZERO);
+    assert!(!rebased.is_empty());
+    assert_eq!(original.len(), rebased.len());
+    assert_ne!(changed, rebased);
+    for (remote, local) in original.iter().zip(&rebased) {
+        let small = local.visual_bounds().unwrap().center();
+        let large = remote.visual_bounds().unwrap().center();
+        assert!(small.distance(large - origin) < 1e-7);
+    }
 }

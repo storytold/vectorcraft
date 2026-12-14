@@ -278,6 +278,16 @@ pub fn image_rows_overprint(n: &Node, discard_white: &DiscardWhite) -> bool {
 /// (Document Setup → Discard White Overprint) knocks out do so instead. A colorized image
 /// darkens as a whole ([`image_overprints_whole`], with the document's `images`).
 pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) {
+    darken_overprints_except(a, discard_white, images, &|_| false);
+}
+
+/// Apply [`darken_overprints`] while leaving deferred strokes' blends for the drawing stage.
+pub fn darken_overprints_except(
+    a: &mut Arc<Node>,
+    discard_white: &DiscardWhite,
+    images: &BTreeMap<String, ImageBlob>,
+    defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
+) {
     if !a.has_overprint() {
         return;
     }
@@ -286,7 +296,9 @@ pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images
     for it in &mut n.appearance.items {
         match it {
             crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
-            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
+            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {
+                l.blend = BlendMode::Darken;
+            }
             _ => {}
         }
     }
@@ -294,7 +306,7 @@ pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images
         n.blend = BlendMode::Darken;
     }
     for c in n.children_mut().into_iter().flatten() {
-        darken_overprints(c, discard_white, images);
+        darken_overprints_except(c, discard_white, images, defer_stroke);
     }
 }
 

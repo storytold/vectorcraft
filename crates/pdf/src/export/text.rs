@@ -138,6 +138,7 @@ impl Exporter<'_> {
                 let mut node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
                 node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                vectorcraft_doc::placed_document::rebase_materialized_art(&mut node, self.mounted_origin);
                 self.node(s, &node, page, true);
             }
             self.inline_depth -= 1;

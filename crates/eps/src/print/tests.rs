@@ -41,6 +41,69 @@ fn text(out: &EpsOutput) -> String {
 }
 
 #[test]
+fn postscript_print_resolves_brushes_in_their_own_document() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{BrushKind, find, store};
+    use vectorcraft_doc::placed_document::{PageBox, PlacedDocument, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo};
+
+    let name = "Shared nib";
+    let mut d = Document::new(200.0, 100.0);
+    let bounds = d.artboards[0].rect;
+    let brush = |size| {
+        let mut brush = find(&d, "3 pt. Round").unwrap();
+        brush.name = name.into();
+        let BrushKind::Calligraphic(nib) = &mut brush.kind else { panic!("expected a calligraphic nib") };
+        nib.size = size;
+        brush
+    };
+    let (host_brush, linked_brush) = (brush(6.0), brush(24.0));
+    store(&mut d, &[host_brush]);
+    let line = |id, y| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+        look.stroke_mut().unwrap().brush = Some(name.into());
+        Node::path(id, shapes::line((20.0, y).into(), (180.0, y).into()), look)
+    };
+    let host_stroke = line(d.alloc_id(), 20.0);
+    d.insert(d.default_layer(), 0, host_stroke).unwrap();
+    let placements = [("linked-nib", 50.0, std::slice::from_ref(&linked_brush)), ("missing-nib", 80.0, &[])];
+    for (i, (key, y, brushes)) in placements.into_iter().enumerate() {
+        let mut source = Document::new(200.0, 100.0);
+        store(&mut source, brushes);
+        let stroke = line(source.alloc_id(), y);
+        let art = Node::group(NodeId(0), vec![Arc::new(stroke)]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("brush.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: bounds.width(),
+            height: bounds.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), (source, art, bounds));
+        d.images.insert(key.into(), blob);
+        let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        d.insert(d.default_layer(), i + 1, node).unwrap();
+    }
+
+    let plan = vectorcraft_pdf::plan(&d, &vectorcraft_pdf::PrintOptions { postscript: true, ..Default::default() }).unwrap();
+    let sheet = PrintPage { size: (200.0, 100.0), place: Affine::IDENTITY, ..page(&plan.doc, None) };
+    let composite = print(&[sheet], &[0], &PrintJob::default()).unwrap();
+    let (_, black) = separation(&d, "Black", Level::Three);
+    for (what, output) in [("composite", composite), ("Black plate", black)] {
+        let back = crate::import(&output.bytes).unwrap().document;
+        let pixels = render_region(&back, bounds, 1.0);
+        let ink = |y| pixels.over_white(100, y)[0] < 200;
+        assert!(ink(21) && !ink(26), "{what}: the host keeps its narrower nib");
+        assert!(ink(56), "{what}: the linked stroke uses its wider nib");
+        assert!(ink(80) && !ink(81), "{what}: an unresolved linked nib falls back to a plain stroke");
+    }
+}
+
+#[test]
 fn pages_follow_dsc_and_repeat_for_copies() {
     let d = doc();
     let mark =

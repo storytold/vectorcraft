@@ -515,7 +515,7 @@ impl Exporter<'_> {
                     let within = self.symbol_nodes.saturating_add(most) <= self.symbol_limit;
                     let placed = within.then(|| {
                         vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
-                            let art = match map {
+                            let mut art = match map {
                                 Some(m) => m.place(art, doc),
                                 None => {
                                     let mut a = art.clone();
@@ -523,6 +523,7 @@ impl Exporter<'_> {
                                     a
                                 }
                             };
+                            vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, self.mounted_origin);
                             // As `most_placed`, placed art counts its opacity-mask art.
                             let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
                             (art, count)
@@ -549,7 +550,9 @@ impl Exporter<'_> {
             | NodeKind::Image(_) => {
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
-                        vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::expand_live_deep_mounted(self.doc, n))
+                        vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                            vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                        })
                     });
                     // The pieces draw the image as it is shown, under its color mask's key.
                     // The mask's alpha makes the pieces translucent where it is less than opaque.
@@ -577,7 +580,7 @@ impl Exporter<'_> {
         }
     }
 
-    /// Write the mounted art in the file's coordinates so its brush geometry is evaluated there.
+    /// Write mounted art at its local scale, rebased before converting geometry to f32.
     fn mounted_document(&mut self, s: &mut Surface, p: &vectorcraft_doc::PlacedDocument, page: Rect) {
         let Some(read) = self.doc.mounted_placement(p) else { return };
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
@@ -587,14 +590,16 @@ impl Exporter<'_> {
                 self.warn("placed artwork exceeded the live expansion limit");
                 return;
             }
-            if let Some((art, transform)) = p.mounted_art(self.doc)
+            if let Some((art, transform, origin)) = p.mounted_art(self.doc)
                 && writable(s, Affine::IDENTITY, p.bounds())
                 && in_range(&transform.as_coeffs())
                 && transform.determinant().abs() > 0.0
             {
                 let local_page = transform.inverse().transform_rect_bbox(page);
                 s.push_transform(&xf(transform));
+                let outer_origin = std::mem::replace(&mut self.mounted_origin, origin);
                 self.node(s, &art, local_page, false);
+                self.mounted_origin = outer_origin;
                 s.pop();
             }
         });
@@ -749,10 +754,10 @@ impl Exporter<'_> {
     }
 
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
-    /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken (not a paper
-    /// white one with Discard White Overprint).
+    /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
+    /// preparation has already applied Discard White Overprint to the source paint.
     pub(super) fn char_overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
-        if overprints && self.darken_overprints && !paint.is_none() && !self.discards_white(paint) {
+        if overprints && self.darken_overprints && !paint.is_none() && (self.brush_plate.is_some() || !self.discards_white(paint)) {
             s.push_blend_mode(krilla::blend::BlendMode::Darken);
             self.overprinting(s, overprints, paint, draw);
             s.pop();
@@ -1004,16 +1009,21 @@ impl Exporter<'_> {
     /// over all of it). False when it has no known brush.
     fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect) -> bool {
         let doc = self.doc;
-        let Some(b) = st.brush.as_deref().and_then(|name| self.brushes.get(doc, name)) else { return false };
-        let art = vectorcraft_brush::drawing_pieces(doc, &b, bp, st, self.brush_plate);
-        let blend_mode = vectorcraft_brush::drawing_blend(st, self.brush_plate);
+        let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let (art, blend_mode) = vectorcraft_brush::drawing_pieces_at(doc, &b, bp, st, self.brush_plate, self.mounted_origin);
         let mut pushes = 0;
         if blend_mode != BlendMode::Normal {
             s.push_blend_mode(blend(blend_mode));
             pushes += 1;
         }
         if st.opacity < 1.0 {
-            s.push_opacity(norm(st.opacity));
+            if self.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal {
+                // The individual brush paints blend against the plate below the stroke.
+                let alpha = constant_mask(s, page, st.opacity);
+                s.push_mask(alpha);
+            } else {
+                s.push_opacity(norm(st.opacity));
+            }
             pushes += 1;
         }
         for piece in &art {
@@ -1187,7 +1197,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 AppearanceItem::Fill(f) => &f.paint,
                 AppearanceItem::Stroke(st) if st.paint.is_none() || st.width <= 0.0 => continue,
                 AppearanceItem::Stroke(st) => {
-                    if st.brush.as_deref().is_some_and(|name| self.brushes.get(self.doc, name).is_some()) {
+                    if self.brushes.stroke(self.doc, st).is_some() {
                         return true;
                     }
                     &st.paint
