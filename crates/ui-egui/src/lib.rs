@@ -48,6 +48,7 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
+mod font_studio;
 mod frame_rate;
 mod free_transform;
 pub mod graphics;
@@ -112,7 +113,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -303,6 +304,10 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// The engine interaction each preview gesture in progress opened with its first preview.
+    pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
+    pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.

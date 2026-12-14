@@ -1,5 +1,5 @@
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
-use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
+use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
@@ -21,12 +21,36 @@ thread_local! {
     /// one per shadow or glow raster made ([`Renderer::shadow_raster`]) and per one drawn through a
     /// filter layer ([`Renderer::draw_shadow_filter`]).
     static SILHOUETTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// How many path effects' painted bounds are measured again in the drawing stage.
+    static SHAPE_BOUNDS_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`SILHOUETTES`] of this thread.
 #[cfg(test)]
 pub(crate) fn silhouettes() -> u64 {
     SILHOUETTES.get()
+}
+
+#[cfg(test)]
+pub(super) fn shape_bounds_measures() -> usize {
+    SHAPE_BOUNDS_MEASURES.get()
+}
+
+fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
+    #[cfg(test)]
+    SHAPE_BOUNDS_MEASURES.set(SHAPE_BOUNDS_MEASURES.get() + 1);
+    drawn_bounds(symbols, node)
+}
+
+/// The path and its paints supply the geometry. Brush art, plug-ins and 3D use other inputs.
+fn keeps_painted_bounds(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && (effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects::has_geometry(i.effects())))
+        && !vectorcraft_brush::has_brush(n)
+        && !effects::has_plugin_effect(n)
+        && !effects::has_revolve(n)
+        && !effects::has_solid(n)
 }
 
 /// Adds one to [`SILHOUETTES`].
@@ -256,8 +280,11 @@ impl Renderer {
         f: &Frame,
         fx: &RasterFx,
         reach: Rect,
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
+        use vectorcraft_doc::color::BlendMode;
+
         let (mode, opacity, dx, dy, blur, color, darkness) = match fx {
             RasterFx::DropShadow { mode, opacity, dx, dy, blur, color, darkness } => (*mode, *opacity, *dx, *dy, *blur, *color, *darkness),
             RasterFx::OuterGlow { mode, opacity, blur, color } => (*mode, *opacity, 0.0, 0.0, *blur, *color, None),
@@ -270,9 +297,11 @@ impl Renderer {
         // The offset moves the content rather than the filter: vello_cpu drops layer content
         // that lies entirely outside the viewport before filtering.
         let reach = reach + Vec2::new(dx, dy);
+        let plain = matches!(mode, BlendMode::Normal | BlendMode::Multiply) && matches!(fx, RasterFx::DropShadow { darkness: None, .. });
+        let reach = if only_effect && plain { FilterReach::PlainDropShadow(reach) } else { FilterReach::Spreads(reach) };
         #[cfg(test)]
         note_silhouette();
-        self.with_filters(ctx, f, FilterReach::Spreads(reach), blur, Some((mode, opacity)), |r, c, fr, comp| {
+        self.with_filters(ctx, f, reach, blur, Some((mode, opacity)), |r, c, fr, comp| {
             c.set_transform(fr.view);
             c.push_layer(None, comp.map(|m| blend_mode(m.0)), comp.map(|m| m.1), None, Some(filter));
             let ink = darkness.map_or(fr.ink, |d| fr.ink.darkened(d));
@@ -364,7 +393,14 @@ impl Renderer {
                 Some(e) if Arc::ptr_eq(&e.node, &o) => e,
                 _ => {
                     let (g, carry) = effected_path_carrying(f.symbols.document(), n, bp);
-                    FxGeom { g: Arc::new(g), carried: carried(n, &carry), items: vec![None; n.appearance.items.len()], node: o, stamp }
+                    FxGeom {
+                        g: Arc::new(g),
+                        carried: carried(n, &carry),
+                        items: vec![None; n.appearance.items.len()],
+                        painted_bounds: None,
+                        node: o,
+                        stamp,
+                    }
                 }
             };
             (key, FxGeom { stamp, ..e })
@@ -377,7 +413,7 @@ impl Renderer {
             }
         };
         let paints = carried.as_deref().unwrap_or(n);
-        self.draw_shape_fx_geom(ctx, f, n, paints, &g, rule, cached.as_mut().map(|(_, e)| &mut e.items));
+        self.draw_shape_fx_geom(ctx, f, n, paints, &g, rule, cached.as_mut().map(|(_, e)| e));
         if let Some((key, e)) = cached {
             self.fx_geom.insert(key, e);
         }
@@ -438,7 +474,7 @@ impl Renderer {
         }
     }
 
-    /// [`Self::draw_shape_fx`] on the effected geometry `g`, with the items' cached geometry:
+    /// [`Self::draw_shape_fx`] on the effected geometry `g`, with its geometry and bounds cache:
     /// `paints` is `n` with the fills and strokes it paints.
     #[allow(clippy::too_many_arguments)]
     fn draw_shape_fx_geom(
@@ -449,7 +485,7 @@ impl Renderer {
         paints: &Node,
         g: &BezPath,
         rule: FillRule,
-        items: Option<&mut Vec<Option<ItemGeom>>>,
+        mut cached: Option<&mut FxGeom>,
     ) {
         if g.elements().is_empty() {
             return;
@@ -464,17 +500,31 @@ impl Renderer {
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
-        let bounds = rasterize_bounds(f.symbols, n, &rfx);
-        // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
-        let reach = bounds.map_or(reach, |b| reach.union(b));
-        // Object filters also cover paint moved or spread by fill and stroke effects.
-        let reach = if rfx.is_empty() { reach } else { drawn_bounds(f.symbols, n).map_or(reach, |b| reach.union(b)) };
+        // Object filters cover paint moved or spread by fill and stroke effects. Rasterize also
+        // uses the same painted bounds for its image.
+        let (bounds, drawn) = if rfx.is_empty() {
+            (None, None)
+        } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
+            let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
+            let drawn = match cache.painted_bounds {
+                Some((at, bounds)) if at == ppi => bounds,
+                _ => {
+                    let bounds = measure_shape_bounds(f.symbols, n);
+                    cache.painted_bounds = Some((ppi, bounds));
+                    bounds
+                }
+            };
+            (drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)))), drawn)
+        } else {
+            (rasterize_bounds(f.symbols, n, &rfx), measure_shape_bounds(f.symbols, n))
+        };
+        let reach = bounds.into_iter().chain(drawn).fold(reach, |acc, b| acc.union(b));
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
         let content = Content { node: n, owner: None, cache: Some(slot), reach, object: reach, outline: Some((g, rule)), bounds, kept };
-        let mut items = items;
-        self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
+        let mut items = cached.map(|cache| &mut cache.items);
+        self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
     }
 
@@ -634,7 +684,7 @@ impl Renderer {
                     bounds,
                     kept: None,
                 };
-                self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
+                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_fx_art(ctx, f, a, &art),
@@ -914,6 +964,7 @@ impl Renderer {
         f: &Frame,
         content: &Content,
         rfx: &[RasterFx],
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
         if !rfx.is_empty() && f.reject_patch() {
@@ -1017,7 +1068,7 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                 };
-                self.raster_fx(ctx, f, &outer, after, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, paint));
+                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept)
                     && shared.image.borrow().is_none()
@@ -1066,7 +1117,7 @@ impl Renderer {
                                 r.stats.moved += usize::from(s.moved);
                                 r.draw_shadow(c, s, to);
                             }
-                            None => r.draw_shadow_filter(c, fr, fx, reach, paint),
+                            None => r.draw_shadow_filter(c, fr, fx, reach, false, paint),
                         }
                     }
                     paint(r, c, fr);
@@ -1083,7 +1134,7 @@ impl Renderer {
         for (fx, s) in made.iter().rev() {
             match s {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
-                None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
+                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, paint),
             }
         }
         if let Some(f) = shadows_only {
@@ -1350,7 +1401,7 @@ mod tests {
         let fx =
             RasterFx::DropShadow { mode: BlendMode::Normal, opacity: 0.5, dx: 40.0, dy: 0.0, blur: 0.0, color: Color::BLACK, darkness: Some(0.25) };
         let source = Rect::new(10.0, 10.0, 30.0, 30.0);
-        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, &mut |_, c, f| {
+        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, true, &mut |_, c, f| {
             c.set_transform(f.view);
             c.set_paint(f.ink.color(&Color::rgb(0.8, 0.4, 0.2), 1.0));
             c.fill_rect(&source);

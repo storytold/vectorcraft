@@ -44,6 +44,11 @@ use crate::toolbar::Owner;
 pub(crate) const CANVAS: &str = "canvas";
 /// The narrowest a panel other than the canvas is drawn, docked or floating.
 pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
+/// The panels that show rows of a list above a footer of buttons.
+pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
+/// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
+/// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
+pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -241,6 +246,7 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    crate::panels::properties::cancel_inactive_focus(app);
 }
 
 /// Do the panels show: neither Tab nor Shift+Tab hides them in the main window, as its shell's
@@ -585,7 +591,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
 }
 
 /// The tab in front of the group that holds `panel` in a dock column collapsed to icons.
-fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
+pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout)
         .into_iter()
         .filter(|column| column.iconic)
@@ -1291,10 +1297,12 @@ impl PanelSpecs<String> for Specs {
         if panel == CANVAS {
             return spec.canvas();
         }
-        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide.
+        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide, and a
+        // list panel at least LIST_PANEL_MIN_HEIGHT tall.
+        let height = if LIST_PANELS.contains(&panel.as_str()) { LIST_PANEL_MIN_HEIGHT } else { 0.0 };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
-            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, 0.0))),
+            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, height))),
         };
         let icon = crate::state::rail_panel(panel)
             .map(|p| p.2)
@@ -1366,10 +1374,12 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
-        let Some(panel) = panels.get(active).filter(|p| sizes::has_sizes(p)) else { return };
-        // The command has no menu item, so its label comes from here: the button and its tooltip are named by it.
+        let Some(panel) = panels.get(active) else { return };
+        let Some((enabled, tooltip)) = sizes::button(self.app, panel) else { return };
         IconButton::command(IconId::new("dc-cycle-sizes"), CommandRef::with_params("window.panel.cycleOptions", json!({"panel": panel})))
             .label(tl!("Cycle Display Sizes"))
+            .enabled(enabled)
+            .tooltip(tooltip)
             .show(ui);
     }
 

@@ -45,6 +45,23 @@ fn settings(v: serde_json::Value) -> PrintSettings {
     serde_json::from_value(v).unwrap()
 }
 
+#[test]
+fn canceled_print_returns_no_pdf_and_the_next_print_succeeds() {
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || print(&d, &PrintOptions::default()));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    let plans = [false, true].map(|postscript| {
+        let opts = PrintOptions { postscript, ..Default::default() };
+        let result = vectorcraft_doc::cancel::scope(&token, None, || plan(&d, &opts));
+        matches!(result, Err(PdfError::Cancelled))
+    });
+    assert_eq!(plans, [true, true]);
+    let report = print(&d, &PrintOptions::default()).unwrap();
+    assert!(!report.bytes.is_empty());
+}
+
 fn job(d: &Document, v: serde_json::Value) -> PrintReport {
     let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, ..Default::default() };
     print(d, &opts).unwrap()
@@ -99,7 +116,7 @@ fn defaults_and_json() {
     // Every field is optional.
     let s = settings(json!({"scaling": "tileFull", "placement": {"origin": "topLeft"}, "color": {"intent": "perceptual"}}));
     assert_eq!((s.scaling, s.placement.origin, s.copies), (PrintScaling::TileFull, Origin::TopLeft, 1));
-    for bad in [json!({"copies": 0}), json!({"scale": {"width": 0}}), json!({"media": "custom", "width": 10}), json!({"marks": {"weight": 9}})] {
+    for bad in [json!({"copies": 0}), json!({"scale": {"width": 0}}), json!({"media": "custom", "width": 2}), json!({"marks": {"weight": 9}})] {
         assert!(matches!(settings(bad.clone()).check(), Err(PdfError::BadSetting(_))), "{bad}");
     }
     assert_eq!(Media::A4.size().map(|(w, h)| (w.round(), h.round())), Some((595.0, 842.0)));
@@ -194,6 +211,40 @@ fn japanese_paper_sizes() {
         assert_eq!(p.len(), 1, "{media}");
         assert!((p[0].0.0 - w).abs() < 0.01 && (p[0].0.1 - h).abs() < 0.01, "{media}: {:?}, not {w} × {h}", p[0].0);
     }
+}
+
+#[test]
+fn a_custom_paper_smaller_than_an_inch_prints() {
+    // 25 mm label stock: about 70.9 pt a side.
+    let label = 25.0 * 72.0 / 25.4;
+    let custom = |w: f64, h: f64| json!({"media": "custom", "width": w, "height": h});
+    assert!(settings(custom(label, label)).check().is_ok());
+    assert!(settings(custom(MIN_PAPER_SIDE, MAX_PAPER_SIDE)).check().is_ok(), "both ends of the range");
+    for (w, h) in [(MIN_PAPER_SIDE - 0.1, label), (label, MIN_PAPER_SIDE - 0.1), (0.0, label), (label, MAX_PAPER_SIDE + 1.0)] {
+        assert!(matches!(settings(custom(w, h)).check(), Err(PdfError::BadSetting(_))), "{w} × {h}");
+    }
+    // A 20 mm artboard prints at full size on one label, and the printed page is the label.
+    let side = 20.0 * 72.0 / 25.4;
+    let d = doc(side, side, &[(Rect::new(0.0, 0.0, side, side), rgb(1.0, 0.0, 0.0))]);
+    let pv = preview(&d, &settings(custom(label, label))).unwrap();
+    assert_eq!(pv.sheets.len(), 1);
+    let sheet = &pv.sheets[0];
+    assert!((sheet.width - label).abs() < 1e-9 && (sheet.height - label).abs() < 1e-9, "{} × {}", sheet.width, sheet.height);
+    assert_eq!(sheet.scale, [100.0, 100.0]);
+    let p = pages(&job(&d, custom(label, label)).bytes);
+    assert_eq!(p.len(), 1);
+    assert!((p[0].0.0 - label).abs() < 0.01 && (p[0].0.1 - label).abs() < 0.01, "{:?}", p[0].0);
+    assert_eq!(p[0].1.len(), 1, "the artboard's square: {:?}", p[0].1);
+    // Copies per sheet fit 30 pt art two across and two down on the label.
+    let small = doc(30.0, 30.0, &[(Rect::new(0.0, 0.0, 30.0, 30.0), rgb(0.0, 0.0, 1.0))]);
+    let mut set = custom(label, label);
+    set["copiesPerSheet"] = json!(true);
+    let pv = preview(&small, &settings(set)).unwrap();
+    assert_eq!(pv.sheets[0].copies.len(), 4, "{:?}", pv.sheets[0].copies);
+    // A margin wider than half the label leaves no room to print, as on larger paper.
+    let mut set = custom(label, label);
+    set["margin"] = json!(36);
+    assert!(matches!(preview(&d, &settings(set)), Err(PdfError::BadSetting(_))));
 }
 
 #[test]
@@ -1506,5 +1557,59 @@ fn non_subset_font_choices_report_pdf_subset_output() {
         assert_eq!(note(&preview(&d, &settings(v.clone())).unwrap().setting_notes), want, "{fonts}");
         let plan = plan(&d, &PrintOptions { settings: settings(v), postscript: true, ..Default::default() }).unwrap();
         assert!(note(&plan.setting_notes).is_empty(), "{fonts}: {:?}", plan.setting_notes);
+    }
+}
+
+#[test]
+fn ppd_region_fit_matches_square_paper_layout_and_rejects_blocked_area() {
+    let doc = Document::new(300.0, 200.0);
+    let region = Rect::new(0.0, 0.0, 300.0, 200.0);
+    for orientation in [Orientation::Portrait, Orientation::Landscape] {
+        for transverse in [false, true] {
+            let set = PrintSettings {
+                media: Media::Custom,
+                width: 600.0,
+                height: 600.0,
+                auto_rotate: false,
+                orientation,
+                transverse,
+                imageable: Some([10.0, 20.0, 30.0, 40.0]),
+                scaling: PrintScaling::Fit,
+                ..Default::default()
+            };
+            let scale = crate::print_region_scale(&doc, &set, region).unwrap();
+            let turned = (orientation == Orientation::Landscape) != transverse;
+            let width = if turned { 540.0 } else { 560.0 };
+            let height = if turned { 560.0 } else { 540.0 };
+            // Transverse turns the printable rectangle back into the artwork's coordinates.
+            let (w, h) = if transverse { (height, width) } else { (width, height) };
+            assert!((scale.0 - (w / 300.0_f64).min(h / 200.0_f64)).abs() < 1e-9);
+            let blocked = PrintSettings { imageable: Some([600.0; 4]), ..set };
+            assert!(crate::print_region_scale(&doc, &blocked, region).is_none());
+        }
+    }
+}
+
+#[test]
+fn ppd_square_layout_rotates_edges_for_orientation_and_transverse() {
+    let doc = Document::new(300.0, 200.0);
+    for (orientation, transverse, expected) in [
+        (Orientation::Portrait, false, [10.0, 20.0, 570.0, 560.0]),
+        (Orientation::Landscape, false, [40.0, 10.0, 580.0, 570.0]),
+        (Orientation::Portrait, true, [40.0, 10.0, 580.0, 570.0]),
+        (Orientation::Landscape, true, [10.0, 20.0, 570.0, 560.0]),
+    ] {
+        let set = PrintSettings {
+            media: Media::Custom,
+            width: 600.0,
+            height: 600.0,
+            auto_rotate: false,
+            orientation,
+            transverse,
+            imageable: Some([10.0, 20.0, 30.0, 40.0]),
+            ..Default::default()
+        };
+        let pv = crate::preview(&doc, &set).unwrap();
+        assert_eq!(pv.sheets[0].imageable, expected, "{orientation:?}, {transverse}");
     }
 }

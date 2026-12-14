@@ -199,6 +199,71 @@ fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
     }
 }
 
+/// Scattered screening follows its spread and seed and not the shape or the angle; the command and
+/// the live effect refuse settings out of range, given with any screening, and leave the document as
+/// it was; a saved effect draws the same dots after it is opened again.
+#[test]
+fn halftone_takes_scattered_screening_and_refuses_bad_values() {
+    let scattered = dots_of(json!({"frequency": 18, "screening": "scattered"}));
+    let defaults = json!({"frequency": 18, "screening": "Scattered", "spread": 50, "seed": 0, "shape": "square", "angle": 10});
+    assert_eq!(dots_of(defaults), scattered);
+    assert_eq!(dots_of(json!({"frequency": 18, "screening": "scattered", "spread": null, "seed": null})), scattered);
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let nulls = json!({"screening": "scattered", "spread": null, "seed": null});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": nulls})).unwrap();
+    let applied = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(applied, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"spread": 70, "seed": 12}})).unwrap();
+    let changed = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(changed, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.7, seed: 12 });
+    s.execute("effect.setParams", &json!({"index": 0, "params": nulls})).unwrap();
+    let live = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(live, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });
+    assert_ne!(dots_of(json!({"frequency": 18})), scattered);
+    assert_ne!(dots_of(json!({"frequency": 18, "screening": "scattered", "seed": 1})), scattered);
+    assert_ne!(dots_of(json!({"frequency": 18, "screening": "scattered", "spread": 90})), scattered);
+    for bad in [
+        json!({"screening": "scattered", "spread": 100.5}),
+        json!({"screening": "scattered", "spread": "50"}),
+        json!({"screening": "am", "spread": -1}),
+        json!({"screening": "scattered", "seed": 1.5}),
+        json!({"screening": "scattered", "seed": -1}),
+        json!({"screening": "scattered", "seed": 1_000_000}),
+        json!({"seed": "1"}),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(matches!(s.execute("object.vectorHalftone", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+        assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"screening": "scattered"}})).unwrap();
+        let applied = s.doc().unwrap().doc.clone();
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
+        assert_eq!(node(&s, id).appearance.effects[0].params["screening"], json!("scattered"));
+    }
+}
+
+/// A live scattered halftone keeps its settings in a saved file and expands to the same dots when
+/// the file is opened again.
+#[test]
+fn scattered_halftone_draws_the_same_dots_after_reopening() {
+    use vectorcraft_render::effects::addons::halftone::halftone_art;
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let params = json!({"frequency": 18, "screening": "scattered", "spread": 70, "seed": 12, "mode": "cmyk"});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let art = |d: &vectorcraft_doc::Document| halftone_art(d, d.node(id).unwrap()).expect("dots");
+    let dots = art(doc);
+    assert!(dots.children().is_some_and(|c| c.len() == 2), "magenta and yellow");
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    assert_eq!(reopened.node(id).unwrap().appearance.effects, doc.node(id).unwrap().appearance.effects);
+    assert_eq!(art(&reopened), dots);
+}
+
 /// Null screening values use their defaults when applying and editing a live effect.
 #[test]
 fn halftone_effect_null_screening_uses_defaults() {
@@ -241,11 +306,14 @@ fn halftone_refuses_a_param_of_the_wrong_type() {
         assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
         assert!(s.doc().unwrap().doc.node(id).is_some());
     }
-    // Null stands for an omitted value.
+    // A null is refused; every value left out takes its default.
     let mut s = session();
     red_rect(&mut s);
+    assert!(s.execute("object.vectorHalftone", &json!({"frequency": null})).is_err());
+    assert!(s.execute("object.vectorHalftone", &json!({})).is_ok());
+    // Saved steps still accept null optional values as defaults.
     let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null, "screening": null, "minDot": null});
-    assert!(s.execute("object.vectorHalftone", &p).is_ok());
+    assert!(s.replay("object.vectorHalftone", &p).is_ok());
 }
 
 /// A hole smaller than one cell stays clear in both forms of halftone output. Disabling

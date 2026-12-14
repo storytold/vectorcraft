@@ -12,7 +12,7 @@ use craft_pathops::BoolOp;
 use kurbo::{BezPath, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
-use super::{StrokePieces, aligned_width, is_closed, line_outline, stroke_pieces};
+use super::{StrokePieces, aligned_width, is_closed, line_outline, outline_by, plain_outline, stroke_pieces};
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
 pub const OUTLINE_TOL: f64 = 0.01;
@@ -103,6 +103,8 @@ impl Written {
 /// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, as on the
 /// canvas: the line (width profile, dashes, caps, joins) united with the arrowheads, and kept
 /// inside or outside a closed path for inside or outside alignment. Brushes are not drawn.
+/// A body too complex to unite uses kurbo's outline for a constant-width stroke, and only the
+/// arrowheads are united if the body region remains empty.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
         return PathData::default();
@@ -110,9 +112,28 @@ pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Path
     let bp = path.to_bezpath();
     let closed = is_closed(&bp);
     let pieces = stroke_pieces(&bp, st);
-    let mut parts = vec![line_outline(&pieces.line, st, aligned_width(st, closed), OUTLINE_TOL)];
-    parts.extend(pieces.heads.into_iter().map(|h| h.outline));
-    let region = craft_pathops::stroke_region(&parts);
+    let width = aligned_width(st, closed);
+    let mut body = [line_outline(&pieces.line, st, width, OUTLINE_TOL)];
+    let has_body = !body[0].elements().is_empty();
+    let mut region = craft_pathops::stroke_region(&body);
+    if region.is_empty() && st.profile.is_none() && has_body {
+        // Tens of thousands of tight turns in one path are more than `stroke_region` takes: it
+        // returns nothing. `plain_outline` gives far fewer points, and leaves out a closed loop's
+        // inner contour when the stroke is wider than the loop.
+        body[0] = outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL);
+        region = craft_pathops::stroke_region(&body);
+    }
+    let heads: Vec<BezPath> = pieces.heads.into_iter().map(|h| h.outline).collect();
+    if !heads.is_empty() {
+        if region.is_empty() {
+            region = craft_pathops::stroke_region(&heads);
+        } else {
+            // The body is already one clean region: unite that with the heads, not its raw outline.
+            let mut parts = vec![region.to_bezpath()];
+            parts.extend(heads);
+            region = craft_pathops::stroke_region(&parts);
+        }
+    }
     match st.align {
         StrokeAlign::Inside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Intersect),
         StrokeAlign::Outside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Difference),

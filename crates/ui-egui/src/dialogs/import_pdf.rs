@@ -41,10 +41,11 @@ use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbSize;
-use craft::ui::patterns::form_dialogs::{FormDialog, PasswordDialog, PasswordPurpose};
+use craft::ui::patterns::form_dialogs::{FormDialog, PasswordFields, PasswordWords};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::Revision;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
+use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
@@ -128,18 +129,19 @@ pub(super) fn render_preview(
     ctx: &egui::Context,
     doc: &vectorcraft_engine::doc::Document,
 ) -> Option<Arc<egui::ColorImage>> {
-    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc)
+    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc, true)
 }
 
 fn render_page_preview(
     renderer: &mut vectorcraft_render::Renderer,
     pixels_per_point: f32,
     doc: &vectorcraft_engine::doc::Document,
+    white: bool,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
     let px = PREVIEW_PX * pixels_per_point as f64;
     let scale = px / region.width().max(region.height()).max(1.0);
-    let img = renderer.render_region_words(doc, region, scale, true);
+    let img = renderer.render_region_words(doc, region, scale, white);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
 }
 
@@ -150,6 +152,7 @@ struct State {
     place: Option<Value>,
     name: String,
     path: Option<String>,
+    open_in_background: bool,
     file: Arc<DialogFile>,
     page_count: usize,
     /// The page shown (1-based).
@@ -335,15 +338,31 @@ pub(super) struct ImportPdfDialog {
     preview: Option<(Revision, Option<Arc<egui::ColorImage>>)>,
     /// One preview at a time. Page changes coalesce while the worker finishes.
     pending_preview: Option<(Revision, std::sync::mpsc::Receiver<Option<Arc<egui::ColorImage>>>)>,
+    /// The password being edited, kept out of dialog inspection until submitted.
+    password_input: String,
     /// Why the last password did not open the file.
     password_error: Option<String>,
     /// The OK the pump has not answered.
     held: HeldAnswer<State>,
+    /// The waiting picker batch can be canceled without confirming this file.
+    cancel_batch_available: bool,
+    cancel_batch: bool,
 }
 
 impl ImportPdfDialog {
-    fn new(s: State) -> Self {
-        ImportPdfDialog { id: dialog_id(KIND), s, preview: None, pending_preview: None, password_error: None, held: HeldAnswer::new() }
+    fn new(s: State, cancel_batch_available: bool) -> Self {
+        let password_input = s.password.clone();
+        ImportPdfDialog {
+            id: dialog_id(KIND),
+            s,
+            preview: None,
+            pending_preview: None,
+            password_input,
+            password_error: None,
+            held: HeldAnswer::new(),
+            cancel_batch_available,
+            cancel_batch: false,
+        }
     }
 
     /// The preview to render next: the revision of the shown page, crop and text, when the stored one differs.
@@ -373,6 +392,8 @@ impl ImportPdfDialog {
     /// OK: unlocks a locked file (and shows its pages when it has several), else holds the values for the pump.
     fn ok(&mut self) {
         if self.s.locked {
+            self.s.password.clone_from(&self.password_input);
+            self.password_input.clear();
             match self.s.unlock() {
                 Err(e) => {
                     self.password_error = Some(e);
@@ -391,20 +412,32 @@ impl ImportPdfDialog {
 
     fn show_locked(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
         let file_name = std::path::Path::new(&self.s.name).file_name().map_or(self.s.name.clone(), |f| f.to_string_lossy().into_owned());
-        let mut dialog = PasswordDialog::new(PasswordPurpose::open(file_name));
-        if let Some(error) = &self.password_error {
-            dialog = dialog.error(Label::from(error.clone()));
+        let env = Env::of(ui);
+        let words = env.words::<PasswordWords>();
+        let message = words.open_message.fill(&[("name", file_name.as_str())]);
+        let error = self.password_error.clone().map(Label::from);
+        let waiting = self.held.is_waiting();
+        let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
+        let out = FormDialog::new(words.open_title.clone(), Bind::bound(&mut self.password_input))
+            .ok_label(words.open.clone())
+            .ok_enabled(!waiting)
+            .accept_stays_open(true)
+            .alt_resets(false)
+            .extra_buttons(extra)
+            .shaped(|dialog| dialog.title_icon(IconId::new("lock")))
+            .show(ui, |ui, _, password| {
+                Text::new(message.clone()).show(ui);
+                PasswordFields::new(words.password.clone(), Bind::bound(password)).bare(true).error(error.clone()).show(ui).valid
+            });
+        if out.closed.is_some() {
+            return Some(DialogResult::Cancel);
         }
-        let out = dialog.show(ui);
-        match (out.answer, out.closed) {
-            (Some(answer), _) => {
-                self.s.password = answer.secret.expose().to_string();
-                self.ok();
-                None
-            }
-            (None, Some(_)) => Some(DialogResult::Cancel),
-            (None, None) => None,
+        match out.picked {
+            Some(0) => self.ok(),
+            Some(2) => self.cancel_batch = true,
+            _ => {}
         }
+        None
     }
 
     fn show_pages(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
@@ -413,13 +446,21 @@ impl ImportPdfDialog {
         let preview = self.preview.as_ref().and_then(|(revision, image)| Some((*revision, image.clone()?)));
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
-        let out =
-            FormDialog::new(title, Bind::bound(&mut self.s)).ok_enabled(!waiting).accept_stays_open(true).alt_resets(false).show(ui, |ui, _, s| {
+        let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
+        let out = FormDialog::new(title, Bind::bound(&mut self.s))
+            .ok_enabled(!waiting)
+            .accept_stays_open(true)
+            .alt_resets(false)
+            .extra_buttons(extra)
+            .show(ui, |ui, _, s| {
                 pages_body(ui, s, preview.as_ref(), token, refusal.as_ref());
                 true
             });
         if self.held.refusal().is_some_and(|(_, refused)| *refused != self.s) {
             self.held.clear_refusal();
+        }
+        if out.picked == Some(2) {
+            self.cancel_batch = true;
         }
         if out.closed.is_some() {
             return Some(DialogResult::Cancel);
@@ -468,7 +509,11 @@ impl StackDialog for ImportPdfDialog {
     }
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
-        self.s.set_field(field, value)
+        self.s.set_field(field, value)?;
+        if field == "password" {
+            self.password_input.clone_from(&self.s.password);
+        }
+        Ok(())
     }
 }
 
@@ -593,6 +638,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         place: None,
         name: name.to_string(),
         path,
+        open_in_background: place.is_none() && app.opening.queued_in_background,
         file: DialogFile::new(bytes.to_vec()),
         page_count: pages,
         page: 1,
@@ -639,7 +685,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         }
         state.place = Some(rest);
     }
-    dialogs.with(|host| host.open(ImportPdfDialog::new(state)));
+    let cancel_batch_available = state.place.is_none() && !app.opening.queued.is_empty();
+    dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
     true
 }
 
@@ -758,7 +805,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {
-        let mut p = json!({"password": s.password(), "textAs": s.text_as.id()});
+        let mut p = json!({"textAs": s.text_as.id()});
+        if let Some(pw) = s.password() {
+            p["password"] = json!(pw);
+        }
         // A box left as it starts ([`opening_crop`]) is not named: a file with editing data then
         // opens on its trim boxes, from its editing layers where it can, as without the dialog.
         if s.crop != s.start_crop {
@@ -780,7 +830,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_then(app, path, s.file.bytes.clone(), p, then);
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, s.open_in_background, then);
             return Ok(());
         }
         return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
@@ -794,8 +844,14 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
     let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
-    let (doc, _) = fileio::page_document(&s.file.bytes, s.page().saturating_sub(1), &opts).ok()?;
-    render_page_preview(renderer, pixels_per_point, &doc)
+    let page = s.page().saturating_sub(1);
+    let doc = if s.place.is_some() {
+        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
+    } else {
+        fileio::page_document(&s.file.bytes, page, &opts).ok()?.0
+    };
+    let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &s.file.bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
+    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
 }
 
 /// The host pump: judges the OK the dialog holds (opening or placing the file; a refusal keeps the dialog open with
@@ -804,6 +860,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // PLAN: wg.A17's `open_held` / `HoldsOk` are not visible; the dialog's own `take_ok` / `answer_ok` through the
     // host stand in for them.
     let Some(dialogs) = app.dialogs() else { return };
+    let cancel_batch = dialogs.with(|host| {
+        let Some(dialog) = host.get_mut::<ImportPdfDialog>() else { return false };
+        dialog.cancel_batch_available = dialog.s.place.is_none() && !app.opening.queued.is_empty();
+        std::mem::take(&mut dialog.cancel_batch)
+    });
+    if cancel_batch {
+        let _ = app.run("file.cancelOpen", json!({}));
+        dialogs.with(|host| {
+            host.cancel_by_id(ctx, dialog_id(KIND));
+        });
+        return;
+    }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
         let answer = confirm(app, &held).map_err(Label::from);
         dialogs.with(|host| {
@@ -854,5 +922,66 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.set_preview(revision, image);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn place_previews_the_selected_editable_ai_artboard() {
+        let mut doc = vectorcraft_engine::doc::Document::new(100.0, 100.0);
+        doc.artboards.push(vectorcraft_engine::doc::Artboard {
+            id: 2,
+            name: "Second artboard".into(),
+            rect: craft_geom::Rect::new(150.0, 0.0, 250.0, 100.0),
+            ..doc.artboards[0].clone()
+        });
+        doc.artboards[0].color = Some(vectorcraft_color::Color::rgb8(25, 200, 75));
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        for (x, width, color) in [(20, 60, "#e00000"), (170, 100, "#0000e0")] {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 60})).unwrap();
+            session.execute("paint.setFill", &json!({"color": color})).unwrap();
+        }
+        let doc = &session.active().unwrap().doc;
+        let mut renderer = vectorcraft_render::Renderer::new();
+        for compatible in [false, true] {
+            let bytes = fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap().files.remove(0).1;
+            let mut state = State {
+                place: Some(json!({"link": true})),
+                name: "drawing.ai".into(),
+                file: DialogFile::new(bytes),
+                page_count: 2,
+                crop: CropTo::Crop,
+                ..Default::default()
+            };
+            for page in [1, 2] {
+                state.page = page;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the artboard has a preview");
+                let [width, height] = preview.size;
+                let color = preview.pixels[(height / 2) * width + width / 2];
+                let (major, minor) = if page == 1 { (color.r(), color.b()) } else { (color.b(), color.r()) };
+                assert!(major > 180 && minor < 50 && color.g() < 50, "page {page}, compatibility {compatible}: {color:?}");
+                let paper = preview.pixels[5 * width + 5];
+                if page == 1 {
+                    assert!(paper.r() < 80 && paper.g() > 160 && paper.b() < 90, "colored paper, compatibility {compatible}: {paper:?}");
+                } else {
+                    assert_eq!(paper.a(), 0, "unfilled Illustrator paper keeps its alpha, compatibility {compatible}: {paper:?}");
+                }
+            }
+            if compatible {
+                state.place = None;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the compatible artboard has an Open preview");
+                assert_eq!(preview.pixels[5 * preview.size[0] + 5].a(), 255, "Open keeps the opaque preview backdrop");
+            } else {
+                state.crop = CropTo::Bounding;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the art bounds have a preview");
+                let [width, height] = preview.size;
+                assert!(width > height, "the preview uses the drawing's wide bounds, including its overhang: {width} by {height}");
+            }
+        }
     }
 }

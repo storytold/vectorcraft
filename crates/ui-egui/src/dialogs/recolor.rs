@@ -125,7 +125,7 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::edit_history::{EditHistory, Step};
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, IconId, Mixed, Selection, SelectionChange, keyed};
-use craft::color_ui::ui::{ChannelRow, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
+use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
 use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::{IconButton, ToggleButton};
@@ -144,7 +144,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::overlay::{Backdrop, CloseReason};
+use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::table::Table;
@@ -166,7 +166,7 @@ use crate::VectorcraftApp;
 use crate::panels::color::{color_of_values, working_rgb};
 use crate::panels::library_panel;
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries, limit_key};
-use crate::panels::{c32, srgba, whole_steps};
+use crate::panels::{c32, ink_steps, srgba, whole_steps};
 
 /// The dialog kind of Recolor Artwork.
 pub const KIND: &str = "recolor";
@@ -445,11 +445,14 @@ pub(super) fn library_param(app: &VectorcraftApp, p: &Value) -> Result<String, S
 
 /// `recolor.reduce` parameters (Method only picks each row's colour, so changing it keeps the rows).
 fn reduce_params(d: &Fields) -> Value {
-    json!({
-        "colors": d.fields.get("colors").cloned().unwrap_or(Value::Null),
+    let mut params = json!({
         "preserve": {"white": d.bool("preserveWhite"), "black": d.bool("preserveBlack"), "grays": d.bool("preserveGrays")},
         "limitTo": d.str("limitTo"),
-    })
+    });
+    if let Some(colors) = d.fields.get("colors").filter(|v| !v.is_null()) {
+        params["colors"] = colors.clone();
+    }
+    params
 }
 
 /// Reduce the art's colours into rows again when the count, preserve flags or library changed
@@ -1079,7 +1082,12 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     // The art as it is, not as the preview shows it; the preview runs again afterwards.
     cancel_preview(app);
     let colors = match app.session.execute("recolor.pickTheme", &json!({"picks": picks, "colors": active.len().min(64)})) {
-        Ok(r) => r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default(),
+        Ok(r) => {
+            if r["clipWorkLimited"].as_bool() == Some(true) {
+                app.status(crate::i18n::msg(tl!("Color theme is incomplete because the clipping work limit was reached")));
+            }
+            r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default()
+        }
         Err(e) => return app.status(e.to_string()),
     };
     if colors.is_empty() {
@@ -2028,8 +2036,8 @@ pub(crate) struct RecolorDialog {
     picked_row: Option<Value>,
     /// The Color Theme Picker's canvas tool, which the canvas runs while the picker is on.
     theme_tool: edit_tab::ThemePickTool,
-    /// The canvas of the window the dialog opened in, which its modal layer leaves undimmed so the preview shows
-    /// the true colors.
+    /// The canvas of the window the dialog opened in, where the dialog previews: the wheel still moves its view under
+    /// the modal layer.
     canvas: Option<egui::Id>,
 }
 
@@ -2126,18 +2134,13 @@ impl RecolorDialog {
         if art {
             form = form.preview(Some(Bind::bound(&mut preview)));
         }
-        // The dialog opened over this one dims the window around the canvas; a scrim of this one under it would dim
-        // the canvas again.
-        if covered {
-            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
-        }
         let mut running = false;
         let out = form.show(ui, |ui, cx, d| {
             // A measuring run closes nothing: the real run of the same pass makes the close.
             if finish && !measuring {
                 cx.request_close_as(CloseReason::Activated);
             }
-            // The canvas stays undimmed under the modal layer, and the wheel and a middle drag still scroll it.
+            // The wheel and a middle drag still scroll the canvas under the modal layer.
             if let Some(canvas) = canvas {
                 cx.keep_view_open(canvas);
                 // The Color Theme Picker's clicks and Shift-drags on the art reach its canvas tool.
@@ -3201,6 +3204,12 @@ fn global_sliders(ui: &mut Ui, d: &mut Fields, sample: Color) {
     }
 }
 
+/// The rule of a `mode` slider over `lo..=hi`: CMYK percents take the scope's ink decimals, the other channels whole
+/// steps.
+fn slider_rule(ui: &Ui, mode: ColorPanelMode, lo: f64, hi: f64) -> ChannelRule {
+    if mode == ColorPanelMode::CmykSliders { ink_steps(ui, lo..=hi) } else { whole_steps(lo..=hi) }
+}
+
 /// The color sliders, two to a line: they edit row `row`'s new color (the others keep theirs) in
 /// the mode of [`mode_menu`], or its tint of a spot color of the library. Without a row they are
 /// disabled. Returns true when they changed a row.
@@ -3215,7 +3224,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 Row::new().show(ui, |ui, _| {
                     for &(name, lo, hi, unit) in pair {
                         // A disabled row edits nothing: its output has no edit to read.
-                        let _ = ChannelRow::new(name, Bind::given(lo), whole_steps(lo..=hi)).short(name).unit(unit).show(ui);
+                        let _ = ChannelRow::new(name, Bind::given(lo), slider_rule(ui, mode, lo, hi)).short(name).unit(unit).show(ui);
                     }
                 });
             }
@@ -3250,7 +3259,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 for (k, &(name, lo, hi, unit)) in pair.iter().enumerate() {
                     let n = line * 2 + k;
                     let value = f64::from(comps.get(n).copied().unwrap_or(0.0));
-                    let Some(out) = ChannelRow::new(name, Bind::given(value), whole_steps(lo..=hi))
+                    let Some(out) = ChannelRow::new(name, Bind::given(value), slider_rule(ui, mode, lo, hi))
                         .short(name)
                         .unit(unit)
                         .track(track(mode, &comps, n, lo, hi))

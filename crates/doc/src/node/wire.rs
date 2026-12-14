@@ -54,6 +54,7 @@ impl Serialize for Node {
             e.objects_on_path.is_none(),
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
+            is_default(&e.colorize_opaque),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
@@ -62,6 +63,8 @@ impl Serialize for Node {
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
             is_default(&e.clip_pieces),
+            is_default(&e.clip_intersect),
+            is_default(&e.clip_wrapper),
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
             generated.is_none(),
@@ -94,7 +97,16 @@ impl Serialize for Node {
         field!("shaper", &e.shaper);
         // A generated art object's art, written while this lives, holds plain art only.
         let _inside = generated.map(|_| crate::generated::Inside::enter());
-        field!("kind", &self.kind);
+        let kind = if e.clipping && matches!(self.kind, NodeKind::Path { clipping: false, .. }) {
+            let mut kind = self.kind.clone();
+            if let NodeKind::Path { clipping, .. } = &mut kind {
+                *clipping = true;
+            }
+            std::borrow::Cow::Owned(kind)
+        } else {
+            std::borrow::Cow::Borrowed(&self.kind)
+        };
+        field!("kind", kind.as_ref());
         field!("graphic_style", &e.graphic_style);
         field!("attrs", &e.attrs);
         field!("slice", &e.slice);
@@ -108,6 +120,7 @@ impl Serialize for Node {
         field!("objects_on_path", &e.objects_on_path);
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
+        field!("colorize_opaque", &e.colorize_opaque);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
@@ -116,6 +129,8 @@ impl Serialize for Node {
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
         field!("clip_pieces", &e.clip_pieces);
+        field!("clip_intersect", &e.clip_intersect);
+        field!("clip_wrapper", &e.clip_wrapper);
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
@@ -259,6 +274,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     colorize_overprint: bool,
     #[serde(default)]
+    colorize_opaque: bool,
+    #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
     shape_mode: crate::ShapeMode,
@@ -274,6 +291,10 @@ pub(super) struct NodeWire {
     warp_piece: bool,
     #[serde(default)]
     clip_pieces: bool,
+    #[serde(default)]
+    clip_intersect: bool,
+    #[serde(default)]
+    clip_wrapper: bool,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[craft_geom::Point; 4]>>,
     /// Kept for images only.
@@ -484,6 +505,8 @@ impl From<NodeWire> for Node {
             _ => None,
         };
         let extras = NodeExtras {
+            exclude_effect_paint: false,
+            mesh_ink_sources: None,
             mask: w.mask,
             trace: w.trace,
             wrap: w.wrap,
@@ -506,6 +529,7 @@ impl From<NodeWire> for Node {
             objects_on_path: w.objects_on_path,
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
+            colorize_opaque: w.colorize_opaque,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
@@ -514,11 +538,22 @@ impl From<NodeWire> for Node {
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
+            // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
+            clip_intersect: w.clip_intersect,
+            clip_wrapper: w.clip_wrapper,
             image_quad,
-            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
+            embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
+            // Non-path clipping marks are restored by the containing mask on read.
+            clipping: false,
         };
-        Node {
+        if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
+            && let Some(mask) = children.first_mut()
+            && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
+        {
+            std::sync::Arc::make_mut(mask).set_clipping_path(true);
+        }
+        let mut node = Node {
             id: w.id,
             name: w.name,
             visible: w.visible,
@@ -532,6 +567,8 @@ impl From<NodeWire> for Node {
             kind: w.kind,
             bbox_angle: w.bbox_angle,
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
-        }
+        };
+        node.drop_marks_of_other_kinds();
+        node
     }
 }
