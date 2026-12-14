@@ -348,6 +348,52 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// The hash of exactly `size` bytes from a permitted regular file. Keep a growing file, a
+/// resource beyond the active read limits or an incomplete read from becoming a content stamp.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_file(path: &str, size: u64) -> Option<String> {
+    let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
+    let scoped = READ_LIMIT.with(std::cell::Cell::get);
+    if [script, scoped].into_iter().flatten().any(|cap| size > cap as u64) {
+        return None;
+    }
+    let before = file_metadata(path)?;
+    if !before.is_file() || before.len() != size {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !same_hash_source(&before, &file.metadata().ok()?) {
+        return None;
+    }
+    let (hash, read) = vectorcraft_doc::links::hash_reader_within(&file, size).ok()?;
+    if read != size || !same_hash_source(&before, &file.metadata().ok()?) || !same_hash_source(&before, &file_metadata(path)?) {
+        return None;
+    }
+    Some(hash)
+}
+
+/// Compare the path, open handle and post-read state so an in-progress rewrite cannot become a fingerprint.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_hash_source(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !after.is_file() || before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (before.dev(), before.ino(), before.ctime(), before.ctime_nsec()) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        before.created().ok() == after.created().ok()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn hash_file(_: &str, _: u64) -> Option<String> {
+    None
+}
+
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
 /// regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]

@@ -140,8 +140,13 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
         None => Err(format!("`{base}` is not in the DCS file's folder")),
         Some((size, _)) if size > MAX_PLATE_FILE => Err(format!("`{base}` is larger than {} MB", MAX_PLATE_FILE >> 20)),
         Some((size, modified)) => {
-            let bytes = fileio::read_file(&path).map_err(|e| e.to_string())?;
-            files.push(PlateFile { name: base, size, modified: modified.unwrap_or(0) });
+            let limit = MAX_PLATE_FILE as usize;
+            let bytes = fileio::with_read_limit(limit, || fileio::read_file(&path)).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != size || fileio::file_stamp(&path) != Some((size, modified)) {
+                return Err(format!("{base} changed while reading its plate"));
+            }
+            let hash = vectorcraft_doc::links::hash_bytes(&bytes);
+            files.push(PlateFile { name: base, size, modified: modified.unwrap_or(0), hash: Some(hash) });
             Ok(bytes)
         }
     }
@@ -149,10 +154,16 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
 
 /// Whether one of `files`, the plate files of their own a separated image was read from
 /// ([`ImageBlob::plate_files`]), next to the DCS file at `main`, is gone or changed since.
-pub(crate) fn plate_files_changed(files: &[PlateFile], main: &str) -> bool {
+/// The missing-link overlay compares only stamps, so it never reads the contents on each look.
+pub(crate) fn plate_files_changed(files: &[PlateFile], main: &str, compare_content: bool) -> bool {
     files.iter().any(|f| {
-        let stamp = plate_path(Some(main), &f.name).ok().and_then(|(path, _)| fileio::file_stamp(&path));
-        stamp.is_none_or(|(size, modified)| size != f.size || modified.unwrap_or(0) != f.modified)
+        let Ok((path, _)) = plate_path(Some(main), &f.name) else { return true };
+        let Some((size, modified)) = fileio::file_stamp(&path) else { return true };
+        size != f.size
+            || modified.unwrap_or(0) != f.modified
+            || (compare_content
+                && size <= MAX_PLATE_FILE
+                && f.hash.as_deref().is_some_and(|hash| fileio::hash_file(&path, size).is_some_and(|seen| seen != hash)))
     })
 }
 

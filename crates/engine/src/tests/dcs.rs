@@ -322,8 +322,20 @@ fn a_changed_plate_file_marks_the_link_modified() {
     let r = s.execute("file.place", &json!({ "path": path })).unwrap();
     let id = image_of(&s, &r["ids"][0]).id;
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
-    // Only the plate file changes (a size of its own, so the change shows whatever the clock).
-    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    // Only the plate's contents change. Both its byte count and file time stay identical.
+    let plate = dir.join("pic.C");
+    let before = std::fs::metadata(&plate).unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(s.links_panel_list(&json!({})).unwrap()["links"][0]["status"], "ok", "the panel does not hash the plate on the caller thread");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(s.links_panel_list(&json!({})).unwrap()["links"][0]["status"], "modified", "the panel uses the completed scan");
+    assert_eq!(s.links_panel_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));

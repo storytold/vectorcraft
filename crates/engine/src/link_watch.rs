@@ -36,13 +36,34 @@ pub struct LinkScanResult {
     uid: u64,
     stamps: Vec<(String, Vec<u64>, Option<Stamp>)>,
     markers: Option<(Arc<vectorcraft_doc::Document>, Vec<vectorcraft_doc::NodeId>)>,
+    plates: Option<PlateScan>,
+}
+
+/// The worker's content check, tied to the exact document snapshot used to locate its plate files.
+pub(crate) struct PlateScan {
+    uid: u64,
+    document: std::sync::Weak<vectorcraft_doc::Document>,
+    path: Option<String>,
+    links_from: Option<String>,
+    ids: BTreeSet<vectorcraft_doc::NodeId>,
+    at: std::time::Instant,
+    read_bytes: u64,
+}
+
+impl PlateScan {
+    fn matches(&self, state: &crate::DocState) -> bool {
+        self.uid == state.uid
+            && std::ptr::eq(self.document.as_ptr(), Arc::as_ptr(&state.doc))
+            && self.path == state.path
+            && self.links_from == state.links_from
+    }
 }
 
 #[cfg(test)]
 impl LinkScanResult {
     /// A look's stamps of document `uid`'s linked files, with no missing-link scan.
     pub(crate) fn stamps(uid: u64, stamps: Vec<(String, Vec<u64>, Option<Stamp>)>) -> Self {
-        Self { uid, stamps, markers: None }
+        Self { uid, stamps, markers: None, plates: None }
     }
 }
 
@@ -134,6 +155,13 @@ impl Session {
         let opened_by = st.opened_by.clone();
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
+        let plate_doc = (self.plate_scan_requested
+            && self.plate_scan.as_ref().is_none_or(|scan| {
+                // Report metadata changes on the next panel refresh, but avoid continuously streaming large plate sets.
+                !scan.matches(st) || scan.read_bytes < 8 * 1024 * 1024 || scan.at.elapsed() >= std::time::Duration::from_secs(30)
+            }))
+        .then(|| st.doc.clone());
+        self.plate_scan_requested = false;
         if files.is_empty() {
             // Nothing linked, so nothing missing: an empty scan, which also ends
             // [`Session::missing_link_scan_due`] without starting a worker.
@@ -148,7 +176,7 @@ impl Session {
         let spawned = std::thread::Builder::new().name("link-watch".into()).spawn(move || {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
-            let (stamps, markers) = scope.run(|| {
+            let (stamps, markers, plates) = scope.run(|| {
                 crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
                     let stamps = files.into_iter().map(|(p, ids)| (p.clone(), ids, stamp(&p, doc_path.as_deref()))).collect();
                     let markers = marker_doc.map(|doc| {
@@ -156,10 +184,23 @@ impl Session {
                         let ids = crate::cmd::links::missing_markers(&doc, base);
                         (doc, ids)
                     });
-                    (stamps, markers)
+                    let plates = plate_doc.map(|document| {
+                        let base = crate::cmd::links::LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
+                        let (ids, read_bytes) = crate::cmd::links::changed_plate_links(&document, base);
+                        PlateScan {
+                            uid,
+                            document: Arc::downgrade(&document),
+                            path: doc_path.clone(),
+                            links_from: links_from.clone(),
+                            ids,
+                            at: std::time::Instant::now(),
+                            read_bytes,
+                        }
+                    });
+                    (stamps, markers, plates)
                 })
             });
-            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers });
+            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers, plates });
         });
         if spawned.is_ok() {
             self.link_scan = Some(slot);
@@ -174,7 +215,7 @@ impl Session {
             return None;
         }
         self.link_scan.take_if(|scan| ended_without_stamps(scan, |ended| ended.load(Ordering::SeqCst)));
-        let LinkScanResult { uid, stamps, markers } = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let LinkScanResult { uid, stamps, markers, plates } = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         self.link_scan = None;
         if let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
             && st.show_missing_links
@@ -183,7 +224,18 @@ impl Session {
         {
             st.missing_link_markers = Some((doc, ids));
         }
+        if let Some(plates) = plates
+            && self.active().is_some_and(|st| plates.matches(st))
+        {
+            self.plate_scan = Some(plates);
+        }
         Some(self.apply_link_stamps(uid, stamps, false))
+    }
+
+    /// A completed DCS check is reusable only for the document that supplied its link paths and plate hashes.
+    pub(crate) fn scanned_plate_links(&self) -> Option<&BTreeSet<vectorcraft_doc::NodeId>> {
+        let scan = self.plate_scan.as_ref()?;
+        self.active().filter(|st| scan.matches(st)).map(|_| &scan.ids)
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next

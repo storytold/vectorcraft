@@ -668,11 +668,19 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
+    probe_with_plates(g, base, None)
+}
+
+/// The panel's worker supplies its most recent content checks for the same document.
+fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
     let Some(mut f) = locate(&g.link, base) else { return (Status::Missing, None) };
     let l = &g.link;
-    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
+    if !g.plate_files.is_empty()
+        && (scanned.is_some_and(|ids| g.ids.iter().any(|id| ids.contains(id)))
+            || super::place::dcs::plate_files_changed(&g.plate_files, &f.path, scanned.is_none()))
+    {
         return (Status::Modified, Some(f));
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
@@ -697,7 +705,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
     probe_gate::hold(&g.link.path);
     let Some(f) = locate(&g.link, base) else { return true };
     let l = &g.link;
-    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
+    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path, false) {
         return false;
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
@@ -2826,14 +2834,36 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 /// Per linked image or placed document of `st`, wherever it is stored: its file's status, where it was found when away from
 /// its path, and whether the image shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
+    statuses_with_plates(st, None)
+}
+
+fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups(&st.doc, None).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = probe(g, LinkBase::of(st));
+        let (status, found) = probe_with_plates(g, LinkBase::of(st), scanned);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
         let preview = stale(&st.doc, g);
         out.extend(g.ids.iter().map(|id| (*id, (status, found.clone(), preview))));
     }
     out
+}
+
+/// Linked separated images whose external plate data differs, and the total size of their
+/// document's fingerprinted plate files.
+pub(crate) fn changed_plate_links(doc: &Document, base: LinkBase) -> (BTreeSet<NodeId>, u64) {
+    let mut changed = BTreeSet::new();
+    let mut bytes = 0u64;
+    for g in groups(doc, None).into_iter().filter(|g| !g.ids.is_empty()) {
+        let hashed = g.plate_files.iter().filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
+        if hashed == 0 {
+            continue;
+        }
+        bytes = bytes.saturating_add(hashed);
+        if locate(&g.link, base).is_some_and(|main| super::place::dcs::plate_files_changed(&g.plate_files, &main.path, true)) {
+            changed.extend(g.ids);
+        }
+    }
+    (changed, bytes)
 }
 
 /// Missing placed objects, using the same file resolution as the Links panel. Hidden ones are
@@ -2996,6 +3026,10 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
+    list_with_plates(s, p, None)
+}
+
+fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
     let show = str_param(p, "show").unwrap_or("all");
@@ -3007,7 +3041,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }
     let interactions = if switch_or(p, "dcsTransparency", false, C)? { dcs_transparency(&st.doc) } else { BTreeSet::new() };
-    let statuses = statuses(st);
+    let statuses = statuses_with_plates(st, scanned);
     // The file size of each listed row's link, read only to sort by size.
     let mut sizes: BTreeMap<u64, u64> = BTreeMap::new();
     // The layer tree's objects, top first as the Layers panel lists them, then the others in the
@@ -3449,20 +3483,20 @@ fn placement_json(o: PlacementOptions) -> Value {
 }
 
 /// Link Info's fields of the linked file `l` (of object `id` of `st`) into `out`.
-fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value) {
+fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
     // Whether the path is shown is judged for the caller asking, before the opener's roots apply.
     let shown = path_shown(&l.path, LinkBase::of(st).doc);
     // A confined caller reads within its own roots; anyone else within what the caller that
     // opened the document may read (never wider than the caller asking now).
     let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
-    crate::file_access::confine(roots.as_ref(), || file_fields_here(st, id, l, shown, out));
+    crate::file_access::confine(roots.as_ref(), || file_fields_here(st, id, l, shown, out, scanned));
 }
 
 /// [`file_fields`]; without `shown`, the link's path (`path`, `link`) and folder (`location`)
 /// and the size and date the document keeps of its file are left out.
-fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value) {
+fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
     let base = LinkBase::of(st);
-    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| probe(g, base).0);
+    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| probe_with_plates(g, base, scanned).0);
     let doc_path = base.doc;
     let path = fileio::document_path(&l.path, doc_path).ok();
     let stamp = path.as_deref().and_then(file_stamp);
@@ -3527,11 +3561,15 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: 
     if let Some(o) = out.as_object_mut() {
         o.extend(fields.into_iter().map(|(k, v)| (k.to_string(), v)));
     }
-    file_fields(st, id, &pl.link, &mut out);
+    file_fields(st, id, &pl.link, &mut out, None);
     Ok(out)
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
+    info_with_plates(s, p, None)
+}
+
+fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.info";
     let metadata_only = match p.get("metadataOnly") {
         None => false,
@@ -3563,9 +3601,24 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     out["placement"] = placement_json(im.placement);
     out["status"] = json!("embedded");
     if let Some(l) = &im.link {
-        file_fields(st, id, l, &mut out);
+        file_fields(st, id, l, &mut out, scanned);
     }
     Ok(out)
+}
+
+impl Session {
+    /// List links for the desktop panel, where the worker supplies DCS content checks.
+    pub fn links_panel_list(&mut self, p: &Value) -> Result<Value> {
+        self.plate_scan_requested = true;
+        let empty = BTreeSet::new();
+        list_with_plates(self, p, Some(self.scanned_plate_links().unwrap_or(&empty)))
+    }
+
+    /// Inspect a link for the desktop panel, where the worker supplies DCS content checks.
+    pub fn links_panel_info(&mut self, p: &Value) -> Result<Value> {
+        let scanned = self.scanned_plate_links().cloned().unwrap_or_default();
+        info_with_plates(self, p, Some(&scanned))
+    }
 }
 
 fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
