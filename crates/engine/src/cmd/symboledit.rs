@@ -180,8 +180,7 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let mut copy = d.reid(part);
+    for mut copy in d.reid_connector_parts(&parts) {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }

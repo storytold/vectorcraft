@@ -372,16 +372,159 @@ fn a_changed_plate_file_marks_the_link_modified() {
     let r = s.execute("file.place", &json!({ "path": path })).unwrap();
     let id = image_of(&s, &r["ids"][0]).id;
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
-    // Only the plate file changes (a size of its own, so the change shows whatever the clock).
-    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    // Only the plate's contents change. Both its byte count and file time stay identical.
+    let plate = dir.join("pic.C");
+    let before = std::fs::metadata(&plate).unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "ok", "the panel does not hash the plate on the caller thread");
+    let modified_links = |report: Value| report["findings"].as_array().unwrap().iter().filter(|finding| finding["code"] == "modifiedLink").count();
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "the plate check has not run");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "modified", "the panel uses the completed scan");
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1);
+    assert_eq!(s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
+    s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 10, "height": 10})).unwrap();
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1, "a drawing edit keeps the warning");
+    let view_statuses = |s: &mut Session| {
+        [s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone(), s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"].clone()]
+    };
+    assert_eq!(view_statuses(&mut s), [json!("modified"), json!("modified")], "both views keep the warning across an unrelated edit");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
+    assert_eq!(s.execute("addon.select.byLinkStatus", &json!({"status": "modified"})).unwrap()["selected"], json!([id.0]));
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));
+    assert_eq!(view_statuses(&mut s), [json!("ok"), json!("ok")], "updating the link clears the old warning before the next scan");
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "an updated link has a new fingerprint");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(
+        link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()),
+        json!({ "kind": "links", "status": "passed", "count": 0, "notChecked": 0 }),
+        "the new fingerprint has been checked"
+    );
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
     std::fs::remove_file(dir.join("pic.C")).unwrap();
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified", "a plate file that is gone");
+}
+
+#[test]
+fn an_unreadable_plate_stays_unchecked_until_a_scan_can_read_it() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-unreadable");
+    // A failed check for a large plate must bypass the successful-scan cooldown.
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let plate = write(&dir, "pic.C", &bytes);
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let id = image_of(&s, &placed["ids"][0]).id;
+    let params = json!({"output": "screen"});
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("the background scan completed").unwrap();
+    };
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap())["status"], "passed");
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending);
+
+    let fault = FingerprintFailure::for_path(&plate);
+    scan(&mut s);
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending, "the worker could not verify the fingerprint");
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap()), pending, "explicit Preflight also leaves the plate unchecked");
+
+    let before = std::fs::metadata(&plate).unwrap();
+    let mut rewritten = plate_eps([255, 255, 255, 0]).into_bytes();
+    rewritten.resize(bytes.len(), b' ');
+    std::fs::write(&plate, rewritten).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+    drop(fault);
+    scan(&mut s);
+    assert_eq!(s.links_view_info(&json!({"id": id.0})).unwrap()["status"], "modified", "the next scan retried the pending plate");
+    let report = s.preflight_panel_report(&params).unwrap();
+    assert_eq!(link_check(report.clone())["status"], "failed");
+    assert_eq!(report["findings"][0]["code"], "modifiedLink");
+}
+
+#[test]
+fn a_plate_check_stays_pending_if_its_main_file_returns_after_the_scan() {
+    let dir = temp_dir("plate-main-returns");
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let away = dir.join("offline.eps");
+    std::fs::rename(&path, &away).unwrap();
+    let params = json!({"output": "screen"});
+    s.preflight_panel_report(&params).unwrap();
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("completed plate scan").unwrap();
+    let before = std::fs::metadata(&plate).unwrap().modified().unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+
+    // The status lookup can see the restored main file; the worker could not check its plate.
+    let report = s.preflight_panel_report(&params).unwrap();
+    let link_check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+    assert_eq!(*link_check, json!({"kind": "links", "status": "notChecked", "count": 0, "notChecked": 1}));
+}
+
+#[test]
+fn retrying_one_unreadable_plate_keeps_the_successful_large_plate_fingerprint() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-selective-retry");
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let large = write(&dir, "pic.C", &bytes);
+    let retry = write(&dir, "pic.M", plate_eps([255, 0, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%MagentaPlate: pic.M\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let params = json!({"output": "screen"});
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("completed plate scan").unwrap();
+    };
+    let status = |s: &mut Session| {
+        let report = s.preflight_panel_report(&params).unwrap();
+        report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap()["status"].clone()
+    };
+
+    assert_eq!(status(&mut s), "notChecked");
+    let blocked = FingerprintFailure::for_path(&retry);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "notChecked");
+
+    // A readable plate from the first pass must not be hashed again within the retry cooldown.
+    drop(blocked);
+    let _blocked_large = FingerprintFailure::for_path(&large);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "passed");
 }
 
 #[test]

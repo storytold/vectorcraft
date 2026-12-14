@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use super::clipboard::SwatchChoices;
@@ -182,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy",
             ["Edit"],
             Some("Cmd+C"),
-            "{artboard?: index (the source artboard for copied objects; without it, the artboard containing the selection center), selectedArtboards?: [n…] (the artboards the Artboard tool had selected, which the journal records for a replay; it runs artboard.copy with any tool chosen), art?: bool (default: the Artboard tool's moveArt option; the journal records it beside selectedArtboards), lockedAndHidden?: bool (the Artboard tool chosen, as artboard.copy)} the selection with what it uses (a compound-path member selected on its own, whole or in part, with Direct or Group Selection, is copied as an ordinary path with the compound's paint, transparency, opacity mask, fill rule and graphic style link (while it has that style's look), a gradient keeping the compound's fit; the compound is copied when it is selected, or when every member is selected whole outside isolation mode), and the selected ruler guides (pasted on the layer new art goes to, moved as the objects are; alone, where they were); the Artboard tool chosen: artboard.copy; with an object of a symbol instance's art selected, the instance is copied whole → {copied, guides}",
+            "{artboard?: index (source artboard, defaulting to the artboard containing the selection center. Artwork wholly on the pasteboard has no source artboard), selectedArtboards?: [n…] (the artboards the Artboard tool had selected, which the journal records for a replay; it runs artboard.copy with any tool chosen), art?: bool (default: the Artboard tool's moveArt option; the journal records it beside selectedArtboards), lockedAndHidden?: bool (the Artboard tool chosen, as artboard.copy)} the selection with what it uses (a compound-path member selected on its own, whole or in part, with Direct or Group Selection, is copied as an ordinary path with the compound's paint, transparency, opacity mask, fill rule and graphic style link (while it has that style's look), a gradient keeping the compound's fit; the compound is copied when it is selected, or when every member is selected whole outside isolation mode), and the selected ruler guides (pasted on the layer new art goes to, moved as the objects are; alone, where they were); the Artboard tool chosen: artboard.copy; with an object of a symbol instance's art selected, the instance is copied whole → {copied, guides}",
             has_selection_guides_or_artboard_tool,
             copy
         ),
@@ -1241,6 +1241,13 @@ fn copy_artboards(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
     super::panelcmds::artboard_copy(s, &given, cut)
 }
 
+fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes<'_>) -> bool {
+    if matches!(node.kind, NodeKind::Group { clip: false, .. }) && node.appearance.items.is_empty() && node.appearance.effects.is_empty() {
+        return node.editing_children().iter().any(|child| clipboard_node_on_artboard(child, doc, symbols));
+    }
+    node.visual_bounds_with(symbols).is_some_and(|bounds| doc.artboard_for_bounds(bounds).is_some())
+}
+
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "art", false, "edit.copy")?;
     // The Artboard tool copies its artboard (and the art on it).
@@ -1286,6 +1293,14 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(|v| st.doc.artboards.get(index(v)))
             .ok_or_else(|| bad("edit.copy", "`artboard` must be the index of an artboard of the document"))?;
         clip.source_artboard = Some(board.rect);
+    }
+    // Pasteboard art keeps its document coordinates in an in-place paste. A plain group's combined
+    // bounds can straddle an artboard even when all of its members are on the pasteboard.
+    if !clip.nodes.is_empty() {
+        clip.source_artboard = clip.source_artboard.filter(|_| {
+            let symbols = st.doc.symbol_boxes();
+            clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, &st.doc, &symbols))
+        });
     }
     clip.guides = guides;
     s.clipboard = clip;

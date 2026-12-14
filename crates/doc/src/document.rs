@@ -75,6 +75,7 @@ impl Document {
             new_art,
             dimensions,
             svg_size_in_points,
+            connectors,
             retired_artboard_id: _,
             type_measured: _,
             opened_artboard: _,
@@ -154,6 +155,7 @@ impl Document {
             && *new_art == other.new_art
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
+            && *connectors == other.connectors
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -266,6 +268,7 @@ impl Document {
             new_art: Default::default(),
             dimensions: false,
             svg_size_in_points: false,
+            connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
             opened_artboard: None,
@@ -616,9 +619,13 @@ impl Document {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
+        fn holds_connector(n: &Node) -> bool {
+            n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
+        }
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let connector = !self.connectors && holds_connector(&node);
         let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
             index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
         } else {
@@ -628,6 +635,7 @@ impl Document {
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
         self.dimensions |= dimension;
+        self.connectors |= connector;
         Ok(id)
     }
 

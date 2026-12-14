@@ -20,6 +20,7 @@ pub mod colortheme;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
+pub(crate) mod connector;
 pub(crate) mod create;
 mod css;
 mod cut;
@@ -396,6 +397,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(live::specs());
         v.extend(colorcmds::specs());
         v.extend(colormgmt::specs());
+        v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
         v.extend(inline::specs());
