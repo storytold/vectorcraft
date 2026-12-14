@@ -299,6 +299,447 @@ fn each_cut_contour_leaves_four_real_bridges_of_measured_width() {
     }
 }
 
+fn bridge_stroke_case(inherited: bool, strokes: impl IntoIterator<Item = vectorcraft_doc::StrokeLayer>, accepted: bool) {
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Set cut stroke", |doc, _| {
+        let target = if inherited { doc.ancestry(cut).unwrap()[0] } else { cut };
+        doc.node_mut(target).unwrap().appearance.items = strokes.into_iter().map(AppearanceItem::Stroke).collect();
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let result = s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25, "placement": "extremes"}}));
+    let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+    if accepted {
+        assert!(result.is_ok(), "{result:?}");
+        assert!(path.subpaths.iter().all(|span| !span.closed));
+        assert_eq!(undo_steps(&s), steps + 1);
+    } else {
+        assert!(result.is_err(), "the stroke must be refused before opening the contour");
+        assert!(path.subpaths[0].closed);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_caps_that_can_close_the_painted_gap() {
+    use vectorcraft_doc::{LineCap, StrokeLayer, WidthProfile};
+
+    for inherited in [false, true] {
+        for cap in [LineCap::Round, LineCap::Square] {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+            stroke.cap = cap;
+            bridge_stroke_case(inherited, [stroke.clone()], false);
+            stroke.width = 2.0;
+            bridge_stroke_case(inherited, [stroke.clone()], true);
+            stroke.width = 1.0;
+            stroke.profile = Some(WidthProfile { points: vec![(0.0, 3.0, 3.0)] });
+            bridge_stroke_case(inherited, [stroke], false);
+        }
+        bridge_stroke_case(inherited, [StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)], true);
+    }
+}
+
+#[test]
+fn cut_bridges_account_for_square_cap_corners_at_a_bend() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let params = json!({"bridges": {"count": 1, "width": 2.25, "placement": "extremes"}});
+    for (width, accepted) in [(1.2, false), (1.0, true)] {
+        s.edit("Set stroke on a cut corner", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            let contour = BezPath::from_svg("M25 0L50 25L25 50L0 25Z").unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            stroke.cap = LineCap::Square;
+            node.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            Ok(())
+        })
+        .unwrap();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &params);
+        if accepted {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_butt_ends_that_meet_at_a_sharp_tip() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::StrokeLayer;
+
+    for (stroke, width, accepted) in [(Some(4.0), 2.25, false), (Some(4.0), 9.0, true), (None, 1.0, false)] {
+        let (mut s, cut) = setup();
+        let contour = BezPath::from_svg("M0 20L10 0L20 20H40L50 0L60 20V60H0Z").unwrap();
+        s.edit("Set pointed cut contour", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            node.appearance.items =
+                stroke.into_iter().map(|weight| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), weight))).collect();
+            Ok(())
+        })
+        .unwrap();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": width, "placement": "extremes"}}));
+        if accepted {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(undo_steps(&s), steps + 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_keep_separated_caps_at_a_step() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+
+    for (cap, step, accepted) in [
+        (LineCap::Butt, 2.0, true),
+        (LineCap::Square, 2.0, false),
+        (LineCap::Round, 2.0, false),
+        (LineCap::Square, 3.0, false),
+        (LineCap::Square, 3.25, true),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        // Center the bridge on the step. It removes the step and 0.5 pt from each horizontal run.
+        let contour = BezPath::from_svg(&format!("M{} 0H0V10H20V{}H40V0Z", 20.0 + step / 2.0, 10.0 + step)).unwrap();
+        s.edit("Set stepped cut contour", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 3.0);
+            stroke.cap = cap;
+            node.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            Ok(())
+        })
+        .unwrap();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": step + 1.0}}));
+        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        if accepted {
+            assert!(result.is_ok(), "{cap:?}: {result:?}");
+            let [span] = path.subpaths.as_slice() else { panic!("one bridge leaves one span") };
+            assert!(!span.closed);
+            let start = span.anchors.first().unwrap().p;
+            let end = span.anchors.last().unwrap().p;
+            assert!(end.x < 20.0 && start.x > 20.0, "the bridge straddles the step");
+            assert_eq!(undo_steps(&s), steps + 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("the stroke caps can close"), "{cap:?}");
+            assert!(path.subpaths[0].closed);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_caps_that_touch_the_neighboring_stroke_body() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+
+    for (inherited, count, svg) in
+        [(false, 1, "M8 30H0V0H1V20H10V30Z"), (true, 1, "M8 30H10V20H1V0H0Q-0.5 15 0 30Z"), (false, 2, "M0 18V0H1V20H10V30H0Z")]
+    {
+        for cap in [LineCap::Square, LineCap::Butt, LineCap::Round] {
+            let (mut s, cut) = setup();
+            let cut = NodeId(cut);
+            let set_stroke = |s: &mut Session, width| {
+                s.edit("Set hairpin cut contour", |doc, _| {
+                    let node = doc.node_mut(cut).unwrap();
+                    *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+                    node.appearance.items.clear();
+                    let target = if inherited { doc.ancestry(cut).unwrap()[0] } else { cut };
+                    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+                    stroke.cap = cap;
+                    doc.node_mut(target).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke)];
+                    Ok(())
+                })
+                .unwrap();
+            };
+            let params = json!({"bridges": {"count": count, "width": 10.0}});
+            // The straight legs end at (0, 3) and (1, 6). Their caps are disjoint, but the lower
+            // cap reaches the stroke that continues past it on the opposite leg.
+            set_stroke(&mut s, 2.0);
+            let steps = undo_steps(&s);
+            assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("neighboring stroke"));
+            assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
+            assert_eq!(undo_steps(&s), steps);
+
+            set_stroke(&mut s, 0.75);
+            s.execute(CMD, &params).unwrap();
+            assert!(!s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_bound_work_by_distinct_stroke_geometry() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let set_strokes = |s: &mut Session, styles: Vec<(f64, f64)>| {
+        s.edit("Set the cut appearance stack", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H2048V2048H0Z").unwrap());
+            node.appearance.items = styles
+                .into_iter()
+                .map(|(width, miter_limit)| {
+                    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+                    stroke.cap = LineCap::Square;
+                    stroke.miter_limit = miter_limit;
+                    AppearanceItem::Stroke(stroke)
+                })
+                .collect();
+            Ok(())
+        })
+        .unwrap();
+    };
+    let params = json!({"bridges": {"count": 512, "width": 2.0}});
+    let distinct_widths = (1..=32).map(|n| (f64::from(n) / 32.0, 10.0)).collect();
+    let distinct_miters = (1..=64).map(|n| (1.0, f64::from(n))).collect();
+    for styles in [distinct_widths, distinct_miters] {
+        set_strokes(&mut s, styles);
+        let steps = undo_steps(&s);
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("too complex to check"));
+        assert_eq!(undo_steps(&s), steps);
+        assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
+    }
+
+    set_strokes(&mut s, vec![(1.0, 10.0); 1_000]);
+    s.execute(CMD, &params).unwrap();
+    let node = s.doc().unwrap().doc.node(cut).unwrap();
+    assert_eq!(node.path_data().unwrap().subpaths.len(), 512);
+    assert_eq!(node.appearance.painted_strokes().count(), 1_000);
+}
+
+#[test]
+fn cut_bridges_use_the_reach_of_asymmetric_round_caps() {
+    use vectorcraft_doc::{LineCap, StrokeLayer, WidthProfile};
+
+    for (left, right) in [(0.0, 4.0), (4.0, 0.0)] {
+        for (width, accepted) in [(3.0, true), (2.0, false)] {
+            let (mut s, cut) = setup();
+            s.edit("Set asymmetric stroke", |doc, _| {
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+                stroke.cap = LineCap::Round;
+                stroke.profile = Some(WidthProfile { points: vec![(0.0, left, right)] });
+                doc.node_mut(NodeId(cut)).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke)];
+                Ok(())
+            })
+            .unwrap();
+            let steps = undo_steps(&s);
+            let result = s.execute(CMD, &json!({"bridges": {"count": 4, "width": width, "placement": "extremes"}}));
+            if accepted {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(undo_steps(&s), steps + 1);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
+                assert_eq!(undo_steps(&s), steps);
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_varying_width_profiles_and_keep_constant_profiles() {
+    use vectorcraft_doc::{StrokeLayer, WidthProfile};
+
+    for inherited in [false, true] {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.profile = Some(WidthProfile::lens());
+        bridge_stroke_case(inherited, [stroke.clone()], false);
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 0.75, 1.25), (1.0, 0.75, 1.25)] });
+        bridge_stroke_case(inherited, [stroke], true);
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_stroke_styles_that_change_on_open_spans() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{Dash, StrokeAlign, StrokeGradientMode, StrokeLayer};
+
+    for inherited in [false, true] {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+        bridge_stroke_case(inherited, [stroke.clone()], false);
+        stroke.dash = Some(Dash::default());
+        bridge_stroke_case(inherited, [stroke.clone()], true);
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            stroke.align = align;
+            bridge_stroke_case(inherited, [stroke.clone()], false);
+        }
+        stroke.align = StrokeAlign::Center;
+        stroke.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        stroke.gradient_mode = StrokeGradientMode::Along;
+        bridge_stroke_case(inherited, [stroke.clone()], false);
+        stroke.gradient_mode = StrokeGradientMode::Across;
+        bridge_stroke_case(inherited, [stroke.clone()], true);
+        stroke.gradient_mode = StrokeGradientMode::Within;
+        bridge_stroke_case(inherited, [stroke.clone()], false);
+        if let Paint::Gradient(gradient) = &mut stroke.paint {
+            gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        }
+        bridge_stroke_case(inherited, [stroke], true);
+    }
+}
+
+#[test]
+fn cut_bridges_ignore_non_drawing_strokes() {
+    use vectorcraft_doc::{Dash, StrokeLayer};
+
+    let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    let mut dashed = solid.clone();
+    dashed.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+    for inherited in [false, true] {
+        bridge_stroke_case(inherited, [solid.clone(), dashed.clone()], false);
+        bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { width: 0.0, ..dashed.clone() }], true);
+        bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { opacity: 0.0, ..dashed.clone() }], true);
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_rasterizing_zero_width_strokes() {
+    use vectorcraft_doc::{Effect, StrokeLayer};
+
+    let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    let mut rasterized = StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+    rasterized.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white", "addAround": 10}), visible: true });
+    for inherited in [false, true] {
+        bridge_stroke_case(inherited, [solid.clone(), rasterized.clone()], false);
+        bridge_stroke_case(inherited, [solid.clone(), StrokeLayer { width: 1.0, opacity: 0.0, ..rasterized.clone() }], false);
+        let mut hidden = rasterized.clone();
+        hidden.effects[0].visible = false;
+        bridge_stroke_case(inherited, [solid.clone(), hidden], true);
+    }
+}
+
+#[test]
+fn cut_bridges_center_on_whole_flat_runs() {
+    use craft_geom::kurbo::BezPath;
+
+    let gaps = |svg: &str| {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Set cut contour", |doc, _| {
+            *doc.node_mut(cut).unwrap().path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 4, "width": 16, "placement": "extremes"}})).unwrap();
+        let spans = &s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths;
+        let mut gaps: Vec<_> = spans
+            .iter()
+            .zip(spans.iter().cycle().skip(1))
+            .map(|(a, b)| {
+                let end = a.anchors.last().unwrap().p;
+                let start = b.anchors.first().unwrap().p;
+                end.midpoint(start)
+            })
+            .collect();
+        gaps.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        gaps
+    };
+    let unsplit = gaps("M0 0H50V10H0Z");
+    for split in ["M0 0H20H35H50V10H0Z", "M20 0H35H50V10H0V0Z", "M0 0H20Q27 0 35 0H50V10H0Z"] {
+        let split = gaps(split);
+        assert_eq!(split.len(), unsplit.len());
+        assert!(split.iter().zip(&unsplit).all(|(a, b)| a.distance(*b) < 1e-6));
+    }
+    let disconnected = gaps("M0 0H20V15H40V0H50V40H0Z");
+    assert!(disconnected.iter().any(|center| (center.x - 10.0).abs() < 1e-6 && center.y.abs() < 1e-6));
+}
+
+#[test]
+fn cut_bridges_center_on_nearly_level_runs() {
+    use craft_geom::kurbo::{Affine, BezPath};
+
+    let contour = BezPath::from_svg("M0 0H20Q30 0 40 0.000000000001H50V10H0Z").unwrap();
+    for axis in [Affine::IDENTITY, Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0])] {
+        let (mut s, cut) = setup();
+        s.edit("Set nearly level contour", |doc, _| {
+            *doc.node_mut(NodeId(cut)).unwrap().path_data_mut().unwrap() = PathData::from_bezpath(&(axis * &contour));
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 4, "width": 8, "placement": "extremes"}})).unwrap();
+        let spans = &s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths;
+        assert_eq!(spans.len(), 4);
+        let center = axis * craft_geom::kurbo::Point::new(25.0, 0.0);
+        assert!(
+            spans
+                .iter()
+                .zip(spans.iter().cycle().skip(1))
+                .any(|(before, after)| { before.anchors.last().unwrap().p.midpoint(after.anchors.first().unwrap().p).distance(center) < 1e-6 })
+        );
+    }
+}
+
+#[test]
+fn cut_bridges_place_an_extreme_inside_a_curve_and_refuse_overlapping_bridges() {
+    use craft_geom::kurbo::{BezPath, Point};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Curved cut contour", |doc, _| {
+        let contour = BezPath::from_svg("M0 20Q20 -20 40 20L40 60L0 60Z").unwrap();
+        *doc.node_mut(cut).unwrap().path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let placement = "extremes";
+    assert!(s.execute(CMD, &json!({"bridges": {"count": 4, "width": 42, "placement": placement}})).is_err());
+    assert_eq!(undo_steps(&s), steps);
+    s.execute(CMD, &json!({"bridges": {"count": 1, "width": 2.25, "placement": placement}})).unwrap();
+    let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+    let [span] = path.subpaths.as_slice() else { panic!("one bridge leaves one open span") };
+    assert!(!span.closed);
+    let (a, b) = (span.anchors.first().unwrap().p, span.anchors.last().unwrap().p);
+    let top = Point::new(20.0, 0.0);
+    assert!(a.x > top.x && b.x < top.x && a.distance(top) < 1.125 && b.distance(top) < 1.125);
+}
+
+#[test]
+fn cut_bridges_keep_tied_extremes_off_the_notch_between_them() {
+    use craft_geom::kurbo::{BezPath, Point};
+
+    let (mut s, cut) = setup();
+    s.edit("Notched contour", |doc, _| {
+        let contour = BezPath::from_svg("M0 0L15 20L30 0L30 60L0 60Z").unwrap();
+        *doc.node_mut(NodeId(cut)).unwrap().path_data_mut().unwrap() = craft_geom::PathData::from_bezpath(&contour);
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"bridges": {"count": 4, "width": 2.25, "placement": "extremes"}});
+    assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("the stroke caps can close"));
+    s.edit("Use a thinner stroke at the sharp tips", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        node.appearance.items = vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.5))];
+        Ok(())
+    })
+    .unwrap();
+    s.execute(CMD, &params).unwrap();
+    let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
+    assert!(path.subpaths.iter().flat_map(|span| &span.anchors).any(|anchor| anchor.p == Point::new(15.0, 20.0)));
+    assert!(path.subpaths.iter().any(|span| {
+        let start = span.anchors[0].p;
+        start.distance(Point::ORIGIN).min(start.distance(Point::new(30.0, 0.0))) < 1.125 + 1e-6
+    }));
+}
+
 #[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();

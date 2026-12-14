@@ -29,7 +29,7 @@ pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
-pub use width::width_outline;
+pub use width::{round_cap_support, width_outline};
 
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
