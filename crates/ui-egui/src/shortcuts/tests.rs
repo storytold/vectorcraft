@@ -1751,6 +1751,103 @@ fn quick_pen_arrows_choose_an_arc_side_with_nudge_and_shortcut_fallbacks() {
     assert_ne!(after, before, "Down nudges with Line selected");
 }
 
+/// Physical C reaches an idle arc preview; unavailable flips leave C to its assigned shortcut.
+#[test]
+fn quick_pen_physical_c_flips_idle_arcs_and_preserves_shortcut_fallback() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+    let mut app = new_app();
+    bind(&mut app, "view.rulers", "C");
+    app.select_tool("quickPen");
+    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let rulers = app.ui.view.rulers;
+    key_frame(&mut app, &ctx, tap(Key::C, Modifiers::NONE));
+    assert_ne!(app.ui.view.rulers, rulers, "without a path, C reaches its shortcut");
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 100.0, 150.0), view).unwrap();
+    }
+    app.session.pointer(&PointerEvent::new(PointerKind::Move, 200.0, 150.0), view).unwrap();
+    focus_canvas(&mut app, &ctx);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_len(&app);
+    let rulers = app.ui.view.rulers;
+    key_frame(&mut app, &ctx, tap(Key::C, Modifiers::NONE));
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), view), Some(true));
+    assert_eq!(app.ui.view.rulers, rulers, "the claimed C does not run its shortcut");
+    assert_eq!(app.session.active().unwrap().doc, before, "aiming does not edit the document");
+    assert_eq!(undo_len(&app), undo);
+    key_frame(&mut app, &ctx, tap(Key::C, Modifiers::NONE));
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), view), Some(false));
+    app.run("tool.setOption", json!({"key": "action", "value": "line"})).unwrap();
+    // Tool claims are published by the canvas pass after an option changes outside the frame.
+    key_frame(&mut app, &ctx, vec![]);
+    assert!(!app.session.tool_claims_key(ToolKey::Letter('c'), view));
+    key_frame(&mut app, &ctx, tap(Key::C, Modifiers::NONE));
+    assert_ne!(app.ui.view.rulers, rulers, "an unavailable flip leaves C to its shortcut");
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// A claimed physical C consumes a rejected flip without changing the arc or running its shortcut.
+#[test]
+fn quick_pen_physical_c_keeps_rejected_arcs_and_shortcuts_unchanged() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+    let mut app = new_app();
+    bind(&mut app, "view.rulers", "C");
+    app.select_tool("quickPen");
+    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
+    let view = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Up, 100.0), (PointerKind::Down, 500.0), (PointerKind::Up, 500.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 3_999_900.0), view).unwrap();
+    }
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_len(&app);
+    let rulers = app.ui.view.rulers;
+    key_frame(&mut app, &ctx, tap(Key::C, Modifiers::NONE));
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), view), Some(false));
+    assert_eq!(undo_len(&app), undo);
+    assert_eq!(app.ui.view.rulers, rulers, "a rejected flip does not fall through to a shortcut");
+}
+
+/// Modified and pattern-only arrows leave held arcs alone; released artwork can still be nudged.
+#[test]
+fn quick_pen_modified_arrows_preserve_held_arcs_and_nudge_after_release() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+    let mut app = new_app();
+    app.select_tool("quickPen");
+    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let view = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 50.0), (PointerKind::Up, 50.0), (PointerKind::Down, 150.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 100.0), view).unwrap();
+    }
+    let before = app.session.active().unwrap().doc.clone();
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::SHIFT));
+    assert_eq!(app.session.active().unwrap().doc, before, "a modified arrow is not retried as a plain arrow");
+    key_frame(&mut app, &ctx, press(Key::Backtick, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(app.session.active().unwrap().doc, before, "pattern-only arrows do not flip held arcs");
+    key_frame(&mut app, &ctx, tap(Key::Backtick, Modifiers::NONE));
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), view), Some(false));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), view), Some(true));
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 100.0), view).unwrap();
+    let ids = app.session.active().unwrap().selection.objects.clone();
+    let before = app.session.active().unwrap().doc.bounds_of(&ids, false);
+    key_frame(&mut app, &ctx, press(Key::Backtick, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(app.session.active().unwrap().doc.bounds_of(&ids, false), before, "a path without patterns stays in place");
+    key_frame(&mut app, &ctx, tap(Key::Backtick, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::SHIFT));
+    let after = app.session.active().unwrap().doc.bounds_of(&ids, false);
+    assert_ne!(after, before, "after release, Shift+Arrow nudges the artwork");
+}
+
 /// With the Live Paint Bucket a plain Right picks the next swatch; Alt+Right and Shift+Right do not.
 #[test]
 fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {

@@ -148,7 +148,7 @@ fn c_flips_the_first_arc_before_and_after_placement() {
         let preview = s.overlays(view());
         assert!(s.tool_claims_key(ToolKey::Letter('c'), view()), "{action} can flip before placement");
         key(&mut s, ToolKey::Letter('c'));
-        assert_eq!(undo_steps(&s), undo, "flipping a preview leaves the document alone");
+        assert_eq!(undo_steps(&s), undo, "flipping an aimed arc adds no undo step");
         if rubber_band {
             assert_ne!(s.overlays(view()), preview, "{action} shows the flipped preview without another pointer move");
         }

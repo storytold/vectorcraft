@@ -36,6 +36,15 @@ const BRACKETS_CURLY: &[Chord] = &[
     Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
     Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
 ];
+const BRACKETS_CURLY_C: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
+    Chord::plain(Key::C),
+];
 const BRACKETS_C: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key::CloseBracket), Chord::plain(Key::C)];
 const CLOSE_BRACKET: &[Chord] = &[Chord::plain(Key::CloseBracket)];
 const PLANES: &[Chord] =
@@ -534,7 +543,8 @@ impl CanvasTool for SessionTool<'_> {
             (claim(&mut app, EngineKey::BracketLeft), claim(&mut app, EngineKey::BracketRight), claim(&mut app, EngineKey::Letter('c')));
         // shortcut: the sets are the combinations the tools have; a tool with another mix needs its own slice.
         let keys = match (left, right, curly, c) {
-            (true, true, true, _) => BRACKETS_CURLY,
+            (true, true, true, true) => BRACKETS_CURLY_C,
+            (true, true, true, false) => BRACKETS_CURLY,
             (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
@@ -640,6 +650,13 @@ impl CanvasTool for SessionTool<'_> {
                 true
             }
             ToolKey::Kept(chord) => {
+                // A busy tool receives plain arrows as kept chords, without the nudge's held-key list.
+                if self.app().session.tool_id() == vectorcraft_tools::quickpen::ID
+                    && matches!(chord.key, Key::Up | Key::Down)
+                    && cx.held(Key::Backtick)
+                {
+                    return true;
+                }
                 engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
