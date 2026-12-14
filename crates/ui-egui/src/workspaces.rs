@@ -1609,7 +1609,7 @@ mod tests {
         for bad in [
             json!({"stroke": "inches", "general": "points"}),
             json!({"stroke": "inches", "asianType": "q"}),
-            json!({"stroke": "inches", "type": "q"}),
+            json!({"stroke": "inches", "type": "ha"}),
             json!({"stroke": "furlongs"}),
             json!({"stroke": 3}),
             json!([]),
@@ -1638,11 +1638,13 @@ mod tests {
         assert_eq!(panel.value_role("Stroke", Role::COMBO_BOX).as_deref(), Some("Picas"));
         assert_eq!(panel.value_role("Type", Role::COMBO_BOX).as_deref(), Some("Follow Preferences"));
         panel.click_role("Type", Role::COMBO_BOX);
-        panel.click("Millimeters");
+        assert!(!panel.shows("Ha"));
+        panel.click("Q");
         panel.click_role("Stroke", Role::COMBO_BOX);
+        assert!(!panel.shows("Q") && !panel.shows("Ha"));
         panel.click("Follow Preferences");
         panel.click("OK");
-        assert_eq!(units(&panel.app()), mm_type());
+        assert_eq!(units(&panel.app()), UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Q), stroke: None });
     }
 
     /// OK in Workspace Options sets nothing once another workspace has become current, and the
