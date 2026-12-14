@@ -246,10 +246,10 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
 /// visited before it has (art being edited on a layer and its definition) counts once, by its
 /// first place; without `ids` its content is still grouped.
 fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
-    groups_where(d, ids, |_, _| true)
+    groups_where(d, ids, |_, _, _| true)
 }
 
-fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Option<&vectorcraft_doc::OpacityMask>) -> bool) -> Vec<Group> {
+fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Option<&vectorcraft_doc::OpacityMask>, bool) -> bool) -> Vec<Group> {
     let view = with_brush_art(d);
     let d = &*view;
     let mut out: Vec<Group> = vec![];
@@ -384,17 +384,17 @@ struct Found {
 /// The files a document's links are looked for from: `doc`, whose folder a link's path is followed
 /// from and its file is looked for by name in, and `relative`, the file its links' stored relative
 /// paths name places from (the file the document was read from).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct LinkBase<'a> {
     pub doc: Option<&'a str>,
     pub relative: Option<&'a str>,
-    pub(crate) alternates: &'a [String],
+    pub(crate) alternate: Option<&'a dyn Fn(usize) -> Option<String>>,
 }
 
 impl<'a> LinkBase<'a> {
     /// Both the file at `path`.
     pub fn file(path: Option<&'a str>) -> Self {
-        Self { doc: path, relative: path, alternates: &[] }
+        Self { doc: path, relative: path, alternate: None }
     }
 
     /// The open document `st`'s. One with no file of its own looks beside the file it was read from.
@@ -405,7 +405,7 @@ impl<'a> LinkBase<'a> {
     /// An open document's, by its own file `path` and the file it was read from, `from`
     /// ([`crate::DocState::links_from`]), as [`Self::of`] gives them.
     pub(crate) fn of_files(path: Option<&'a str>, from: Option<&'a str>) -> Self {
-        Self { doc: path.or(from), relative: from.or(path), alternates: &[] }
+        Self { doc: path.or(from), relative: from.or(path), alternate: None }
     }
 }
 
@@ -513,7 +513,7 @@ fn found_at(path: String) -> Option<Found> {
 /// folders of its path ([`path_tails`]) in the document's folder. Only paths
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
-    let mut f = places(link, base).find_map(found_at)?;
+    let mut f = places(link, base).inspect(|path| watch_output_file(path)).find_map(found_at)?;
     f.relative = base.relative.map(|from| relative_to_document(&f.path, from));
     Some(f)
 }
@@ -537,13 +537,13 @@ pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterato
     // A file moved with its folders kept (a package's `Links` folder, written by another computer as
     // an absolute path): the last folders of the stored path, from the document's folder.
     let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
-    let alternate_paths = base.alternates.iter().flat_map(move |file| {
+    let alternate_paths = (0..).map_while(move |index| base.alternate.and_then(|alternate| alternate(index))).flat_map(move |file| {
         [relative, Some(link.name())]
             .into_iter()
             .flatten()
             .map(str::to_owned)
             .chain(path_tails(link))
-            .filter_map(move |path| follow_from(&path, Some(file), base.doc, fileio::document_path))
+            .filter_map(move |path| follow_from(&path, Some(&file), base.doc, fileio::document_path))
     });
     stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails).chain(alternate_paths)
 }
@@ -821,8 +821,8 @@ pub(super) enum OutputArt {
 }
 
 impl OutputArt {
-    pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>) -> bool {
-        matches!(self, Self::All) || (mask.map_or(n.visible, |mask| !mask.disabled) && !n.is_template())
+    pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
+        matches!(self, Self::All) || (mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template())
     }
 }
 
@@ -919,7 +919,7 @@ pub(super) fn output_linked_images<'a>(
     let mut keys = BTreeSet::new();
     // The art of the stored brushes draws its images too.
     with_brush_art(d).visit_stored_where(
-        |n, mask_root| art.includes(n, mask_root),
+        |n, mask, symbol_root| art.includes(n, mask, symbol_root),
         |n| {
             if let NodeKind::Image(im) = &n.kind
                 && im.link.is_some()
@@ -938,7 +938,7 @@ pub(super) fn output_linked_images<'a>(
         if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
             break;
         }
-        for g in groups_where(source, None, |n, mask_root| outside || art.includes(n, mask_root)) {
+        for g in groups_where(source, None, |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root)) {
             if g.document.is_some() || !keys.contains(&g.key) {
                 continue;
             }

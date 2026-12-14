@@ -19,6 +19,34 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
     (vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap(), v)
 }
 
+#[test]
+fn a_hidden_symbol_root_recovers_its_printed_link_and_warns_until_it_can() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-hidden-symbol-root");
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    let pixels = png(600, 300, RED);
+    write(&source, &pixels);
+    let mut s = session();
+    let id = place(&mut s, &source);
+    let mut hidden = s.doc().unwrap().doc.node(id).unwrap().clone();
+    hidden.visible = false;
+    s.execute("symbol.new", &json!({"name": "Photo", "ids": [id.0]})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols[0].art = std::sync::Arc::new(hidden);
+    save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+
+    let fallback = "linked image output as its preview";
+    let (_, reply) = print(&mut s, json!({}));
+    assert!(reply["warnings"].to_string().contains(fallback), "{}", reply["warnings"]);
+    write(&source, &pixels);
+    let (_, reply) = print(&mut s, json!({}));
+    assert!(!reply["warnings"].to_string().contains(fallback), "{}", reply["warnings"]);
+}
+
 fn print_with_a_missing_link_warns(format: &str, signature: &[u8]) {
     use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
 

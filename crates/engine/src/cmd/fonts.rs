@@ -625,8 +625,8 @@ impl<'a> Printed<'a> {
         self.owner = previous;
     }
 
-    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>, mask_root: bool) {
-        if (!n.visible && !mask_root) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>, force_root: bool) {
+        if (!n.visible && !force_root) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
@@ -779,7 +779,9 @@ impl<'a> Printed<'a> {
         if self.symbols.insert(name.to_string())
             && let Some(s) = self.boxes.symbol(name)
         {
-            self.art(&s.art);
+            let own = std::mem::replace(&mut self.own, false);
+            self.node_contents(&s.art, None, true);
+            self.own = own;
         }
     }
 

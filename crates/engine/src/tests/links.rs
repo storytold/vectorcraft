@@ -2020,7 +2020,7 @@ fn export_reads_a_changed_svg_link_into_its_own_images_only() {
 #[test]
 fn svg_export_keeps_restored_links_that_share_saved_pixels() {
     let dir = Folder::new("svg-distinct-links-shared-pixels");
-    let (a, b) = (dir.file("a.png"), dir.file("b.png"));
+    let (a, b) = (dir.file("a&photo.png"), dir.file("b'photo.png"));
     let pixels = png(600, 300, RED);
     write(&a, &pixels);
     write(&b, &pixels);
@@ -2038,8 +2038,8 @@ fn svg_export_keeps_restored_links_that_share_saved_pixels() {
     write(&a, &pixels);
     write(&b, &pixels);
     let output = svg_text(&s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap());
-    assert!(output.contains(&a), "{output}");
-    assert!(output.contains(&b), "{output}");
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
 }
 
 /// The half of opening that the desktop app runs on a thread of its own (`read_for_open`) reads

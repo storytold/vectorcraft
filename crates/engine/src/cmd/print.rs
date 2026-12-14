@@ -315,7 +315,8 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let doc = &*filled;
     let mut pv = vectorcraft_pdf::preview(doc, &laid).map_err(|e| pdf_error(C, e))?;
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
-    let (mut warnings, typed) = art_warnings(&full, laid.print_layers, &areas(&pv));
+    let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    let (mut warnings, typed) = art_warnings(&full, laid.print_layers, &areas(&pv), bitmap);
     warnings.append(&mut pv.warnings);
     warnings.extend(typed);
     // What the job loses comes first, then the notes on the options.
@@ -386,8 +387,8 @@ fn on_page(area: Rect, to_page: Affine, (w, h): (f64, f64)) -> Option<Rect> {
 }
 
 /// The fallback and type warnings for artwork that reaches the printed sheets.
-fn art_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> (Vec<String>, Vec<String>) {
-    let doc = doc.with_placed_art();
+fn art_warnings(doc: &Document, which: PrintLayers, areas: &[Rect], bitmap: bool) -> (Vec<String>, Vec<String>) {
+    let doc = if bitmap { doc.with_bitmap_placed_art() } else { doc.with_placed_art() };
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, which);
     let printed = super::fonts::printed_art(&doc, &layers, areas);
@@ -541,7 +542,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
-        let (mut warnings, typed) = art_warnings(&full, which, &areas(&laid_out));
+        let (mut warnings, typed) = art_warnings(&full, which, &areas(&laid_out), bitmap);
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
@@ -618,7 +619,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             copy_offsets(&sh.copies, |offset| *offset).filter_map(|offset| on_page(sh.area, sh.view * Affine::translate(offset) * sh.place, sh.size))
         })
         .collect();
-    let (mut warnings, typed) = art_warnings(&full, which, &areas);
+    let (mut warnings, typed) = art_warnings(&full, which, &areas, bitmap);
     warnings.extend(transparency_warning);
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {

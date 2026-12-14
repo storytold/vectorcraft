@@ -631,7 +631,7 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
     let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _ } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
-    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternates: &[] };
+    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
     let found = (links_from != doc_path).then(|| {

@@ -189,8 +189,10 @@ fn printing_recovers_relative_links_beside_the_alternate_placed_document() {
         if with_image {
             let svg = s.execute("document.serialize", &json!({"format": "svg", "svg": {"images": "link"}})).unwrap();
             let xml = svg["text"].as_str().unwrap();
-            assert!(xml.contains(&format!("xlink:href=\"{alternate_image}\"")), "{xml}");
-            assert!(!xml.contains(&format!("xlink:href=\"{original_image}\"")), "{xml}");
+            let alternate = vectorcraft_svg::xml_escape(&alternate_image);
+            let original = vectorcraft_svg::xml_escape(&original_image);
+            assert!(xml.contains(&format!("xlink:href=\"{alternate}\"")), "{xml}");
+            assert!(!xml.contains(&format!("xlink:href=\"{original}\"")), "{xml}");
         }
     }
     assert_eq!(placed(&s, printed), placement);
@@ -261,13 +263,37 @@ fn printing_warns_for_a_missing_child_of_an_available_placement() {
 }
 
 #[test]
+fn print_preview_refreshes_a_restored_raster_inside_a_held_placement() {
+    let dir = Folder::new("print-cache-nested-raster");
+    let photo = dir.file("photo.png");
+    let card = dir.file("card.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &card);
+    std::fs::remove_file(&photo).unwrap();
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    assert!(!s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+    let mut cache = cmd::print::PreviewArtCache::default();
+    let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
+    let warning = "linked image output as its preview";
+    assert!(preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
+    write(&photo, &pixels);
+    assert!(cache.invalidate_changed_links(s.doc().ok()));
+    let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
+    assert!(!preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
+}
+
+#[test]
 fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
-    let primary = Folder::new("print-nested-copy-primary");
-    let backup = Folder::new("print-nested-copy-backup");
-    let photo = primary.file("photo.png");
-    let card = primary.file("card.vectorcraft");
-    let copy = backup.file("card.vectorcraft");
-    let saved = primary.file("parent.vectorcraft");
+    let dir = Folder::new("print-nested-copy-project");
+    let photo = dir.file("original/primary/photo.png");
+    let card = dir.file("original/primary/card.vectorcraft");
+    let copy = dir.file("original/backup/card.vectorcraft");
+    let saved = dir.file("original/parent.vectorcraft");
     let pixels = crate::tests_links::png(600, 300, RED);
     write(&photo, &pixels);
     let mut s = session();
@@ -287,14 +313,15 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     for path in [&card, &copy, &photo] {
         std::fs::remove_file(path).unwrap();
     }
-    open(&mut s, &saved);
+    std::fs::rename(dir.file("original"), dir.file("moved")).unwrap();
+    open(&mut s, &dir.file("moved/parent.vectorcraft"));
     assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
-    write(&card, &card_bytes);
-    write(&copy, &card_bytes);
+    write(&dir.file("moved/primary/card.vectorcraft"), &card_bytes);
+    write(&dir.file("moved/backup/card.vectorcraft"), &card_bytes);
 
     let (full_size, warnings) = print_image_resolution(&mut s);
     assert!(!full_size && warnings.contains("linked image output as its preview"), "{warnings}");
-    write(&backup.file("photo.png"), &pixels);
+    write(&dir.file("moved/backup/photo.png"), &pixels);
     let (full_size, warnings) = print_image_resolution(&mut s);
     assert!(full_size && !warnings.contains("linked image output as its preview"), "{warnings}");
 }

@@ -725,6 +725,16 @@ impl Document {
     /// art, up to [`MAX_DEPTH`] deep. Borrowed when there is none. (The renderer draws them from
     /// [`read`] instead.)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
+        self.collect_placed_art(Some(MAX_PLACED_READS))
+    }
+
+    /// Collect the resources used by bitmap rendering, which limits placement depth but has no
+    /// cumulative vector expansion limit.
+    pub fn with_bitmap_placed_art(&self) -> Cow<'_, Document> {
+        self.collect_placed_art(None)
+    }
+
+    fn collect_placed_art(&self, nested_limit: Option<usize>) -> Cow<'_, Document> {
         let mut queue: Vec<(PlacedDocument, usize)> = vec![];
         let mut seen = BTreeSet::new();
         self.visit_placed(|_, p| {
@@ -745,7 +755,7 @@ impl Document {
             let Some(blob) = d.images.get(&p.key).cloned() else { continue };
             // Top-level placements are distinct already (by key): only reads nested inside placed
             // documents count, so a catalogue placing many files still reads each of them.
-            let read_full = depth < MAX_DEPTH && (depth == 0 || reads < MAX_PLACED_READS);
+            let read_full = depth < MAX_DEPTH && (depth == 0 || nested_limit.is_none_or(|limit| reads < limit));
             reads += usize::from(read_full && depth > 0);
             let full = if read_full { full_bytes(&p, &blob) } else { None };
             let e = full.and_then(|b| read(&p, &b)).or_else(|| {
@@ -1033,7 +1043,7 @@ mod tests {
         let _reads = d.use_prepared_placed_reads();
         let output = d.with_placed_art();
         let mut previews = 0;
-        for child in children {
+        for child in &children {
             let art = child.art(&Node::group(NodeId(0), vec![]));
             assert!(!art.is_empty());
             art[0].walk(&mut |n| {
@@ -1045,6 +1055,13 @@ mod tests {
         }
         assert_eq!(previews, 1);
         assert_eq!(output.placed_preview_read_limit.len(), 1);
+
+        let bitmap = d.with_bitmap_placed_art();
+        assert!(bitmap.placed_preview_read_limit.is_empty());
+        for child in &children {
+            let key = format!("{}pixel", prefix(&child.key));
+            assert!(bitmap.images.contains_key(&key), "bitmap output reads {key}");
+        }
     }
 
     #[test]

@@ -50,25 +50,26 @@ enum Step {
 /// `n` and everything below it with its place, the opacity-mask art right after the object it
 /// masks, then the children.
 fn visit<'a>(n: &'a Arc<Node>, place: StoredPlace, f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace)) {
-    visit_where(n, place, None, &|_, _| true, f);
+    visit_where(n, place, None, false, &|_, _, _| true, f);
 }
 
 fn visit_where<'a>(
     n: &'a Arc<Node>,
     place: StoredPlace,
     mask: Option<&OpacityMask>,
-    include: &impl Fn(&Node, Option<&OpacityMask>) -> bool,
+    symbol_root: bool,
+    include: &impl Fn(&Node, Option<&OpacityMask>, bool) -> bool,
     f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace),
 ) {
-    if !include(n, mask) {
+    if !include(n, mask, symbol_root) {
         return;
     }
     f(n, place);
     if let Some(m) = &n.extras().mask {
-        visit_where(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, Some(m), include, f);
+        visit_where(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, Some(m), false, include, f);
     }
     for c in n.children().into_iter().flatten() {
-        visit_where(c, place, None, include, f);
+        visit_where(c, place, None, false, include, f);
     }
 }
 
@@ -222,10 +223,10 @@ impl Document {
     }
 
     /// Visit stored objects that pass `include` along with all their ancestors, in stored-art order.
-    /// The predicate's second argument is the opacity mask when visiting its root.
-    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>) -> bool, mut f: impl FnMut(&'a Node)) {
+    /// The predicate receives the mask at a mask root, and a flag at a symbol definition root.
+    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>, bool) -> bool, mut f: impl FnMut(&'a Node)) {
         for (root, r) in self.stored_roots() {
-            visit_where(root, StoredPlace { root: r, mask_of: None }, None, &include, &mut |n, _| f(n));
+            visit_where(root, StoredPlace { root: r, mask_of: None }, None, matches!(r, StoredRoot::Symbol(_)), &include, &mut |n, _| f(n));
         }
     }
 
