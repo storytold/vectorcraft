@@ -476,6 +476,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     if object && e.text {
+        // Refuse a projected conversion that cannot keep its appearance, rolling back this Expand.
+        super::typecmd::check_projected_outlines(&s.doc()?.doc, &selected_roots(s)?)?;
         let _ = run_raw(s, "type.createOutlines", &json!({}));
     }
     if stroke && e.stroke {

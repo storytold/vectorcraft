@@ -687,6 +687,25 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
+/// A projective map can preserve ordinary glyph art without moving the type's live geometry
+/// effects to the other side of that map or detaching its inline symbol instances.
+pub(super) fn check_projected_outlines(d: &Document, roots: &[NodeId]) -> Result<()> {
+    use vectorcraft_render::effects::has_geometry;
+
+    for id in text_ids(d, roots) {
+        let Some(n) = d.node(id) else { continue };
+        let NodeKind::Text(t) = &n.kind else { continue };
+        if n.projection().is_some()
+            && (t.runs.iter().any(|r| r.inline.is_some())
+                || has_geometry(&n.appearance.effects)
+                || n.appearance.items.iter().any(|item| has_geometry(item.effects())))
+        {
+            return Err(EngineError::Other("Create Outlines: cannot preserve perspective with inline graphics or live geometry effects".into()));
+        }
+    }
+    Ok(())
+}
+
 fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let ids = s.edit("Create Outlines", |d, sel| {
@@ -694,6 +713,7 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
         if texts.is_empty() {
             return Err(EngineError::Other("Create Outlines: select text objects".into()));
         }
+        check_projected_outlines(d, &roots)?;
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
@@ -797,6 +817,10 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
             let gid = d.alloc_id();
             let mut g = super::flatten::carry(&n, Node::group(gid, children));
             g.extras_mut().type_outlines = true;
+            // These pieces are already in document space, just as the renderer's outlines are.
+            if let Some(projection) = n.projection() {
+                vectorcraft_render::effects::project_outlined_art(&mut g, &projection, Some(d));
+            }
             d.insert(par, idx, g)?;
             out.push(gid);
             if roots.contains(&tid) {
