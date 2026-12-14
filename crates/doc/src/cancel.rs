@@ -53,6 +53,8 @@ pub type ProgressSink = Rc<dyn Fn(u64, u64, &str)>;
 struct Scope {
     token: CancelToken,
     sink: Option<ProgressSink>,
+    done: u64,
+    offset: u64,
 }
 
 thread_local! {
@@ -72,7 +74,7 @@ impl Drop for Restore {
 
 /// Run `f` with `token` (and an optional progress `sink`) in effect on this thread.
 pub fn scope<T>(token: &CancelToken, sink: Option<ProgressSink>, f: impl FnOnce() -> T) -> T {
-    let previous = CURRENT.with(|c| c.borrow_mut().replace(Scope { token: token.clone(), sink }));
+    let previous = CURRENT.with(|c| c.borrow_mut().replace(Scope { token: token.clone(), sink, done: 0, offset: 0 }));
     let _restore = Restore(previous);
     f()
 }
@@ -105,15 +107,52 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
 /// that has a sink.
 pub fn progress(done: u64, total: u64, what: &str) {
     // The sink runs outside the borrow, so it may itself call back into this module.
-    let sink = CURRENT.with(|c| c.borrow().as_ref().and_then(|s| s.sink.clone()));
-    if let Some(sink) = sink {
+    let report = CURRENT.with(|c| {
+        let mut scope = c.borrow_mut();
+        let scope = scope.as_mut()?;
+        let done = scope.offset.saturating_add(done);
+        let total = if total == 0 { 0 } else { scope.offset.saturating_add(total) };
+        scope.done = scope.done.max(done);
+        scope.sink.clone().map(|sink| (sink, done, total))
+    });
+    if let Some((sink, done, total)) = report {
         sink(done, total, what);
+    }
+}
+
+/// Report one completed step when the total is unknown. The count is shared across the scope.
+pub fn progress_step(what: &str) {
+    let report = CURRENT.with(|c| {
+        let mut scope = c.borrow_mut();
+        let scope = scope.as_mut()?;
+        scope.done = scope.done.saturating_add(1);
+        scope.offset = scope.done;
+        scope.sink.clone().map(|sink| (sink, scope.done))
+    });
+    if let Some((sink, done)) = report {
+        sink(done, 0, what);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncounted_steps_and_counted_progress_share_one_sequence() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let reports = seen.clone();
+        let sink: ProgressSink = Rc::new(move |done, total, _| reports.borrow_mut().push((done, total)));
+        scope(&CancelToken::new(), Some(sink), || {
+            progress(2, 2, "Writing pages");
+            progress_step("Reading image plates");
+            progress_step("Reading image plates");
+            progress(0, 0, "Flattening transparency");
+            progress(1, 2, "Writing pages");
+            progress(2, 2, "Writing pages");
+        });
+        assert_eq!(*seen.borrow(), [(2, 2), (3, 0), (4, 0), (4, 0), (5, 6), (6, 6)]);
+    }
 
     #[test]
     fn only_work_inside_the_scope_is_cancelled() {
