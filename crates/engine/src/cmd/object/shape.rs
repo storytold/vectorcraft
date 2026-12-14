@@ -236,10 +236,13 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         Some(v) => return Err(bad("object.setLiveShape", format!("`items` must be an array of {{id, corners?}}, not {v}"))),
     };
-    let ids = match &items {
+    let mut ids = match &items {
         Some(items) => items.iter().map(|(id, _)| *id).collect(),
         None => targets(s, p)?,
     };
+    // Restore recovered metadata and remap the drawn selection only once per object.
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(*id));
     let shared = corners_param(p)?;
     let corners_of = |id: NodeId| match &items {
         Some(items) => items.iter().find(|(i, _)| *i == id).and_then(|(_, c)| c.clone()),

@@ -24,8 +24,9 @@ use crate::canvas::general_lengths;
 /// The dialog kind of Corners (the corner widgets' double-click).
 pub const KIND: &str = vectorcraft_tools::corners::DIALOG;
 
-/// Open Corners for `{id?, corners?}`: the path `id` (default: the selected one) and its
-/// `corners` (default: the selected corners), filled in with their kind and radius.
+/// Open Corners for `{id?, corners?, recoverRoundedCorners?}`: the path `id` (default: the
+/// selected one) and its `corners` (default: the selected corners), filled in with their kind
+/// and radius. Recovery includes recognizable circular corners on expanded paths.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     let id = match p.get("id") {
