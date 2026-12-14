@@ -1717,6 +1717,22 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
+/// on.
+#[test]
+fn the_circle_tool_s_control_bar_has_round_sizes_and_the_size_from_a_center() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("circle");
+    let mut bar = control_shown(app);
+    bar.click("Round Sizes").settle();
+    assert_eq!(bar.app().session.tool_options()["roundSizes"], json!(true));
+    assert!(!bar.shows("Size:"));
+    bar.click("From Center").settle();
+    assert!(bar.shows("Size:"));
+}
+
 /// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
 /// unchecks it, and a second click turns it on again.
 #[test]
@@ -4402,15 +4418,13 @@ fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut eg
         bar.click(other).advance(1.0).settle();
         assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
     }
-    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
-    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
-    let closed = menus(&bar);
-    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    // The swatches have a footer with Show Swatch Kinds; the mixer has none.
+    let swatches = |bar: &Shown| bar.find("Show Swatch Kinds").is_some();
     bar.click("Fill").settle();
-    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    assert!(swatches(&bar), "{place}: a plain click opens the swatches");
     bar.fixture.hold(egui::Modifiers::SHIFT);
     bar.click("Fill").settle();
-    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && !swatches(&bar), "{place}: a Shift-click switches the open popover to the mixer");
     bar.click("Fill").advance(1.0).settle();
     bar.fixture.hold(egui::Modifiers::NONE);
     assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");

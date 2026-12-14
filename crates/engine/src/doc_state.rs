@@ -956,18 +956,25 @@ impl DocState {
     pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
+    /// Discard an interaction while remembering its cancellation, without restoring its document.
+    /// Scope rollback has already restored its own baseline before calling this.
+    pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
+        let it = self.interaction.take()?;
+        // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
+        // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
+        // anything else still holds one, so only the most recent records are kept.
+        if Arc::weak_count(&it.selection) > 0 {
+            if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
+                self.canceled_interactions.remove(0);
+            }
+            self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
+        }
+        Some(it)
+    }
+
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
-        if let Some(it) = self.interaction.take() {
-            // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
-            // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
-            // anything else still holds one, so only the most recent records are kept.
-            if Arc::weak_count(&it.selection) > 0 {
-                if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
-                    self.canceled_interactions.remove(0);
-                }
-                self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
-            }
+        if let Some(it) = self.discard_interaction() {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }

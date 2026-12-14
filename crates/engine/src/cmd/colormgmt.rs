@@ -478,8 +478,12 @@ pub(crate) struct DeferredColorMode {
 
 /// Complete the deferred new-art conversion before the interaction becomes an Undo step.
 pub(crate) fn commit_new_art_colors(s: &mut Session) -> Result<()> {
-    let pending =
-        s.doc()?.interaction.as_ref().filter(|it| it.preview.is_some() && it.color_mode_paints.is_none()).and_then(|it| it.deferred_color_mode);
+    let pending = s
+        .doc()?
+        .interaction
+        .as_ref()
+        .filter(|it| (it.preview.is_some() || !it.preview_commands.is_empty()) && it.color_mode_paints.is_none())
+        .and_then(|it| it.deferred_color_mode);
     if let Some(DeferredColorMode { mode, intent, grays }) = pending {
         let before = new_art_colors_before(s)?;
         convert_new_art_colors(s, mode, intent, grays)?;
