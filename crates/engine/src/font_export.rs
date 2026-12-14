@@ -30,8 +30,12 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
-pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
-    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+fn proof_instance(
+    face: &mut ttf_parser::Face<'_>,
+    hb: &harfrust::FontRef<'_>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<harfrust::ShaperInstance, String> {
     let mut variations = Vec::new();
     if !letters.plan.masters.is_empty() {
         let weight = f32::from(features.preview_weight);
@@ -48,6 +52,13 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     for (tag, value) in &variations {
         face.set_variation(ttf_parser::Tag::from_bytes(tag), *value).ok_or("A variation axis is missing.")?;
     }
+    Ok(harfrust::ShaperInstance::from_variations(hb, variations.into_iter().map(|(tag, value)| (harfrust::Tag::new(&tag), value))))
+}
+
+pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
@@ -56,9 +67,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let data = harfrust::ShaperData::new(&hb);
-    let instance = harfrust::ShaperInstance::from_variations(&hb, variations.into_iter().map(|(tag, value)| (harfrust::Tag::new(&tag), value)));
     let shaper = data.shaper(&hb).instance(Some(&instance)).build();
     let text: String = sample.chars().take(80).collect();
     let layers: std::collections::BTreeMap<_, _> =
@@ -465,6 +474,28 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_shaping_and_outlines_share_width_and_slant_coordinates() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof Axes", "", "ttf")?;
+        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+
+        for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
+            features.preview_width = width;
+            features.preview_slant = slant;
+            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
+            let shaping: Vec<_> = instance.coords().iter().map(|coord| coord.to_bits()).collect();
+            assert_eq!(outlines.len(), 2);
+            assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
