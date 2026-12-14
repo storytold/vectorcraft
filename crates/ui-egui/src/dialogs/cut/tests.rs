@@ -1362,6 +1362,28 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
 }
 
 #[test]
+fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(!control.canceled(), "reopening Cut keeps the pending panel request");
+    assert_eq!(reply(&app, PANEL)["running"], PANEL_WRITE);
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL), json!({"ok": true, "action": PANEL_WRITE}));
+}
+
+#[test]
 fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
     let mut app = opened();
     set(&mut app, "machine", json!("gcc-jaguar-v-61"));
