@@ -38,7 +38,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
 use craft::ui::runtime::requests::PathKind;
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
-use craft_geom::Rect as DRect;
+use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_engine::cmd::print::PAPER;
@@ -151,7 +151,7 @@ struct Open {
 type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, the plate's ink and settings
-/// if separated, and the visible arrangement if the sheet repeats the image.
+/// if separated, and the copy arrangement if the sheet repeats the image.
 type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, Option<CopyGrid>);
 
 #[derive(Clone, PartialEq)]
@@ -163,23 +163,24 @@ struct CopyGrid {
 }
 
 impl CopyGrid {
-    /// The full art box, with the pixel layout to draw inside it. The sheet clips it as it moves on the paper.
-    fn new(art: egui::Rect, trims: &[egui::Rect]) -> Option<(egui::Rect, Self)> {
-        let [first, _, ..] = trims else { return None };
-        let copies: Vec<_> = trims.iter().map(|trim| art.translate(trim.min - first.min)).collect();
-        let image = copies.iter().copied().reduce(egui::Rect::union)?;
-        if !image.is_positive() {
+    /// The full art box and its pixel layout, both relative to the first copy's top-left corner.
+    fn new(art: DRect, copies: &[Vec2]) -> Option<(DRect, Self)> {
+        if copies.len() < 2 || !(art.width() > 0.0 && art.height() > 0.0) {
             return None;
         }
-        let scale = ART_PX as f32 / image.width().max(image.height()).max(1.0);
-        let length = |points: f32| (points * scale).round().max(1.0) as u32;
+        let local = DRect::new(0.0, 0.0, art.width(), art.height());
+        let image = copies.iter().fold(local, |bounds, offset| bounds.union(local + *offset));
+        let scale = ART_PX / image.width().max(image.height()).max(1.0);
+        let length = |points: f64| (points * scale).round().max(1.0) as u32;
         let size = [length(image.width()), length(image.height())];
         let copy_size = [length(art.width()), length(art.height())];
         let offsets = copies
             .iter()
             .map(|copy| {
-                let offset = (copy.min - image.min) * scale;
-                (offset.x.round() as i64, offset.y.round() as i64)
+                let x = ((copy.x - image.x0) * scale).round() as i64;
+                let y = ((copy.y - image.y0) * scale).round() as i64;
+                // Rounding the offset and size separately can push a copy past the last pixel.
+                (x.clamp(0, i64::from(size[0] - copy_size[0])), y.clamp(0, i64::from(size[1] - copy_size[1])))
             })
             .collect();
         Some((image, Self { size, copy_size, offsets }))
@@ -1202,6 +1203,20 @@ fn egui_rect(r: &DRect) -> egui::Rect {
     egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
 }
 
+/// Lay out the preview texture before applying the sheet's placement.
+fn sheet_art(sheet: &Value, area: DRect) -> Option<(egui::Rect, Option<CopyGrid>)> {
+    let coeffs: Vec<f64> = sheet["transform"].as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [a, b, c, d, e, f] = <[f64; 6]>::try_from(coeffs).ok()?;
+    let art = Affine::new([a, b, c, d, 0.0, 0.0]).transform_rect_bbox(area);
+    let copies: Vec<_> =
+        sheet["copyOffsets"].as_array().into_iter().flatten().filter_map(|v| Some(Vec2::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))).collect();
+    let placement = Vec2::new(e, f);
+    Some(match CopyGrid::new(art, &copies) {
+        Some((image, grid)) => (egui_rect(&(image + (placement + art.origin().to_vec2()))), Some(grid)),
+        None => (egui_rect(&(art + placement)), None),
+    })
+}
+
 /// The sheet the preview shows: sheet `index` (clamped to the pages there are) of the `print.preview` reply `pv`.
 fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usize, settings: &Value) -> Option<PrintSheet> {
     let sheets = pv["sheets"].as_array()?;
@@ -1210,11 +1225,8 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if !(paper.x.is_finite() && paper.y.is_finite() && paper.x > 0.0 && paper.y > 0.0) {
         return None;
     }
-    let coeffs: Vec<f64> = sheet["transform"].as_array()?.iter().filter_map(Value::as_f64).collect();
-    let [a, b, c, d, e, f] = <[f64; 6]>::try_from(coeffs).ok()?;
     let area = rect_of(&sheet["area"])?;
-    let at = |x: f64, y: f64| egui::pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
-    let image = egui::Rect::from_points(&[at(area.x0, area.y0), at(area.x1, area.y0), at(area.x1, area.y1), at(area.x0, area.y1)]);
+    let (image, grid) = sheet_art(sheet, area)?;
     let layers = serde_json::from_value::<PrintLayers>(settings["printLayers"].clone()).unwrap_or(PrintLayers::VisiblePrintable);
     // A separation's sheet shows its ink's plate, separated with the settings the preview was made for.
     let plate = match sheet["ink"].as_str() {
@@ -1236,7 +1248,6 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if let Some(ink) = sheet["ink"].as_str() {
         what.push(ink.to_string());
     }
-    let (image, grid) = CopyGrid::new(image, &outlines).map_or((image, None), |(image, grid)| (image, Some(grid)));
     let texture = art_texture(app, open, layers, area, plate, grid)?;
     let unit = app.session.general_unit();
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
@@ -1291,7 +1302,7 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until the document, the layers, the area or the plate change.
+/// The art of `area` as it prints ([`art_image`]); kept until the document, layers, area, plate or copy grid changes.
 fn art_texture(
     app: &mut VectorcraftApp,
     open: &mut Open,
@@ -1859,6 +1870,67 @@ mod plate_cache_tests {
     use vectorcraft_engine::Session;
 
     #[test]
+    fn fractional_copy_grid_reuses_texture_after_placement_changes() {
+        use craft::print::ui::SheetContent;
+
+        // The two copies and their gutter span 128 pt, putting the short raster side at 32.5 pixels before rounding.
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 58, "height": 4.0625})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let mut settings = json!({"media": "custom", "width": 140, "height": 8, "autoRotate": false, "copiesPerSheet": true, "gutter": 12});
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let original = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+        let SheetContent::Image { image, picture, .. } = original.content else { panic!("expected artwork") };
+        for y in [12.01, 3.03] {
+            settings["placement"] = json!({"origin": "center", "x": 12, "y": y});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let shifted = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+            let SheetContent::Image { image: shifted_image, picture: shifted_picture, .. } = shifted.content else { panic!("expected artwork") };
+            assert_ne!(image.min, shifted_image.min);
+            assert_eq!(picture.id, shifted_picture.id, "fractional copies keep their texture when moved");
+        }
+        settings["gutter"] = json!(18.0);
+        let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+        let changed = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
+        let SheetContent::Image { picture: changed_picture, .. } = changed.content else { panic!("expected artwork") };
+        assert_ne!(picture.id, changed_picture.id, "a new grid requires a new texture");
+        app.session = Session::new();
+        assert!(print_sheet(&mut app, &mut open, &preview, 0, &settings).is_none(), "a closed document cannot reuse the grid");
+    }
+
+    #[test]
+    fn copy_grid_leaves_single_copies_alone_and_refuses_empty_art() {
+        let art = DRect::new(0.0, 0.0, 20.0, 30.0);
+        let offsets = [Vec2::ZERO, Vec2::new(25.0, 0.0)];
+        assert!(CopyGrid::new(art, &[]).is_none());
+        assert!(CopyGrid::new(art, &offsets[..1]).is_none());
+        assert!(CopyGrid::new(DRect::new(0.0, 0.0, 0.0, 30.0), &offsets).is_none());
+        assert!(CopyGrid::new(art, &offsets).is_some());
+    }
+
+    #[test]
+    fn thin_boundary_copies_remain_inside_the_texture_on_both_axes() {
+        for vertical in [false, true] {
+            let (art, step) = if vertical {
+                (DRect::new(0.0, 0.0, 10.0, 1.0), Vec2::new(0.0, 701.0))
+            } else {
+                (DRect::new(0.0, 0.0, 1.0, 10.0), Vec2::new(701.0, 0.0))
+            };
+            let offsets: Vec<_> = (0..20).map(|i| step * f64::from(i)).collect();
+            let (_, grid) = CopyGrid::new(art, &offsets).unwrap();
+            let painted = grid.paint(&egui::ColorImage::filled([1, 1], egui::Color32::RED));
+            assert_eq!(painted.pixels.last(), Some(&egui::Color32::RED), "the final copy survives rounding on either axis");
+            assert!(painted.pixels.contains(&egui::Color32::TRANSPARENT), "gutters stay empty");
+            for &(x, y) in &grid.offsets {
+                assert!(x >= 0 && y >= 0);
+                assert!(x + i64::from(grid.copy_size[0]) <= i64::from(grid.size[0]));
+                assert!(y + i64::from(grid.copy_size[1]) <= i64::from(grid.size[1]));
+            }
+        }
+    }
+
+    #[test]
     fn copies_per_sheet_preview_paints_every_copy() {
         use craft::print::ui::SheetContent;
 
@@ -1899,12 +1971,12 @@ mod plate_cache_tests {
 
     #[test]
     fn a_print_copy_keeps_its_art_outside_the_paper_until_it_can_be_dragged_into_view() {
-        let rect = |x, y| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(40.0, 40.0));
-        let copy = rect(-30.0, -30.0);
-        let (image, grid) = CopyGrid::new(copy, &[copy, rect(150.0, 0.0)]).unwrap();
+        let sheet = json!({"transform": [1, 0, 0, 1, 150, 0], "copyOffsets": [[0, 0], [-180, -30]]});
+        let (image, grid) = sheet_art(&sheet, DRect::new(0.0, 0.0, 40.0, 40.0)).unwrap();
         let art = egui::ColorImage::new([2, 2], vec![egui::Color32::RED, egui::Color32::GREEN, egui::Color32::GREEN, egui::Color32::BLUE]);
-        let paint = grid.paint(&art);
-        assert!(image.contains_rect(copy), "the image retains the off-paper part of the copy while it moves");
+        let paint = grid.unwrap().paint(&art);
+        let off_paper = DRect::new(-30.0, -30.0, 10.0, 10.0);
+        assert!(image.contains_rect(egui_rect(&off_paper)), "the image retains the off-paper part of the copy while it moves");
         assert!(paint.size.iter().all(|side| *side <= ART_PX as usize), "the copy grid never exceeds the preview resolution");
         assert_eq!(paint.pixels.first(), Some(&egui::Color32::RED), "the off-paper corner retains its source pixels");
     }
