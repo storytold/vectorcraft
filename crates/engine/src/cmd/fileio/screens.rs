@@ -1545,7 +1545,18 @@ pub fn first_file(s: &Session, p: &Value) -> Result<String> {
     let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
     let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
-    let (sub, file) = naming.file(item, 0, 0, r);
+    // Export PDFs As › Single file: a PDF row with several artboards writes one file named as the
+    // document, as the export names it.
+    let single = naming.single_pdf && r.format.id == "pdf" && items.len() > 1 && items.iter().all(|i| i.artboard.is_some());
+    let document = single.then(|| Item {
+        name: naming.filename.clone(),
+        stem: naming.filename.clone(),
+        doc: item.doc.clone(),
+        artboard: None,
+        region: item.region,
+        every_artboard: None,
+    });
+    let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
 }
 

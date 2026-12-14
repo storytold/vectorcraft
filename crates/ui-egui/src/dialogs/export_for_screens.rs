@@ -8,7 +8,8 @@
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
 //! Export on, the files are encoded and written on the background thread ([`crate::background`])
-//! after the dialog closes.
+//! after the dialog closes. With the File Handling preference `exportForScreensExtended` on, the
+//! dialog also shows the extended options of [`screen_extended`].
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
@@ -19,8 +20,10 @@
 //! Fields (`ui.dialog.set`): `tab` (artboards|assets), `select` (all|range|full), `range`,
 //! `boards` ([bool] per artboard), `assets` ([asset id] checked on the Assets tab), `includeBleed`,
 //! `includeArtboardFill`,
-//! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `pdfs` (single|multiple),
-//! `prefix`, `name` (filename pattern), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
+//! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `folders` (none|rows|format|item|itemFormat),
+//! `pdfs` (single|multiple),
+//! `prefix`, `name` (filename pattern), `counterStart` (the counter's first value, a whole number from 0 to
+//! 999999; Start at in the extended options), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
 //! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|gif|tiff|svg|pdf:
 //! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
@@ -56,6 +59,7 @@ use vectorcraft_doc::{Document, ExportAsset};
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
 
+use super::screen_extended;
 use super::screen_formats::{self, PresetPick, SETTINGS};
 use super::{png_options, svg_options};
 use crate::{VectorcraftApp, io};
@@ -67,7 +71,7 @@ pub const KIND: &str = "exportForScreens";
 const TABS: [&str; 2] = ["artboards", "assets"];
 
 /// The fields `ui.dialog.set` takes and `ui.inspect` lists; the other `__` keys are the dialog's own.
-const SETTABLE: [&str; 21] = [
+const SETTABLE: [&str; 23] = [
     "tab",
     "view",
     "boards",
@@ -77,9 +81,11 @@ const SETTABLE: [&str; 21] = [
     "openLocation",
     "subfolders",
     "subfolderBy",
+    "folders",
     "pdfs",
     "prefix",
     "name",
+    "counterStart",
     "preset",
     "formats",
     "settings",
@@ -240,6 +246,11 @@ pub fn open(app: &mut VectorcraftApp) {
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
+        extended: app.session.prefs.export_for_screens_extended,
+        example: None,
+        example_settings: None,
+        example_path: None,
+        example_changed: false,
     };
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| host.open(dialog));
@@ -596,6 +607,17 @@ pub(crate) struct ExportForScreensDialog {
     /// The lead and anchor of the Artboards and the Assets view, by tab.
     leads: [Selection<u64>; 2],
     held: HeldAnswer<Map<String, Value>>,
+    /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
+    extended: bool,
+    /// The first file the export writes, for the extended options' example ("" while the settings
+    /// choose nothing to export), from the pump; `None` before the pump first made it.
+    example: Option<String>,
+    /// The export settings `example` was made from (`None` while they choose nothing to export).
+    example_settings: Option<Map<String, Value>>,
+    /// The active document's saved path when the example was made.
+    example_path: Option<String>,
+    /// The example changed since the last pass, for the next pass to announce.
+    example_changed: bool,
 }
 
 impl ExportForScreensDialog {
@@ -666,6 +688,9 @@ impl ExportForScreensDialog {
                 fields.insert("name".into(), json!(pattern));
             }
         });
+        if self.extended {
+            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), std::mem::take(&mut self.example_changed));
+        }
     }
 
     /// The artboards, each with its checkbox, number and name; checking them picks them as the range
@@ -767,15 +792,19 @@ impl ExportForScreensDialog {
             screen_formats::settings(ui, fields, &self.pdf_presets);
             return;
         }
+        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
+        let extended = self.extended;
+        let mut picked = if extended { screen_extended::export_preset_row(ui, fields, presets) } else { None };
         if text(fields, "tab") != "assets" {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web));
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended));
         pdf_mode(ui, fields);
-        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
-        let mut picked = None;
+        if extended {
+            screen_extended::platform_row(ui, fields);
+        }
         let mut menu = |ui: &mut Ui, fields: &mut Map<String, Value>| {
             if let Some(pick) = screen_formats::preset_menu_of(presets, ui, fields) {
                 picked = Some(pick);
@@ -967,8 +996,9 @@ fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'stati
 }
 
 /// Export to: the folder (typed or picked), Open Location after Export, and Create Sub-folders,
-/// a folder per scale or per format; the web downloads instead.
-fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool) {
+/// a folder per scale or per format; the web downloads instead. With the `extended` options, the
+/// Folders list of every folder mode takes the place of Create Sub-folders.
+fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool) {
     if web {
         Text::new(tl!("Your browser downloads the files (several as one .zip).")).shade(Shade::Muted).show(ui);
     } else {
@@ -981,6 +1011,10 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool) {
             fields.insert("folder".into(), json!(folder));
         }
         check(ui, fields, "openLocation", tl!("Open Location after Export"));
+    }
+    if extended {
+        screen_extended::folders_row(ui, fields);
+        return;
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
     check(ui, fields, "subfolders", tl!("Create Sub-folders"));
@@ -1046,7 +1080,9 @@ impl StackDialog for ExportForScreensDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(Value::Object(self.fields.iter().filter(|(k, _)| SETTABLE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()))
+        let mut fields: Map<_, _> = self.fields.iter().filter(|(k, _)| SETTABLE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        fields.insert("folders".into(), json!(folders(&self.fields)));
+        Some(Value::Object(fields))
     }
 
     /// For `ui.dialog.set`: `exportPreset` applies the preset it names as the ☰ menu does, and an
@@ -1059,7 +1095,14 @@ impl StackDialog for ExportForScreensDialog {
         if field == "name" && !value.is_string() {
             return Err(FieldRefusal::Rejects(&value).message(field));
         }
-        if field == "exportPreset" {
+        if field == "counterStart" && !value.as_u64().is_some_and(|n| n <= screen_extended::MAX_COUNTER_START) {
+            return Err(FieldRefusal::Rejects(&value).message(field));
+        }
+        if field == "folders" {
+            if !value.as_str().is_some_and(|mode| screen_extended::set_folders(&mut self.fields, mode)) {
+                return Err(FieldRefusal::Rejects(&value).message(field));
+            }
+        } else if field == "exportPreset" {
             let mut next = self.fields.clone();
             next.insert(field.into(), value);
             screen_formats::preset_set(self.preset_rows(), &mut next)?;
@@ -1131,16 +1174,37 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
     let saved = &app.session.prefs.screen_export_presets;
-    let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {
+    let extended = app.session.prefs.export_for_screens_extended;
+    let Some((shown, shown_contents, pending, rename, filed, example_of)) = dialogs.with(|host| {
         let d = host.get_mut_by_id::<ExportForScreensDialog>(id)?;
         screen_formats::preset_list(&mut d.presets, saved);
         if d.pdf_presets != pdf_presets {
             d.pdf_presets = pdf_presets;
         }
-        Some((d.doc.as_ref().map(|s| s.key), d.doc.as_ref().map(|s| (s.key.0, s.reverts)), d.pending.take(), d.rename.take(), d.held.take()))
+        d.extended = extended;
+        let wanted = extended.then(|| settings_params(d.doc.as_ref().map(|s| &*s.doc), &d.fields).ok().map(|(p, _)| p));
+        Some((d.doc.as_ref().map(|s| s.key), d.doc.as_ref().map(|s| (s.key.0, s.reverts)), d.pending.take(), d.rename.take(), d.held.take(), wanted))
     }) else {
         return;
     };
+    // The example is made each pass: the document's file name and the clock it may name change without an edit.
+    if let Some(settings) = example_of {
+        let path = app.session.active().and_then(|st| st.path.clone());
+        let example = settings.as_ref().and_then(|p| fileio::screen_first_file(&app.session, &Value::Object(p.clone())).ok()).unwrap_or_default();
+        dialogs.with(|host| {
+            if let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(id) {
+                // Announce a changed example when the settings or saved path changed. The first example and clock
+                // ticks are silent.
+                if d.example.as_ref().is_some_and(|shown| *shown != example) {
+                    d.example_changed |= !example.is_empty() && (d.example_settings != settings || d.example_path != path);
+                    ctx.request_repaint();
+                }
+                (d.example, d.example_settings, d.example_path) = (Some(example), settings, path);
+            }
+        });
+        // An example that names the time follows the clock while the window is idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
     if shown != key {
         let (doc, thumbs) = document_view(app, ctx);
         dialogs.with(|host| {

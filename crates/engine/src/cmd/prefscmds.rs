@@ -426,6 +426,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // File Handling
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
+    p!("exportForScreensExtended", "File Handling", "", "Export for Screens: show extended options", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Every (minutes)", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Folder", text),
