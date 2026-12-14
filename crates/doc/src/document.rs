@@ -85,6 +85,7 @@ impl Document {
             mounted_art: _,
             prepared_placed: _,
             placed_preview_keys: _,
+            placed_preview_read_limit: _,
         } = self;
         *version == other.version
             && *title == other.title
@@ -278,6 +279,7 @@ impl Document {
             mounted_art: vec![],
             prepared_placed: Default::default(),
             placed_preview_keys: Default::default(),
+            placed_preview_read_limit: Default::default(),
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));

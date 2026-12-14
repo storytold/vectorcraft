@@ -233,6 +233,73 @@ fn printing_recovers_a_nested_placed_document_from_a_verified_relative_copy() {
 }
 
 #[test]
+fn printing_warns_for_a_missing_child_of_an_available_placement() {
+    let dir = Folder::new("print-full-placement-missing-child");
+    let child = dir.file("child.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    star_source(&child, "print-full-placement-child");
+    let child_bytes = std::fs::read(&child).unwrap();
+    let mut s = session();
+    place(&mut s, &child);
+    save(&mut s, &card);
+    std::fs::remove_file(&child).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &card);
+    assert!(!s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+
+    let reply = s.execute("file.print", &json!({})).unwrap();
+    let warning = "placed document output as its preview";
+    assert!(reply["warnings"].to_string().contains(warning), "{}", reply["warnings"]);
+
+    let mut cache = cmd::print::PreviewArtCache::default();
+    let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
+    assert!(preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
+    write(&child, &child_bytes);
+    assert!(cache.invalidate_changed_links(s.doc().ok()), "restoring the child invalidates the dialog preview");
+    let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
+    assert!(!preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
+}
+
+#[test]
+fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
+    let primary = Folder::new("print-nested-copy-primary");
+    let backup = Folder::new("print-nested-copy-backup");
+    let photo = primary.file("photo.png");
+    let card = primary.file("card.vectorcraft");
+    let copy = backup.file("card.vectorcraft");
+    let saved = primary.file("parent.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+    write(&copy, &card_bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let duplicate = place(&mut s, &copy);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    assert_eq!(placed(&s, id).key, placed(&s, duplicate).key);
+    save(&mut s, &saved);
+    for path in [&card, &copy, &photo] {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+    write(&card, &card_bytes);
+    write(&copy, &card_bytes);
+
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(!full_size && warnings.contains("linked image output as its preview"), "{warnings}");
+    write(&backup.file("photo.png"), &pixels);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(full_size && !warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[test]
 fn printing_keeps_verified_art_when_the_same_file_is_placed_directly_and_nested() {
     use crate::tests_links::png;
 
@@ -1372,6 +1439,9 @@ fn printing_recovers_a_never_read_pdf_at_its_original_path() {
     assert!(!reply["warnings"].to_string().contains("placed document output as its preview"));
     let (images, paths) = pdf_contents(&decode(&reply));
     assert!(images == 0 && paths > 0, "expected vector art, got {images} images and {paths} paths");
+    let preflight = s.execute("document.preflight", &json!({ "output": "print" })).unwrap();
+    let findings = preflight["findings"].as_array().unwrap();
+    assert!(!findings.iter().any(|finding| finding["code"] == "modifiedLink"), "{preflight}");
 }
 
 #[test]

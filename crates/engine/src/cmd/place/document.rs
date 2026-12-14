@@ -300,6 +300,7 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     // folder with: a file on another computer is never read here, even one resolving refused
     // (which leaves the stored path in place), so embedding or exporting can't connect to it.
     let path = fileio::document_path(&p.link.path, None).ok()?;
+    super::super::links::watch_output_file(&path);
     let bytes = read_linked_file(&path)?;
     p.link.hash.as_ref().is_none_or(|h| *h == hash_bytes(&bytes)).then_some(bytes)
 }
@@ -540,7 +541,7 @@ fn recover_placed(
 
     let mut previews = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
-        |n| art.includes(n),
+        |n, mask_root| art.includes(n, mask_root),
         |n| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && out.images.get(&p.key).is_some_and(ImageBlob::is_proxy)
@@ -549,26 +550,40 @@ fn recover_placed(
             }
         },
     );
+    let sources_with_brushes = with_brush_art(sources);
+    let mut copies: BTreeMap<&str, Vec<&LinkInfo>> = BTreeMap::new();
+    sources_with_brushes.visit_stored(|n, _| {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && previews.contains(&p.key)
+        {
+            copies.entry(&p.key).or_default().push(&p.link);
+        }
+    });
     let mut recovered = BTreeMap::new();
+    let mut limited = BTreeSet::new();
     let mut tried = HashSet::new();
     for (source, outside) in [(selected, false), (sources, true)] {
         if previews.is_empty() {
             break;
         }
         with_brush_art(source).visit_stored_where(
-            |n| outside || art.includes(n),
+            |n, mask_root| outside || art.includes(n, mask_root),
             |n| {
                 let NodeKind::PlacedDocument(p) = &n.kind else { return };
                 if !previews.contains(&p.key) || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone())) {
                     return;
                 }
                 let Some(blob) = out.images.get(&p.key) else { return };
-                if let Some(file) = recover_file(p, blob, base, warnings, remaining.as_deref_mut(), art) {
+                let mut exhausted = false;
+                let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
+                if let Some(file) = recover_file((p, copies), blob, base, warnings, remaining.as_deref_mut(), art, &mut exhausted) {
                     let out = out.to_mut();
                     out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
                     out.images.insert(p.key.clone(), file.blob);
                     recovered.insert(p.key.clone(), file.link);
                     previews.remove(&p.key);
+                } else if exhausted {
+                    limited.insert(p.key.clone());
                 }
             },
         );
@@ -580,10 +595,13 @@ fn recover_placed(
         use_placed_sources(out.to_mut(), &recovered);
     }
     if !previews.is_empty() {
+        limited.retain(|key| previews.contains(key));
         if matches!(art, super::super::links::OutputArt::All) {
-            warn_placed_previews(previews.len(), warnings);
+            warn_placed_previews(previews.len() - limited.len(), warnings);
+            warn_placed_preview_limit(limited.len(), warnings);
         }
         editing_brush_art(out.to_mut(), |out| out.placed_as_previews(&previews));
+        out.to_mut().mark_placed_preview_read_limit(limited);
     }
 }
 
@@ -598,6 +616,14 @@ pub(in crate::cmd) fn warn_placed_previews(count: usize, warnings: &mut Vec<Stri
     }
 }
 
+pub(in crate::cmd) fn warn_placed_preview_limit(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings.push("1 placed document output as its preview: the source search reached its read limit".into()),
+        n => warnings.push(format!("{n} placed documents output as their previews: the source search reached its read limit")),
+    }
+}
+
 struct RecoveredFile {
     link: LinkInfo,
     blob: ImageBlob,
@@ -607,21 +633,26 @@ struct RecoveredFile {
 /// Read and validate the source together with its path. The general full-bytes cache can supply
 /// bytes from another path and therefore can't tell where the source's relative links belong.
 fn recover_file(
-    p: &PlacedDocument,
+    (p, copies): (&PlacedDocument, &[&LinkInfo]),
     preview: &ImageBlob,
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
     remaining: Option<&mut usize>,
     art: super::super::links::OutputArt,
+    exhausted: &mut bool,
 ) -> Option<RecoveredFile> {
     use super::super::links::output_linked_images;
 
-    let _drawing = Drawing::enter()?;
+    let Some(_drawing) = Drawing::enter() else {
+        *exhausted = true;
+        return None;
+    };
     let mut budget = vectorcraft_doc::placed_document::MAX_PLACED_READS;
     let remaining = remaining.unwrap_or(&mut budget);
-    let (path, bytes) = verified_placed_file(p, preview, base, remaining)?;
+    let (path, bytes) = verified_placed_file(p, preview, base, remaining, exhausted)?;
     let bytes = Arc::new(bytes);
-    let link = LinkInfo { path, ..p.link.clone() };
+    let verified = super::super::links::link_info(&path, &bytes);
+    let link = LinkInfo { path, hash: verified.hash, size: verified.size, modified: verified.modified, ..p.link.clone() };
     let name = link.name();
     // The output readers verify the stored identities before any previews are replaced.
     let a = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
@@ -630,7 +661,9 @@ fn recover_file(
     sources.layers = a.source_layers;
     source.layers.push(Arc::new(group(a.nodes, a.clip)));
 
-    let base = LinkBase::file(Some(&link.path));
+    let alternates =
+        if source.images.values().any(ImageBlob::is_proxy) { verified_copy_paths(copies, p, &link.path, &bytes, base, remaining) } else { vec![] };
+    let base = LinkBase { alternates: &alternates, ..LinkBase::file(Some(&link.path)) };
     let (mut prepared, image_warnings) = output_linked_images(&source, &sources, base, true, art);
     warnings.extend(image_warnings);
     recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
@@ -648,7 +681,45 @@ fn recover_file(
     })
 }
 
-fn verified_placed_file(p: &PlacedDocument, preview: &ImageBlob, base: LinkBase<'_>, remaining: &mut usize) -> Option<(String, Vec<u8>)> {
+/// An identical copy may have a different directory of relative dependencies. Verify the outer
+/// file before searching beside it, and charge the same read budget as other nested sources.
+fn verified_copy_paths(
+    copies: &[&LinkInfo],
+    primary: &PlacedDocument,
+    path: &str,
+    bytes: &[u8],
+    base: LinkBase<'_>,
+    remaining: &mut usize,
+) -> Vec<String> {
+    use super::super::links::{follow_from, watch_output_file};
+
+    let mut tried = HashSet::new();
+    let mut paths = vec![];
+    for link in copies {
+        if link.path == primary.link.path || *remaining == 0 {
+            continue;
+        }
+        let Some(candidate) = follow_from(&link.path, base.doc, base.doc, fileio::document_path) else { continue };
+        if candidate == path || !tried.insert(candidate.clone()) {
+            continue;
+        }
+        let Some(next) = remaining.checked_sub(1) else { break };
+        *remaining = next;
+        watch_output_file(&candidate);
+        if read_linked_file(&candidate).is_some_and(|copy| copy == bytes) {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
+fn verified_placed_file(
+    p: &PlacedDocument,
+    preview: &ImageBlob,
+    base: LinkBase<'_>,
+    remaining: &mut usize,
+    exhausted: &mut bool,
+) -> Option<(String, Vec<u8>)> {
     use super::super::links::{follow_from, matches_image_key, places, unread_preview_key};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
@@ -656,7 +727,11 @@ fn verified_placed_file(p: &PlacedDocument, preview: &ImageBlob, base: LinkBase<
         unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
     let mut seen = HashSet::new();
     for path in places(&p.link, base).filter(|path| seen.insert(path.clone())) {
-        *remaining = remaining.checked_sub(1)?;
+        let Some(next) = remaining.checked_sub(1) else {
+            *exhausted = true;
+            return None;
+        };
+        *remaining = next;
         super::super::links::watch_output_file(&path);
         let Some(bytes) = read_linked_file(&path) else { continue };
         let hash = hash_bytes(&bytes);

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
@@ -537,6 +537,7 @@ pub(super) struct PrintedArt {
 pub(super) struct PrintedFallbacks {
     pub images: BTreeSet<String>,
     pub placed: BTreeSet<String>,
+    pub placed_read_limit: BTreeSet<String>,
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
@@ -620,12 +621,12 @@ impl<'a> Printed<'a> {
         if self.own {
             self.owner = Some(n.id);
         }
-        self.node_contents(n, areas);
+        self.node_contents(n, areas, false);
         self.owner = previous;
     }
 
-    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>) {
-        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>, mask_root: bool) {
+        if (!n.visible && !mask_root) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
@@ -665,7 +666,9 @@ impl<'a> Printed<'a> {
         let brushed = vectorcraft_brush::has_brush(n);
         if (mask.is_some() || !patterns.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
             if let Some(m) = mask {
-                self.art(&m.art);
+                let own = std::mem::replace(&mut self.own, false);
+                self.node_contents(&m.art, None, true);
+                self.own = own;
             }
             let d = self.d;
             for name in patterns {
@@ -716,11 +719,26 @@ impl<'a> Printed<'a> {
                 if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
                     report.images.entry(n.id).or_insert(owner);
                 }
+                // The sheet is in output coordinates, while the placed children are still in
+                // their original positions. Translate the sheet back for simple moves. Other
+                // effects can change the children independently, so keep the outer bounds test.
+                let offset = n.appearance.effects.iter().filter(|effect| effect.visible).try_fold(Vec2::ZERO, |offset, effect| {
+                    if effect.id != "distort.transform" {
+                        return None;
+                    }
+                    let (shift, copies) = vectorcraft_render::effects::transform_move(&effect.params)?;
+                    (copies == 0).then_some(offset + shift)
+                });
+                let shifted = areas
+                    .zip(offset)
+                    .filter(|(_, offset)| *offset != Vec2::ZERO)
+                    .map(|(areas, offset)| areas.iter().map(|area| *area - offset).collect::<Vec<_>>());
+                let areas = offset.and(shifted.as_deref().or(areas));
+                let own = std::mem::replace(&mut self.own, false);
                 for art in p.art(n) {
-                    let own = std::mem::replace(&mut self.own, false);
                     self.node(&art, areas);
-                    self.own = own;
                 }
+                self.own = own;
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !moved => {
                 // Each object prints where it lies, inside the clipping path of a clip group.
@@ -743,7 +761,9 @@ impl<'a> Printed<'a> {
 
     fn record_image(&mut self, id: NodeId, im: &ImageObject) {
         if let Some(fallbacks) = &mut self.fallbacks {
-            if self.d.is_placed_preview(&im.key) {
+            if self.d.placed_preview_hit_read_limit(&im.key) {
+                fallbacks.placed_read_limit.insert(im.key.clone());
+            } else if self.d.is_placed_preview(&im.key) {
                 fallbacks.placed.insert(im.key.clone());
             } else if im.link.is_some() && self.d.image_blob(im).is_some_and(ImageBlob::is_proxy) {
                 fallbacks.images.insert(im.key.clone());

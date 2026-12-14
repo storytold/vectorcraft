@@ -270,6 +270,38 @@ fn printing_finds_restored_relative_raster_and_placed_links_after_a_move() {
 }
 
 #[test]
+fn print_preview_counts_an_artboard_background_as_printed_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+
+    for settings in [json!({"skipBlank": true}), json!({"artboards": "ignore"})] {
+        let params = json!({"settings": settings});
+        let (_, pdf) = print(&mut s, params.clone());
+        let (_, ps) = print(&mut s, json!({"settings": settings, "format": "postscript"}));
+        assert_eq!(pdf["pages"], 1);
+        assert_eq!(ps["pages"], pdf["pages"]);
+
+        let preview = s.execute("print.preview", &params).unwrap_or_else(|e| panic!("{settings}: {e}"));
+        assert_eq!(preview["pages"], pdf["pages"]);
+        assert_eq!(preview["sheets"][0]["area"], json!([0.0, 0.0, 300.0, 200.0]));
+    }
+
+    s.execute("print.setup", &json!({"settings": {"skipBlank": true}})).unwrap();
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    assert_eq!(preflight["artboards"], json!([0]));
+
+    let exclude = json!({"settings": {"skipBlank": true}, "includeArtboardFill": false});
+    let blank = s.execute("print.preview", &exclude).expect_err("a preview excluding the only background fill is blank");
+    assert!(blank.to_string().contains("every artboard picked is blank"), "{blank}");
+    assert!(s.execute("file.print", &exclude).is_err(), "the blank job is also rejected by file.print");
+
+    s.execute("artboard.setProps", &json!({"index": 0, "color": null})).unwrap();
+    let blank = s.execute("print.preview", &json!({"settings": {"skipBlank": true}})).unwrap_err();
+    assert!(blank.to_string().contains("every artboard picked is blank"));
+}
+
+#[test]
 fn canceled_print_page_limit_does_not_return_or_record_a_count() {
     for format in ["pdf", "postscript"] {
         let (mut s, _) = session();

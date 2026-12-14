@@ -2017,6 +2017,31 @@ fn export_reads_a_changed_svg_link_into_its_own_images_only() {
     assert_eq!(full.images[&a.key].bytes, preview, "a.png keeps its preview");
 }
 
+#[test]
+fn svg_export_keeps_restored_links_that_share_saved_pixels() {
+    let dir = Folder::new("svg-distinct-links-shared-pixels");
+    let (a, b) = (dir.file("a.png"), dir.file("b.png"));
+    let pixels = png(600, 300, RED);
+    write(&a, &pixels);
+    write(&b, &pixels);
+    let mut s = session();
+    let (first, second) = (place(&mut s, &a), place(&mut s, &b));
+    let path = dir.file("art.vectorcraft");
+    save(&mut s, &path);
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    open(&mut s, &path);
+    let key = image(&s, first).key;
+    assert_eq!(image(&s, second).key, key);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+    write(&a, &pixels);
+    write(&b, &pixels);
+    let output = svg_text(&s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap());
+    assert!(output.contains(&a), "{output}");
+    assert!(output.contains(&b), "{output}");
+}
+
 /// The half of opening that the desktop app runs on a thread of its own (`read_for_open`) reads
 /// the linked files and lays out the type. The half left for the UI thread (`open_read`) reads no
 /// file: with a linked file moved away in between, it opens the document that `document.open` opens.

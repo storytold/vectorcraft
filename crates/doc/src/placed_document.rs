@@ -290,6 +290,16 @@ impl Document {
     pub fn is_placed_preview(&self, key: &str) -> bool {
         self.placed_preview_keys.contains(key)
     }
+
+    /// Remember which saved previews remain after the output path stopped searching for sources.
+    pub fn mark_placed_preview_read_limit(&mut self, keys: BTreeSet<String>) {
+        self.placed_preview_read_limit.extend(keys);
+    }
+
+    /// Did the source search for this preview stop before it checked every candidate?
+    pub fn placed_preview_hit_read_limit(&self, key: &str) -> bool {
+        self.placed_preview_read_limit.contains(key)
+    }
 }
 
 // ---------- previews and the files' bytes ----------
@@ -584,6 +594,7 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     doc.swatches.clear();
     let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
     doc.images.insert("preview".into(), ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() });
+    doc.placed_preview_keys.insert("preview".into());
     let xf = Affine::scale_non_uniform(frame.width() / w as f64, frame.height() / h as f64);
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
@@ -748,6 +759,9 @@ impl Document {
             let Some(e) = e else { continue };
             let prefix = prefix(&p.key);
             add_resources(&mut d, &e.doc, &prefix);
+            if !read_full && e.preview {
+                d.placed_preview_read_limit.insert(format!("{prefix}preview"));
+            }
             // The placed documents in that art, under their names here.
             let inner = std::iter::once(&e.art)
                 .chain(e.doc.symbols.iter().map(|s| &s.art))
@@ -788,6 +802,7 @@ impl Document {
         self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
         self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
+        self.placed_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
     }
 }
 
@@ -814,6 +829,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
         d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
     }
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
+    d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
     for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());
@@ -1028,6 +1044,7 @@ mod tests {
             });
         }
         assert_eq!(previews, 1);
+        assert_eq!(output.placed_preview_read_limit.len(), 1);
     }
 
     #[test]

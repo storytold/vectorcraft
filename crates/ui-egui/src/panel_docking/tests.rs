@@ -10,6 +10,8 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod color_flyout;
+
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
 struct Harness {

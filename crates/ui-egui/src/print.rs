@@ -747,14 +747,24 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     Ok(v)
 }
 
-fn show_printed(app: &mut VectorcraftApp, mut status: String, warnings: Vec<String>) {
+fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
     let Some(first) = warnings.first() else {
         app.status(status);
         return;
     };
     status.push_str(" — ");
     status.push_str(first);
+    let tracked = std::mem::take(&mut app.ui.script_print_failure_notes)
+        .into_iter()
+        .filter_map(|(failure, index)| {
+            let note = app.ui.status_notes.as_ref()?.1.get(index)?.clone();
+            let index = warnings.len();
+            warnings.push(note);
+            Some((failure, index))
+        })
+        .collect();
     io::show_with_notes(app, status, warnings);
+    app.ui.script_print_failure_notes = tracked;
 }
 
 /// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.
@@ -784,6 +794,18 @@ fn show_with_kept_notes(app: &mut VectorcraftApp, status: String, notes: Vec<Str
 #[cfg(test)]
 mod ppd_watch_tests {
     use super::*;
+
+    #[test]
+    fn print_warnings_keep_pending_script_failures() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let failure = format!("{SCRIPT_PRINT_FAILED}: printer busy");
+        io::show_with_notes(&mut app, failure.clone(), vec![failure.clone()]);
+        app.ui.script_print_failure_notes.push((4, 0));
+        let warning = "One linked image printed from its preview".to_string();
+        show_printed(&mut app, "Printed".into(), vec![warning.clone()]);
+        assert_eq!(app.ui.status_notes.unwrap().1, vec![warning, failure]);
+        assert_eq!(app.ui.script_print_failure_notes, vec![(4, 1)]);
+    }
 
     #[test]
     fn ppd_retries_only_after_the_interval() {

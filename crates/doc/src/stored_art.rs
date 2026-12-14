@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
-use super::{Document, Node, NodeId};
+use super::{Document, Node, NodeId, OpacityMask};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,19 +50,25 @@ enum Step {
 /// `n` and everything below it with its place, the opacity-mask art right after the object it
 /// masks, then the children.
 fn visit<'a>(n: &'a Arc<Node>, place: StoredPlace, f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace)) {
-    visit_where(n, place, &|_| true, f);
+    visit_where(n, place, None, &|_, _| true, f);
 }
 
-fn visit_where<'a>(n: &'a Arc<Node>, place: StoredPlace, include: &impl Fn(&Node) -> bool, f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace)) {
-    if !include(n) {
+fn visit_where<'a>(
+    n: &'a Arc<Node>,
+    place: StoredPlace,
+    mask: Option<&OpacityMask>,
+    include: &impl Fn(&Node, Option<&OpacityMask>) -> bool,
+    f: &mut dyn FnMut(&'a Arc<Node>, StoredPlace),
+) {
+    if !include(n, mask) {
         return;
     }
     f(n, place);
     if let Some(m) = &n.extras().mask {
-        visit_where(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, include, f);
+        visit_where(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, Some(m), include, f);
     }
     for c in n.children().into_iter().flatten() {
-        visit_where(c, place, include, f);
+        visit_where(c, place, None, include, f);
     }
 }
 
@@ -216,9 +222,10 @@ impl Document {
     }
 
     /// Visit stored objects that pass `include` along with all their ancestors, in stored-art order.
-    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node) -> bool, mut f: impl FnMut(&'a Node)) {
+    /// The predicate's second argument is the opacity mask when visiting its root.
+    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>) -> bool, mut f: impl FnMut(&'a Node)) {
         for (root, r) in self.stored_roots() {
-            visit_where(root, StoredPlace { root: r, mask_of: None }, &include, &mut |n, _| f(n));
+            visit_where(root, StoredPlace { root: r, mask_of: None }, None, &include, &mut |n, _| f(n));
         }
     }
 

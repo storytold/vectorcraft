@@ -9671,8 +9671,11 @@ and `layerRows`, the rows highlighted in the panel.
   inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. With `copy`,
   the target may be one of the rows copied: the copies go above or below it, as an Alt-drag onto a row's own row (or a
   bottom layer's into the empty space under the list) places them, unless objects are copied with a top-level layer
-  that is the target, which would put them inside it (#8237). Dragging the
-  selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
+  that is the target, which would put them inside it (#8237). An object
+  row dropped in the panel on a top-level layer's row goes into that layer (#10580): it runs with `place: inside` on the
+  layer, or, over the lower edge of an open layer whose first row is an object or sublayer row, with a place above that row.
+  If the first row is a ruler guide, the drop runs with `place: inside` on the layer instead. A locked layer takes no drop.
+  Dragging the selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
   form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
   a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
   a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes). A row that

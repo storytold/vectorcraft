@@ -246,10 +246,10 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
 /// visited before it has (art being edited on a layer and its definition) counts once, by its
 /// first place; without `ids` its content is still grouped.
 fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
-    groups_where(d, ids, |_| true)
+    groups_where(d, ids, |_, _| true)
 }
 
-fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node) -> bool) -> Vec<Group> {
+fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Option<&vectorcraft_doc::OpacityMask>) -> bool) -> Vec<Group> {
     let view = with_brush_art(d);
     let d = &*view;
     let mut out: Vec<Group> = vec![];
@@ -388,12 +388,13 @@ struct Found {
 pub struct LinkBase<'a> {
     pub doc: Option<&'a str>,
     pub relative: Option<&'a str>,
+    pub(crate) alternates: &'a [String],
 }
 
 impl<'a> LinkBase<'a> {
     /// Both the file at `path`.
     pub fn file(path: Option<&'a str>) -> Self {
-        Self { doc: path, relative: path }
+        Self { doc: path, relative: path, alternates: &[] }
     }
 
     /// The open document `st`'s. One with no file of its own looks beside the file it was read from.
@@ -404,7 +405,7 @@ impl<'a> LinkBase<'a> {
     /// An open document's, by its own file `path` and the file it was read from, `from`
     /// ([`crate::DocState::links_from`]), as [`Self::of`] gives them.
     pub(crate) fn of_files(path: Option<&'a str>, from: Option<&'a str>) -> Self {
-        Self { doc: path.or(from), relative: from.or(path) }
+        Self { doc: path.or(from), relative: from.or(path), alternates: &[] }
     }
 }
 
@@ -536,7 +537,15 @@ pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterato
     // A file moved with its folders kept (a package's `Links` folder, written by another computer as
     // an absolute path): the last folders of the stored path, from the document's folder.
     let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
-    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+    let alternate_paths = base.alternates.iter().flat_map(move |file| {
+        [relative, Some(link.name())]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .chain(path_tails(link))
+            .filter_map(move |path| follow_from(&path, Some(file), base.doc, fileio::document_path))
+    });
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails).chain(alternate_paths)
 }
 
 /// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
@@ -812,8 +821,8 @@ pub(super) enum OutputArt {
 }
 
 impl OutputArt {
-    pub(super) fn includes(self, n: &Node) -> bool {
-        matches!(self, Self::All) || (n.visible && !n.is_template())
+    pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>) -> bool {
+        matches!(self, Self::All) || (mask.map_or(n.visible, |mask| !mask.disabled) && !n.is_template())
     }
 }
 
@@ -872,6 +881,12 @@ impl OutputFiles {
         (art, OUTPUT_FILES.take().unwrap_or_default())
     }
 
+    pub(super) fn include(&mut self, other: Self) {
+        for (path, stamp) in other.0 {
+            self.0.entry(path).or_insert(stamp);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -904,7 +919,7 @@ pub(super) fn output_linked_images<'a>(
     let mut keys = BTreeSet::new();
     // The art of the stored brushes draws its images too.
     with_brush_art(d).visit_stored_where(
-        |n| art.includes(n),
+        |n, mask_root| art.includes(n, mask_root),
         |n| {
             if let NodeKind::Image(im) = &n.kind
                 && im.link.is_some()
@@ -923,7 +938,7 @@ pub(super) fn output_linked_images<'a>(
         if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
             break;
         }
-        for g in groups_where(source, None, |n| outside || art.includes(n)) {
+        for g in groups_where(source, None, |n, mask_root| outside || art.includes(n, mask_root)) {
             if g.document.is_some() || !keys.contains(&g.key) {
                 continue;
             }
@@ -953,7 +968,7 @@ pub(super) fn output_linked_images<'a>(
     if !recovered.is_empty() {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
-            use_raster_sources(doc, &recovered);
+            use_raster_sources(doc, &recovered, base);
             for (key, recovered) in recovered {
                 if recovered.unread {
                     super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
@@ -991,13 +1006,24 @@ struct RecoveredImage {
     unread: bool,
 }
 
-fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>) {
+fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>, base: LinkBase<'_>) {
     let pick = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && sources.contains_key(&im.key));
+    let previews: BTreeMap<_, _> = sources.keys().filter_map(|key| d.images.get(key).map(|blob| (key, blob.bytes.clone()))).collect();
+    let mut readable = BTreeMap::new();
     let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
         let mut out = n.clone();
         let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
         let Some((source, link)) = sources.get(&im.key).zip(im.link.as_mut()) else { return (out, ClipTo::Keep) };
-        if source.unread || link.path != source.link.path {
+        let different_path = link.path != source.link.path;
+        let kept = different_path
+            && *readable.entry((im.key.clone(), link.path.clone(), link.hash.clone(), link.plate_names.clone())).or_insert_with(|| {
+                let file = follow_from(&link.path, base.doc, base.doc, fileio::document_path).and_then(|path| {
+                    watch_output_file(&path);
+                    found_at(path)
+                });
+                file.is_some_and(|file| read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal).is_some())
+            });
+        if !kept && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
             link.hash.clone_from(&source.link.hash);
@@ -1055,7 +1081,14 @@ fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<
     let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
     let unread_original = check != OutputImageCheck::Alternate
         && !saved_dcs
-        && proxy_bytes.and_then(|preview| unread_preview_key(link, preview)).is_some_and(|preview_key| matches_image_key(key, &preview_key));
+        && proxy_bytes.is_some_and(|preview| {
+            unread_preview_key(link, preview).is_some_and(|preview_key| {
+                matches_image_key(key, &preview_key)
+                    || (svg_link_key(key)
+                        && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
+                        && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
+            })
+        });
     if !unread_original
         && (check != OutputImageCheck::Original || sidecars || saved_dcs)
         && !matches_output_image(key, link, &original, blob, proxy_bytes)
@@ -1065,7 +1098,7 @@ fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<
         let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(&hash);
         // Legacy previews lack the timestamps needed to reproduce the TIFF key. Use readable
         // sidecars at the original absolute path when the main file still matches its saved hash.
-        let legacy_original = check != OutputImageCheck::Alternate
+        let legacy_original = check == OutputImageCheck::Original
             && Path::new(&link.path).is_absolute()
             && sidecars
             && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
@@ -2427,15 +2460,14 @@ pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, Li
     }
     let pick = |n: &Node| {
         matches!(&n.kind, NodeKind::PlacedDocument(p) if sources.get(&p.key)
-        .is_some_and(|link| link.path != p.link.path || link.relative != p.link.relative))
+        .is_some_and(|link| *link != p.link))
     };
     let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
         let mut out = n.clone();
         if let NodeKind::PlacedDocument(p) = &mut out.kind
             && let Some(link) = sources.get(&p.key)
         {
-            p.link.path.clone_from(&link.path);
-            p.link.relative.clone_from(&link.relative);
+            p.link.clone_from(link);
         }
         (out, ClipTo::Keep)
     };

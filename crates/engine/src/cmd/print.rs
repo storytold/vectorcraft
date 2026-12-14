@@ -292,7 +292,11 @@ impl PreviewArtCache {
 
 /// The print preview and the prepared artwork used for its sheet layout.
 pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<(Value, Arc<Document>)> {
-    preview_layout(s, p, Some(cache))
+    let (preview, files) = super::links::OutputFiles::capture(|| preview_layout(s, p, Some(cache)));
+    if let Some(art) = &mut cache.prepared {
+        art.files.include(files);
+    }
+    preview
 }
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<(Value, Arc<Document>)> {
@@ -397,6 +401,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     let mut warnings = vec![];
     super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
+    super::place::document::warn_placed_preview_limit(fallbacks.placed_read_limit.len(), &mut warnings);
     warnings
 }
 

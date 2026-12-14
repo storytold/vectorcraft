@@ -417,6 +417,9 @@ pub struct Document {
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,
+    /// Output previews whose source search hit the read limit, never saved.
+    #[serde(skip)]
+    placed_preview_read_limit: BTreeSet<String>,
 }
 
 fn ppi72() -> f64 {
