@@ -138,7 +138,7 @@ impl VectorcraftApp {
                 from_worker: false,
                 whole_frames: false,
                 view_sized_bounds: None,
-                web_patch_renderer: None,
+                patch_renderer: None,
                 reused: None,
                 isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
