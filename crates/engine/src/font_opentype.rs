@@ -298,10 +298,17 @@ impl Features {
         Ok(outline.bbox.x_min)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
-        let masters = self.metric_masters()?;
-        let measured = self.glyph_metrics.keys().copied();
-        Ok(measured.clone().chain(measured.filter_map(|ch| masters.get(&ch).copied())).collect())
+    pub(crate) fn metric_contour_glyphs(&self, is_sample: bool) -> Result<std::collections::BTreeSet<char>, String> {
+        let mut preserved = std::collections::BTreeSet::new();
+        for (base, master) in self.metric_masters()? {
+            if self.glyph_metrics.contains_key(&base) || (!is_sample && self.glyph_metrics.contains_key(&master)) {
+                preserved.extend([base, master]);
+            }
+        }
+        if is_sample {
+            preserved.extend(self.glyph_metrics.keys().copied());
+        }
+        Ok(preserved)
     }
 
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
@@ -316,7 +323,7 @@ impl Features {
         }
         // The bearing comparison needs compatible masters. Resolve their fills only after positioning them.
         if !self.glyph_metrics.is_empty() {
-            for ch in self.metric_contour_glyphs()?.intersection(&sampled) {
+            for ch in self.metric_contour_glyphs(true)?.intersection(&sampled) {
                 let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
                 let outline = craft_geom::PathData::from_bezpath(path);
                 *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())

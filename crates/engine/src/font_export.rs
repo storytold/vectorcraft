@@ -463,7 +463,7 @@ fn collect_outlines(
         shapes.entry(ch).or_default().push((pd, rule));
     }
     let preserve_metric_contours =
-        if sample.is_some() && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
+        if features.glyph_metrics.is_empty() { Default::default() } else { features.metric_contour_glyphs(sample.is_some())? };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
             // Bearing measurement needs the source master contours, even when their signed
