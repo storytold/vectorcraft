@@ -259,7 +259,7 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
 /// path gives neither.
 fn clip_paint(clip: &Node) -> Vec<Node> {
     let paint = clip.clip_paint();
-    [paint.fill, paint.stroke].into_iter().flatten().collect()
+    [paint.background, paint.fill, paint.stroke].into_iter().flatten().collect()
 }
 
 /// The areas the shown paths and gradient meshes in `n` (an outlined stroke) fill, clipped by its

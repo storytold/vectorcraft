@@ -155,8 +155,7 @@ impl Frames {
         self.frame(app, vec![Event::PointerMoved(at)]);
         self.frame(app, vec![button(true)]);
         self.frame(app, vec![button(false)]);
-        let command =
-            egui::Modifiers { command: true, ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), ..egui::Modifiers::NONE };
+        let command = craft::keymap::Mods::CMD.to_egui(craft::keymap::egui::platform(&self.ctx));
         let key = |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
         self.frame(app, vec![Event::ModifiersChanged(command), key(egui::Key::A, true, command)]);
         self.frame(app, vec![key(egui::Key::A, false, command), Event::ModifiersChanged(egui::Modifiers::NONE), Event::Text(text.into())]);

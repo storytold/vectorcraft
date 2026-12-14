@@ -320,6 +320,8 @@ pub struct VectorcraftApp {
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
     /// The open Cut dialog's last preview, while the dialog is open.
     pub(crate) cut_dialog: Option<dialogs::cut::Open>,
+    /// A canceled Cut worker may still be releasing its connection after its dialog closes.
+    canceled_cut_worker: Option<std::thread::JoinHandle<()>>,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
