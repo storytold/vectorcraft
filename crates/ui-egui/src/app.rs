@@ -167,6 +167,7 @@ impl VectorcraftApp {
                 selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
+                content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,

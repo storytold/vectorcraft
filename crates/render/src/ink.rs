@@ -437,8 +437,39 @@ fn proofed_lut(proof: &vectorcraft_color::cms::ProofSetup) -> Arc<InkLut> {
     t
 }
 
-/// [`compose`] puts at least this many pixels in each band but the last.
+/// Parallel ink conversion puts at least this many pixels in each band but the last.
 const BAND_PIXELS: usize = 1 << 16;
+
+/// Writes disjoint output bands, using the caller for the first band and any worker that could not start.
+fn write_bands<T: Send>(out: &mut [T], size: usize, write: impl Fn(usize, &mut [T]) + Sync) -> usize {
+    if size >= out.len() {
+        write(0, out);
+        return 1;
+    }
+    let mut unstarted = Vec::new();
+    let used = std::thread::scope(|scope| {
+        let mut parts = out.chunks_mut(size).enumerate();
+        let first = parts.next();
+        let write = &write;
+        let mut used = 1;
+        for (index, part) in parts {
+            let at = index * size;
+            match std::thread::Builder::new().spawn_scoped(scope, move || write(at, part)) {
+                Ok(_) => used += 1,
+                Err(_) => unstarted.push(at),
+            }
+        }
+        if let Some((_, part)) = first {
+            write(0, part);
+        }
+        used
+    });
+    for at in unstarted {
+        let end = (at + size).min(out.len());
+        write(at, &mut out[at..end]);
+    }
+    used
+}
 
 /// Proofs preserve their device's black instead of substituting vector black.
 pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
@@ -480,36 +511,12 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
     let rich_black = needs_black_coverage(opts);
-    let band = |o: &mut [u8], p: &[u8], q: &[u8], offset: usize| {
-        compose_band(o, p, q, &lut, bg, if rich_black { rich.get(offset..).unwrap_or_default() } else { &[] });
-    };
-    if bands == 1 {
-        band(&mut out, cmy, k, 0);
-        return (out, 1);
-    }
     let size = pixels.div_ceil(bands).max(1) * 4;
-    let mut unstarted = vec![];
-    let used = std::thread::scope(|s| {
-        let mut parts = out.chunks_mut(size).zip(cmy.chunks(size)).zip(k.chunks(size)).enumerate();
-        let first = parts.next();
-        let mut used = 1;
-        for (i, ((o, p), q)) in parts {
-            match std::thread::Builder::new().spawn_scoped(s, move || band(o, p, q, i * size / 4)) {
-                Ok(_) => used += 1,
-                Err(_) => unstarted.push(i),
-            }
-        }
-        if let Some((_, ((o, p), q))) = first {
-            band(o, p, q, 0);
-        }
-        used
+    let used = write_bands(&mut out, size, |at, part| {
+        let end = at + part.len();
+        let coverage = if rich_black { rich.get(at / 4..).unwrap_or_default() } else { &[] };
+        compose_band(part, &cmy[at..end], &k[at..end], &lut, bg, coverage);
     });
-    for at in unstarted.into_iter().map(|i| i * size) {
-        let end = (at + size).min(out.len());
-        if let (Some(o), Some(p), Some(q)) = (out.get_mut(at..end), cmy.get(at..end), k.get(at..end)) {
-            band(o, p, q, at / 4);
-        }
-    }
     (out, used)
 }
 
@@ -553,16 +560,11 @@ pub(crate) fn amounts(cmy: &[u8], k: &[u8]) -> Vec<u8> {
 }
 
 /// Straight ink amounts shown through `lut`, premultiplied by optional source alpha.
-fn inks_pixmap(inks: &Inks, alpha: Option<&[u8]>, lut: &InkLut) -> Option<Pixmap> {
-    let (w, h) = (u16::try_from(inks.width).ok()?, u16::try_from(inks.height).ok()?);
+fn ink_pixels<'a>(inks: &'a [[u8; 4]], alpha: Option<&'a [u8]>, lut: &'a InkLut) -> impl Iterator<Item = PremulRgba8> + 'a {
     // Runs of one colour convert once.
     let mut last: Option<([u8; 4], PremulRgba8)> = None;
-    let data = inks
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| match last {
+    inks.iter()
+        .map(move |p| match last {
             Some((k, v)) if k == *p => v,
             _ => {
                 let [r, g, b] = lut.apply(p.map(|v| v as f32 / 255.0)).map(q);
@@ -572,12 +574,35 @@ fn inks_pixmap(inks: &Inks, alpha: Option<&[u8]>, lut: &InkLut) -> Option<Pixmap
             }
         })
         .enumerate()
-        .map(|(i, p)| {
+        .map(move |(i, p)| {
             let a = alpha.map_or(255, |v| v[i]);
+            if a == 255 {
+                return p;
+            }
             let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
             PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
         })
-        .collect();
+}
+
+/// Large native images use the renderer's worker setting. Workers all use the same immutable
+/// transform, so the result is the same as converting the entire image on one thread.
+fn inks_pixmap(inks: &Inks, alpha: Option<&[u8]>, lut: &InkLut, threads: u16) -> Option<Pixmap> {
+    let (w, h) = (u16::try_from(inks.width).ok()?, u16::try_from(inks.height).ok()?);
+    let inks = inks.data.as_chunks::<4>().0;
+    let bands = if cfg!(target_arch = "wasm32") { 1 } else { (inks.len() / BAND_PIXELS).clamp(1, usize::from(threads).max(1)) };
+    let data = if bands == 1 {
+        ink_pixels(inks, alpha, lut).collect()
+    } else {
+        let mut data = vec![PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }; inks.len()];
+        let band = inks.len().div_ceil(bands);
+        write_bands(&mut data, band, |at, part| {
+            let end = at + part.len();
+            for (out, pixel) in part.iter_mut().zip(ink_pixels(&inks[at..end], alpha.map(|a| &a[at..end]), lut)) {
+                *out = pixel;
+            }
+        });
+        data
+    };
     Some(Pixmap::from_parts(data, w, h))
 }
 
@@ -736,10 +761,10 @@ fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
 }
 
 /// The pixels of CMYK image `blob`: its inks shown through `lut`. `None` for other images.
-pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut) -> Option<Pixmap> {
+pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut, threads: u16) -> Option<Pixmap> {
     match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
-        Some((inks, alpha)) => inks_pixmap(&inks, Some(&alpha), lut),
-        None => inks_pixmap(&blob.cmyk()?, None, lut),
+        Some((inks, alpha)) => inks_pixmap(&inks, Some(&alpha), lut, threads),
+        None => inks_pixmap(&blob.cmyk()?, None, lut, threads),
     }
 }
 
@@ -937,6 +962,27 @@ pub fn display_inks(inks: [f32; 4]) -> [f32; 3] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parallel_cmyk_conversion_matches_serial_with_and_without_alpha() {
+        let (w, h) = (673u32, 355u32);
+        let pixels = (w * h) as usize;
+        let mut data = Vec::with_capacity(pixels * 4);
+        let mut alpha = Vec::with_capacity(pixels);
+        for i in 0..pixels {
+            let group = i / 7;
+            data.extend([group as u8, (3 * group) as u8, (group / 13) as u8, (group / 97) as u8]);
+            alpha.push((i * 17) as u8);
+        }
+        let inks = Inks::new(w, h, data).unwrap();
+        let lut = InkLut::build(&cms::active());
+        for alpha in [None, Some(alpha.as_slice())] {
+            let serial = inks_pixmap(&inks, alpha, &lut, 0).unwrap();
+            let parallel = inks_pixmap(&inks, alpha, &lut, 3).unwrap();
+            assert_eq!((parallel.width(), parallel.height()), (w as u16, h as u16));
+            assert_eq!(parallel.data(), serial.data());
+        }
+    }
+
     fn tagged_image(icc: Option<&[u8]>) -> Result<ImageBlob, String> {
         use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
         let data = [0, 255, 0, 0].repeat(16 * 16);
@@ -961,7 +1007,7 @@ mod tests {
             bytes[at + 8..at + 10].copy_from_slice(&0u16.to_le_bytes());
             bytes[at + 10..at + 12].copy_from_slice(&(if associated { 1u16 } else { 2 }).to_le_bytes());
             let blob = ImageBlob::new("image/tiff", bytes);
-            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, false, false, 0).unwrap();
             assert_eq!(pm.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
             let raw = key_inks(&key, Some(&blob)).unwrap();
             assert_eq!(raw.data[7], if associated { 255 } else { 128 });
@@ -987,7 +1033,7 @@ mod tests {
             assert_eq!(warm.data()[0].a, 0, "cached plates keep transparency");
             let broken = ImageBlob::new("image/tiff", blob.bytes[..blob.bytes.len() - 8].to_vec());
             assert!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&broken.bytes).is_err());
-            assert!(cmyk_pixmap(&broken, &InkLut::build(&cms::active())).is_none(), "unreadable alpha is refused");
+            assert!(cmyk_pixmap(&broken, &InkLut::build(&cms::active()), 0).is_none(), "unreadable alpha is refused");
             assert!(key_inks(&key, Some(&broken)).is_none());
         }
         let clear = Inks::new(3, 1, [255, 0, 0, 0].repeat(3)).unwrap();
@@ -1000,10 +1046,10 @@ mod tests {
         assert_eq!(alpha, [0]);
         let opaque = tagged_image(None).unwrap();
         let lut = InkLut::build(&cms::active());
-        let opaque_pixels = cmyk_pixmap(&opaque, &lut).unwrap();
+        let opaque_pixels = cmyk_pixmap(&opaque, &lut, 0).unwrap();
         assert_eq!(opaque_pixels.data().len(), 16 * 16);
         assert!(opaque_pixels.data().iter().all(|p| p.a == 255));
-        assert!(cmyk_pixmap(&ImageBlob::new("image/tiff", b"broken".to_vec()), &lut).is_none());
+        assert!(cmyk_pixmap(&ImageBlob::new("image/tiff", b"broken".to_vec()), &lut, 0).is_none());
     }
 
     #[test]
@@ -1016,7 +1062,7 @@ mod tests {
             for id in 0..=KEPT_TABLES {
                 icc[84] = id as u8;
                 let blob = tagged_image(Some(&icc)).unwrap();
-                let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+                let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false, 0).unwrap();
                 let (mip, half) = crate::blobs::image_mip(key.clone(), pm.clone(), craft_geom::Affine::scale(4.0));
                 assert!(mip.mip > 0);
                 retained.push((blob, key, pm, mip, half));
@@ -1064,7 +1110,7 @@ mod tests {
         cms::with_active(active, || {
             let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
             let blob = tagged_image(Some(&icc)).unwrap();
-            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false, 0).unwrap();
             // Deterministically evict this conversion between key selection and darkening.
             SOURCE.lock().unwrap().retain(|(g, _)| *g != key.luts.0);
             let changed = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
@@ -1077,7 +1123,7 @@ mod tests {
                 }
                 let (_, warm) = ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(&blob), false);
                 assert!(Arc::ptr_eq(&dark, &warm));
-                let (working_key, working) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+                let (working_key, working) = crate::blobs::blob_pixmap_with(&blob, false, false, 0).unwrap();
                 let (_, working_dark) = ink_image(&working_key, &working, Ink::Display.darkened(0.25), Some(&blob), false);
                 assert_ne!(dark.data(), working_dark.data());
             });
@@ -1128,7 +1174,7 @@ mod tests {
         let blob = tagged_image(Some(&unusable_profile())).unwrap();
         cms::with_active(active, || {
             SOURCE_VALIDATIONS.with(|count| count.set(0));
-            let (key, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            let (key, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false, 0).unwrap();
             assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 1);
             for image in [&blob, &tagged_image(Some(&unusable_profile())).unwrap()] {
                 let again = crate::blobs::blob_key_with(image, true).0;
@@ -1184,8 +1230,8 @@ mod tests {
         assert_eq!(malformed.cmyk_icc_profile().as_deref(), Some(broken.as_slice()));
         for icc in [None, Some(broken.as_slice())] {
             let blob = tagged_image(icc).unwrap();
-            let (selected, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
-            let (working, expected) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+            let (selected, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false, 0).unwrap();
+            let (working, expected) = crate::blobs::blob_pixmap_with(&blob, false, false, 0).unwrap();
             assert_eq!(selected, working);
             assert!(selected.source.is_none());
             assert!(Arc::ptr_eq(&pixels, &expected));
