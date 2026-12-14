@@ -275,10 +275,11 @@ impl FamilyTool {
                 }
                 (format!("shape.{}", self.id), params)
             }
-            // The arc: from the start (or, with Alt, the point opposite the pointer) to the
-            // pointer, in the drag's direction, along the Constrain Angle's axes. The first end is
-            // turned out onto the page and the second keeps its offset from it upright; the arc
-            // turns about the first end, which puts the second on the pointer.
+            // The arc: from the start (or, with Alt, the point opposite the second end across the
+            // start) to the pointer (with Shift, the square's corner), in the drag's direction,
+            // along the Constrain Angle's axes. The first end is turned out onto the page and the
+            // second keeps its offset from it upright; the arc turns about the first end, which
+            // puts the second on the pointer or the square's corner.
             _ => {
                 let ((a, b), axes) = turned_ends(start, p, m, base);
                 let first = axes.map_or(a, |x| x * a);
@@ -813,6 +814,31 @@ mod tests {
             let label = cx.size_label(60.0, 40.0);
             assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == label)), "to ({x}, {y})");
         }
+    }
+
+    /// Space held during an arc drag moves the drag's origin with the pointer, so the arc's first
+    /// end leaves the press and the arc keeps its size; let go, the second end follows the pointer
+    /// again from the moved origin.
+    #[test]
+    fn arc_drag_with_space_moves_its_first_end_with_the_pointer() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        let ends = |a: &[Action]| match a.last() {
+            Some(Action::Preview(c, v)) if c == "shape.arc" => (v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()),
+            _ => panic!("{a:?}"),
+        };
+        let mut t = FamilyTool::new("arc");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 160.0, 140.0));
+        assert_eq!(ends(&a), (json!(100.0), json!(100.0), json!(160.0), json!(140.0)));
+        let space = Mods { space: true, ..Mods::default() };
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 170.0, 150.0).with_mods(space));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(170.0), json!(150.0)), "Space moves the arc at its size");
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 190.0, 120.0));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(190.0), json!(120.0)), "the origin stays where Space left it");
     }
 
     /// While a spiral is dragged out, Alt and Ctrl/Cmd keep its inner end at the distance from the

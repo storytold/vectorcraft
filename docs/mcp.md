@@ -1168,14 +1168,16 @@ dragged, headless `press_key` `c` chooses the tool bound to C (headless has no b
 from the typed letter, so with nothing being dragged `c` and `f` do not run their shortcuts there. Use `select_tool` or
 `invoke_menu` instead.
 
-An Arc tool drag sends `shape.arc` with `x1`, `y1` at the press and `x2`, `y2` at the pointer, in whichever direction the
-drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. Shift puts the end on the corner of the square on
-the pointer's side, and Alt puts the start at the point opposite the second end across the press. The tool's `lengthX`,
-`lengthY` and `reference` options are for the click dialog only.
+An Arc tool drag sends `shape.arc` with `x1`, `y1` at the drag's origin and `x2`, `y2` at the pointer, in whichever
+direction the drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. The origin is the press until Space
+is held during the drag; while Space is held, the origin moves with the pointer, so the arc moves without changing size.
+Shift puts the end on the corner of the square on the pointer's side, and Alt puts the start at the point opposite the
+second end across the origin, so with Shift and Alt together the start is opposite the square's corner. The tool's
+`lengthX`, `lengthY` and `reference` options are for the click dialog only.
 
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
-and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the press,
-or with Alt the point opposite the second end across the press), `x2`, `y2` offset from it by the arc's run along those axes,
+and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the drag's
+origin, which Space moves as above, or with Alt the point opposite the second end across the origin), `x2`, `y2` offset from it by the arc's run along those axes,
 and a `rotation` of the Constrain Angle's negative, which puts the end on the pointer (with Shift, on the corner of the
 square taken along those axes); the click dialog sends `lengthX` and `lengthY` measured along those axes, the reference
 point `x`, `y` at the click, and the same `rotation`. `shape.arc` takes `rotation` in degrees clockwise on the page, about

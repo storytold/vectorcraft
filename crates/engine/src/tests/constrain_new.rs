@@ -510,7 +510,8 @@ fn a_dragged_arc_ends_at_the_pointer_in_every_direction() {
 }
 
 /// Shift drags an arc to the corner of the square on the pointer's side, and Alt draws it from
-/// the point opposite the pointer across the press, its end still at the pointer; at a turned
+/// the point opposite its end across the press, its end still at the pointer; with both, the arc
+/// runs from the point opposite the square's corner to that corner. At a turned
 /// Constrain Angle the end is at the pointer whichever way the drag goes, with Alt, and with its
 /// base along y. The first handle follows the turned base axis toward the pointer's side.
 #[test]
