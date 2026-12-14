@@ -277,6 +277,13 @@ fn lerp_dash(x: Option<&Dash>, y: Option<&Dash>, t: f64) -> Option<Dash> {
         (None, None) => return None,
         (Some(d), None) => (d.clone(), solid_like(d)),
         (None, Some(d)) => (solid_like(d), d.clone()),
+        (Some(a), Some(b)) if a.pattern == b.pattern => {
+            return Some(Dash {
+                pattern: a.pattern.clone(),
+                offset: lerp_f64(a.offset, b.offset, t),
+                align_corners: if t < 0.5 { a.align_corners } else { b.align_corners },
+            });
+        }
         (Some(a), Some(b)) => (a.clone(), b.clone()),
     };
     // An odd pattern repeats twice per period (dash, gap, dash / gap, dash, gap).
@@ -4703,6 +4710,19 @@ mod tests {
         let p = lerp_profile(Some(&WidthProfile::lens()), None, 0.5).unwrap();
         assert_eq!(p.at(0.0), (0.5, 0.5));
         assert_eq!(p.at(0.5), (1.0, 1.0));
+    }
+
+    #[test]
+    fn identical_long_dash_patterns_are_preserved() {
+        let a = Dash { pattern: (1..=14).map(f64::from).collect(), offset: 2.0, align_corners: false };
+        let b = Dash { pattern: a.pattern.clone(), offset: 6.0, align_corners: true };
+        assert_eq!(lerp_dash(Some(&a), Some(&a), 0.5), Some(a.clone()));
+        for (t, offset, align_corners) in [(0.25, 3.0, false), (0.5, 4.0, true), (0.75, 5.0, true)] {
+            let Some(dash) = lerp_dash(Some(&a), Some(&b), t) else { panic!("expected a dash pattern at t = {t}") };
+            assert_eq!(dash.pattern, a.pattern);
+            assert_eq!(dash.offset, offset);
+            assert_eq!(dash.align_corners, align_corners);
+        }
     }
 
     #[test]

@@ -19625,7 +19625,7 @@ kind with different stop counts resample to a common set of stops, keeping each 
 both keys are paths or compound paths and either one is a single point (a one-click path or a zero-size rectangle), the
 steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
-painted ones where both keys paint, so a stroked shape blended to a point gives stroked steps without the point's fill,
+painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
 and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
 one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
 path), and type, symbol instances and
