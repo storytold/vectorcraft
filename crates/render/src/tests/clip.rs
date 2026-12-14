@@ -253,7 +253,7 @@ fn a_flat_layer_uses_painted_pathfinder_bounds_after_becoming_mixed() {
     let options = RenderOptions::default();
     let mut renderer = Renderer::new();
     renderer.render(&doc, 40, 100, Affine::IDENTITY, &options);
-    assert!(renderer.flat_layer_bounds.is_some());
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_some()));
 
     let result = add_over_clip(&mut doc, 100.0);
     doc.insert(Some(layer), 0, result).unwrap();
@@ -262,7 +262,7 @@ fn a_flat_layer_uses_painted_pathfinder_bounds_after_becoming_mixed() {
     let fresh = Renderer::new().render(&doc, 40, 100, pan, &options);
     assert_eq!(updated.pixel(20, 50), BLACK, "only the result beyond the clip is in view");
     assert!(updated.pixels == fresh.pixels);
-    assert!(renderer.flat_layer_bounds.is_none());
+    assert!(renderer.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_none()));
 }
 
 #[test]

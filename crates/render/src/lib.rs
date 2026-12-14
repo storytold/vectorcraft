@@ -94,10 +94,11 @@ impl InkPanReuse {
     }
 }
 
-/// Exact child culling bounds for one flat layer, in drawing order.
+/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// boxes remembers that the layer needs ordinary traversal.
 struct FlatLayerBounds {
     layer: std::sync::Weak<Node>,
-    children: Arc<[Rect]>,
+    children: Option<Arc<[Rect]>>,
 }
 
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded

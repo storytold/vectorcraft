@@ -75,8 +75,19 @@ impl Renderer {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
+        // Undo may restore a layer that still has cached parent geometry. Rebuild its
+        // child boxes once if this is the sole large layer and it has not been checked yet.
+        let collect_flat = matches!(&a.kind, NodeKind::Layer { children, clip: false, template: false, .. }
+            if FLAT_LAYER_CHILDREN.contains(&children.len()))
+            && self.flat_layer_bounds.is_none()
+            && patch.is_none()
+            && matches!(symbols.document().layers.as_slice(), [layer] if Arc::ptr_eq(layer, a))
+            && LayerMode::now().is_none_or(|mode| !mode.outline)
+            && !fx::has_object_fx(a)
+            && !effects::has_pathfinder(a);
         let key = geom_key(a);
-        if let Some(e) = self.geom.get_mut(&key)
+        if !collect_flat
+            && let Some(e) = self.geom.get_mut(&key)
             && Arc::ptr_eq(&e.node, a)
         {
             e.stamp = self.stamp;
@@ -89,14 +100,7 @@ impl Renderer {
         }
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
-                let doc = symbols.document();
-                let mut boxes = (patch.is_none()
-                    && matches!(a.kind, NodeKind::Layer { template: false, .. })
-                    && matches!(doc.layers.as_slice(), [layer] if Arc::ptr_eq(layer, a))
-                    && LayerMode::now().is_none_or(|mode| !mode.outline)
-                    && FLAT_LAYER_CHILDREN.contains(&children.len())
-                    && !effects::has_pathfinder(a))
-                .then(|| Vec::with_capacity(children.len()));
+                let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
@@ -131,8 +135,11 @@ impl Renderer {
                         return None;
                     }
                 }
-                if let Some(boxes) = boxes.filter(|b| b.len() == children.len()) {
-                    self.flat_layer_bounds = Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.into() });
+                if collect_flat {
+                    self.flat_layer_bounds = Some(FlatLayerBounds {
+                        layer: Arc::downgrade(a),
+                        children: boxes.filter(|b| b.len() == children.len()).map(Arc::from),
+                    });
                 }
                 acc
             }
@@ -962,7 +969,7 @@ impl Renderer {
         {
             return None;
         }
-        Some(boxes.children.clone())
+        boxes.children.clone()
     }
 
     /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic
