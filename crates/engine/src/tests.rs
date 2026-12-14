@@ -183,6 +183,7 @@ mod recovery;
 mod reflecthit;
 mod registration;
 mod repeat_edit;
+mod repeater;
 mod save;
 mod saveoptions;
 mod scalestrokes;
@@ -5343,6 +5344,60 @@ fn corner_widgets_pick_corners_across_paths_through_the_session() {
     assert_eq!(click(&mut s, 190.0, 110.0, shift), (Some([(0, 0), (0, 1)].into()), None));
     let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
     assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
+}
+
+/// Through the session, with a rounded corner of an octagon still picked, dragging the widget of
+/// another corner rounds that corner alone: the picked corner keeps its radius, at the start of
+/// the drag and after it.
+#[test]
+fn dragging_another_corner_keeps_a_rounded_picked_corner() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let c = Point::new(400.0, 300.0);
+    let anchors: Vec<serde_json::Value> = (0..8)
+        .map(|k| {
+            let a = (22.5 + 45.0 * k as f64).to_radians();
+            json!({"x": c.x + 150.0 * a.cos(), "y": c.y + 150.0 * a.sin()})
+        })
+        .collect();
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.select_tool("directSelection", v).unwrap();
+    let radius = |s: &Session, k: usize| vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().radius(k);
+    // The center of corner `k`'s widget, and whether it is picked.
+    let widget = |s: &Session, k: usize| {
+        let st = s.doc().unwrap();
+        let w = vectorcraft_tools::corners::CornerWidgets::of(&st.doc, &st.selection, v.zoom, true).unwrap();
+        let i = w.corners().iter().position(|&c| c == k).unwrap();
+        w.visible_on().nth(i).map(|(_, at, picked)| (at, picked)).unwrap()
+    };
+    // Presses corner `k`'s widget and drags it 20 pt toward the center in steps, checking corner
+    // `keep`'s radius after each step.
+    let drag = |s: &mut Session, k: usize, keep: Option<(usize, f64)>| {
+        let (at, _) = widget(s, k);
+        let dir = (c - at).normalize();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        for step in [5.0, 10.0, 20.0] {
+            let p = at + dir * step;
+            s.pointer(&PointerEvent::new(PointerKind::Drag, p.x, p.y), v).unwrap();
+            if let Some((other, r)) = keep {
+                assert!((radius(s, other) - r).abs() < 1e-9, "corner {other} keeps radius {r} at step {step}, not {}", radius(s, other));
+            }
+        }
+        let p = at + dir * 20.0;
+        s.pointer(&PointerEvent::new(PointerKind::Up, p.x, p.y), v).unwrap();
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    drag(&mut s, 0, None);
+    let first = radius(&s, 0);
+    assert!(first > 0.0, "the first corner rounds");
+    // Pick the rounded corner again by its anchors, as the user leaves it selected.
+    let picked: Vec<(usize, usize)> =
+        vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().anchors_of(&[0].into()).into_iter().collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    assert!(widget(&s, 0).1 && !widget(&s, 2).1, "corner 0 picked, corner 2 not");
+    drag(&mut s, 2, Some((0, first)));
+    assert!(radius(&s, 2) > 0.0, "the dragged corner rounds");
+    assert!((radius(&s, 0) - first).abs() < 1e-9, "the picked corner keeps its radius");
 }
 
 #[test]

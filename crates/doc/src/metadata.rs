@@ -112,12 +112,17 @@ impl Document {
 /// The raw clock stays in [`now_unix`], which is what a heartbeat is judged by and what seeds
 /// encryption: neither may be pinned by the environment.
 pub fn output_time() -> Option<i64> {
-    pinned_or(|n| std::env::var(n).ok(), now_unix)
+    output_time_with_clock(now_unix)
+}
+
+/// The output timestamp using a host clock when the reproducible date is absent.
+pub fn output_time_with_clock(clock: impl FnOnce() -> Option<i64>) -> Option<i64> {
+    pinned_or(|n| std::env::var(n).ok(), clock)
 }
 
 /// [`output_time`] with the environment and the clock supplied, so a test can show that the
 /// variable is preferred and that the clock answers whenever it does not.
-fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl Fn() -> Option<i64>) -> Option<i64> {
+fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl FnOnce() -> Option<i64>) -> Option<i64> {
     stamp_from_env(get).or_else(clock)
 }
 
