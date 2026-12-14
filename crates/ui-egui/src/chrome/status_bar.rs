@@ -123,7 +123,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
-                message = message.tooltip(listed_notes(notes, MAX_LISTED_NOTES));
+                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
             message.show(ui);
             // The desktop app marks the crash log entries reported once this notice was drawn.
@@ -880,6 +880,9 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -894,11 +897,20 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         };
         return format!("{}: {text}", notice.name);
     }
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
     let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
+    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
     if let Some((before, kept, after)) = app.session.script_authored_failure()
         && is(&before, kept, &after)
     {
-        return crate::i18n::msg_keeping(&before, kept, &after);
+        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
     }
     if let Some((before, kept, after)) = &app.ui.status_kept
         && is(before, kept, after)
@@ -906,6 +918,12 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         return crate::i18n::msg_keeping(before, kept, after);
     }
     crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
 }
 
 /// Most notes the status message's hover and access information list.
@@ -921,10 +939,21 @@ fn status_notes(ui: &crate::state::UiState) -> &[String] {
 
 /// `notes` in the interface language, one to a line, the first `most` of them (at most
 /// [`MAX_LISTED_NOTES`]) and how many more.
-pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
     let lang = crate::i18n::current();
     let most = most.min(MAX_LISTED_NOTES);
-    let mut lines: Vec<String> = notes.iter().take(most).map(|n| format!("• {}", crate::i18n::message(lang, n))).collect();
+    let mut lines: Vec<String> = notes
+        .iter()
+        .take(most)
+        .enumerate()
+        .map(|(index, note)| {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+                Some(text) => text.localized(lang, note),
+                None => crate::i18n::message(lang, note),
+            });
+            format!("• {shown}")
+        })
+        .collect();
     if notes.len() > most {
         lines.push(format!("… (+{})", notes.len() - most));
     }

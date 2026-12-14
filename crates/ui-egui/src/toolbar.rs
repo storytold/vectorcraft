@@ -750,12 +750,34 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Circle tool's Control bar: From Center (the first point is the circle's center and the
-/// outline passes through the second), set through `tool.setOption`.
+/// outline passes through the second), with it on the size typed on the canvas (the Radius or the
+/// Diameter), and Round Sizes, set through `tool.setOption`.
 fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let on = app.session.tool_options()["fromCenter"].as_bool().unwrap_or(false);
-    let picked = Checkbox::new(Bind::given(on)).label(tl!("From Center")).id_salt("fromCenter").show(ui).value().copied();
-    if let Some(value) = picked.filter(|value| *value != on) {
-        app.run("tool.setOption", json!({ "key": "fromCenter", "value": value })).ok();
+    let opts = app.session.tool_options();
+    let mut set = None;
+    let mut switch = |ui: &mut Ui, key: &'static str, label: &'static str| {
+        let on = opts[key].as_bool().unwrap_or(false);
+        let picked = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
+        if let Some(value) = picked.filter(|value| *value != on) {
+            set = Some(json!({ "key": key, "value": value }));
+        }
+        on
+    };
+    let from_center = switch(ui, "fromCenter", tl!("From Center"));
+    switch(ui, "roundSizes", tl!("Round Sizes"));
+    if from_center {
+        let entries = [Entry::new("radius", tl!("Radius")), Entry::new("diameter", tl!("Diameter"))];
+        let current = if opts["centerSize"] == "diameter" { "diameter" } else { "radius" };
+        let picked = Field::new(tl!("Size:"))
+            .show(ui, |ui, _| Select::new(tl!("Size:"), Bind::given(Mixed::Same(current)), &entries).show(ui).events.committed().copied())
+            .inner
+            .flatten();
+        if let Some(value) = picked {
+            set = Some(json!({ "key": "centerSize", "value": value }));
+        }
+    }
+    if let Some(params) = set {
+        app.run("tool.setOption", params).ok();
     }
 }
 

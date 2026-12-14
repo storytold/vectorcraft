@@ -1683,6 +1683,7 @@ pub(crate) fn notes_of(r: &Value) -> Vec<String> {
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
     app.ui.script_print_failure_notes.clear();
+    app.ui.status_startup_note_text.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));
 }
 
@@ -1693,6 +1694,7 @@ pub(crate) fn clear_notes_left(app: &mut VectorcraftApp, left: Option<(String, u
     if left.is_some_and(|(status, sets)| status == app.ui.status && sets == app.ui.status_sets) {
         app.status("");
         app.ui.status_notes = None;
+        app.ui.status_startup_note_text.clear();
     }
 }
 

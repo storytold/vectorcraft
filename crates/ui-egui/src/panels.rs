@@ -40,6 +40,7 @@ pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
 pub mod plugin_panel;
+pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
 pub mod retype;
@@ -71,13 +72,13 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
-    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, Props as _, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::menu::{Menu, PanelMenu, PanelRow};
+use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -855,7 +856,7 @@ pub(crate) struct PaintInputs {
     /// Whether a selected object is a gradient mesh or could hold one, which the document revision
     /// and the selection settle.
     may_hold_mesh: bool,
-    mesh_points: Option<Value>,
+    mesh_points: Option<PaintMeshPoints>,
     defaults: (Paint, Paint),
 }
 
@@ -879,7 +880,7 @@ impl PaintInputs {
     }
 
     /// Whether the app's active document still has these inputs, the defaults for new art left out
-    /// unless `defaults`. Nothing is copied.
+    /// unless `defaults`. The document and selected objects are borrowed.
     fn same(&self, app: &VectorcraftApp, defaults: bool) -> bool {
         let s = &app.session;
         let Some(st) = s.active() else { return false };
@@ -897,14 +898,32 @@ impl PaintInputs {
     }
 }
 
-/// The active tool's picked gradient mesh points (its `meshPoints` option); `None` for a tool that
-/// picks none or unless `may_hold_mesh`, when the options are not read.
-fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<Value> {
-    let s = &app.session;
-    if !may_hold_mesh || !vectorcraft_engine::Session::picks_mesh_points(s.tool_id()) {
+enum PaintMeshPoints {
+    Selection(vectorcraft_tools::meshedit::MeshPointSelection),
+    Eyedropper(Value),
+}
+
+impl PartialEq for PaintMeshPoints {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Selection(before), Self::Selection(after)) => Arc::ptr_eq(before, after),
+            (Self::Eyedropper(before), Self::Eyedropper(after)) => before == after,
+            _ => false,
+        }
+    }
+}
+
+/// The point selection matters to the proxies only when selected artwork can hold a gradient mesh.
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<PaintMeshPoints> {
+    if !may_hold_mesh {
         return None;
     }
-    s.tool_options().get("meshPoints").cloned()
+    let session = &app.session;
+    match session.tool_mesh_points() {
+        Some(points) => Some(PaintMeshPoints::Selection(points.clone())),
+        None if session.tool_id() == "eyedropper" => session.tool_options().get("meshPoints").cloned().map(PaintMeshPoints::Eyedropper),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -1227,10 +1246,10 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 
 /// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). Its Hide Options and Show Recent Colors set the
-/// pop-up's own view, not the Color panel's ([`color::Place`]). The mixer is a dock column wide with its options shown
-/// or hidden. It edits the gradient stop selected in the Gradient view, and a double-click on a stop there opens its
-/// color.
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
+/// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
+/// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
+/// shows its options and presets ([`popup_view`]).
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
@@ -1246,11 +1265,10 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
-        if mixer {
-            let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui).response;
-            Menu::new(tl!("Panel menu")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                PanelMenu::new(color::popup_menu_rows(), Vec::new()).show(ui);
-            });
+        match view {
+            ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
+            ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
+            ChipView::Gradient => {}
         }
     });
     if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
@@ -1271,8 +1289,8 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         ChipView::Mixer => {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
         }
-        ChipView::Gradient => gradient::show(app, ui),
-        ChipView::Swatches => swatches::popover(app, ui),
+        ChipView::Gradient => popup_view::show(app, ui, gradient::show),
+        ChipView::Swatches => popup_view::show(app, ui, swatches::popover),
     });
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
@@ -1420,11 +1438,20 @@ pub(crate) fn set_pstate<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, 
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("panel-state", key)), v));
 }
 
-/// `ui.panelView {panel, view?}`: set the view of the Swatches, Graphic Styles or Symbols panel
-/// (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do; without
-/// `view`, answer the current one. An unknown panel or view is an error, and then nothing changes.
-/// → {panel, view}
+/// `ui.panelView {panel, view?, popup?}`: set the view of the Swatches, Graphic Styles or Symbols
+/// panel (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do;
+/// without `view`, answer the current one. With `popup` true, the view is the one of the Swatches or
+/// Graphic Styles pop-up ([`popup_view`]). An unknown panel or view, or `popup` with symbols, which
+/// has no pop-up, is an error, and then nothing changes. → {panel, view}
 pub(crate) fn set_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if crate::menus::opt_bool(p, "popup")? == Some(true) && p["panel"] == "symbols" {
+        return Err("the Symbols panel has no pop-up; leave out `popup`".to_string());
+    }
+    popup_view::run(app, p, |app| set_shown_view(app, p))?
+}
+
+/// [`set_view`] for the settings in place, the panels' or the pop-ups'.
+fn set_shown_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     fn given<T: serde::de::DeserializeOwned>(p: &Value, err: &str) -> Result<Option<T>, String> {
         match p.get("view") {
             None | Some(Value::Null) => Ok(None),
@@ -1693,6 +1720,31 @@ mod tests {
     }
 
     #[test]
+    fn proxy_paints_follow_the_eyedropper_mesh_selection() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let mesh = app.session.active().unwrap().selection.objects[0].0;
+        app.run("paint.setFill", json!({"color": "#ff8500"})).unwrap();
+        app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        app.run("object.mesh.setPointColor", json!({"id": mesh, "index": 0, "color": "#0000ff"})).unwrap();
+        let whole = current_paints(&app);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+
+        let view = vectorcraft_engine::ViewInfo::default();
+        app.session.select_tool("eyedropper", view).unwrap();
+        app.session.set_tool_option("meshPoints", &json!([{"id": mesh, "index": 0}, {"id": mesh, "index": 1}]));
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#0000ff".into()));
+        assert_eq!(mixed_paints(&app, &ctx), (true, false));
+
+        app.session.select_tool("selection", view).unwrap();
+        assert_eq!(current_paints(&app), whole);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+    }
+
+    #[test]
     fn proxy_events_run_their_commands() {
         let ran = |activated, double, swap, defaults| -> Vec<(&'static str, Value)> { proxy_commands(activated, double, swap, defaults) };
         assert!(ran(None, None, false, false).is_empty(), "a pass with no event runs nothing");
@@ -1921,6 +1973,8 @@ mod tests_panel_rows;
 mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_plugin_panel;
+#[cfg(test)]
+mod tests_removed_scrubs;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]

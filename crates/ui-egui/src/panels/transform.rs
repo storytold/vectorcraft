@@ -40,7 +40,7 @@ use crate::canvas::rulers::{general_lengths, general_rulers};
 use crate::edits::{EditPath, apply_edits, apply_event, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
-use crate::panels::{Live, part_hidden, set_part_hidden};
+use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
 pub(crate) use shape::live_shape_rows;
@@ -861,7 +861,8 @@ pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
 /// and its X:, Y:, W: and H: labels. Its body fills a column at least a dock column wide, so the fields fill that width
-/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163).
+/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163). It shows
+/// its options whatever the panel's Hide Options says ([`popup_view`]).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response) {
     // The popover's body edits the app, so the open flag is held apart from it for the pass.
     let mut open = app.ui.transform_panel.popover;
@@ -869,7 +870,7 @@ pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Resp
         open = !open;
     }
     let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
-        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| popup_view::show(app, ui, show));
     });
     let clicking = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let panel = &mut app.ui.transform_panel;

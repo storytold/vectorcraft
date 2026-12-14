@@ -3062,3 +3062,187 @@ fn catalog_membership_survives_an_early_font_failure() {
     note_served_face(URL, true);
     assert_eq!(failed.from_code("gu"), Some(gu));
 }
+
+#[test]
+fn swedish_statuses_preserve_user_names() {
+    let swedish = lang("sv");
+    let title = "No document";
+    assert_ne!(message(swedish, title), title);
+    for status in [
+        format!("Saved recovery data for {title}"),
+        format!("{title}: not saved, so not closed"),
+        format!("Saved to User Defined: {title}"),
+        format!("Imported library {title}"),
+        format!("Saved {title}"),
+        format!("Ran {title}"),
+        format!("no perspective grid preset called {title}"),
+        format!("the preset {title} is not a grid of that type"),
+        format!("Imported print presets: {title}"),
+    ] {
+        let shown = message(swedish, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(title), "{shown}");
+    }
+}
+
+#[test]
+fn exported_file_counts_are_translated() {
+    for code in ["sv", "de"] {
+        let status = message(lang(code), "Exported 2 files");
+        assert!(status.contains('2') && !status.contains("2 files"), "{code}: {status}");
+    }
+}
+
+#[test]
+fn a_swedish_relink_report_preserves_missing_filenames() {
+    let name = "Cannot select my artwork.png";
+    let status = crate::panels::links::relinked_status_missed(2, &[name]);
+    let shown = message(lang("sv"), &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(name), "{shown}");
+}
+
+#[test]
+fn swedish_file_progress_and_errors_keep_user_names() {
+    let swedish = lang("sv");
+    let filename = "Cannot select PathItem my artwork.js";
+    for status in
+        [format!("Saving {filename}"), format!("Saving recovery data for {filename}"), format!("Exporting {filename}"), format!("Placing {filename}")]
+    {
+        let shown = message(swedish, &status);
+        assert!(shown.contains(filename), "{shown}");
+    }
+    let thrown = message_keeping(swedish, &format!("{filename}: "), "stop", " (thrown)");
+    assert!(thrown.contains(filename) && thrown.contains("stop"), "{thrown}");
+
+    let name = "Cannot duplicate PathItem demo.js";
+    let previous = current();
+    set_current(swedish);
+    let thrown = msg_keeping_script_name(name, &format!("{name}: "), "stop", " (thrown)");
+    let source_path = "lib is not available";
+    let output_path = "out is not available";
+    let before = format!("{name}: line 1, column 1 of {source_path}: ");
+    let after = format!(" (thrown) (these files stay written: {output_path})");
+    let included = msg_keeping_script_name(name, &before, "stop", &after);
+    set_current(previous);
+    assert!(thrown.starts_with(&format!("{name}: stop")) && !thrown.contains("(thrown)"), "{thrown}");
+    assert!(included.starts_with(name) && included.contains(source_path) && included.contains(output_path), "{included}");
+
+    let folder = "Cannot duplicate PathItem folder";
+    let status = format!("Packaging {folder}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(folder), "{shown}");
+
+    let swatch = "Cannot select my blue";
+    let status = format!("Swatch named {swatch} already exists");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(swatch), "{shown}");
+
+    let status = format!("script file is not UTF-8 text: {name}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(name), "{shown}");
+
+    let specifier = "../lib is not available";
+    let status = format!("script file read refused: {specifier}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(specifier), "{shown}");
+
+    let reason = "Script file does not exist";
+    for language in [swedish, lang("de")] {
+        let translated = message(language, reason);
+        assert_ne!(translated, reason);
+        assert_eq!(message(language, &format!("{reason}: {specifier}")), format!("{translated}: {specifier}"));
+    }
+    let denial = "Script file access denied";
+    let path = "report isn't valid text";
+    let translated = message(swedish, denial);
+    assert_ne!(translated, denial);
+    for language in [swedish, lang("de"), lang("zh-hans")] {
+        let denial_with_path = format!("{denial}: {path}");
+        let expected = ["path", "_1"]
+            .iter()
+            .find_map(|key| i18n().get(language, "@msg", &format!("{denial}: {{{key}}}")).map(|template| fmt(template, &[(key, path)])))
+            .unwrap_or_else(|| format!("{}: {path}", message(language, denial)));
+        assert_eq!(message(language, &denial_with_path), expected);
+    }
+    let isolated = "Proof \u{2068}draft\u{2069}.svg";
+    let german = lang("de");
+    let german_denial = i18n().get(german, "@msg", "Script file access denied: {path}").expect("the German diagnostic takes a path");
+    assert_eq!(message(german, &format!("{denial}: {isolated}")), german_denial.replace("{path}", isolated));
+    let arabic = lang("ar");
+    let existing = i18n().get(arabic, "@msg", "Script file access denied: {_1} isn't valid text").expect("the existing diagnostic is translated");
+    assert_eq!(message(arabic, &format!("{denial}: {path}")), fmt(existing, &[("_1", "report")]));
+
+    let plugin = "Open a document before drawing a graph";
+    let status = format!("Installed plug-in {plugin}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(plugin), "{shown}");
+
+    let font = "Proof is not available";
+    let status = format!("the font {font} is not available");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(font), "{shown}");
+
+    let preset = "Draft is not available";
+    let status = format!("no preset named {preset}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(preset), "{shown}");
+}
+
+#[test]
+fn swedish_shape_errors_keep_the_schema_and_translate_the_reason() {
+    let swedish = lang("sv");
+    for template in ["`items` must be an array of {{id, corners?}}, not {v}", "`items` must be a list of {{id, anchors?}}, not {v}"] {
+        let render = |line: &str| fmt(line, &[("v", "false")]).replace("{{", "{").replace("}}", "}");
+        let status = render(template);
+        let expected = render(i18n().get(swedish, "@msg", template).expect("shape error is translated"));
+        assert_eq!(message(swedish, &status), expected);
+    }
+}
+
+#[test]
+fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
+    let swedish = lang("sv");
+    let printer = "Open a document before drawing a graph";
+    assert_ne!(message(swedish, printer), printer);
+    for note in ["", ". The spooler replied: job 12"] {
+        let status = format!("Sent “Proof” to {printer}{note}");
+        let shown = message(swedish, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(printer), "{shown}");
+    }
+
+    let default = "the default printer";
+    let translated = message(swedish, default);
+    assert_ne!(translated, default);
+    let shown = message(swedish, &format!("Sent “Proof” to {default}"));
+    assert!(shown.contains(&translated), "{shown}");
+
+    let queue = printer;
+    assert_ne!(message(swedish, queue), queue);
+    let status = format!("The printer {queue} is no longer installed: the script's print jobs were not sent");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(queue), "{shown}");
+}
+
+#[test]
+fn swedish_script_ui_errors_keep_control_names() {
+    let swedish = lang("sv");
+    let control = "Open a document before drawing a graph";
+    for window in ["dialog", "palette"] {
+        let status = format!("the {window} has no control named {control}");
+        let shown = message(swedish, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(control), "{shown}");
+    }
+    assert_eq!(message(swedish, "step"), "step");
+    assert_ne!(tr(swedish, "step"), "step");
+}
