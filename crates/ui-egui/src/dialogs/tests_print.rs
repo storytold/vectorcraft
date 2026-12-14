@@ -1254,6 +1254,34 @@ impl PrintService for CopyQueue {
 }
 
 #[test]
+fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
+    for shared in [false, true] {
+        let sent = Copies::default();
+        let services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        let dir = vectorcraft_testkit::TempDir::new("print-queue-missing-link");
+        let source = dir.join("photo.png");
+        let saved = dir.join("print.vectorcraft");
+        image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
+        app.session.execute("file.new", &json!({"width": 120, "height": 90})).unwrap();
+        let placed = app.session.execute("file.place", &json!({"path": source, "at": [60, 45]})).unwrap();
+        assert_eq!(placed["linked"], true);
+        app.session.execute("document.save", &json!({"path": saved})).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        app.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+        app.run("file.print", json!({"printer": "Office"})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let warning = "linked image output as its preview";
+        assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
+        let (status, notes) = app.ui.status_notes.as_ref().unwrap();
+        assert_eq!(&app.ui.status, status);
+        assert!(notes.iter().any(|note| note.contains(warning)), "{notes:?}");
+    }
+}
+
+#[test]
 fn a_queue_that_makes_the_copies_gets_one_with_their_number() {
     for shared in [false, true] {
         let sent = Copies::default();

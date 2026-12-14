@@ -19,6 +19,39 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
     (vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap(), v)
 }
 
+fn print_with_a_missing_link_warns(format: &str, signature: &[u8]) {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new(&format!("print-missing-link-{format}"));
+    let source = dir.file("photo.png");
+    let saved = dir.file("poster.vectorcraft");
+    write(&source, &png(600, 300, RED));
+    let mut s = session();
+    place(&mut s, &source);
+    save(&mut s, &saved);
+    let params = json!({"format": format});
+    let (bytes, ready) = print(&mut s, params.clone());
+    assert!(bytes.starts_with(signature));
+    let fallback = "linked image output as its preview";
+    assert!(!ready["warnings"].to_string().contains(fallback), "{ready}");
+
+    std::fs::remove_file(&source).unwrap();
+    open(&mut s, &saved);
+    let (bytes, missing) = print(&mut s, params);
+    assert!(bytes.starts_with(signature));
+    assert!(missing["warnings"].to_string().contains(fallback), "{format} did not report the linked preview fallback");
+}
+
+#[test]
+fn printing_pdf_warns_when_a_linked_image_falls_back_to_its_preview() {
+    print_with_a_missing_link_warns("pdf", b"%PDF-");
+}
+
+#[test]
+fn printing_postscript_warns_when_a_linked_image_falls_back_to_its_preview() {
+    print_with_a_missing_link_warns("postscript", b"%!PS-Adobe");
+}
+
 #[test]
 fn canceled_print_page_limit_does_not_return_or_record_a_count() {
     for format in ["pdf", "postscript"] {

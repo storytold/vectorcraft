@@ -702,6 +702,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
+    let warnings = io::notes_of(&v);
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
@@ -720,7 +721,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                 let receipt = result.inspect_err(|e| {
                     crate::background::show_print_failure(app, |app| show_failure(app, format!("{failed}: {e}")));
                 })?;
-                app.status(receipt.get("note").and_then(Value::as_str).unwrap_or_default());
+                show_printed(app, receipt["note"].as_str().unwrap_or_default().to_string(), warnings);
                 Ok(json!({ "printer": receipt["printer"], "printed": true }))
             },
         )?;
@@ -739,10 +740,20 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let done =
         service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
-    app.status(done);
+    show_printed(app, done, warnings);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
     Ok(v)
+}
+
+fn show_printed(app: &mut VectorcraftApp, mut status: String, warnings: Vec<String>) {
+    let Some(first) = warnings.first() else {
+        app.status(status);
+        return;
+    };
+    status.push_str(" — ");
+    status.push_str(first);
+    io::show_with_notes(app, status, warnings);
 }
 
 /// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.

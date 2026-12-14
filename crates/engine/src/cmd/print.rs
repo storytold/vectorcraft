@@ -350,7 +350,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         set.advanced.flattener_preset = preset.to_string();
     }
     // Placed documents print their files' art.
-    let (full, _) = super::place::document::full_documents(doc);
+    let (full, mut warnings) = super::place::document::full_documents(doc);
     // The artboards' background colors print behind the art.
     let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(PRINT, e))?;
     let doc = &*filled;
@@ -420,14 +420,14 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
             set.copies = 1;
         }
-        let mut r =
-            vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
-                .map_err(|e| pdf_error(PRINT, e))?;
+        let r = vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
+            .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options.
-        r.warnings.extend(typed);
-        r.warnings.extend(r.setting_notes);
-        r.warnings.extend(bitmap_notes);
-        let mut reply = json!({ "pages": r.pages, "format": "pdf", "warnings": r.warnings });
+        warnings.extend(r.warnings);
+        warnings.extend(typed);
+        warnings.extend(r.setting_notes);
+        warnings.extend(bitmap_notes);
+        let mut reply = json!({ "pages": r.pages, "format": "pdf", "warnings": warnings });
         if let Some((copies, collate)) = copies {
             reply["pages"] = json!(laid_out.pages);
             reply["copies"] = json!(copies);
@@ -437,7 +437,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         return write_or_return(path, &r.bytes, reply);
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
-    let (mut warnings, mut setting_notes) = (vec![], bitmap_notes);
+    let mut setting_notes = bitmap_notes;
     let data = data.unwrap_or(match set.graphics.data_format {
         PrintDataFormat::Ascii => DataFormat::Ascii,
         PrintDataFormat::Binary => DataFormat::Binary,
