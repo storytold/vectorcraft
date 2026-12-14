@@ -411,13 +411,13 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
 }
 
 /// In two columns the Fill and Stroke pair takes the width of the column of tools, as the Color, Gradient and None chips
-/// under it do, with Compact Tools off and on and at UI scales 1 and 2: its wells are larger than in one column, its
-/// Swap and Default buttons stay at its two ends, and a click on the Stroke well past the room one column has for it
-/// brings Stroke forward.
+/// under it do, with Compact Tools off and on and at UI scales 1 and 2: its wells grow in proportion from one column,
+/// its Swap and Default buttons stay at their own size at its two ends, and a click on the Stroke well past the room one
+/// column has for it brings Stroke forward.
 #[test]
 fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
     let height = 2000.0;
-    for (scale, compact) in [(1.0, false), (1.0, true), (2.0, false)] {
+    for (scale, compact) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
         let case = format!("scale {scale}, compact {compact}");
         let mut app = app_with(200, 200);
         let ctx = reader();
@@ -440,6 +440,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let pair = named_rect(&two, "Fill and Stroke");
         let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
         assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
+        assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
         let well = |nodes: &[Node], label: &str| {
             let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
             node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
@@ -447,19 +448,62 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         for label in ["Fill", "Stroke"] {
             assert!(well(&two, label).width() > well(&one, label).width(), "{case}: the {label} well grows");
             assert!(pair.expand(0.5).contains_rect(well(&two, label)), "{case}: the {label} well is inside {pair:?}");
+            let (narrow, wide) = (well(&one, label), well(&two, label));
+            assert!(shown(&narrow) && shown(&wide), "{case}: the {label} well is shown in both layouts");
+            assert!(
+                (wide.height() - narrow.height() * wide.width() / narrow.width()).abs() < 0.5,
+                "{case}: the {label} well keeps its proportions from {narrow:?} to {wide:?}"
+            );
+        }
+        // Stroke's offset from Fill grows with the wells.
+        let offset = |nodes: &[Node]| (well(nodes, "Stroke").min - well(nodes, "Fill").min) / well(nodes, "Fill").width();
+        assert!((offset(&two) - offset(&one)).length() < 0.05, "{case}: Stroke's offset from Fill keeps its proportion");
+        let grown = well(&two, "Fill").width() / well(&one, "Fill").width();
+        let narrow_pair = named_rect(&one, "Fill and Stroke");
+        let narrow_left_inset = well(&one, "Fill").left() - narrow_pair.left();
+        let wide_left_inset = well(&two, "Fill").left() - pair.left();
+        let narrow_right_inset = narrow_pair.right() - well(&one, "Stroke").right();
+        let wide_right_inset = pair.right() - well(&two, "Stroke").right();
+        assert!(
+            wide_left_inset <= narrow_left_inset * grown + 0.5,
+            "{case}: Fill's left inset grows from {narrow_left_inset} to {wide_left_inset} with {grown}x well growth"
+        );
+        assert!(
+            wide_right_inset <= narrow_right_inset * grown + 0.5,
+            "{case}: Stroke's right inset grows from {narrow_right_inset} to {wide_right_inset} with {grown}x well growth"
+        );
+        // Default and Swap stop at their own size while the wells grow on.
+        assert!((default.size() - swap.size()).length() < 0.5, "{case}: {default:?} and {swap:?} are the same size");
+        for (label, wide) in [("Default Fill and Stroke", default), ("Swap Fill and Stroke", swap)] {
+            let narrow = named_rect(&one, label);
+            assert!(shown(&narrow) && shown(&wide), "{case}: {label} is shown in both layouts");
+            assert!(
+                wide.width() > narrow.width() - 0.5 && wide.width() < narrow.width() * grown,
+                "{case}: {label} does not grow with the wells ({grown}x): {narrow:?} to {wide:?}"
+            );
         }
         let modes = named_rect(&two, "Draw Normal (Shift+D)");
         let chips = named_rect(&two, "None (/)");
         assert!(pair.bottom() <= chips.top() && chips.bottom() <= modes.top(), "{case}: the pair, the chips and the modes are apart");
         // The rail counts the grown pair in its height, so the last row of its footer shows whole.
         let (screen, edit) = (named_rect(&two, "Change Screen Mode (F)"), named_rect(&two, "Edit Toolbar"));
+        assert!(shown(&screen) && shown(&edit), "{case}: {screen:?} and {edit:?} are shown whole");
         assert!((edit.height() - screen.height()).abs() < 0.5 && screen.bottom() <= edit.top(), "{case}: {edit:?} shows whole under {screen:?}");
         assert!(app.session.fill_active, "{case}: Fill starts in front");
-        let narrow = named_rect(&one, "Fill and Stroke").width();
+        let narrow = narrow_pair.width();
         let at = well(&two, "Stroke").right_bottom() - egui::vec2(2.0, 2.0);
         assert!(at.x > pair.left() + narrow, "{case}: {at:?} is past the width of the one-column pair");
         click(&mut app, &ctx, 20.0, at, height);
         assert!(!app.session.fill_active, "{case}: the click brings Stroke forward");
+        // A panel's pair with room to spare draws the buttons at their own size.
+        let room = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
+        let mut out = crate::testing::part_frame(&mut app, &ctx, room, crate::panels::proxy);
+        let roomy: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
+        let own = named_rect(&roomy, "Default Fill and Stroke").size();
+        assert!(
+            (default.size() - own).length() < 0.5 && (swap.size() - own).length() < 0.5,
+            "{case}: Default and Swap are at their own size {own:?} in two columns: {default:?}, {swap:?}"
+        );
     }
 }
 
