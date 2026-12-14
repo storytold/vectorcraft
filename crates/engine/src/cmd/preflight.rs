@@ -25,19 +25,28 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None)
+    check_with_plates(s, p, None, &BTreeSet::new())
 }
 
 impl Session {
     /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
-        let scanned = self.scanned_plate_links().cloned().unwrap_or_default();
-        check_with_plates(self, p, Some(&scanned))
+        let (scanned, pending) = if let Some(scanned) = self.scanned_plate_links() {
+            (scanned.clone(), BTreeSet::new())
+        } else {
+            let links = super::links::plate_links(&self.doc()?.doc);
+            if let Some(scanned) = self.scanned_plate_links_after_edit(&links) {
+                (scanned.clone(), BTreeSet::new())
+            } else {
+                (BTreeSet::new(), links.into_iter().flat_map(|link| link.ids).collect())
+            }
+        };
+        check_with_plates(self, p, Some(&scanned), &pending)
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
+fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>, pending_plates: &BTreeSet<NodeId>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -80,7 +89,7 @@ fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeI
     for id in typed.overflow {
         findings.push(finding("text", "overflow", id, &doc));
     }
-    let mut resolution_unchecked = 0usize;
+    let (mut links_unchecked, mut resolution_unchecked) = (0usize, 0usize);
     for (source, owner) in typed.images {
         if let Some((status, _, _)) = statuses.get(&source) {
             let code = match status.as_str() {
@@ -92,6 +101,8 @@ fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeI
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(source.0);
                 findings.push(f);
+            } else if pending_plates.contains(&source) {
+                links_unchecked += 1;
             }
         }
         // A vector placed document has no single bitmap resolution. Its embedded artwork, and
@@ -129,7 +140,11 @@ fn check_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeI
     }
     let checks = KINDS.map(|kind| {
         let count = findings.iter().filter(|f| f["kind"] == kind).count();
-        let not_checked = if kind == "resolution" { resolution_unchecked } else { 0 };
+        let not_checked = match kind {
+            "links" => links_unchecked,
+            "resolution" => resolution_unchecked,
+            _ => 0,
+        };
         let status = if count > 0 {
             "failed"
         } else if not_checked > 0 {

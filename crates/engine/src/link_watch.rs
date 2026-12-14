@@ -364,6 +364,12 @@ impl Session {
         self.active().filter(|st| scan.matches(st)).map(|_| &scan.content.changed)
     }
 
+    /// Reuse the last result across edits that leave the external plate links unchanged.
+    pub(crate) fn scanned_plate_links_after_edit(&self, links: &[PlateLink]) -> Option<&BTreeSet<vectorcraft_doc::NodeId>> {
+        let scan = self.plate_scan.as_ref()?;
+        self.active().filter(|st| scan.same_origin(st) && scan.content.links.as_slice() == links).map(|_| &scan.content.changed)
+    }
+
     /// Block until the look in flight has ended (at once when none is running), so that the next
     /// [`Session::poll_link_scan`] applies its stamps. A look whose worker stopped without stamps
     /// ends too, and the poll then clears it and returns `None`. For tests that drive the look step
