@@ -1040,6 +1040,19 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
 }
 
 #[test]
+fn regular_width_tab_titles_row_requires_the_condensed_face() {
+    let has_face = vectorcraft_text::craft_fonts::has_tab_title_face();
+    let key = "regularWidthTabTitles";
+    for value in [false, true] {
+        let mut a = app();
+        a.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        open(&mut a, Some("User Interface"));
+        assert_eq!(field(&a, key), json!(value), "the draft starts with the saved preference");
+        assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), has_face.then_some(true), "saved value: {value}");
+    }
+}
+
+#[test]
 fn workspace_picas_enable_the_bare_points_preference() {
     let mut a = app();
     open(&mut a, Some("Units"));

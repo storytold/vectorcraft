@@ -281,8 +281,8 @@ pub struct Prefs {
     pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-width Tab Titles: standard-size document tabs show their titles in the
-    /// interface's semibold label face instead of the condensed tab-title face. Off by default; Large Tabs are unaffected.
+    /// User Interface › Document Tabs › Regular-width Tab Titles. Off by default. This changes standard-size tab titles
+    /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,

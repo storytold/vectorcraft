@@ -31,7 +31,8 @@ fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
     assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
-    assert!(s.execute("prefs.set", &json!({"values": {"transparencyGridOverride": false, "transparencyGridColor2": "#ffffffff"}})).is_err());
+    let invalid = json!({"values": {"transparencyGridColor1": "#abcdef", "transparencyGridColor2": "#ffffffff", "transparencyGridOverride": false}});
+    assert!(s.execute("prefs.set", &invalid).is_err());
     assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
     s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
@@ -101,6 +102,11 @@ fn set_reports_when_tab_title_width_cannot_take_effect() {
     }
     let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
     assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
+    let before = s.prefs.to_json();
+    // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
+    let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
+    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
 #[test]
@@ -141,6 +147,11 @@ fn import_reports_when_tab_title_width_cannot_take_effect() {
     let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
     assert_eq!(reply, json!({"imported": 1}));
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let before = s.prefs.to_json();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
+    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
 #[test]
@@ -231,8 +242,9 @@ fn set_normalizes_strings_labels_and_colours() {
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
-    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 3, "anchorSize": 99}})).is_err());
-    assert_eq!(s.prefs.keyboard_increment, 1.0);
+    let before = s.prefs.keyboard_increment;
+    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": before + 1.0, "largeTabs": 99}})).is_err());
+    assert_eq!(s.prefs.keyboard_increment, before);
 }
 
 #[test]

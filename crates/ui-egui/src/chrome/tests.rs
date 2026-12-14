@@ -4732,10 +4732,11 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
 
 /// User Interface › Regular-width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
 /// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
-/// keep their widths either way. Source Sans 3 Semibold stands in for the condensed face.
+/// keep their widths either way. Without the condensed face, the preference has no visible effect.
+/// Source Sans 3 Semibold stands in for the condensed face.
 #[test]
 fn regular_width_tab_titles_widens_the_document_tabs() {
-    use craft::ui::fonts::EmbeddedFace;
+    use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
     const TAB: EmbeddedFace = EmbeddedFace {
         family: "Source Sans 3",
         style: "Semibold",
@@ -4749,7 +4750,11 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
     app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
-    crate::ui_fonts().craft_faces(&[TAB]).ui_language("en").install(bar.fixture.ctx());
+    let fonts = |faces: &[EmbeddedFace]| {
+        let semibold = Family::named(SEMIBOLD).weight(600);
+        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+    };
+    fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {
         bar.settle();
         bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.width()).collect()
@@ -4775,4 +4780,10 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     for at in 0..2 {
         assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
     }
+
+    fonts(&[]).install(bar.fixture.ctx());
+    let without_face = widths(&mut bar, "largeTabs", false);
+    let fallback = widths(&mut bar, "regularWidthTabTitles", false);
+    assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
+    assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
 }

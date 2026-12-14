@@ -12438,14 +12438,14 @@ the user opens or places embedded in the app, or that `file.place` run in the ap
 `textAs` is given: the app sends it as `textAsDefault` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
-`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-width Tab Titles, off by default):
-on, standard-size document tabs show their titles in the interface's semibold label face instead of the condensed
-tab-title face, and the tabs widen to fit them. Large Tabs (`largeTabs`) are not affected. The web build and desktop
-builds made without craft-fonts do not embed the condensed face, so their tab titles already use the semibold label
-face and the Preferences window does not show the row. There `prefs.set` still stores the value, and its reply adds
-`warnings: [<message>]` beside the values whenever `regularWidthTabTitles` is among the keys set; `prefs.list` adds the
-same `warnings` array to that preference's row. On those builds, `prefs.import` gives the same warning when the file
-sets `regularWidthTabTitles` to true. Import Preferences… in the Preferences window shows that warning in the status bar.
+`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-width Tab Titles, off by default).
+On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
+titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
+Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
+There `prefs.set` still stores the value without changing tab titles. Its reply adds `warnings: [<message>]` beside
+the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
+row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
+Import Preferences… in the Preferences window shows that warning in the status bar.
 
 `monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last

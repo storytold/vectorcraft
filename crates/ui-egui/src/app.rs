@@ -1076,8 +1076,6 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
-    // User Interface › Regular-width Tab Titles: standard-size tab titles leave the condensed tab-title face for the
-    // label's semibold face.
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });
     // A document tab's × is a small glyph that brightens under the pointer, with no fill, as production drew it.
     root.values.set(TabCloseLook::Glyph);
