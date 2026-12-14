@@ -15,6 +15,21 @@ use super::{
 pub(super) enum FilterReach {
     Clipped(Rect),
     Spreads(Rect),
+    PlainDropShadow(Rect),
+}
+
+const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
+const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
+
+#[cfg(test)]
+thread_local! {
+    static STROKE_ROW_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many stroke rows built a separate outline for their raster effects on this thread.
+#[cfg(test)]
+pub(super) fn stroke_row_outlines() -> usize {
+    STROKE_ROW_OUTLINES.get()
 }
 
 /// A hash of the names of `doc`'s swatches and patterns, of the paints and spot flags of its global
@@ -1008,25 +1023,44 @@ impl Renderer {
     ) {
         // A filter layer's coarser grid starts where its context does: at the corner of a context
         // drawn single-threaded, and at the frame's edge for a region cropped to the frame.
-        let (reach, clipped) = match reach {
-            FilterReach::Clipped(rect) => (rect, true),
-            FilterReach::Spreads(rect) => (rect, false),
+        let (reach, clipped, plain_shadow) = match reach {
+            FilterReach::Clipped(rect) => (rect, true, false),
+            FilterReach::Spreads(rect) => (rect, false, false),
+            FilterReach::PlainDropShadow(rect) => (rect, false, true),
         };
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
-        if !f.mt || f.view.transform_rect_bbox(reach).union(screen) != screen {
+        let device_reach = f.view.transform_rect_bbox(reach);
+        let size = (ctx.width(), ctx.height());
+        let blur_pixels = blur / f.px;
+        if !f.mt || device_reach.union(screen) != screen {
             if clipped {
                 self.note_view_sized_clip(f, reach);
             } else {
                 self.stats.view_sized += 1;
             }
         }
-        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
+        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels) else { return };
         if !f.mt && k == 1.0 {
             return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
         self.stats.view_sized += usize::from(k < 1.0);
         // During a drag, the region holds at most `DRAG_PIXEL_BUDGET` pixels (#2558).
-        let drag = || filter_region_within(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px, DRAG_PIXEL_BUDGET);
+        let drag = || {
+            let region = filter_region_within(device_reach, size, blur_pixels, DRAG_PIXEL_BUDGET)?;
+            // A wide plain shadow's alpha is already smooth. Keep a wide kernel in the
+            // coarser preview raster and leave the still render and narrower shadows alone.
+            let sigma = blur_pixels * 0.5;
+            if plain_shadow
+                && f.mt
+                && sigma * region.4 >= WIDE_DRAG_SHADOW_MIN_SIGMA
+                && f64::from(region.2) * f64::from(region.3) > WIDE_DRAG_SHADOW_PIXEL_BUDGET
+                && let Some(coarse) = filter_region_within(device_reach, size, blur_pixels, WIDE_DRAG_SHADOW_PIXEL_BUDGET)
+                && sigma * coarse.4 >= WIDE_DRAG_SHADOW_MIN_SIGMA
+            {
+                return Some(coarse);
+            }
+            Some(region)
+        };
         let (x0, y0, w, h, k) = match f.opts.dragging.then(drag).flatten().filter(|r| r.4 < k) {
             Some(r) => {
                 self.stats.moved += 1;
@@ -1115,31 +1149,35 @@ impl Renderer {
                 self.paint_item(ctx, f, n, item, ig, rule, ib);
                 continue;
             }
-            // The item's silhouette: its fill area, or the outline of its stroke.
-            let outline = match item {
+            // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
+            let rasterizes = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+            let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
+            let outline = (rasterizes || clips).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
+                    #[cfg(test)]
+                    STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
                     let st = &*f.stroke(st);
                     let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(ig));
                     crate::stroke::outline(&effects::stroke::stroke_pieces(ig, st).line, st, w, f.px * 0.25)
                 }
-            };
+            });
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
             // Rasterize makes its image over the item's silhouette.
-            let bounds = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))).then(|| outline.bounding_box());
+            let bounds = outline.as_ref().filter(|_| rasterizes).map(Shape::bounding_box);
             let content = Content {
                 node: n,
                 owner: None,
                 cache: Some((j + 1) << 8),
                 reach: ib.inflate(outset, outset),
                 object: ib.inflate(outset, outset),
-                outline: Some((&outline, orule)),
+                outline: outline.as_ref().map(|g| (g, orule)),
                 bounds,
                 kept: None,
             };
-            self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
+            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;

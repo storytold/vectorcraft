@@ -336,6 +336,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Radial", "object.repeat.radial"),
                         c("Grid", "object.repeat.grid"),
                         c("Mirror", "object.repeat.mirror"),
+                        c("Repeater", "object.repeater.make"),
                         Sep,
                         c("Release", "object.repeat.release"),
                         c("Options…", "object.repeat.options"),
@@ -349,7 +350,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Blend",
                     vec![
-                        c("Make", "object.blend.make"),
+                        c("Make…", "object.blend.make"),
                         c("Release", "object.blend.release"),
                         Sep,
                         c("Blend Options…", "object.blend.options"),
@@ -455,8 +456,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Collect for Export",
                     vec![
-                        cp("As Single Asset", "assets.add", json!({"multiple": false})),
-                        cp("As Multiple Assets", "assets.add", json!({"multiple": true})),
+                        cp("As Single Asset", "ui.collectForExport", json!({"multiple": false})),
+                        cp("As Multiple Assets", "ui.collectForExport", json!({"multiple": true})),
                     ],
                 ),
                 Sep,
@@ -531,6 +532,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Fit Headline", "text.fitHeadline"),
                 Sep,
+                c("Create Font…", "type.createFont"),
                 c("Find Font…", "type.findFont"),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
@@ -814,6 +816,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),
                 panel("Production Preflight", crate::panels::preflight::ID),
+                panel("Repeater", crate::panels::repeater::ID),
                 panel("Retype", crate::panels::retype::ID),
                 panel("Script Console", crate::panels::script_console::ID),
                 panel("Separations Preview", "separations"),

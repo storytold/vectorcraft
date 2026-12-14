@@ -1970,6 +1970,41 @@ fn scribble_does_not_cross_holes() {
 }
 
 #[test]
+fn scribble_join_coverage_survives_either_fill_rule() {
+    let params = json!({
+        "angle": 0, "spacing": 20, "strokeWidth": 10, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &square()).to_bezpath();
+    // Inner corners overlap their adjacent bands, but inherited EvenOdd fill must still paint them.
+    for p in [(99.0, 11.0), (1.0, 31.0), (50.0, 10.0), (100.0, 20.0)] {
+        let winding = out.winding(Point::from(p));
+        assert_ne!(winding, 0, "bare corner or band at {p:?}");
+        assert_ne!(winding % 2, 0, "EvenOdd hole at {p:?}");
+    }
+    for p in [(50.0, 20.0), (110.0, 20.0), (50.0, -10.0)] {
+        assert_eq!(out.winding(Point::from(p)), 0, "paint outside bands at {p:?}");
+    }
+}
+
+#[test]
+fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+    let params = json!({
+        "angle": 0, "spacing": 0.1, "strokeWidth": 1000, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &path);
+    assert!(!out.is_empty(), "normalization must not discard a dense scribble");
+    assert!(all_finite(&out));
+    let outline = out.to_bezpath();
+    for p in [(100.0, 100.0), (-200.0, 100.0), (400.0, 100.0)] {
+        assert_ne!(outline.winding(Point::from(p)), 0, "missing wide stroke at {p:?}");
+    }
+    assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
+}
+
+#[test]
 fn scribble_produces_filled_outline_inside_bounds() {
     let out = run("stylize.scribble", json!({}), &square());
     assert!(!out.is_empty());

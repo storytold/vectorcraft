@@ -1,8 +1,11 @@
+use crate::swatch_state::Delivery;
+
 use super::{
     Arc, Document, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd, deselect_hidden,
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{kept_from, objects_only};
+use vectorcraft_doc::NodeId;
 
 #[cfg(test)]
 thread_local! {
@@ -17,19 +20,108 @@ pub(crate) fn previews_run() -> usize {
 }
 
 impl Session {
-    /// Takes committed swatch renames as (document uid, old name, new name) in execution order and leaves the record empty.
-    /// The uid identifies the originating document through [`crate::DocState::uid`].
+    /// Takes committed renames, including history inverses, as (document uid, old name, new name).
+    /// Consumes the same record as [`Self::take_swatch_changes`]; keeps the newest 64 renames.
     pub fn take_swatch_renames(&mut self) -> Vec<(u64, String, String)> {
-        std::mem::take(&mut self.swatch_renames)
+        self.swatch_renames.take_renames()
+    }
+
+    /// Enables bounded identity delivery for a frontend. Headless sessions need no subscription.
+    pub fn subscribe_swatch_changes(&mut self) {
+        self.swatch_renames.subscribe();
+    }
+
+    /// Takes committed identity edits after subscription. Frontends must use [`Self::take_swatch_notifications`]
+    /// to detect overflow before trusting any retained identity.
+    pub fn take_swatch_changes(&mut self) -> Vec<crate::swatch_state::SwatchChange> {
+        self.take_swatch_notifications().0
+    }
+
+    /// Takes identity edits and whether any were lost since the last drain. After a loss,
+    /// an open picker must discard its remembered link before applying retained events.
+    pub fn take_swatch_notifications(&mut self) -> (Vec<crate::swatch_state::SwatchChange>, bool) {
+        self.swatch_renames.take()
+    }
+
+    pub(crate) fn deliver_swatch_changes(&mut self, document: u64, edits: &[crate::swatch_state::SwatchEdit], delivery: Delivery) {
+        if self.previewing || edits.is_empty() {
+            return;
+        }
+        let mut edits: Vec<_> = if matches!(delivery, Delivery::Undo) { edits.iter().rev().map(|e| e.reversed()).collect() } else { edits.to_vec() };
+        if matches!(delivery, Delivery::Commit)
+            && let Some(it) = self.docs.iter_mut().find(|st| st.uid == document).and_then(|st| st.interaction.as_mut())
+        {
+            // A committed command can refer to identities introduced by the preview. Deliver
+            // their tentative prefix first so subscribers see the same names as the command.
+            // Cancel and replacement reverse this prefix along with the command's edits.
+            let pending = it.swatch_edits.len().saturating_sub(it.delivered_swatch_edits.len() + edits.len());
+            if pending > 0 {
+                let mut ordered: Vec<_> = it.swatch_edits.iter().take(pending).cloned().collect();
+                ordered.append(&mut edits);
+                edits = ordered;
+            }
+            it.delivered_swatch_edits.extend_from_slice(&edits);
+        }
+        let history = !matches!(delivery, Delivery::Commit);
+        for edit in edits {
+            self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
+        }
+    }
+
+    /// A group rewrite can remove and recreate a name inside one edit. Its actual removals
+    /// identify replacements that the boundary name sets cannot distinguish.
+    pub(crate) fn record_swatch_replacements(&mut self, removed: &[String]) -> Result<()> {
+        let st = self.doc_mut()?;
+        let uid = st.uid;
+        let edits: Vec<_> = removed
+            .iter()
+            .filter(|name| st.doc.swatch(name).is_some())
+            .flat_map(|name| {
+                [crate::swatch_state::SwatchEdit::presence(name.clone(), false), crate::swatch_state::SwatchEdit::presence(name.clone(), true)]
+            })
+            .collect();
+        st.record_swatch_edits(&edits);
+        self.deliver_swatch_changes(uid, &edits, Delivery::Commit);
+        Ok(())
+    }
+
+    pub(crate) fn edit_swatch_rename<T>(
+        &mut self,
+        label: &str,
+        from: &str,
+        to: &str,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, f))
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
     }
 
-    fn edit_unwatched<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+    /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
+    /// not from objects `f` took out of it, and with the objects `check_ids` checked for in-range
+    /// geometry after the edit whether or not they stay selected. The undo step keeps the selection
+    /// from before the edit.
+    pub(crate) fn edit_with_trimmed_selection<T>(
+        &mut self,
+        label: &str,
+        check_ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
+    }
+
+    fn edit_unwatched<T>(
+        &mut self,
+        label: &str,
+        rename: Option<(&str, &str)>,
+        propagate_from_before: bool,
+        check_ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -43,8 +135,11 @@ impl Session {
         }
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
+        let previewing = self.previewing;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
+        let uid = st.uid;
+        let mut swatch_edits = vec![];
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
         let doc = Arc::make_mut(&mut st.doc);
@@ -55,8 +150,10 @@ impl Session {
         let result = match f(doc, &mut st.selection).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
-                spread = cmd::globaledit::propagate(&before, doc, ge, [&before_sel.objects, &st.selection.objects]);
+                let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
+            cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
@@ -70,6 +167,9 @@ impl Session {
             Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
                 Ok(shaper_changed) => {
+                    if shaper_changed {
+                        cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
+                    }
                     // Attached Shaper groups whose art was rebuilt go back on their path.
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);
@@ -138,7 +238,7 @@ impl Session {
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) {
+                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
@@ -174,6 +274,7 @@ impl Session {
                 }
                 st.leave_isolation_if_gone();
                 st.revision += 1;
+                swatch_edits = crate::swatch_state::changes(&before, &st.doc, rename);
                 if st.interaction.is_none() {
                     let selection = match st.history.undo.last() {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
@@ -188,6 +289,7 @@ impl Session {
                         e.appearance_item = Some(appearance_item);
                     }
                 }
+                st.record_swatch_edits(&swatch_edits);
                 Ok(v)
             }
             Err(e) => {
@@ -197,6 +299,9 @@ impl Session {
                 Err(e)
             }
         };
+        if !previewing {
+            self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
+        }
         // An edit a frontend makes itself, outside a command, keeps to the shared budget too.
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
@@ -373,10 +478,16 @@ impl Session {
         self.deferred_overlay_cache = None;
     }
 
-    /// The interaction's latest preview command when the document is still its snapshot (deferred
-    /// Real-time Drawing), regardless of the preference at commit or overlay time.
+    /// The interaction's queued preview command, regardless of the preference at commit or overlay time.
     pub(crate) fn unapplied_interaction_preview(&self) -> Option<(String, Value)> {
-        self.active().and_then(|d| d.interaction.as_ref().filter(|it| std::sync::Arc::ptr_eq(&it.doc, &d.doc)).and_then(|it| it.preview.clone()))
+        self.active().and_then(|d| {
+            d.interaction
+                .as_ref()
+                // The public preview field also accepts deferred commands without a queue flag.
+                // Applied direct commands are tracked separately and must never run twice.
+                .filter(|it| it.preview_queued || (it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &d.doc)))
+                .and_then(|it| it.preview.clone())
+        })
     }
 
     /// Keep `warning`, from a preview that settling an interaction applied, for whatever collects
@@ -605,6 +716,8 @@ impl Session {
             return;
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        it.swatch_edits.clear();
+        it.delivered_swatch_edits.clear();
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
         it.active_appearance_item = None;
@@ -620,6 +733,7 @@ impl Session {
                 it.selection = Arc::new(st.selection.clone());
             }
             it.preview = None;
+            it.preview_commands.clear();
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -631,6 +745,7 @@ impl Session {
         // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.preview_commands.clear();
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
@@ -711,8 +826,12 @@ impl Session {
         if st.interaction.is_some() {
             return Ok(());
         }
+        static NEXT_INTERACTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         st.interaction = Some(Interaction {
+            id: NEXT_INTERACTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             label: label.to_string(),
+            swatch_edits: vec![],
+            delivered_swatch_edits: vec![],
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
@@ -721,8 +840,11 @@ impl Session {
             appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
+            preview_queued: false,
+            preview_commands: Vec::new(),
             tool: false,
             dialog: false,
+            dialog_preview: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,
@@ -738,6 +860,7 @@ impl Session {
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: false,
             copies: None,
@@ -749,8 +872,14 @@ impl Session {
         Ok(())
     }
 
+    /// Counts each preview run or queued and each tool drag that begins or joins an interaction.
+    pub fn preview_count(&self) -> u64 {
+        self.preview_count
+    }
+
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
         self.put_back_interaction();
@@ -765,6 +894,7 @@ impl Session {
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
+        let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
         let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
@@ -779,6 +909,7 @@ impl Session {
             let freed_ids = undone.peek_next_id() > it.doc.peek_next_id();
             let discarded = !Arc::ptr_eq(&undone, &it.doc);
             let isolation = it.isolation;
+            let isolation_changes = it.isolation_changes;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
             it.used_defaults_only |= cmd::asks_defaults_only(params);
@@ -787,14 +918,19 @@ impl Session {
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
-                || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
+                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some()
-                || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
+                || (!new_art_basic
+                    && it.selection.is_empty()
+                    && (it.preview.is_some() || !it.preview_commands.is_empty())
+                    && cmd.starts_with("paint."));
             let paint = it.paint.clone();
             let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
             // A preview that took the new-art paints from the art it drew puts back the paints it
             // started from, which an earlier paint preview may have set.
             let inherited = it.inherited_preview_paint.take();
+            it.swatch_edits.clear();
+            it.delivered_swatch_edits.clear();
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -808,12 +944,15 @@ impl Session {
             // Guides locked and slices locked or hidden during the interaction stay deselected,
             // even when the preview fails.
             deselect_hidden(&menu, &st.doc, &mut st.selection);
-            // The previous preview's end of isolation mode, when it removed the isolated object, is
-            // undone with it.
-            st.restore_isolation(isolation, &undone);
+            // Restore scope with the previous preview, including an edit-driven exit whose root
+            // survived as a cut piece or a Shaper source.
+            st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
+        if let Some((uid, edits)) = discarded_swatches {
+            self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
+        }
         // The paints before the previews that build on each other: a preview that starts from the
         // interaction's paints (or from the inherited ones) starts a new run of them. A field that
         // no longer holds what the last preview left was changed outside the previews.
@@ -848,7 +987,13 @@ impl Session {
         if let Some(paint) = color_mode_paint {
             self.paint = paint;
         }
-        let params = self.noted(params);
+        // A batch's resolved steps replace its input array; ordinary noted parameters keep
+        // explicit caller values, which would discard the artboards the batch filled in.
+        let resolved_steps = if cmd == "command.batch" { self.journal_note.get("commands").cloned() } else { None };
+        let mut params = self.noted(params);
+        if let Some(commands) = resolved_steps {
+            params["commands"] = commands;
+        }
         let batch_paint = (r.is_ok() && cmd == "command.batch").then(|| self.paint.clone());
         // A failed preview leaves the document at the snapshot, so the new-art paints that earlier
         // previews changed (a `paint.*` preview with nothing selected) go back to the paints from
@@ -874,6 +1019,12 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.preview_queued = false;
+            it.preview_commands.clear();
+            if r.is_err() {
+                it.swatch_edits.clear();
+                it.delivered_swatch_edits.clear();
+            }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
             if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
@@ -919,7 +1070,9 @@ impl Session {
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
-            .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
+            .filter(|it| {
+                it.preview.is_none() && it.preview_commands.is_empty() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used)
+            })
             .map(|it| it.paint.clone())
         {
             self.paint = paint;
@@ -929,10 +1082,18 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
-        let Some(preview) = it.preview.take() else { return Ok(()) };
+        let mut direct = std::mem::take(&mut it.preview_commands);
+        let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            st.history.join_swatch_edits(it.swatch_edits);
+            return Ok(());
+        };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
         }
+        // Only tentative preview edits still need delivery; later command edits were delivered immediately.
+        let swatch_edits: Vec<_> =
+            it.swatch_edits.iter().take(it.swatch_edits.len().saturating_sub(it.delivered_swatch_edits.len())).cloned().collect();
+        let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
@@ -992,9 +1153,38 @@ impl Session {
         if perspective_again.is_some() {
             st.last_perspective = perspective_again;
         }
+        self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        self.note_shape_drawn(&preview.0, &preview.1);
-        self.journal.push(preview);
+        let entry = if direct.is_empty() {
+            preview
+        } else if preview.0 == "command.batch" {
+            // Artboards are resolved in the preview's steps. Its execution restrictions must
+            // also stay with those steps, rather than apply to appended standalone commands.
+            let file_access = preview.1.get("fileAccess").cloned();
+            let require_save_path = preview.1.get("requireSavePath").cloned();
+            if let Some(commands) = preview.1.get_mut("commands").and_then(Value::as_array_mut) {
+                for step in commands.iter_mut().filter_map(Value::as_object_mut) {
+                    if file_access == Some(Value::Bool(false)) {
+                        step.insert("fileAccess".into(), Value::Bool(false));
+                    }
+                    if require_save_path == Some(Value::Bool(true)) {
+                        step.insert("requireSavePath".into(), Value::Bool(true));
+                    }
+                }
+                commands.extend(direct.into_iter().map(standalone_batch_step));
+            }
+            if let Some(options) = preview.1.as_object_mut() {
+                for key in ["artboard", "fileAccess", "requireSavePath"] {
+                    options.remove(key);
+                }
+            }
+            preview
+        } else {
+            let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
+            ("command.batch".into(), serde_json::json!({ "commands": commands }))
+        };
+        self.note_shape_drawn(&entry.0, &entry.1);
+        self.journal.push(entry);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
@@ -1034,29 +1224,19 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
-        if let Some(paint) = self
-            .active()
-            .and_then(|st| st.interaction.as_ref())
-            .filter(|it| {
-                tool_paints
-                    || it.tool_paints
-                    || it.used_defaults_only
-                    || it.preserve_paint_on_cancel
-                    || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
-                    || it.color_mode_paints.is_some()
-                    || it.inherited_preview_paint.is_some()
-                    || it.inherited_preview_paint_used
-                    || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
-            })
-            .map(|it| it.paint.clone())
+        if let Some(paint) =
+            self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
             self.paint = paint;
         }
         let menu = self.menu.clone();
         let st = self.doc_mut()?;
+        let uid = st.uid;
+        let swatch_edits = st.interaction.as_ref().map(|it| it.delivered_swatch_edits.clone()).unwrap_or_default();
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
         deselect_hidden(&menu, &st.doc, &mut st.selection);
+        self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
         // A canceled preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
@@ -1303,4 +1483,18 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         steps.push(("select.key".into(), json!({ "id": key.0 })));
     }
     steps
+}
+
+/// Preserve standalone paint updates and targets when converting to a batch step. Batch Fit to Artwork
+/// Bounds otherwise uses the Artboard tool's selection, while the standalone command uses board 0.
+fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
+    if command == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none() {
+        if params.is_null() {
+            params = serde_json::json!({});
+        }
+        if let Some(o) = params.as_object_mut() {
+            o.insert("index".into(), serde_json::json!(0));
+        }
+    }
+    serde_json::json!({ "command": command, "params": params, "standalonePaints": true })
 }

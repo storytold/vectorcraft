@@ -114,6 +114,61 @@ fn paintbrush_sends_pen_pressure() {
     assert_eq!(stroke("pencil", [0.25, 0.5, 1.0]), json!([[0.0, 0.0], [40.0, 0.0], [80.0, 0.0]]));
 }
 
+/// A pen that wobbles as it is lifted: the points its wobble leaves keep the pressure read at each,
+/// the stroke ends where the pen was lifted with the pressure there, and none turns back.
+#[test]
+fn a_settled_end_keeps_the_pen_pressure() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GestureTool::new("paintbrush");
+    let mut hand: Vec<(f64, f64, f32)> = (0..=20).map(|i| (300.0 + 4.0 * f64::from(i), 300.0, 0.5)).collect();
+    // Lifted: past the end and back, pressing less and less.
+    hand.extend([(383.0, 300.0, 0.4), (386.0, 300.0, 0.3), (383.0, 301.0, 0.2), (384.0, 300.0, 0.1)]);
+    for (i, &(x, y, pressure)) in hand.iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, x, y) });
+    }
+    let acts = t.pointer(&cx, &PointerEvent { pressure: 0.1, ..PointerEvent::new(PointerKind::Up, 384.0, 300.0) });
+    let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts.last(), Some(&json!([384.0, 300.0, 0.1])));
+    assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{v}");
+    for q in pts {
+        let (x, pressure) = (q[0].as_f64().unwrap(), q[2].as_f64().unwrap());
+        assert!(hand.iter().any(|h| (h.0 - x).abs() < 1e-6 && (f64::from(h.2) - pressure).abs() < 1e-3), "{q}");
+    }
+}
+
+/// A stroke that continues a selected path starts at the path's end, and a wobble after the press
+/// beside that end leaves no point that turns back before it.
+#[test]
+fn a_continued_stroke_leaves_the_end_the_way_it_goes() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    ]));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GestureTool::new("pencil");
+    let mut hand = vec![(403.0, 300.0), (405.0, 300.0), (402.0, 300.0)];
+    hand.extend((1..=10).map(|i| (404.0 + 4.0 * f64::from(i), 300.0)));
+    let acts = drag(&mut t, &cx, &hand, Mods::default());
+    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+    assert_eq!(v["extend"]["id"], id.0);
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts[0], json!([400.0, 300.0]));
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
+    assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{v}");
+}
+
 /// #764: the Paintbrush sends each point's pen tilt and barrel rotation where the pen reads
 /// them, `null` for what a point lacks; the Pencil sends plain points.
 #[test]
@@ -405,10 +460,7 @@ fn eraser_release_fits_only_effectively_fixed_tips() {
                     let tolerance = params["fidelity"].as_f64();
                     if mode == Variation::Fixed || variation == 0.0 {
                         let tolerance = tolerance.expect("an effectively fixed tip requests fitting");
-                        assert!((super::super::MIN_FIT_TOLERANCE..=ERASER_MAX_FIT_TOLERANCE).contains(&tolerance));
-                        if zoom > 4.0 {
-                            assert!(tolerance < ERASER_MAX_FIT_TOLERANCE, "higher zoom requests a closer fit");
-                        }
+                        assert!((tolerance * zoom - 1.0).abs() < 1e-9, "a screen pixel at zoom {zoom}, not {tolerance} pt");
                     } else {
                         assert!(tolerance.is_none(), "{mode_key}: active {mode:?} variation stays sampled");
                     }
@@ -927,6 +979,16 @@ fn pencil_previews_a_redraw_as_the_stroke_drawn_and_redraws_at_the_release() {
         assert_eq!(v["points"][0], json!([350.0, 300.0]), "joined to the path where it starts: {v}");
         assert_eq!(v["points"][1], json!([350.0, 304.0]), "{v}");
     }
+    // A press beside the path and a wobble there: the preview leaves the path the way the stroke goes.
+    let mut t = GestureTool::new("pencil");
+    let mut hand = vec![(350.0, 302.0), (348.0, 302.0), (349.0, 301.0)];
+    hand.extend((1..=10).map(|i| (350.0, 301.0 + 4.0 * f64::from(i))));
+    let acts = drag(&mut t, &cx, &hand, Mods::default());
+    let Some([Action::Preview(_, v)]) = acts.iter().rev().nth(1).map(Vec::as_slice) else { panic!("{acts:?}") };
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts[0], json!([350.0, 300.0]), "{v}");
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
+    assert!(pts.iter().all(|q| q[0] == 350.0) && pts.windows(2).all(|w| w[0][1].as_f64() < w[1][1].as_f64()), "{v}");
     assert!(matches!(release.as_slice(), [Action::Preview(_, v), Action::Commit] if v["redraw"]["id"] == id.0 && v["fill"] == true), "{release:?}");
     // A switch of tool mid-stroke keeps the redraw too.
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 350.0, 304.0));
@@ -2190,6 +2252,38 @@ fn pencil_connects_a_stroke_from_one_selected_path_to_an_end_of_another() {
     assert!(v.get("extend").is_some() && v.get("connect").is_none(), "{v}");
 }
 
+/// A stroke that continues a path and wobbles where it connects to another path, or closes the path
+/// on its other end, ends on that end and leaves no point past it that would turn back.
+#[test]
+fn a_wobble_where_a_continued_stroke_connects_or_closes_does_not_turn_it() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let mut add = |pts: &[(f64, f64)]| {
+        let id = d.alloc_id();
+        let anchors = pts.iter().map(|&(x, y)| craft_geom::Anchor::corner(Point::new(x, y))).collect::<Vec<_>>();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::new(anchors, false));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (a, b) = (add(&[(300.0, 300.0), (400.0, 300.0)]), add(&[(500.0, 300.0), (600.0, 400.0)]));
+    let open = add(&[(500.0, 300.0), (450.0, 100.0), (400.0, 300.0)]);
+    let p = paint();
+    let mut hand: Vec<(f64, f64)> = (0..=24).map(|i| (400.0 + 4.0 * f64::from(i), 300.0)).collect();
+    hand.extend([(499.0, 300.0), (502.0, 300.0), (498.0, 300.0), (503.0, 300.0)]);
+    for (selected, key) in [(vec![a, b], "connect"), (vec![open], "closed")] {
+        let mut s = Selection::default();
+        s.set(selected);
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, &cx(&d, &s, &p), &hand, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        assert!(v[key].is_object() || v[key] == true, "{key}: {v}");
+        let pts = v["points"].as_array().unwrap();
+        assert_eq!(pts.last(), Some(&json!([500.0, 300.0])), "{key}");
+        assert!(pts.len() > 20, "the stroke before the wobble stays: {v}");
+        assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{key}: {v}");
+    }
+}
+
 /// Close paths when ends are within 0 turns closing off: a stroke that ends exactly where it
 /// started stays open; at 15 px it is closed.
 #[test]
@@ -2454,7 +2548,7 @@ fn knife_points(acts: &[Action]) -> Vec<(f64, f64)> {
 
 fn overlay_points(t: &GestureTool, cx: &ToolContext) -> Vec<(f64, f64)> {
     let o = t.overlays(cx);
-    let Some(Overlay::Path { path, dashed: true, .. }) = o.last() else { panic!("{o:?}") };
+    let Some(Overlay::SharedPath { path, dash: Some(_), .. }) = o.last() else { panic!("{o:?}") };
     path.elements().iter().filter_map(|e| e.end_point()).map(|q| (q.x, q.y)).collect()
 }
 
@@ -2478,11 +2572,16 @@ fn knife_alt_cuts_along_a_straight_line() {
     // Alt let go: the cut stays straight.
     let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0, none));
     assert_eq!(knife_points(&a), vec![(50.0, 150.0), (250.0, 160.0)]);
+    assert!(matches!(&a[..], [Action::Exec(_, params)] if params.get("fidelity").is_none()), "an Alt cut keeps its exact straight edge");
     // Alt pressed on the first Drag event leaves the cut freehand.
     t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0, none));
     t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 120.0, alt));
     let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0, alt));
     assert_eq!(knife_points(&a), vec![(50.0, 150.0), (100.0, 120.0), (250.0, 160.0)]);
+    assert!(
+        matches!(&a[..], [Action::Exec(_, params)] if params["fidelity"] == json!(fit_tolerance(&cx, 1.0))),
+        "a freehand cut asks for compact edges"
+    );
     // Alt pressed after the drag moved: the cut follows the drag.
     t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0, none));
     t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 120.0, none));
@@ -2620,7 +2719,7 @@ fn knife_alt_cut_snaps_where_smart_guides_snap() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 101.0, 99.0).with_mods(alt));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 201.0, 198.0).with_mods(alt));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 101.2, 99.0).with_mods(alt));
-    assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the line goes");
+    assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::SharedPath { dash: Some(_), .. })), "the line goes");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 101.2, 99.0).with_mods(alt)), vec![]);
     // A freehand cut keeps its press.
     let acts = drag(&mut t, &cx, &[(101.0, 99.0), (150.0, 120.0), (201.0, 198.0)], Mods::default());
@@ -2698,7 +2797,7 @@ fn the_eraser_sends_its_tip_and_shows_the_area_it_covers() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 150.0));
     let round = t.overlays(&cx);
-    assert!(matches!(&round[..], [Overlay::Path { width, .. }] if *width == 20.0), "{round:?}");
+    assert!(matches!(&round[..], [Overlay::Band { width, .. }] if *width == 20.0), "{round:?}");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 250.0, 150.0));
     for (angle, roundness, sent) in [(90.0, 25.0, (90.0, 25.0)), (400.0, 0.0, (180.0, 1.0)), (-400.0, 250.0, (-180.0, 100.0))] {
         t.set_option("angle", &json!(angle));
@@ -2963,11 +3062,14 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
     s.set([id]);
     let p = paint();
     let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
-    let shared = |o: &[Overlay]| -> Vec<(std::sync::Arc<BezPath>, f32, Option<f64>)> {
+    // Each shared path with its width when it is a band, and where its dashes start.
+    let shared = |o: &[Overlay]| -> Vec<(std::sync::Arc<BezPath>, Option<f32>, Option<f64>)> {
         o.iter()
-            .filter_map(
-                |o| if let Overlay::SharedPath { path, width, dash, .. } = o { Some((std::sync::Arc::clone(path), *width, *dash)) } else { None },
-            )
+            .filter_map(|o| match o {
+                Overlay::SharedPath { path, dash, .. } => Some((std::sync::Arc::clone(path), None, *dash)),
+                Overlay::Band { path, width, .. } => Some((std::sync::Arc::clone(path), Some(*width), None)),
+                _ => None,
+            })
             .collect()
     };
     let points_of = |p: &BezPath| -> Vec<Point> { p.elements().iter().filter_map(|e| e.end_point()).collect() };
@@ -2985,9 +3087,9 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
         assert!(t.overlays(&cx).iter().all(|o| !matches!(o, Overlay::Path { .. })), "{id}: no path of the drag is built for the call alone");
         if pressure {
             assert_eq!(first.len(), n - 1, "{id}: a path for each step");
-            for (j, (path, _, dash)) in first.iter().enumerate() {
+            for (j, (path, width, _)) in first.iter().enumerate() {
                 assert_eq!(points_of(path), t.points[j..=j + 1], "{id}: step {j}");
-                assert_eq!(*dash, None);
+                assert!(width.is_some(), "{id}: step {j} is a band");
             }
         } else {
             assert!(first.len() > 1, "{id}: {} pieces", first.len());
@@ -2995,7 +3097,7 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
             for (k, (path, width, dash)) in first.iter().enumerate() {
                 let got = points_of(path);
                 assert_eq!(got, piece_points(&t.points, k, k + 1 < first.len()), "{id}: piece {k}");
-                assert_eq!(*width, if id == "eraser" { 10.0 } else { 1.0 }, "{id}");
+                assert_eq!(*width, (id == "eraser").then_some(10.0), "{id}: only the Eraser shows the band its tip covers");
                 match dash {
                     Some(at) => assert!(id == "knife" && (at - along).abs() < 1e-6, "{id}: piece {k} dashes from {at}, not {along}"),
                     None => assert_ne!(id, "knife"),
@@ -3767,7 +3869,7 @@ fn the_eraser_drag_area_follows_its_variation_modes() {
             near(bounds(&t), want);
         } else {
             let o = t.overlays(&cx);
-            assert!(matches!(&o[..], [Overlay::Path { width, .. }] if *width == 28.0), "{o:?}");
+            assert!(matches!(&o[..], [Overlay::Band { width, .. }] if *width == 28.0), "{o:?}");
         }
         press(&mut t, upright, PointerKind::Up, 150.0);
     }
@@ -3962,7 +4064,7 @@ fn a_round_eraser_drag_step_is_as_wide_as_the_tip_halfway_along_it() {
     t.pointer(&cx, &PointerEvent { pressure: 0.0, ..PointerEvent::new(PointerKind::Down, 50.0, 150.0) });
     t.pointer(&cx, &PointerEvent { pressure: 1.0, ..PointerEvent::new(PointerKind::Drag, 150.0, 150.0) });
     let o = t.overlays(&cx);
-    assert!(matches!(&o[..], [Overlay::Path { width, .. }] if (*width - 10.0).abs() < 1e-4), "{o:?}");
+    assert!(matches!(&o[..], [Overlay::Band { width, .. }] if (*width - 10.0).abs() < 1e-4), "{o:?}");
     t.pointer(&cx, &PointerEvent { pressure: 1.0, ..PointerEvent::new(PointerKind::Up, 150.0, 150.0) });
 }
 

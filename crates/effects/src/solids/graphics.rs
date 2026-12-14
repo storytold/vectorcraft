@@ -1003,7 +1003,7 @@ fn surface_piece<F: SurfaceFace>(
         let mut group = clipped(&path, rule);
         if takes_seam(piece) {
             let style = craft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(craft_geom::kurbo::Join::Round);
-            let band = craft_geom::kurbo::stroke(path.iter(), &style, &craft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
+            let band = crate::stroke::expand(&path, &style, SURFACE_TOLERANCE);
             group = Node::group(id, vec![Arc::new(group), Arc::new(clipped(&band, FillRule::NonZero))]);
         }
         group.opacity = piece.opacity;

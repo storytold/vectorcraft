@@ -246,6 +246,7 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    crate::panels::properties::cancel_inactive_focus(app);
 }
 
 /// Do the panels show: neither Tab nor Shift+Tab hides them in the main window, as its shell's
@@ -590,7 +591,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
 }
 
 /// The tab in front of the group that holds `panel` in a dock column collapsed to icons.
-fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
+pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout)
         .into_iter()
         .filter(|column| column.iconic)
@@ -1373,10 +1374,12 @@ impl DockPanels<String> for Panels<'_> {
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
-        let Some(panel) = panels.get(active).filter(|p| sizes::has_sizes(p)) else { return };
-        // The command has no menu item, so its label comes from here: the button and its tooltip are named by it.
+        let Some(panel) = panels.get(active) else { return };
+        let Some((enabled, tooltip)) = sizes::button(self.app, panel) else { return };
         IconButton::command(IconId::new("dc-cycle-sizes"), CommandRef::with_params("window.panel.cycleOptions", json!({"panel": panel})))
             .label(tl!("Cycle Display Sizes"))
+            .enabled(enabled)
+            .tooltip(tooltip)
             .show(ui);
     }
 

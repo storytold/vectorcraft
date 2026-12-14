@@ -277,13 +277,11 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
-/// Unit tests: how many reads run now and the most that ran at once, and a signal each time a read
-/// starts or ends.
+/// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Reading {
     counts: std::sync::Mutex<[usize; 2]>,
-    changed: std::sync::Condvar,
 }
 
 #[cfg(test)]
@@ -296,12 +294,10 @@ impl Reading {
         let mut counts = self.counts();
         counts[0] += 1;
         counts[1] = counts[1].max(counts[0]);
-        self.changed.notify_all();
     }
 
     fn ended(&self) {
         self.counts()[0] -= 1;
-        self.changed.notify_all();
     }
 
     /// The most reads that ran at once.
@@ -309,17 +305,18 @@ impl Reading {
         self.counts()[1]
     }
 
-    /// Waits until a read has run and none runs now.
-    pub(crate) fn wait_ended(&self) {
-        let mut counts = self.counts();
-        while !(counts[1] >= 1 && counts[0] == 0) {
-            counts = self.changed.wait(counts).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+    /// Waits until a read has run and none runs now. Fails if the lane stops before that happens.
+    pub(crate) fn wait_ended(&self, lane: &Lane) {
+        let ended = lane.wait_for(|| {
+            let counts = self.counts();
+            (counts[1] >= 1 && counts[0] == 0).then_some(())
+        });
+        assert!(ended.is_some(), "the Place worker stopped before a read completed");
     }
 }
 
-/// Unit tests: waits until the first file read for Place has been read, and leaves the result for
-/// [`poll`].
+/// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
+/// A stopped lane leaves a closed result channel.
 #[cfg(test)]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
@@ -328,7 +325,10 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
     }
     let (tx, done) = channel();
     // A read that stopped without a result leaves the new channel closed too.
-    if let Ok(r) = p.done.recv() {
+    if let Some(Ok(r)) = app.placing.lane.wait_for(|| match p.done.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        result => Some(result),
+    }) {
         let _ = tx.send(r);
     }
     p.done = done;
@@ -487,7 +487,7 @@ fn spawn_labeled(
     let reading = app.placing.reading.clone();
     let token = CancelToken::new();
     let raised = token.clone();
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+    let job = Box::new(move |lane: &Lane| {
         #[cfg(test)]
         reading.started();
         let r = scope
@@ -497,6 +497,7 @@ fn spawn_labeled(
         reading.ended();
         // The app may have quit meanwhile: nothing to hand it to.
         let _ = tx.send(r);
+        lane.notify();
     });
     let jobs = app.jobs();
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
@@ -523,6 +524,11 @@ fn spawn_labeled(
     let status = format!("{label}…");
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
 }
 
 /// Place the files that are ready (each frame), in the order they were started: a file read
@@ -559,7 +565,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
             };
         }
-        if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+        if app.asking_dialog_open() || edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
             if paste.is_some_and(|label| app.ui.status == label) {
                 app.status(WAITING);
@@ -1110,6 +1116,10 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
+    if edit_in_progress(app) {
+        return None;
+    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;

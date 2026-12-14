@@ -50,7 +50,8 @@ impl Default for Mode {
     }
 }
 
-/// The end of an editable open path nearest `p` within the point tolerance.
+/// The end of an open path nearest `p` within the point tolerance, when the path is editable. In
+/// isolation mode, only the paths in the isolated object count.
 fn end_at(cx: &ToolContext, p: Point) -> Option<End> {
     let tol = cx.point_tol();
     let mut best: Option<(f64, NodeId, usize, bool, Point)> = None;
@@ -60,7 +61,7 @@ fn end_at(cx: &ToolContext, p: Point) -> Option<End> {
             for (start, a) in [(true, sp.anchors.first()), (false, sp.anchors.last())] {
                 let Some(a) = a else { continue };
                 let d = a.p.distance(p);
-                if d <= tol && best.is_none_or(|b| d < b.0) {
+                if d <= tol && best.is_none_or(|b| d < b.0) && crate::in_isolation(cx.doc, cx.isolation, n.id) {
                     best = Some((d, n.id, si, start, a.p));
                 }
             }
