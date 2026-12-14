@@ -15,6 +15,7 @@ use vectorcraft_effects::stroke;
 use crate::ai_ops::{self, unit};
 use crate::ps;
 
+mod assets;
 mod blends;
 mod brushes;
 mod envelopes;
@@ -364,6 +365,10 @@ pub(super) struct Writer<'a> {
     blend_role: Option<(NodeId, String)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
+    /// The id each object an asset holds is written with ([`assets`]).
+    asset_ids: HashMap<NodeId, u64>,
+    /// The objects of assets written with their id.
+    asset_written: HashSet<NodeId>,
 }
 
 impl<'a> Writer<'a> {
@@ -390,6 +395,8 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
+            asset_ids: assets::art_ids(doc),
+            asset_written: HashSet::new(),
             texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
             wrapped_typed: false,
@@ -1059,7 +1066,8 @@ impl<'a> Writer<'a> {
             Some((id, _)) if *id == n.id => self.blend_role.take().map(|(_, e)| e),
             _ => None,
         };
-        if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() {
+        let art_id = self.asset_id(n.id);
+        if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() && art_id.is_none() {
             return mask_written;
         }
         let start = self.body.len();
@@ -1080,6 +1088,9 @@ impl<'a> Writer<'a> {
                 self.bound.push((n.id, id, bound));
             }
         }
+        if let Some(id) = art_id {
+            let _ = writeln!(self.body, "%_{id} /Real (artId) ,");
+        }
         let has_role = role.is_some();
         if let Some(r) = role {
             self.body.push_str(&r);
@@ -1091,7 +1102,7 @@ impl<'a> Writer<'a> {
         if let Some(m) = mask
             && !self.mask(m)
         {
-            if !has_id && !has_entries && wrap.is_none() && !has_role {
+            if !has_id && !has_entries && wrap.is_none() && !has_role && art_id.is_none() {
                 self.body.truncate(start);
                 return false;
             }

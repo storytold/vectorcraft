@@ -17377,3 +17377,45 @@ fn static_symbols_write_no_dynamic_entries() {
     assert_eq!(kids.len(), 2);
     assert!(kids.iter().all(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().symbol_overrides.is_empty()));
 }
+
+/// The Asset Export collection is written and reads back (#9231): each asset under its name, in
+/// the panel's order, holding the same objects, one inside a group and one of type too; an object
+/// two assets hold is in both. A document without assets writes no art ids.
+#[test]
+fn the_asset_export_collection_is_written_and_read_back() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut ids = vec![];
+    for x in [10.0, 60.0, 110.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 30.0, 40.0), Color::gray(0.5));
+        ids.push(n.id);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let inner = square(&mut doc, Rect::new(160.0, 10.0, 190.0, 40.0), Color::gray(0.5));
+    let inner_id = inner.id;
+    let other = square(&mut doc, Rect::new(200.0, 10.0, 230.0, 40.0), Color::gray(0.5));
+    let g = group(&mut doc, vec![inner, other], false);
+    doc.insert(Some(layer), usize::MAX, g).unwrap();
+    let title = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(250.0, 40.0), "Title", style(12.0, Color::BLACK)));
+    let title_id = title.id;
+    doc.insert(Some(layer), usize::MAX, title).unwrap();
+    for (name, nodes) in [("Logo", vec![ids[2]]), ("Asset 1", vec![ids[0], inner_id]), ("Both", vec![ids[0]]), ("Heading", vec![title_id])] {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: name.into(), nodes, format_3d: None });
+    }
+    let lefts = |d: &Document| -> Vec<(String, Vec<f64>)> {
+        let left = |id| d.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.x0.round()).unwrap();
+        d.assets.iter().map(|a| (a.name.clone(), a.nodes.iter().map(|id| left(*id)).collect())).collect()
+    };
+    assert_eq!(lefts(&read_back(&doc)), lefts(&doc));
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    // A 3D asset isn't written, with a warning; the others still are.
+    let id = doc.alloc_id().0;
+    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Mesh".into(), nodes: vec![ids[1]], format_3d: Some("obj".into()) });
+    let want = lefts(&doc)[..4].to_vec();
+    assert_eq!(lefts(&read_back(&doc)), want);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w.contains("3D assets")), "{warnings:?}");
+    doc.assets.clear();
+    assert!(!program(&doc).contains("(artId)"));
+}

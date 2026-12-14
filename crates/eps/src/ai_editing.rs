@@ -391,7 +391,7 @@ fn export_held(
     if scale == 1.0 {
         w.lost_links(links);
     }
-    let library = w.variable_library();
+    let library = w.variable_library() + &w.asset_collection();
     let first = to_art.transform_rect_bbox(board);
     let art = match eps_page {
         // The reader aligns the private bounding box with the actual printed EPS page.
