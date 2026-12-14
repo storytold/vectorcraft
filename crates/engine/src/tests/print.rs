@@ -433,6 +433,40 @@ fn type_in_a_missing_family_warns_as_pdf_export_does() {
     }
 }
 
+#[test]
+fn print_warnings_include_art_visible_in_a_later_copy_on_the_sheet() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let font = "Nonexistent Copy Sheet Probe";
+    s.execute("text.create", &json!({"x": 30, "y": 55, "text": "Ab", "font": font})).unwrap();
+    let settings = json!({
+        "media": "custom", "width": 220, "height": 120, "autoRotate": false,
+        "copiesPerSheet": true, "placement": {"origin": "topLeft", "x": -105}
+    });
+    let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let copies = preview["sheets"][0]["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    assert!(copies[0][2].as_f64().unwrap() < 0.0);
+    assert!(copies[1][2].as_f64().unwrap() > 30.0);
+    for (path, reply) in [
+        ("preview", preview),
+        ("PDF", print(&mut s, json!({"settings": settings})).1),
+        ("PostScript", print(&mut s, json!({"settings": settings, "format": "postscript"})).1),
+    ] {
+        assert!(reply["warnings"].to_string().contains(font), "{path} omitted the fallback font of the visible repeat");
+    }
+
+    s.execute("print.setup", &json!({"settings": settings})).unwrap();
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    assert!(
+        preflight["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["code"] == "missingFont" && item["name"].as_str().is_some_and(|name| name.contains(font)) })
+    );
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]
