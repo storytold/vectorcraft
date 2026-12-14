@@ -49,6 +49,7 @@ impl VectorcraftApp {
     /// to the documents by the uid each was synced with, a closed document's view is dropped and a
     /// new document gets its saved view.
     pub fn sync_views(&mut self) {
+        panels::gradient::settle_ended_location_scrub(self);
         let docs = self.session.documents();
         let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
         if documents_changed && self.view_uids.len() == self.views.len() {
@@ -486,29 +487,42 @@ impl VectorcraftApp {
         b
     }
 
-    /// The art and the artboards together, the span of the canvas's scroll bars: measured once
-    /// per revision, as the canvas reads it every frame.
+    /// The art and the artboards together, the span of the canvas's scroll bars.
     pub fn content_bounds(&mut self) -> Option<craft_geom::Rect> {
         let index = self.session.active_index()?;
         self.content_bounds_of(index)
     }
 
     /// The art and the artboards together of the document at `index`, the size each of its windows' canvases fits
-    /// and scrolls in: measured once per revision of each open document, as every canvas pass reads it.
+    /// and scrolls in. Selection changes keep the drawing snapshot, so they keep its measurements too.
     pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
         let docs = self.session.documents();
         let st = docs.get(index)?;
         let key = (st.uid, st.revision);
-        if let Some((_, b)) = self.canvas.content_bounds.iter().find(|(k, _)| *k == key) {
-            return *b;
+        let fonts = vectorcraft_text::shared_layout_inputs();
+        let art = std::sync::Arc::as_ptr(&st.doc);
+        // Only reuse measurements this cache made. A caller can clear or replace the public entries.
+        if let Some(source) = self.canvas.content_bounds_sources.get_mut(&st.uid)
+            && source.doc.as_ptr() == art
+            && source.fonts == fonts
+            && let Some((previous, rect)) =
+                self.canvas.content_bounds.iter_mut().find(|(previous, rect)| *previous == (st.uid, source.revision) && *rect == source.rect)
+        {
+            *previous = key;
+            source.revision = st.revision;
+            return *rect;
         }
         #[cfg(test)]
         CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
         let b = craft_geom::union_opt(st.doc.art_bounds(), boards);
-        // An older revision of this document and the documents that have closed leave the cache.
-        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != key.0 && docs.iter().any(|d| d.uid == *uid));
+        // An older snapshot of this drawing and the drawings that have closed leave the cache.
+        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != st.uid && docs.iter().any(|d| d.uid == *uid));
         self.canvas.content_bounds.push((key, b));
+        self.canvas.content_bounds_sources.retain(|uid, _| docs.iter().any(|d| d.uid == *uid));
+        self.canvas
+            .content_bounds_sources
+            .insert(st.uid, crate::caches::ContentBoundsSource { doc: std::sync::Arc::downgrade(&st.doc), fonts, revision: st.revision, rect: b });
         b
     }
 }

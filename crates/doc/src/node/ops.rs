@@ -434,7 +434,10 @@ impl Node {
             NodeKind::Mesh(m) => m.bounds(),
             // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
             // copies out by the source's bounds measured without the document.
-            NodeKind::Repeat(r) => r.copies_bounds(union(&r.source)?, symbols.map(|s| s.document())),
+            NodeKind::Repeat(r) => match symbols {
+                None => r.bounds(None),
+                Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
+            },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.
             NodeKind::Intertwine { children } => union(children),
@@ -593,8 +596,12 @@ impl Node {
                 });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
+            NodeKind::Envelope { content, .. } => {
                 let o = crate::live::max_outset(content, symbols);
+                self.geometric(symbols).map(|b| b.inflate(o, o))
+            }
+            NodeKind::Repeat(r) => {
+                let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
@@ -823,6 +830,18 @@ impl Node {
         }
     }
 
+    /// Visit source art, excluding the boundary of every nested Repeater.
+    pub fn walk_art<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
+        f(self);
+        let children = match &self.kind {
+            NodeKind::Repeat(r) => r.repeated(),
+            _ => self.children().map_or(&[][..], |c| c.as_slice()),
+        };
+        for child in children {
+            child.walk_art(f);
+        }
+    }
+
     /// [`Self::walk`] that ends at the first node for which `f` returns [`std::ops::ControlFlow::Break`]: no
     /// node after it is visited, and the break is returned.
     pub fn try_walk<'a, B>(&'a self, f: &mut impl FnMut(&'a Node) -> std::ops::ControlFlow<B>) -> std::ops::ControlFlow<B> {
@@ -1028,6 +1047,28 @@ impl Node {
             NodeKind::Group { clip, .. } => *clip,
             NodeKind::Layer { clip, children, .. } => *clip && children.first().is_none_or(|c| !c.is_ruler_guide()),
             _ => false,
+        }
+    }
+
+    /// Whether this object is marked as the clipping path of the clip group or clipping layer that
+    /// holds it. A path keeps the mark in its kind, where files write it; other objects (compound
+    /// paths, type, a group of the pieces a clipping path's effects draw) keep it in their extras,
+    /// which files don't write. A path made from another object may carry the mark in either.
+    pub fn is_clipping_path(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
+    }
+
+    /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
+    pub fn set_clipping_path(&mut self, on: bool) {
+        let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
+            *clipping = on;
+            true
+        } else {
+            false
+        };
+        let in_extras = on && !in_kind;
+        if self.extras().clipping != in_extras {
+            self.extras_mut().clipping = in_extras;
         }
     }
 
