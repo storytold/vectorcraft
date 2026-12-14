@@ -401,10 +401,24 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(ch.to_string());
                         let advance = ui.label(format!("{} {ch}", tr("Advance")));
-                        changed |= ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id).changed();
+                        let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
+                        if advance.gained_focus() {
+                            advance.scroll_to_me(None);
+                        }
+                        changed |= advance.changed();
+
                         let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                        changed |= ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
-                        if ui.button(format!("{} {ch}", tr("Reset metrics"))).clicked() {
+                        let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
+                        if bearing.gained_focus() {
+                            bearing.scroll_to_me(None);
+                        }
+                        changed |= bearing.changed();
+
+                        let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
+                        if reset.gained_focus() {
+                            reset.scroll_to_me(None);
+                        }
+                        if reset.clicked() {
                             remove = Some(*ch);
                         }
                     });
