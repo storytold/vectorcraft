@@ -11,6 +11,7 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _};
 use craft::ui::controls::disclosure::Disclosure;
 use craft::ui::display::Text;
+use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
@@ -111,6 +112,7 @@ const OPEN_GROUPS: &[&str] = &["/appearance", "/appearance/fill", "/appearance/s
 fn trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) -> egui::Response {
     const COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
     Grid::new(COLUMNS)
+        .cells(CellAlign::Top)
         .fill_width()
         .show(ui, |ui, _| {
             option_tree(ui, fields, "pickUp", "__pickUpOpen", tl!("Eyedropper Picks Up:"));
@@ -228,6 +230,9 @@ mod tests {
         h.run_steps(2);
         let dash = labels(&h.output().shapes, "Dash Pattern");
         assert_eq!(dash.len(), 1, "only Picks Up opened");
+        let picks_up = labels(&h.output().shapes, "Eyedropper Picks Up:")[0];
+        let applies = labels(&h.output().shapes, "Eyedropper Applies:")[0];
+        assert!((picks_up.top() - applies.top()).abs() < 1.0, "both headings stay aligned when only one tree expands");
         assert_eq!(labels(&h.output().shapes, "Miter Limit").len(), 1);
         assert!(dash[0].left() > labels(&h.output().shapes, "Focal Stroke")[0].left());
 
