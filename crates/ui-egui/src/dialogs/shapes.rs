@@ -334,14 +334,18 @@ const ARC_PREVIEW_MARGIN: f32 = 12.0;
 /// The arc the Arc tool draws with the options OK sets from `fields` ([`arc_options`]; a slope past -100
 /// or 100, which OK refuses, is drawn at that end, and a Base Along other than Y along X), as `shape.arc` draws it
 /// with its reference point at the origin and General › Constrain Angle `constrain` (degrees)
-/// turning it about that point. `None` when a length or the slope is not finite.
-fn arc_preview_path(fields: &DialogFields, constrain: f64) -> Option<craft_geom::path::PathData> {
+/// turning it about that point, its ends eased toward the chord when `ease_ends` (General › Ease Arc
+/// Ends Toward the Chord) is on. `None` when a length or the slope is not finite.
+fn arc_preview_path(fields: &DialogFields, constrain: f64, ease_ends: bool) -> Option<craft_geom::path::PathData> {
     let o = arc_options(fields);
     let num = |key: &str| o[key].as_f64().filter(|v| v.is_finite());
     let (lx, ly, slope) = (num("lengthX")?, num("lengthY")?, num("slope")?.clamp(-100.0, 100.0));
     let base_x = !o["baseAlong"].as_str().is_some_and(|b| b.eq_ignore_ascii_case("y"));
     let closed = o["closed"].as_bool().unwrap_or(false);
-    let path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
+    let mut path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
+    if ease_ends {
+        vectorcraft_engine::ease_arc_ends(&mut path, slope);
+    }
     Some(match craft_geom::constrain_rotation(constrain) {
         Some(rotation) => path.transformed(craft_geom::rotate_deg(rotation)),
         None => path,
@@ -359,8 +363,8 @@ struct ArcPreview {
 /// The arc of [`arc_preview_path`] fitted into `rect` with [`ARC_PREVIEW_MARGIN`] around it,
 /// keeping its proportions. `None` when the fields describe no arc or the fitted points are not
 /// finite.
-fn arc_preview_shape(fields: &DialogFields, constrain: f64, rect: egui::Rect) -> Option<ArcPreview> {
-    let path = arc_preview_path(fields, constrain)?;
+fn arc_preview_shape(fields: &DialogFields, constrain: f64, ease_ends: bool, rect: egui::Rect) -> Option<ArcPreview> {
+    let path = arc_preview_path(fields, constrain, ease_ends)?;
     let b = path.bounds()?.union_pt(Point::ZERO);
     let (room_w, room_h) = (f64::from(rect.width() - 2.0 * ARC_PREVIEW_MARGIN), f64::from(rect.height() - 2.0 * ARC_PREVIEW_MARGIN));
     // A side far thinner than the other (a length of 0) does not limit the scale.
@@ -400,12 +404,14 @@ fn arc_preview_color(paint: &vectorcraft_color::Paint) -> Option<egui::Color32> 
 }
 
 /// What the arc picture draws in, read when the dialog opens: the current fill and stroke (black when there is
-/// no stroke, as `shape.arc` draws it) and General › Constrain Angle, which turns the arc.
+/// no stroke, as `shape.arc` draws it), General › Constrain Angle, which turns the arc, and General › Ease Arc
+/// Ends Toward the Chord.
 #[derive(Clone, Copy)]
 struct ArcInk {
     fill: Option<egui::Color32>,
     stroke: egui::Color32,
     constrain: f64,
+    ease_ends: bool,
 }
 
 impl ArcInk {
@@ -414,6 +420,7 @@ impl ArcInk {
             fill: arc_preview_color(&session.paint.fill),
             stroke: arc_preview_color(&session.paint.stroke).unwrap_or(egui::Color32::BLACK),
             constrain: session.prefs.constrain_angle,
+            ease_ends: session.prefs.ease_arc_ends,
         }
     }
 }
@@ -427,7 +434,7 @@ fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields, ink: ArcInk) -> egui::R
         cx.with_draw(|draw| {
             let data = DataColor::new;
             draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), data(egui::Color32::WHITE));
-            let Some(arc) = arc_preview_shape(fields, ink.constrain, rect) else { return };
+            let Some(arc) = arc_preview_shape(fields, ink.constrain, ink.ease_ends, rect) else { return };
             // A closed arc is seen whole from its corner (its last point), and an open arc closed by its chord.
             if let Some(fill) = ink.fill.filter(|_| filled) {
                 draw.data_fill(&PaintShape::Polygon(arc.outline.clone()), data(fill));
@@ -851,24 +858,26 @@ mod tests {
     fn the_arc_preview_is_the_arc_shape_arc_draws() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        for constrain in [0.0, 30.0] {
+        for (constrain, ease) in [(0.0, false), (30.0, false), (0.0, true), (30.0, true)] {
             app.run("prefs.set", json!({"key": "constrainAngle", "value": constrain})).unwrap();
+            app.run("prefs.set", json!({"key": "easeArcEnds", "value": ease})).unwrap();
             for (closed, base, reference, slope) in
                 [(false, "x", 0, 50.0), (true, "x", 4, 100.0), (false, "y", 8, -100.0), (true, "y", 2, 0.0), (false, "x", 6, -40.0)]
             {
                 let d =
                     arc_dialog(json!({"arcType": if closed { "closed" } else { "open" }, "baseAlong": base, "reference": reference, "slope": slope}));
-                let preview = arc_preview_path(&d, app.session.prefs.constrain_angle).expect("an arc");
+                let ink = ArcInk::of(&app.session);
+                let preview = arc_preview_path(&d, ink.constrain, ink.ease_ends).expect("an arc");
                 let params = json!({"x": 0.0, "y": 0.0, "lengthX": 100.0, "lengthY": 60.0, "reference": reference, "baseAlong": base, "slope": slope, "closed": closed});
                 let params = vectorcraft_engine::constrain_click(&app.session, "shape.arc", params, Point::ZERO);
                 app.run("shape.arc", params).unwrap();
                 let doc = &app.session.doc().unwrap().doc;
                 let drawn = doc.layers[0].children().unwrap().last().unwrap().path_data().unwrap().clone();
                 let (a, b) = (anchor_points(&preview), anchor_points(&drawn));
-                assert_eq!(a.len(), b.len(), "{constrain} {closed} {base} {reference} {slope}");
+                assert_eq!(a.len(), b.len(), "{constrain} {ease} {closed} {base} {reference} {slope}");
                 for (p, q) in a.iter().zip(&b) {
                     let close = [(p.0, q.0), (p.1, q.1), (p.2, q.2), (p.3, q.3), (p.4, q.4), (p.5, q.5)].iter().all(|(u, v)| (u - v).abs() < 1e-6);
-                    assert!(close, "{constrain} {closed} {base} {reference} {slope}: {a:?} {b:?}");
+                    assert!(close, "{constrain} {ease} {closed} {base} {reference} {slope}: {a:?} {b:?}");
                 }
                 assert_eq!(preview.is_closed(), closed);
             }
@@ -880,7 +889,7 @@ mod tests {
     #[test]
     fn the_arc_preview_follows_the_fields_and_fits_its_frame() {
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, 120.0));
-        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, rect).expect("an arc");
+        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, false, rect).expect("an arc");
         let inside = |s: &ArcPreview| {
             let room = rect.shrink(ARC_PREVIEW_MARGIN - 0.01);
             s.outline.iter().chain([&s.reference]).all(|p| room.contains(*p))
@@ -922,7 +931,7 @@ mod tests {
 
         set(&app, &fx, "arc", "slope", json!(-40.0)).unwrap();
         set(&app, &fx, "arc", "reference", json!(6)).unwrap();
-        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0).expect("an arc");
+        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0, false).expect("an arc");
         press_ok(&mut app, &mut fx, "arc");
 
         let kept = app.session.tool_options_of("arc");
@@ -934,7 +943,7 @@ mod tests {
             "reference": kept["reference"],
             "arcType": if kept["closed"].as_bool() == Some(true) { "closed" } else { "open" },
         }));
-        let want = arc_preview_path(&fields, 0.0).expect("an arc");
+        let want = arc_preview_path(&fields, 0.0, false).expect("an arc");
         assert_eq!(anchor_points(&shown_arc), anchor_points(&want), "kept {kept}");
     }
 

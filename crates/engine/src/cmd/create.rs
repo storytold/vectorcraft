@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds)} (0: upright); easeEnds true blends an open arc whose slope is between 0 and ±100 with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -787,6 +787,8 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let closed = switch_or(p, "closed", false, "shape.arc")?;
     let fill_arc = switch_or(p, "fillArc", false, "shape.arc")?;
+    // A saved step without `easeEnds` was recorded before the preference existed and draws as then.
+    let ease_ends = switch_or(p, "easeEnds", s.prefs.ease_arc_ends && !s.replaying(), "shape.arc")?;
     // Given values are checked in both forms, null included; only a left-out key takes its default.
     let base_x = match p.get("baseAlong") {
         None => true,
@@ -807,23 +809,29 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         if (lo..=hi).contains(&v) { Ok(v) } else { Err(bad("shape.arc", format!("`{key}` must be from {lo} to {hi}, not {v}"))) }
     };
     // The upright path, and the point `rotation` turns it about.
-    let (path, pivot) = if p.get("lengthX").is_some() || p.get("lengthY").is_some() {
+    let (mut path, pivot, slope) = if p.get("lengthX").is_some() || p.get("lengthY").is_some() {
         let anchor = Point::new(f64_req(p, "x", "shape.arc")?, f64_req(p, "y", "shape.arc")?);
+        let slope = slope(50.0)?;
         let path = shapes::arc_segment(
             anchor,
             reference,
             number_or(p, "lengthX", 100.0, "shape.arc")?,
             number_or(p, "lengthY", 100.0, "shape.arc")?,
             base_x,
-            slope(50.0)?,
+            slope,
             closed,
         );
-        (path, anchor)
+        (path, anchor, slope)
     } else {
         let a = Point::new(f64_req(p, "x1", "shape.arc")?, f64_req(p, "y1", "shape.arc")?);
         let b = Point::new(f64_req(p, "x2", "shape.arc")?, f64_req(p, "y2", "shape.arc")?);
-        (arc_between(a, b, slope(100.0)?, closed, base_x), a)
+        let slope = slope(100.0)?;
+        (arc_between(a, b, slope, closed, base_x), a, slope)
     };
+    s.note_journal("easeEnds", json!(ease_ends));
+    if ease_ends {
+        ease_arc_ends(&mut path, slope);
+    }
     // 0 and whole turns leave the path as it is; quarter turns are exact.
     let bbox_angle = bbox_turn(rotation);
     let path = if bbox_angle == 0.0 {
@@ -839,6 +847,27 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+}
+
+/// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
+/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its curve blended with the
+/// straight chord between its ends, weighted by `1 − |slope| / 100`. Each handle moves along the
+/// chord by that share of a third of the chord, so an end leaves between its base axis and the
+/// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
+/// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
+/// and easing them could narrow those corners into miter spikes. Arc Segment Tool
+/// Options' picture calls it too, so it shows the arc `shape.arc` draws.
+pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
+    let chord_share = 1.0 - slope.abs() / 100.0;
+    if !(chord_share > 0.0 && chord_share < 1.0) {
+        return;
+    }
+    let Some(anchors) = path.subpaths.first_mut().filter(|sp| !sp.closed).map(|sp| &mut sp.anchors).filter(|a| a.len() >= 2) else {
+        return;
+    };
+    let third = (anchors[1].p - anchors[0].p) / 3.0 * chord_share;
+    anchors[0].h_out += third;
+    anchors[1].h_in -= third;
 }
 
 /// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
