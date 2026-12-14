@@ -427,7 +427,7 @@ fn grid_snap_guides_cover_whole_pixels_at_fractional_canvas_offsets() {
                 let dots: Vec<_> = shapes
                     .iter()
                     .filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh) } else { None })
-                    .flat_map(|mesh| mesh.vertices.chunks_exact(4))
+                    .flat_map(|mesh| mesh.vertices.as_chunks::<4>().0)
                     .filter(|vertices| vertices.iter().all(|vertex| vertex.color == ink))
                     .map(|vertices| ScreenRect::from_points(&vertices.iter().map(|vertex| vertex.pos * scale).collect::<Vec<_>>()))
                     .collect();
