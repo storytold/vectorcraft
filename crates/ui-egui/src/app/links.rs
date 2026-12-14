@@ -146,13 +146,30 @@ impl VectorcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn report_link_scan_warnings(&mut self, result: &serde_json::Value) {
         use crate::io::save::{notes_of, show_with_notes};
-        let notes = notes_of(result);
+        let mut notes = notes_of(result);
         if let Some(first) = notes.first() {
             let status = match notes.len() - 1 {
                 0 => first.clone(),
                 more => format!("{first} (+{more})"),
             };
+            // A scan replaces earlier scan warnings, but pending print batches still need the
+            // tracked failures and their submission counts. Rebuild indexes after the warnings.
+            let previous = self.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+            let tracked = std::mem::take(&mut self.ui.script_print_failure_notes);
+            let kept: std::collections::BTreeMap<_, _> =
+                tracked.iter().filter_map(|(_, index)| previous.get(*index).map(|note| (*index, note.clone()))).collect();
+            let positions: std::collections::BTreeMap<_, _> = kept
+                .into_iter()
+                .map(|(old, note)| {
+                    let index = notes.len();
+                    notes.push(note);
+                    (old, index)
+                })
+                .collect();
+            // Keep arrival order for the print callback's oldest-failure eviction.
+            let tracked = tracked.into_iter().filter_map(|(id, index)| positions.get(&index).map(|index| (id, *index))).collect();
             show_with_notes(self, status, notes);
+            self.ui.script_print_failure_notes = tracked;
         }
     }
 }
@@ -228,5 +245,82 @@ mod tests {
 
         assert_eq!(app.ui.status, "one.tif: The plate names changed (+1)");
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), warnings.map(str::to_owned).to_vec())));
+    }
+
+    /// A scan must not consume failures reported after a pending batch was submitted.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_warnings_preserve_pending_print_failures_until_a_later_batch() {
+        struct Spool;
+        impl crate::print::PrintService for Spool {
+            fn printers(&mut self) -> Vec<crate::print::Printer> {
+                Vec::new()
+            }
+            fn print(&mut self, _: &crate::print::PrintJob) -> Result<String, String> {
+                panic!("jobs use the background submission")
+            }
+            fn scripts_may_print(&self) -> bool {
+                true
+            }
+            fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+                Some(std::sync::Arc::new(|_| Ok("Sent".into())))
+            }
+        }
+        let services = crate::Services { print: Some(Box::new(Spool)), write_shared: Some(std::sync::Arc::new(|_, _| Ok(()))), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        crate::print::send_script_prints(&mut app, Vec::new()).unwrap();
+        // These failures arrived after the successful batch was submitted. An unrelated note
+        // separates them, so preserving the old indexes cannot accidentally pass this test.
+        let failures = ["Printing from a script failed: offline", "Printing from a script failed: stopped"].map(str::to_owned);
+        app.ui.script_print_failures = 2;
+        app.ui.script_print_failure_notes = vec![(1, 2), (2, 0)];
+        app.ui.status_notes = Some(("Earlier".into(), vec![failures[1].clone(), "Old note".into(), failures[0].clone()]));
+        let warnings = serde_json::json!({"warnings": ["one.tif: changed", "two.tif: changed"]});
+        for _ in 0..2 {
+            app.report_link_scan_warnings(&warnings);
+            let notes = &app.ui.status_notes.as_ref().unwrap().1;
+            assert_eq!(&notes[..2], &["one.tif: changed", "two.tif: changed"]);
+            assert_eq!(notes.len(), 4, "repeated scans replace earlier warnings");
+            for (id, index) in &app.ui.script_print_failure_notes {
+                assert_eq!(notes[*index], failures[*id as usize - 1]);
+            }
+            assert_eq!(app.ui.script_print_failure_notes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(&notes[2..], &[failures[1].clone(), failures[0].clone()], "the failure display order stays intact");
+        }
+        crate::background::wait_all(&mut app);
+        assert!(failures.contains(&app.ui.status), "a pending success restores the failure");
+        assert_eq!(app.ui.script_print_failure_notes.len(), 2);
+        // A batch submitted after those failures can still clear both, keeping the scan notes.
+        crate::print::send_script_prints(&mut app, Vec::new()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(app.ui.script_print_failure_notes.is_empty());
+        assert_eq!(app.ui.status_notes.as_ref().unwrap().1, ["one.tif: changed", "two.tif: changed"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_without_warnings_keeps_the_current_status_and_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("Current");
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["Detail".into()]));
+        for result in [serde_json::json!({}), serde_json::json!({"warnings": []}), serde_json::json!({"warnings": [null, 7]})] {
+            app.report_link_scan_warnings(&result);
+            assert_eq!(app.ui.status, "Current");
+            assert_eq!(app.ui.status_notes.as_ref().unwrap().1, ["Detail"]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_warning_discards_missing_failure_slots_and_unrelated_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for previous in [None, Some(("Earlier".into(), vec!["Old note".into()]))] {
+            app.ui.status_notes = previous;
+            app.ui.script_print_failure_notes = vec![(1, 3)];
+            app.report_link_scan_warnings(&serde_json::json!({"warnings": ["one.tif: changed"]}));
+            assert_eq!(app.ui.status, "one.tif: changed");
+            assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec!["one.tif: changed".into()])));
+            assert!(app.ui.script_print_failure_notes.is_empty());
+        }
     }
 }
