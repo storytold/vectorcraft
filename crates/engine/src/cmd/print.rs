@@ -349,29 +349,44 @@ pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize]) -> Result
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
     let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;
-    let pages = page_areas(&pv).collect();
+    let pages = printed_areas_with_transforms(&pv);
     pv.warnings.append(&mut pv.setting_notes);
     Ok(PreflightContext { art: Cow::Owned(full), layers: set.print_layers, pages, warnings: pv.warnings })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
 fn areas(pv: &PrintPreview) -> Vec<Rect> {
-    page_areas(pv).map(|(area, _)| area).collect()
+    printed_areas_with_transforms(pv).into_iter().map(|(area, _)| area).collect()
 }
 
-fn copy_offsets<T>(copies: &[T], offset: impl FnMut(&T) -> Vec2) -> impl Iterator<Item = Vec2> {
-    std::iter::once(Vec2::ZERO).chain(copies.iter().skip(1).map(offset))
+/// Visible document regions and their transforms, including later copies when a grid is offset.
+fn printed_areas_with_transforms(pv: &PrintPreview) -> Vec<(Rect, Affine)> {
+    let mut pages = Vec::with_capacity(pv.sheets.len());
+    for sheet in &pv.sheets {
+        let [x0, y0, x1, y1] = sheet.area;
+        let area = Rect::new(x0, y0, x1, y1);
+        let to_page = Affine::new(sheet.transform);
+        let first = sheet.copies.first().copied().unwrap_or_default();
+        let later = sheet.copies.iter().skip(1).map(|copy| Affine::translate((copy[0] - first[0], copy[1] - first[1])) * to_page);
+        let placements = std::iter::once(to_page).chain(later);
+        collect_copy_areas(&mut pages, area, (sheet.width, sheet.height), placements);
+    }
+    pages
 }
 
-fn page_areas(pv: &PrintPreview) -> impl Iterator<Item = (Rect, Affine)> {
-    pv.sheets.iter().flat_map(|p| {
-        let first = p.copies.first().copied().unwrap_or_default();
-        let area = Rect::new(p.area[0], p.area[1], p.area[2], p.area[3]);
-        copy_offsets(&p.copies, move |copy| Vec2::new(copy[0] - first[0], copy[1] - first[1])).filter_map(move |offset| {
-            let to_page = Affine::translate(offset) * Affine::new(p.transform);
-            on_page(area, to_page, (p.width, p.height)).map(|area| (area, to_page))
-        })
-    })
+/// Add the visible regions and transforms of one sheet's placements.
+fn collect_copy_areas(pages: &mut Vec<(Rect, Affine)>, area: Rect, paper: (f64, f64), placements: impl Iterator<Item = Affine>) {
+    let start = pages.len();
+    for to_copy in placements {
+        let Some(visible) = on_page(area, to_copy, paper) else { continue };
+        if visible == area {
+            // Every copy has the same scale, so a complete one covers any partial copies.
+            pages.truncate(start);
+            pages.push((visible, to_copy));
+            break;
+        }
+        pages.push((visible, to_copy));
+    }
 }
 
 /// The part of `area` (document space) that lands on a `w` × `h` page placed by `to_page`
@@ -612,13 +627,14 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let out = vectorcraft_eps::print(&pages, &plan.order, &job);
     vectorcraft_doc::cancel::check()?;
     let out = out.map_err(|e| bad(PRINT, e))?;
-    let areas: Vec<Rect> = plan
-        .sheets
-        .iter()
-        .flat_map(|sh| {
-            copy_offsets(&sh.copies, |offset| *offset).filter_map(|offset| on_page(sh.area, sh.view * Affine::translate(offset) * sh.place, sh.size))
-        })
-        .collect();
+    let mut areas = vec![];
+    for sheet in &plan.sheets {
+        let moves = if sheet.copies.is_empty() { &[Vec2::ZERO][..] } else { &sheet.copies };
+        // The writer translates each copy in drawing space before putting it on the paper.
+        let placements = moves.iter().map(|m| sheet.view * Affine::translate(*m) * sheet.place);
+        collect_copy_areas(&mut areas, sheet.area, sheet.size, placements);
+    }
+    let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(&full, which, &areas, bitmap);
     warnings.extend(transparency_warning);
     for w in plan.warnings.iter().chain(&out.warnings) {
