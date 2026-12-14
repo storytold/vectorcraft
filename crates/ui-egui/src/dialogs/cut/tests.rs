@@ -82,6 +82,17 @@ fn the_preview_follows_the_fields_and_the_selection() {
 }
 
 #[test]
+fn the_cut_preview_reports_a_media_length_without_a_width() {
+    let mut app = opened();
+    set(&mut app, "mediaLength", json!(100.0));
+    let preview = reply(&app, PREVIEW);
+
+    assert!(preview["mediaWidth"].is_null(), "{preview}");
+    assert_eq!(preview["mediaLength"], 100.0);
+    assert_eq!(media_summary(&preview), "Media: 100 mm long.");
+}
+
+#[test]
 fn a_refused_setting_shows_why_and_ok_keeps_the_dialog_open() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-refused");
@@ -190,15 +201,20 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
 }
 
 #[test]
-fn fractional_tool_conditions_and_accelerations_are_refused() {
+fn fractional_values_for_whole_number_cut_settings_are_refused() {
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-fractional-tool");
-    for key in ["toolCondition", "toolAcceleration"] {
+    for key in ["toolCondition", "toolAcceleration", "toolForce", "toolSpeed", "toolDepth", "columns"] {
         let mut app = opened();
-        set(&mut app, "machine", json!("graphtec-ce8000-60"));
-        set(&mut app, "language", json!("gpgl"));
-        set(&mut app, "toolForce", json!(15));
-        set(&mut app, "toolAcceleration", json!(2));
-        set(&mut app, "toolCondition", json!(4));
+        if key == "toolDepth" {
+            set(&mut app, "machine", json!("silhouette-cameo-4"));
+            set(&mut app, "toolDepth", json!(6));
+        } else {
+            set(&mut app, "machine", json!("graphtec-ce8000-60"));
+            set(&mut app, "language", json!("gpgl"));
+            set(&mut app, "toolForce", json!(15));
+            set(&mut app, "toolAcceleration", json!(2));
+            set(&mut app, "toolCondition", json!(4));
+        }
         app.run("ui.cutDryRun", json!({})).unwrap();
         let file = dir.join(format!("{key}.gpgl"));
         set(&mut app, PATH, json!(file.to_string_lossy()));
@@ -522,6 +538,19 @@ fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
     frame(&mut app);
     assert!(fields(&app).get(PREVIEW).is_none());
     assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn closing_the_last_document_clears_its_preview_error() {
+    let mut app = opened();
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_some_and(|error| error.contains("nothing to cut")));
+
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_none(), "the error belonged to the drawing that closed");
+    assert!(app.run("ui.cutDryRun", json!({})).unwrap_err().contains("no document"));
 }
 
 #[test]
@@ -1011,6 +1040,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
 }
 
 #[test]
+fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-panel-pending");
+    let file = dir.join("job.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "export waits for the cutter panel request");
+    assert!(!file.exists());
+    assert!(!control.canceled(), "the pending panel request is kept");
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL)["ok"], true);
+
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "the file is written once the request completes");
+}
+
+#[test]
 fn opening_cut_again_while_a_send_runs_keeps_the_send() {
     use std::io::Read as _;
 
@@ -1113,4 +1170,275 @@ fn the_preview_media_reaches_the_travel_from_hp_gl_s_origin() {
     // Without travel past the cut, the media ends a margin below it.
     let (_, length) = media_extent_mm(&preview, &[]);
     assert!((length - 27.5).abs() < 1e-9, "{length}");
+}
+
+/// Reads one query, up to its CR LF, from a fake cutter's side of the connection.
+fn query(cutter: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut got = Vec::new();
+    let mut byte = [0u8];
+    while !got.ends_with(b"\r\n") {
+        if cutter.read(&mut byte).unwrap() == 0 {
+            break;
+        }
+        got.push(byte[0]);
+    }
+    got
+}
+
+/// Cut over a GCC machine, set to send to `listener`.
+fn gcc_over_network(listener: &std::net::TcpListener) -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::testing::Fixture) {
+    let (app, mut fixture) = clickable();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("machine", json!("gcc-jaguar-v-61"));
+    set("connection", json!("network"));
+    set("address", json!(listener.local_addr().unwrap().to_string()));
+    fixture.settle();
+    (app, fixture)
+}
+
+#[test]
+fn the_cutter_panel_rows_show_for_a_gcc_machine_only() {
+    let (app, mut fixture) = clickable();
+    assert!(fixture.by_label("Read Panel Settings").is_none(), "the first machine is not a GCC one");
+    let ctx = fixture.ctx().clone();
+    with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), "machine", json!("gcc-rx-ii-61"))).unwrap();
+    fixture.settle();
+    assert!(fixture.by_label("Read Panel Settings").is_some());
+    assert!(fixture.by_label("Write Panel Settings").is_some());
+}
+
+#[test]
+fn read_panel_settings_fills_the_rows_with_what_the_cutter_reports() {
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut asked = Vec::new();
+        for reply in [&b"0,1,Jaguar V 61\r\n"[..], b"1,30,120,500,3,1,0,0\r\n", b"0,0,40000,24400\r\n"] {
+            asked.push(query(&mut cutter));
+            cutter.write_all(reply).unwrap();
+        }
+        asked
+    });
+    click(&mut fixture, "Read Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let asked = cutter.join().unwrap();
+    assert_eq!(asked, [b"\x1b.R4:\r\n".to_vec(), b"\x1b.R1:\r\n".to_vec(), b"OH;\r\n".to_vec()]);
+    let f = fields(&app.borrow());
+    assert_eq!(f.text("panelBladeOffset"), Some("500"));
+    assert_eq!(f.number("panelForce"), Some(120.0));
+    assert_eq!((f.number("panelQuality"), f.number("panelSmoothing"), f.number("panelAutoUnroll")), (Some(3.0), Some(1.0), Some(0.0)));
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Read the panel settings of the Jaguar V 61. Media loaded: 610 × 1000 mm.");
+    assert!(fixture.by_label("Read Panel Settings").is_some(), "the buttons are back once the read ends");
+}
+
+#[test]
+fn a_finished_panel_read_does_not_fill_rows_for_a_new_connection() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let old = vectorcraft_cut::device::Connection::Network { address: "127.0.0.1:4321".into() };
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel =
+        Some(PanelJob { action: PANEL_READ, target: ("gcc-jaguar-v-61".into(), old), control: Arc::default(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    frame(&mut app);
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "the old request has finished");
+    assert!(fields(&app).number("panelForce").is_none(), "the previous cutter reported 120 g");
+    assert!(fields(&app).get(PANEL).is_none(), "the previous cutter's result is no longer shown");
+}
+
+#[test]
+fn write_panel_settings_sends_the_rows_and_they_are_not_remembered() {
+    use std::io::Read as _;
+    use vectorcraft_cut::gcc::{BladeOffset, PanelSettings, Series, panel_settings};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("panelBladeOffset", json!("250"));
+    set("panelForce", json!(150));
+    set("panelSmoothing", json!(1));
+    fixture.settle();
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        got
+    });
+    click(&mut fixture, "Write Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let expected = PanelSettings { blade_offset: Some(BladeOffset::Mm0_25), force_g: Some(150), smoothing: Some(1), ..PanelSettings::default() };
+    assert_eq!(cutter.join().unwrap(), panel_settings(Series::JaguarV, &expected).unwrap());
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Wrote the panel settings to the cutter.");
+    // A Dry Run remembers the settings; the panel's are left out.
+    click(&mut fixture, "Dry Run");
+    fixture.settle();
+    let saved = app.borrow().ui.cut.to_string();
+    assert!(!saved.contains("panel"), "{saved}");
+}
+
+#[test]
+fn a_panel_request_is_refused_before_anything_is_opened() {
+    let mut app = opened();
+    let refused = |app: &mut VectorcraftApp, action| {
+        panel_pressed(app, action);
+        assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "nothing was started");
+        reply(app, PANEL)["message"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(refused(&mut app, PANEL_READ).contains("GCC machine"));
+    set(&mut app, "machine", json!("gcc-expert-ii-24"));
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!("unused.plt"));
+    assert!(refused(&mut app, PANEL_READ).contains("not a file"));
+    // Nothing set is nothing to write, and 400 g is past the Expert II's 350 g.
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1"));
+    assert_eq!(refused(&mut app, PANEL_WRITE), "no panel setting to write");
+    // Inject out-of-range form state to exercise the request validation beyond the widget's range check.
+    set_field(&app, "panelForce", Some(FieldValue::Number(400.0)));
+    assert!(refused(&mut app, PANEL_WRITE).contains("400 g"));
+    set_field(&app, "panelForce", Some(FieldValue::Number(12.5)));
+    assert!(refused(&mut app, PANEL_WRITE).contains("whole number"));
+    // As while a control or MCP request is answered.
+    set(&mut app, "panelForce", json!(100));
+    app.ui.answering_control = true;
+    assert_eq!(refused(&mut app, PANEL_WRITE), PANEL_BY_PERSON);
+    app.ui.answering_control = false;
+}
+
+#[test]
+fn send_waits_while_the_panel_is_being_read() {
+    use std::sync::mpsc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let (asked, release) = (mpsc::channel(), mpsc::channel::<()>());
+    let (tell_asked, hold) = (asked.0, release.1);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        tell_asked.send(query(&mut cutter)).unwrap();
+        // Held until the test has pressed Send; closing then ends the read with no answer.
+        let _ = hold.recv();
+    });
+    click(&mut fixture, "Read Panel Settings");
+    // The handshake: the read has connected and asked its first question.
+    assert_eq!(asked.1.recv().unwrap(), b"\x1b.R4:\r\n");
+    send_pressed(&mut app.borrow_mut());
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "no send was started");
+    assert_eq!(reply(&app.borrow(), SENT)["message"], SEND_WHILE_PANEL);
+    drop(release.0);
+    cutter.join().unwrap();
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], false, "{state}");
+    assert_eq!(state["message"], "the cutter did not answer the model name query");
+}
+
+/// Supplies a completed read without a physical connection.
+fn completed_panel_read(app: &mut VectorcraftApp) {
+    let f = fields(app);
+    let target = (f.text("machine").unwrap().to_string(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &f).unwrap());
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::default(), done, thread: None });
+    show_panel(app);
+    assert_eq!(fields(app).number("panelForce"), Some(120.0));
+}
+
+#[test]
+fn changing_the_panel_target_clears_completed_values_before_write() {
+    for (key, value) in [
+        ("machine", json!("gcc-rx-ii-61")),
+        ("machine", json!("generic-hpgl")),
+        ("address", json!("127.0.0.1:4321")),
+        ("address", json!("")),
+        ("connection", json!("serial")),
+        ("serialPort", json!("/dev/other")),
+        ("baud", json!(19200)),
+        ("usbDevice", json!("other")),
+        ("devicePath", json!("other.plt")),
+    ] {
+        let mut app = opened();
+        set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+        set(&mut app, "connection", json!("network"));
+        set(&mut app, "address", json!("127.0.0.1:1234"));
+        completed_panel_read(&mut app);
+        // Unrelated edits and another frame preserve values for the same target.
+        set(&mut app, "copies", json!(2));
+        assert_eq!(fields(&app).number("panelForce"), Some(120.0));
+        if matches!(key, "serialPort" | "baud" | "usbDevice" | "devicePath") {
+            // Seed inactive connection fields directly; their rows reject input while hidden.
+            let value = match value.as_str() {
+                Some(text) => FieldValue::Text(text.to_string()),
+                None => FieldValue::Number(value.as_f64().unwrap()),
+            };
+            set_field(&app, key, Some(value));
+        } else {
+            put(&mut app, key, value);
+        }
+        // A button action may arrive before the next frame.
+        assert!(start_panel(&mut app, PANEL_WRITE).is_err(), "{key}: stale settings must not start a write");
+        for panel_key in PANEL_KEYS {
+            assert!(fields(&app).get(panel_key).is_none(), "{key}: {panel_key}");
+        }
+        assert!(fields(&app).get(PANEL).is_none(), "{key}: old result");
+    }
+}
+
+#[test]
+fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(!control.canceled(), "reopening Cut keeps the pending panel request");
+    assert_eq!(reply(&app, PANEL)["running"], PANEL_WRITE);
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL), json!({"ok": true, "action": PANEL_WRITE}));
+}
+
+#[test]
+fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    set(&mut app, "address", json!(""));
+    assert!(control.canceled());
+    assert!(send.send(Err("old request failed".into())).is_err(), "old reply receiver was dropped");
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    assert!(fields(&app).get(PANEL).is_none());
+    assert!(fields(&app).number("panelForce").is_none());
 }

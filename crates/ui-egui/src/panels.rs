@@ -40,8 +40,10 @@ pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
 pub mod plugin_panel;
+pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
+pub mod repeater;
 pub mod retype;
 pub mod script_console;
 pub mod separations;
@@ -62,6 +64,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{CancelReason, EditEvent, IconId, Mixed, Selection};
+use craft::color_ui::GrayModel;
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
@@ -70,13 +73,13 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
-    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, Props as _, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::menu::{Menu, PanelMenu, PanelRow};
+use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -607,6 +610,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
         "patternOptions" => pattern_options::show(app, ui),
+        repeater::ID => repeater::show(app, ui),
         "imageTrace" => image_trace::show(app, ui),
         "openType" => opentype::show(app, ui),
         "docInfo" => doc_info::show(app, ui),
@@ -854,7 +858,7 @@ pub(crate) struct PaintInputs {
     /// Whether a selected object is a gradient mesh or could hold one, which the document revision
     /// and the selection settle.
     may_hold_mesh: bool,
-    mesh_points: Option<Value>,
+    mesh_points: Option<PaintMeshPoints>,
     defaults: (Paint, Paint),
 }
 
@@ -878,7 +882,7 @@ impl PaintInputs {
     }
 
     /// Whether the app's active document still has these inputs, the defaults for new art left out
-    /// unless `defaults`. Nothing is copied.
+    /// unless `defaults`. The document and selected objects are borrowed.
     fn same(&self, app: &VectorcraftApp, defaults: bool) -> bool {
         let s = &app.session;
         let Some(st) = s.active() else { return false };
@@ -896,14 +900,32 @@ impl PaintInputs {
     }
 }
 
-/// The active tool's picked gradient mesh points (its `meshPoints` option); `None` for a tool that
-/// picks none or unless `may_hold_mesh`, when the options are not read.
-fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<Value> {
-    let s = &app.session;
-    if !may_hold_mesh || !vectorcraft_engine::Session::picks_mesh_points(s.tool_id()) {
+enum PaintMeshPoints {
+    Selection(vectorcraft_tools::meshedit::MeshPointSelection),
+    Eyedropper(Value),
+}
+
+impl PartialEq for PaintMeshPoints {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Selection(before), Self::Selection(after)) => Arc::ptr_eq(before, after),
+            (Self::Eyedropper(before), Self::Eyedropper(after)) => before == after,
+            _ => false,
+        }
+    }
+}
+
+/// The point selection matters to the proxies only when selected artwork can hold a gradient mesh.
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<PaintMeshPoints> {
+    if !may_hold_mesh {
         return None;
     }
-    s.tool_options().get("meshPoints").cloned()
+    let session = &app.session;
+    match session.tool_mesh_points() {
+        Some(points) => Some(PaintMeshPoints::Selection(points.clone())),
+        None if session.tool_id() == "eyedropper" => session.tool_options().get("meshPoints").cloned().map(PaintMeshPoints::Eyedropper),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -1052,33 +1074,134 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
 /// when the selected objects' paints differ, and the stroke as a ring.
 pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
     let (fill, stroke) = current_paints(app);
-    let mixed = mixed_paints(app, ctx);
+    paint_wells(&fill, &stroke, mixed_paints(app, ctx))
+}
+
+/// The Fill and Stroke wells of `fill` and `stroke`, each "?" where `mixed` (the fill's and the stroke's) holds.
+fn paint_wells(fill: &Paint, stroke: &Paint, mixed: (bool, bool)) -> [PairWell; 2] {
     let well = |label: &'static str, paint: &Paint, mixed: bool| {
         PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
     };
-    [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
+    [well(tl!("Fill"), fill, mixed.0), well(tl!("Stroke"), stroke, mixed.1).ring(true)]
 }
 
 /// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let (fill, stroke) = current_paints(app);
-    let mixed = mixed_paints(app, ui.ctx());
-    let wells = proxy_wells(app, ui.ctx());
-    let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
-    let current = app.session.active().map(|st| (st.uid, st.reverts));
+    let mut picks = Vec::new();
+    let mut props = ProxyInputs::of(app, ui.ctx(), &mut picks, false);
+    show_proxy(&mut props, ui);
+    proxy_picks(app, picks);
+}
+
+/// The Fill/Stroke proxy of [`proxy`], replayed while what it shows ([`ProxyInputs`]) holds still and nothing reaches
+/// it (`MemoView`): the Tools panel shows it under the tools in every frame. `id` is the view's id among the memoized
+/// views of its scroll area. Scrolled out of view, it still runs or replays, so its accessibility nodes stay.
+pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str) {
+    let mut picks = Vec::new();
+    let props = ProxyInputs::of(app, ui.ctx(), &mut picks, true);
+    let _ = craft::ui::contract::MemoView::new(id, props, show_proxy).shown_out_of_view().show(ui);
+    proxy_picks(app, picks);
+}
+
+/// What a Fill/Stroke proxy shows and reads: the fill's and stroke's paints, whether each is "?", which one is active,
+/// and the active document its drags come from and its drops go to.
+#[derive(craft::ui::contract::MemoProps)]
+struct ProxyInputs<'a> {
+    /// The fill and the stroke as `Debug` writes them, which differ whenever the paints differ; empty for a proxy that
+    /// is not memoized ([`proxy`]), which has no key.
+    paints: String,
+    #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
+    fill: Paint,
+    #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
+    stroke: Paint,
+    /// The color settings the wells convert the paints with ([`color_key`]); 0 for a proxy that is not memoized.
+    color: u64,
+    /// The selected objects' fills differ ("?").
+    fill_mixed: bool,
+    /// The selected objects' strokes differ ("?").
+    stroke_mixed: bool,
+    /// The fill is the active proxy.
+    fill_active: bool,
+    /// The active document's `uid` and `reverts`, which mark the drags and test the drops.
+    current: Option<[u64; 2]>,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// What the proxy reported in the pass.
+    picked: craft::ui::contract::Outbox<'a, ProxyPick>,
+}
+
+impl<'a> ProxyInputs<'a> {
+    /// The proxy's inputs as `app` has them, reporting into `picks`; `keyed` fills the inputs only a memoized proxy
+    /// reads (`paints` and `color`).
+    fn of(app: &VectorcraftApp, ctx: &egui::Context, picks: &'a mut Vec<ProxyPick>, keyed: bool) -> ProxyInputs<'a> {
+        let (fill, stroke) = current_paints(app);
+        let (fill_mixed, stroke_mixed) = mixed_paints(app, ctx);
+        let (paints, color) = if keyed { (format!("{fill:?}\n{stroke:?}"), color_key()) } else { (String::new(), 0) };
+        ProxyInputs {
+            paints,
+            fill,
+            stroke,
+            color,
+            fill_mixed,
+            stroke_mixed,
+            fill_active: app.session.fill_active,
+            current: app.session.active().map(|st| [st.uid, st.reverts]),
+            lang: crate::i18n::current(),
+            picked: craft::ui::contract::Outbox::new(picks),
+        }
+    }
+}
+
+/// What a Fill/Stroke proxy reported in a pass.
+enum ProxyPick {
+    /// A command its clicks run ([`proxy_commands`]).
+    Command(&'static str, Value),
+    /// A paint dropped on a well.
+    Dropped(Well, Box<PanelDrag>),
+}
+
+/// The Fill/Stroke proxy from [`ProxyInputs`].
+fn show_proxy(p: &mut ProxyInputs<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    PROXY_RUNS.with(|n| n.set(n.get() + 1));
+    let mixed = (p.fill_mixed, p.stroke_mixed);
+    let wells = paint_wells(&p.fill, &p.stroke, mixed);
+    let active = if p.fill_active { Well::Primary } else { Well::Secondary };
+    let current = p.current.map(|[uid, reverts]| (uid, reverts));
+    let source = current.map(|c| c.0);
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
-        .drags([Some(PanelDrag::paint_from(fill, current.map(|c| c.0))), Some(PanelDrag::paint_from(stroke, current.map(|c| c.0)))])
+        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);
-    proxy_events(app, &out);
-    if let Some((well, drag)) = &out.dropped {
-        drop_paint(app, *well, drag);
+    for (cmd, params) in proxy_commands(out.activated.then_some(out.active), out.double_clicked, out.swap, out.defaults) {
+        p.picked.send(ProxyPick::Command(cmd, params));
     }
+    if let Some((well, drag)) = out.dropped {
+        p.picked.send(ProxyPick::Dropped(well, Box::new(drag)));
+    }
+}
+
+/// Runs what a Fill/Stroke proxy reported, in order.
+fn proxy_picks(app: &mut VectorcraftApp, picks: Vec<ProxyPick>) {
+    for pick in picks {
+        match pick {
+            ProxyPick::Command(cmd, params) => {
+                app.run(cmd, params).ok();
+            }
+            ProxyPick::Dropped(well, drag) => drop_paint(app, well, &drag),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread ran a Fill/Stroke proxy ([`show_proxy`]).
+    pub(crate) static PROXY_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs what a Fill/Stroke proxy reported this pass ([`proxy_commands`]): this proxy's, or the
@@ -1215,10 +1338,10 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 
 /// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). Its Hide Options and Show Recent Colors set the
-/// pop-up's own view, not the Color panel's ([`color::Place`]). The mixer is a dock column wide with its options shown
-/// or hidden. It edits the gradient stop selected in the Gradient view, and a double-click on a stop there opens its
-/// color.
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
+/// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
+/// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
+/// shows its options and presets ([`popup_view`]).
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
@@ -1234,11 +1357,10 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
-        if mixer {
-            let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui).response;
-            Menu::new(tl!("Panel menu")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                PanelMenu::new(color::popup_menu_rows(), Vec::new()).show(ui);
-            });
+        match view {
+            ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
+            ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
+            ChipView::Gradient => {}
         }
     });
     if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
@@ -1259,8 +1381,8 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         ChipView::Mixer => {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
         }
-        ChipView::Gradient => gradient::show(app, ui),
-        ChipView::Swatches => swatches::popover(app, ui),
+        ChipView::Gradient => popup_view::show(app, ui, gradient::show),
+        ChipView::Swatches => popup_view::show(app, ui, swatches::popover),
     });
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
@@ -1408,11 +1530,20 @@ pub(crate) fn set_pstate<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, 
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("panel-state", key)), v));
 }
 
-/// `ui.panelView {panel, view?}`: set the view of the Swatches, Graphic Styles or Symbols panel
-/// (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do; without
-/// `view`, answer the current one. An unknown panel or view is an error, and then nothing changes.
-/// → {panel, view}
+/// `ui.panelView {panel, view?, popup?}`: set the view of the Swatches, Graphic Styles or Symbols
+/// panel (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do;
+/// without `view`, answer the current one. With `popup` true, the view is the one of the Swatches or
+/// Graphic Styles pop-up ([`popup_view`]). An unknown panel or view, or `popup` with symbols, which
+/// has no pop-up, is an error, and then nothing changes. → {panel, view}
 pub(crate) fn set_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if crate::menus::opt_bool(p, "popup")? == Some(true) && p["panel"] == "symbols" {
+        return Err("the Symbols panel has no pop-up; leave out `popup`".to_string());
+    }
+    popup_view::run(app, p, |app| set_shown_view(app, p))?
+}
+
+/// [`set_view`] for the settings in place, the panels' or the pop-ups'.
+fn set_shown_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     fn given<T: serde::de::DeserializeOwned>(p: &Value, err: &str) -> Result<Option<T>, String> {
         match p.get("view") {
             None | Some(Value::Null) => Ok(None),
@@ -1562,6 +1693,16 @@ pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
     rule
 }
 
+/// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
+/// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
+/// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
+pub(crate) fn ink_steps(ui: &Ui, range: std::ops::RangeInclusive<f64>) -> ChannelRule {
+    use craft::theme::ColorModel as _;
+    let mut rule = whole_steps(range);
+    rule.typed_decimals = GrayModel.channels().first().and_then(|k| ChannelRule::in_scope(ui, &GrayModel, k).typed_decimals);
+    rule
+}
+
 /// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular
 /// weight, not bold.
 pub(crate) fn section<'a>(title: impl Into<Label>) -> Section<'a> {
@@ -1668,6 +1809,31 @@ mod tests {
         current_paints(&app);
         app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
         assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()), "a new default shows at once");
+    }
+
+    #[test]
+    fn proxy_paints_follow_the_eyedropper_mesh_selection() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let mesh = app.session.active().unwrap().selection.objects[0].0;
+        app.run("paint.setFill", json!({"color": "#ff8500"})).unwrap();
+        app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        app.run("object.mesh.setPointColor", json!({"id": mesh, "index": 0, "color": "#0000ff"})).unwrap();
+        let whole = current_paints(&app);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+
+        let view = vectorcraft_engine::ViewInfo::default();
+        app.session.select_tool("eyedropper", view).unwrap();
+        app.session.set_tool_option("meshPoints", &json!([{"id": mesh, "index": 0}, {"id": mesh, "index": 1}]));
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#0000ff".into()));
+        assert_eq!(mixed_paints(&app, &ctx), (true, false));
+
+        app.session.select_tool("selection", view).unwrap();
+        assert_eq!(current_paints(&app), whole);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
     }
 
     #[test]
@@ -1899,6 +2065,8 @@ mod tests_panel_rows;
 mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_plugin_panel;
+#[cfg(test)]
+mod tests_removed_scrubs;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]

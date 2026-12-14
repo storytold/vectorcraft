@@ -283,11 +283,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
             items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
-            // A linked image also offers Embed and Edit Original, as the help page describes for a linked image
-            // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
-            if linked_image {
-                link_items(app, st.selection.objects[0].0, &mut items);
-            }
+            // A linked image also offers Embed, Relink and Edit Original, and an embedded image Relink, as the help
+            // page describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
+            link_items(app, st.selection.objects[0].0, linked_image, &mut items);
         }
         // Direct-selected anchors take the place of a path's Offset Path and Simplify. For them the bar
         // offers Remove, Connect, Cut and Convert to corner or smooth, as the reference app does
@@ -353,9 +351,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         } else if is_image {
             // Offset Path and Simplify don't apply to an image.
         } else if is_placed {
-            // A placed document is always linked: it offers Embed and Edit Original, as a linked image does, and
-            // none of a path's actions.
-            link_items(app, st.selection.objects[0].0, &mut items);
+            // A placed document is always linked: it offers Embed, Relink and Edit Original, as a linked image does,
+            // and none of a path's actions.
+            link_items(app, st.selection.objects[0].0, true, &mut items);
         } else if !anchors && direct {
             // The two convert buttons convert every anchor of a path selected whole; Remove and Cut
             // need anchors picked out, so they wait for them. Simplify and Smooth open their
@@ -656,12 +654,13 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 40] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
     ("conceptToVector", crate::panels::concept_vector::OPEN, None),
     ("embed", TASK_BAR_EMBED, None),
+    ("relink", TASK_BAR_RELINK, None),
     ("editOriginal", "links.editOriginal", None),
     ("removeAnchorPoints", "path.removeAnchors", None),
     ("join", "path.join", None),
@@ -764,14 +763,30 @@ fn artboard_items(items: &mut Vec<Action>) {
     items.push((tl!("Export"), "share-2", "file.exportForScreens", json!({})));
 }
 
-/// The Contextual Task Bar's Embed and Edit Original for the one selected linked image or placed document `id`,
-/// as Properties offers them ([`crate::place::LinkAction::shown`]): an image placed from a DCS file has no Embed.
-fn link_items(app: &VectorcraftApp, id: u64, items: &mut Vec<Action>) {
+/// The Contextual Task Bar's link actions for the one selected image or placed document `id`. A `linked` one offers
+/// Embed and Edit Original, as Properties offers them ([`crate::place::LinkAction::shown`]; an image placed from a DCS
+/// file has no Embed), with Relink between them; an embedded image offers Relink alone. Relink opens the Links
+/// panel's Relink dialog for `id`, and is left out where that dialog cannot ask for a file and in the web build.
+fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Action>) {
     use crate::place::LinkAction;
+    let relink = || (tl!("Relink…"), "link", TASK_BAR_RELINK, json!({ "ids": [id] }));
+    // The command's rule leaves Relink out in the web build ([`crate::dialogs::relink::can_ask`]).
+    let can_relink = crate::menus::enabled(app, TASK_BAR_RELINK);
+    if !linked {
+        if can_relink {
+            items.push(relink());
+        }
+        return;
+    }
     for action in LinkAction::shown(true, crate::place::is_dcs_image(app, id)) {
         let (icon, cmd) = match action {
             LinkAction::Embed => ("link-2-off", TASK_BAR_EMBED),
-            LinkAction::EditOriginal => ("external-link", "links.editOriginal"),
+            LinkAction::EditOriginal => {
+                if can_relink {
+                    items.push(relink());
+                }
+                ("external-link", "links.editOriginal")
+            }
             LinkAction::Unembed => continue,
         };
         items.push((action.label(), icon, cmd, json!({ "id": id })));
@@ -795,6 +810,9 @@ const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
 
 /// The Contextual Task Bar's Embed button for a linked image or placed document.
 const TASK_BAR_EMBED: &str = "taskBar.embed";
+
+/// The Contextual Task Bar's Relink button for an image or placed document: the Links panel's Relink dialog.
+const TASK_BAR_RELINK: &str = "ui.relinkDialog";
 
 /// The Contextual Task Bar's Image Trace button: a trace with the Default preset.
 const TASK_BAR_IMAGE_TRACE: &str = "taskBar.imageTrace";

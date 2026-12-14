@@ -97,6 +97,45 @@ fn a_full_artboard_continues_on_new_artboards_to_the_right() {
 }
 
 #[test]
+fn a_size_ladder_labels_each_point_size_and_prints_on_the_added_artboards() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 360, "height": 120})).unwrap();
+    let undo = steps(&s);
+    let r = s
+        .execute(COMMAND, &json!({"families": ["Inter"], "text": "AVATAR office", "size": 0, "sizes": [12, 36, 24], "columns": 1, "margin": 12}))
+        .unwrap();
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["artboards"], json!([1, 2]));
+    assert_eq!(steps(&s), undo + 1);
+    let doc = &s.doc().unwrap().doc;
+    let sheet = group(&s, &r);
+    for (((name, text), size), board) in entries(&sheet).iter().zip([12.0, 36.0, 24.0]).zip(&doc.artboards) {
+        assert_eq!(name, &format!("Inter · {size} pt"));
+        assert_eq!(text.plain_text(), format!("{name}\nAVATAR office"));
+        assert!((text.runs[1].style.size - size).abs() < 1e-9);
+        let (x, y) = origin(text);
+        let ink = text.cached_ink.unwrap().1.unwrap() + craft_geom::Vec2::new(x, y);
+        assert!(board.rect.contains_rect(ink), "{ink:?} outside {:?}", board.rect);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+    assert!(s.doc().unwrap().doc.node(sheet.id).is_none());
+}
+
+#[test]
+fn invalid_font_sheet_sizes_do_not_change_the_document() {
+    let mut s = session();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = steps(&s);
+    for sizes in [json!([]), json!(12), json!(["24"]), json!([12, 12.0]), json!([0]), json!([1297]), json!([1, 2, 3, 4, 5, 6, 7, 8, 9])] {
+        let error = s.execute(COMMAND, &json!({"families": ["Inter"], "sizes": sizes})).unwrap_err().to_string();
+        assert!(error.contains("sizes"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(steps(&s), undo);
+    }
+}
+
+#[test]
 fn a_filter_picks_families_and_all_styles_lists_each_style() {
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"filter": "  sOURCE s ", "labels": false})).unwrap();

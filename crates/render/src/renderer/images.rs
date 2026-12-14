@@ -523,7 +523,7 @@ impl Renderer {
         touch: bool,
     ) -> Option<(images::ImageKey, Arc<Pixmap>)> {
         let (key, colour) = match own.or_else(|| doc.images.get(key)) {
-            Some(blob) => blob_pixmap_with(blob, embedded, touch)?,
+            Some(blob) => blob_pixmap_with(blob, embedded, touch, self.threads)?,
             None => {
                 let (src, hash, map) = self.adjusts.get(key)?.clone();
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;

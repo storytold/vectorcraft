@@ -465,6 +465,7 @@ impl<'a> Reader<'a> {
             "XI" if self.raster.is_some() => {
                 let max = self.sample_bytes(&vals);
                 if let Some(r) = self.raster.as_mut() {
+                    self.images_incomplete |= r.operands.is_some();
                     r.operands = Some(vals);
                     r.max = max;
                 }
@@ -1714,7 +1715,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
 }
 
 /// A graphic style's appearance from art style `st`, on no object: `None` when the style isn't one
-/// this reads, paints with a pattern, or paints with a gradient that names no swatch of `gradients`.
+/// this reads or names a gradient or pattern the file does not define.
 /// A style that is one paint is its fill and stroke ([`crate::import::ai::style::ArtStyle::one_paint`]).
 /// A style keeps only its gradients' names and angles, so each one's gradient, by VectorCraft's own
 /// rule, is fitted to the bounds of whatever object the style is applied to, at its angle.
@@ -1722,6 +1723,7 @@ pub(super) fn appearance_from_art_style(
     st: &crate::import::ai::style::ArtStyle,
     gradients: &HashMap<String, Gradient>,
     arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>,
+    mut pattern: impl FnMut(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>,
 ) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     if !st.plain {
@@ -1739,7 +1741,7 @@ pub(super) fn appearance_from_art_style(
             StyleItem::Stroke { brush: Some(_), .. } => return None,
             StyleItem::Stroke { .. } => stroke_layer(item, arrowheads)?,
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
-            StyleItem::Pattern { .. } => return None,
+            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
         // A one-paint style's gradient stroke names its swatch (`style::OnePaint::items`).
         if let AppearanceItem::Stroke(s) = &mut layer
@@ -1836,7 +1838,7 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
         .collect();
     // No gradient is taken by name: on an object, one that isn't its own is placed where its drawn
     // look has it.
-    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new())?;
+    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new(), |_, _, _| None)?;
     for (item, brush) in appearance.items.iter_mut().zip(brushes) {
         if let (AppearanceItem::Stroke(s), Some(brush)) = (item, brush) {
             s.brush = Some(brush);
