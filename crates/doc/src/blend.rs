@@ -8,9 +8,9 @@
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
-//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A key that is a single
-//!   point takes the other key's fills and strokes, keeping its own painted ones where both keys
-//!   paint, and the steps of a blend to a point are plain paths.
+//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. Between two paths or
+//!   compound paths of which one is a single point, the point takes the other key's fills and
+//!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
 //!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
 //!   is a plain path.
