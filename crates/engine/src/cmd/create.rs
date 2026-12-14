@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -783,7 +783,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let a = Point::new(f64_req(p, "x1", "shape.arc")?, f64_req(p, "y1", "shape.arc")?);
         let b = Point::new(f64_req(p, "x2", "shape.arc")?, f64_req(p, "y2", "shape.arc")?);
-        (shapes::arc(a, b, slope(100.0)?, closed, base_x), a)
+        (arc_between(a, b, slope(100.0)?, closed, base_x), a)
     };
     // 0 and whole turns leave the path as it is; quarter turns are exact.
     let bbox_angle = bbox_turn(rotation);
@@ -800,6 +800,27 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+}
+
+/// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
+/// and a positive slope it leaves `a` along the x axis ([`shapes::arc`]: convex toward
+/// `(b.x, a.y)`, closed through `(a.x, b.y)`); along y it leaves `a` along the y axis, convex
+/// toward `(a.x, b.y)` and closed through `(b.x, a.y)`. A negative slope bends either one the
+/// other way. Either way it starts at `a` and ends at `b`.
+fn arc_between(a: Point, b: Point, slope: f64, closed: bool, base_x: bool) -> PathData {
+    if base_x {
+        return shapes::arc(a, b, slope, closed, true);
+    }
+    // The base-X arc from `b` to `a` is the base-Y arc from `a` to `b` run backward.
+    let mut path = shapes::arc(b, a, slope, closed, true);
+    for sp in &mut path.subpaths {
+        sp.reverse();
+        if sp.closed {
+            // Reversed, the closing corner comes first; start at `a` again.
+            sp.anchors.rotate_left(1);
+        }
+    }
+    path
 }
 
 /// An open circular arc from `start` to `end` ([`shapes::CircularArc`]): through `through`, or

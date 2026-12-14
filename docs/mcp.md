@@ -1164,10 +1164,16 @@ dragged, headless `press_key` `c` chooses the tool bound to C (headless has no b
 from the typed letter, so with nothing being dragged `c` and `f` do not run their shortcuts there. Use `select_tool` or
 `invoke_menu` instead.
 
+An Arc tool drag sends `shape.arc` with `x1`, `y1` at the press and `x2`, `y2` at the pointer, in whichever direction the
+drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. Shift puts the end on the corner of the square on
+the pointer's side, and Alt puts the start at the point opposite the pointer across the press, so the end stays at the
+pointer. The tool's `lengthX`, `lengthY` and `reference` options are for the click dialog only.
+
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
-and its click dialog draw the arc along the turned x and y axes: the drag sends `shape.arc` with `lengthX` and `lengthY`
-measured along those axes, the reference point `x`, `y` at the drag's corner or the click, and a `rotation` of the
-Constrain Angle's negative. `shape.arc` takes `rotation` in degrees clockwise on the page, about `x1`, `y1` or about the
+and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the press, `x2`, `y2` offset
+from it by the drag's run along those axes, and a `rotation` of the Constrain Angle's negative, which puts the end on the
+pointer; the click dialog sends `lengthX` and `lengthY` measured along those axes, the reference point `x`, `y` at the
+click, and the same `rotation`. `shape.arc` takes `rotation` in degrees clockwise on the page, about `x1`, `y1` or about the
 reference point `x`, `y`; the arc's bounding box turns with it. Without `rotation`, or at 0° or a whole turn, the arc is
 upright, and a `rotation` that is not a number is an error that adds nothing.
 
@@ -1184,7 +1190,11 @@ drag that points along the turned x axis makes the same spiral, with the same tu
 
 `shape.arc` checks `reference`, `baseAlong` and `slope` in both of its forms. `reference` is a whole number from 0 to 8
 (`4.0` is 4) and is 0 when left out; `baseAlong` is `x` or `y` in either case and is `x` when left out; `slope` is
-from −100 to 100 and is 50 when left out with `lengthX` and `lengthY`, or 100 with `x1`, `y1`, `x2`, `y2`. A
+from −100 to 100 and is 50 when left out with `lengthX` and `lengthY`, or 100 with `x1`, `y1`, `x2`, `y2`. With `x1`,
+`y1`, `x2`, `y2` the arc runs from the first point to the second: with `baseAlong` `x` it leaves the first point along
+the x axis, convex toward (`x2`, `y1`) and closed through (`x1`, `y2`); with `y` it leaves along the y axis, convex
+toward (`x1`, `y2`) and closed through (`x2`, `y1`). A negative `slope` bends either arc the other way, so it leaves
+the first point along the other axis, and a `slope` of 0 draws a straight chord. A
 `reference` or `baseAlong` given as anything else, null included, is an error naming the key (for example
 `` `baseAlong` must be one of x, y ``), as is a `slope` outside its range; the arc is not drawn and no undo step is
 added.

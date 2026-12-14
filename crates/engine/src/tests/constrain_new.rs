@@ -459,6 +459,91 @@ fn constrain_angle_draws_a_dragged_arc_along_the_turned_axes() {
     }
 }
 
+/// The Arc tool drags from the press at (200, 200) to `to`, pressing `keys` part way, and returns
+/// the arc's anchor points and its first anchor's outgoing handle.
+fn drag_arc(s: &mut Session, mods: Mods, to: (f64, f64), keys: &[char]) -> (Vec<Point>, Point) {
+    s.select_tool("arc", ViewInfo::default()).unwrap();
+    let mid = ((200.0 + to.0) / 2.0, (200.0 + to.1) / 2.0);
+    gesture(s, mods, &[(Down, 200.0, 200.0), (Drag, mid.0, mid.1)]);
+    for &k in keys {
+        s.tool_key(vectorcraft_tools::ToolKey::Letter(k), Mods::default(), ViewInfo { smart_guides: false, ..ViewInfo::default() }).unwrap();
+    }
+    gesture(s, mods, &[(Drag, to.0, to.1), (Up, to.0, to.1)]);
+    let id = last_id(s);
+    let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
+    (path_points(s, id), path.subpaths[0].anchors[0].h_out)
+}
+
+/// An arc dragged out starts at the press and ends at the pointer whichever way the drag goes:
+/// right and down, left and down, left and up, right and up, with its base along x or y (F) and
+/// open or closed (C). Along x it leaves the press horizontally and along y vertically, toward
+/// the pointer's side, and a closed arc closes through the corner on the other side.
+#[test]
+fn a_dragged_arc_ends_at_the_pointer_in_every_direction() {
+    let a = Point::new(200.0, 200.0);
+    for to in [(260.0, 240.0), (140.0, 240.0), (140.0, 160.0), (260.0, 160.0)] {
+        let b = Point::new(to.0, to.1);
+        for (keys, base_x, closed) in [(&[][..], true, false), (&['f'][..], false, false), (&['c'][..], true, true), (&['f', 'c'][..], false, true)] {
+            let mut s = new_doc();
+            let (pts, h) = drag_arc(&mut s, Mods::default(), to, keys);
+            let case = format!("to {to:?}, keys {keys:?}: {pts:?}");
+            assert!(near(pts[0], a.x, a.y) && near(pts[1], b.x, b.y), "{case}");
+            let v = h - a;
+            if base_x {
+                assert!(close(v.y, 0.0) && v.x * (b.x - a.x) > 0.0, "leaves along x toward the pointer, {v:?}, {case}");
+            } else {
+                assert!(close(v.x, 0.0) && v.y * (b.y - a.y) > 0.0, "leaves along y toward the pointer, {v:?}, {case}");
+            }
+            if closed {
+                let corner = if base_x { (a.x, b.y) } else { (b.x, a.y) };
+                assert!(pts.len() == 3 && near(pts[2], corner.0, corner.1), "{case}");
+            } else {
+                assert_eq!(pts.len(), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// Shift drags an arc to the corner of the square on the pointer's side, and Alt draws it from
+/// the point opposite the pointer across the press, its end still at the pointer; at a turned
+/// Constrain Angle the end is at the pointer whichever way the drag goes.
+#[test]
+fn a_dragged_arc_keeps_its_direction_with_shift_alt_and_a_turned_constrain_angle() {
+    let mut s = new_doc();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let (pts, _) = drag_arc(&mut s, shift, (140.0, 230.0), &[]);
+    assert!(near(pts[0], 200.0, 200.0) && near(pts[1], 140.0, 260.0), "Shift: {pts:?}");
+    let alt = Mods { alt: true, ..Mods::default() };
+    let (pts, _) = drag_arc(&mut s, alt, (140.0, 160.0), &[]);
+    assert!(near(pts[0], 260.0, 240.0) && near(pts[1], 140.0, 160.0), "Alt: {pts:?}");
+    let both = Mods { shift: true, alt: true, ..Mods::default() };
+    let (pts, _) = drag_arc(&mut s, both, (170.0, 140.0), &[]);
+    assert!(near(pts[0], 260.0, 260.0) && near(pts[1], 140.0, 140.0), "Alt and Shift: {pts:?}");
+    set_angle(&mut s, 30.0);
+    for to in [(260.0, 240.0), (140.0, 240.0), (140.0, 160.0), (260.0, 160.0)] {
+        let (pts, _) = drag_arc(&mut s, Mods::default(), to, &[]);
+        assert!(near(pts[0], 200.0, 200.0) && near(pts[1], to.0, to.1), "30°, to {to:?}: {pts:?}");
+    }
+}
+
+/// `shape.arc` with `x1`, `y1`, `x2`, `y2` runs from the first point to the second with either
+/// base: along x it leaves the first point horizontally (as it did before `baseAlong` applied to
+/// this form), along y vertically.
+#[test]
+fn arc_by_its_ends_takes_its_base_axis() {
+    let mut s = new_doc();
+    for (base, handle, corner) in [("x", 0.0, Point::new(10.0, 50.0)), ("y", -90.0, Point::new(100.0, 20.0))] {
+        let id = NodeId(
+            s.execute("shape.arc", &json!({"x1": 10, "y1": 20, "x2": 100, "y2": 50, "baseAlong": base, "closed": true})).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let pts = path_points(&s, id);
+        assert_eq!(pts, vec![Point::new(10.0, 20.0), Point::new(100.0, 50.0), corner], "{base}");
+        assert!(close(first_handle_angle(&s, id), handle), "{base}: {}", first_handle_angle(&s, id));
+    }
+}
+
 /// An arc placed by the click dialog keeps its reference point at the click and runs its lengths
 /// along the turned axes: at 30° from the top-left reference point, and at 90° about the center
 /// one; at 0° the dialog's params are unchanged.
