@@ -27,8 +27,8 @@ use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::{Swatch, SwatchOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
 use craft::ui::contract::{
-    Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove,
-    ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
+    Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, LeastWidth, ListDrag, MemoProps, PopupKind, Props as _,
+    ReorderMove, ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
 };
 use craft::ui::display::{Elide, Picture, Shade, Text};
 use craft::ui::form::Field;
@@ -45,7 +45,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::text::{NumberField, NumberOutput};
-use egui::{Rect, Ui, vec2};
+use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId};
@@ -420,10 +420,6 @@ pub fn opacity_text(opacity: f32, blend: BlendMode) -> String {
     }
 }
 
-/// A row popover's width, a floating panel's.
-const POPUP_W: f32 = 260.0;
-/// The least height of a row popover; it otherwise takes 60% of the window.
-const POPUP_MIN_TALL: f32 = 200.0;
 /// The columns of the swatch popover's chips.
 const SWATCH_COLUMNS: u16 = 12;
 /// The rows of chips the swatch popover shows before its grid scrolls inside the popover's own scroll.
@@ -1523,13 +1519,13 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
     let Some(opener) = opener.filter(|_| !crate::panel_docking::showing(&app.ui, &id)) else { return close_row_popup(app) };
     let band = Rect::from_x_y_ranges(body.x_range(), opener.rect.y_range());
     let label = crate::state::all_panels().find(|(p, _)| *p == id).map_or(id.as_str(), |(_, l)| l).to_string();
-    let tall = (ui.ctx().content_rect().height() * 0.6).max(POPUP_MIN_TALL);
     let mut open = true;
     Popover::new(tl!(&label).to_string(), Bind::bound(&mut open))
         .opened_by(opener)
         .overlay(|o| o.place(Place::anchored(Anchor::Rect(band), Side::Start, Align::Start).flipping_across()))
         .show(ui, |ui, _| {
-            ui.allocate_ui(vec2(POPUP_W, tall), |ui| crate::dock::panel_body(app, ui, &id));
+            // The popover already measures and scrolls its body. Give the form its dock width.
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::show_icon_panel(app, ui, &id));
         });
     if !open {
         close_row_popup(app);
