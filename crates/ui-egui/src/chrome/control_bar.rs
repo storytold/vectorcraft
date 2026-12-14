@@ -323,7 +323,9 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::paint_chip(app, ui, false);
         crate::panels::paint_chip(app, ui, true);
     });
-    ranked(ui, rank::GROUP, |ui| stroke_panel::link_field(app, ui, tl!("Stroke:"), weight));
+    ranked(ui, rank::GROUP, |ui| {
+        stroke_panel::link_field(app, ui, tl!("Stroke:"), weight);
+    });
     ranked(ui, rank::DETAIL, |ui| stroke_panel::profile_select(app, ui));
 }
 
