@@ -12504,8 +12504,9 @@ before, after any drag in progress; a quicker press chooses the tool for good. W
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
 when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
 pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
-or full screen mode takes, pressed while no mouse button is held, runs `select.none`, and with nothing selected it runs
-nothing. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
+(which takes an Escape only while the Rotate View tool is selected) or full screen mode takes, pressed while no mouse
+button is held or let go in that frame, runs `select.none`, and with nothing selected it runs nothing. With a tool other
+than Rotate View, Escape leaves a rotated view's angle as it is, and `view.rotateReset` resets it. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the

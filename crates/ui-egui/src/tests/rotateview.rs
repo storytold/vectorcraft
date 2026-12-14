@@ -392,36 +392,40 @@ fn selected(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().selection.objects.len()
 }
 
-/// One Escape resets a rotated view when it has nothing else to end, with or without a selected
-/// object, which stays selected. Shift held down with it (as after a Space+Shift drag) does not
-/// change that, and the repeats of a held Escape do nothing more.
+/// Shift+Escape, which a Space+Shift drag leaves held.
+fn shift_escape() -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT })
+        .to_vec()
+}
+
+/// With the Rotate View tool, one Escape resets a rotated view when it has nothing else to end, with
+/// or without a selected object, which stays selected. Shift held down with it (as after a
+/// Space+Shift drag) does not change that, and the repeats of a held Escape do nothing more.
 #[test]
-fn one_escape_resets_a_rotated_view() {
-    let mut w = Window::new();
+fn one_escape_resets_a_rotated_view_with_the_rotate_view_tool() {
+    let rotate_view_window = || {
+        let mut w = Window::new();
+        w.app.select_tool("rotateView");
+        w.after(0.0, vec![]);
+        w
+    };
+    let mut w = rotate_view_window();
     w.escape(0.0);
     assert_eq!(w.rotation(), 0.0, "one Escape with nothing selected");
-    w.escape(0.5);
-    assert_eq!(w.rotation(), 0.0, "a second Escape leaves the view at 0°");
 
-    let mut w = Window::new();
+    let mut w = rotate_view_window();
     w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
     w.after(0.0, vec![]);
     assert_eq!(selected(&w.app), 1);
     w.escape(0.0);
     assert_eq!((w.rotation(), selected(&w.app)), (0.0, 1), "one Escape with a selected object, which stays selected");
 
-    let mut w = Window::new();
-    let shifted = [true, false].map(|pressed| egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed,
-        repeat: false,
-        modifiers: egui::Modifiers::SHIFT,
-    });
-    w.after(0.0, shifted.to_vec());
+    let mut w = rotate_view_window();
+    w.after(0.0, shift_escape());
     assert_eq!(w.rotation(), 0.0, "Shift+Escape");
 
-    let mut w = Window::new();
+    let mut w = rotate_view_window();
     w.after(0.0, vec![key(egui::Key::Escape, false)[0].clone()]);
     assert_eq!(w.rotation(), 0.0, "the press of a held Escape");
     w.app.run("view.rotate", json!({"angle": 30})).unwrap();
@@ -430,28 +434,56 @@ fn one_escape_resets_a_rotated_view() {
     }
     w.after(0.1, vec![key(egui::Key::Escape, false)[1].clone()]);
     assert_eq!(w.rotation(), 30.0, "its repeats");
-
-    let mut w = Window::new();
-    w.app.select_tool("rotateView");
-    w.escape(0.0);
-    assert_eq!(w.rotation(), 0.0, "one Escape with the Rotate View tool");
-
-    // A hover highlight that the Escape clears does not count as something it ends.
-    let mut w = Window::new();
-    w.app.run("shape.rectangle", json!({"x": 150, "y": 100, "width": 120, "height": 80})).unwrap();
-    // The new object is the selection, to be put on the path under the pointer.
-    w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
-    w.app.select_tool("objectsOnPath");
-    let view = w.app.view_info();
-    let over = vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Move, 150.0, 140.0);
-    w.app.session.pointer(&over, view).unwrap();
-    assert!(!w.app.session.overlays(view).is_empty(), "Objects on Path highlights the path under the pointer");
-    w.escape(0.0);
-    assert_eq!(w.rotation(), 0.0, "one Escape with Objects on Path hovering");
 }
 
-/// An Escape that ends something, such as isolation mode, leaves the view as it is. The next
-/// Escape resets it, however long after it comes and whatever is clicked or pressed in between.
+/// With another tool, Escape leaves a rotated view as it is, however often it is pressed, with or
+/// without a selected object, and with Shift held. View › Reset Rotate View and its shortcut
+/// Shift+Cmd+1 reset the view with any tool.
+#[test]
+fn escape_keeps_a_rotated_view_with_another_tool() {
+    let mut w = Window::new();
+    w.escape(0.0);
+    assert_eq!(w.rotation(), 30.0, "one Escape with the Selection tool and nothing selected");
+    w.escape(0.5);
+    assert_eq!(w.rotation(), 30.0, "a second Escape");
+
+    let mut w = Window::new();
+    w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+    w.after(0.0, vec![]);
+    w.escape(0.0);
+    assert_eq!((w.rotation(), selected(&w.app)), (30.0, 1), "an Escape with a selected object, which stays selected");
+
+    let mut w = Window::new();
+    w.after(0.0, shift_escape());
+    assert_eq!(w.rotation(), 30.0, "Shift+Escape");
+
+    let mut w = Window::new();
+    w.app.select_tool("directSelection");
+    w.after(0.0, vec![]);
+    w.escape(0.0);
+    assert_eq!(w.rotation(), 30.0, "an Escape with the Direct Selection tool");
+
+    let mut w = Window::new();
+    menus::invoke(&mut w.app, "view.rotateReset", json!({}));
+    w.after(0.0, vec![]);
+    assert_eq!(w.rotation(), 0.0, "View › Reset Rotate View with the Selection tool");
+
+    let mut w = Window::new();
+    let reset_keys = [true, false].map(|pressed| egui::Event::Key {
+        key: egui::Key::Num1,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    });
+    w.after(0.0, reset_keys.to_vec());
+    w.after(0.0, vec![]);
+    assert_eq!(w.rotation(), 0.0, "Shift+Cmd+1 with the Selection tool");
+}
+
+/// An Escape that ends something, such as isolation mode, leaves the view as it is. With the Rotate
+/// View tool, the next Escape resets it, however long after it comes and whatever is clicked or
+/// pressed in between; with another tool it does not.
 #[test]
 fn escape_after_ending_isolation_resets_the_view() {
     let isolated_window = || {
@@ -470,24 +502,27 @@ fn escape_after_ending_isolation_resets_the_view() {
     w.escape(0.0);
     assert_eq!((isolated(&w), w.rotation()), (false, 30.0), "the first Escape leaves isolation mode");
     w.escape(5.0);
-    assert_eq!(w.rotation(), 0.0, "the second resets the view 5 s later");
-
-    let mut w = isolated_window();
-    let empty = w.app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
-    w.escape(0.0);
-    assert_eq!((isolated(&w), w.rotation()), (false, 30.0));
-    w.click(2.0, egui::PointerButton::Primary, empty);
-    w.after(0.5, key(egui::Key::ArrowRight, false));
-    w.escape(3.0);
-    assert_eq!(w.rotation(), 0.0, "after a click and an arrow key between the two");
+    assert_eq!(w.rotation(), 30.0, "with the Selection tool, the second keeps the view");
 
     let mut w = isolated_window();
     w.app.select_tool("rotateView");
     w.after(0.0, vec![]);
     w.escape(0.0);
     assert_eq!((isolated(&w), w.rotation()), (false, 30.0), "with the Rotate View tool, the first Escape leaves isolation mode");
-    w.escape(1.0);
-    assert_eq!(w.rotation(), 0.0, "the second resets the view");
+    w.escape(5.0);
+    assert_eq!(w.rotation(), 0.0, "the second resets the view 5 s later");
+
+    let mut w = isolated_window();
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
+    let empty = w.app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
+    w.escape(0.0);
+    assert_eq!((isolated(&w), w.rotation()), (false, 30.0));
+    w.click(2.0, egui::PointerButton::Primary, empty);
+    w.after(0.5, key(egui::Key::ArrowRight, false));
+    assert_eq!(w.rotation(), 30.0, "a click and an arrow key leave the view");
+    w.escape(3.0);
+    assert_eq!(w.rotation(), 0.0, "after a click and an arrow key between the two");
 }
 
 /// A drag on the canvas with the Rotate View tool selected (Shift+H) turns the view about the
@@ -582,7 +617,7 @@ fn alt_tap_with_the_rotate_view_tool_keeps_the_keys_on_the_canvas() {
 }
 
 /// An Escape that ends the path the Pen, the Smart Pen or the Curvature tool is drawing leaves the
-/// view as it is, with the rubber band shown or not; the next Escape resets it.
+/// view as it is, with the rubber band shown or not, and so does the next Escape with that tool.
 #[test]
 fn escape_that_ends_a_path_being_drawn_keeps_the_rotation() {
     for (tool, rubber_band) in [("pen", true), ("pen", false), ("smartPen", true), ("smartPen", false), ("curvature", true)] {
@@ -598,15 +633,24 @@ fn escape_that_ends_a_path_being_drawn_keeps_the_rotation() {
         assert_eq!(w.rotation(), 30.0, "{tool}, rubber band {rubber_band}: the Escape that ends the path");
         assert!(!w.app.session.tool_ends_on_escape(w.app.view_info()), "{tool}: the path is ended");
         w.escape(3.0);
-        assert_eq!(w.rotation(), 0.0, "{tool}, rubber band {rubber_band}: the next Escape");
+        assert_eq!(w.rotation(), 30.0, "{tool}, rubber band {rubber_band}: the next Escape");
     }
 }
 
-/// A path that is no longer selected is not being drawn: the next Escape resets the view.
+/// A path that is no longer selected is not being drawn: the next Escape goes past the tool and
+/// leaves isolation mode, and leaves the view as it is.
 #[test]
-fn escape_after_deselecting_the_path_resets_the_view() {
+fn escape_after_deselecting_the_path_leaves_isolation() {
     for tool in ["pen", "smartPen", "curvature"] {
         let mut w = Window::new();
+        w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+        w.app.run("shape.rectangle", json!({"x": 80, "y": 20, "width": 40, "height": 40})).unwrap();
+        w.app.run("select.all", json!({})).unwrap();
+        w.app.run("object.group", json!({})).unwrap();
+        menus::invoke(&mut w.app, "object.isolate", json!({}));
+        w.after(0.0, vec![]);
+        let isolated = |w: &Window| w.app.session.active().unwrap().isolation.is_some();
+        assert!(isolated(&w), "{tool}: isolation mode");
         w.app.select_tool(tool);
         let c = w.app.canvas_view().unwrap().rect.center();
         w.click(0.0, egui::PointerButton::Primary, c);
@@ -615,12 +659,12 @@ fn escape_after_deselecting_the_path_resets_the_view() {
         w.app.run("select.none", json!({})).unwrap();
         assert!(!w.app.session.tool_ends_on_escape(w.app.view_info()), "{tool}: the path is not selected");
         w.escape(0.2);
-        assert_eq!(w.rotation(), 0.0, "{tool}: one Escape resets the view");
+        assert_eq!((isolated(&w), w.rotation()), (false, 30.0), "{tool}: one Escape leaves isolation mode");
     }
 }
 
 /// In isolation mode, an Escape that ends the Pen's path ends only the path: the next Escape leaves
-/// isolation mode, and the one after it resets the view.
+/// isolation mode, and with the Rotate View tool chosen then, the one after it resets the view.
 #[test]
 fn escape_ends_one_thing_at_a_time() {
     let mut w = Window::new();
@@ -642,11 +686,14 @@ fn escape_ends_one_thing_at_a_time() {
     assert_eq!((isolated(&w), w.rotation()), (true, 30.0), "and only the path");
     w.escape(0.2);
     assert_eq!((isolated(&w), w.rotation()), (false, 30.0), "the second leaves isolation mode");
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
     w.escape(0.2);
     assert_eq!(w.rotation(), 0.0, "the third resets the view");
 }
 
-/// With Escape Deselects on (#11352), the Pen's path and the rotated view each take an Escape before one deselects.
+/// With Escape Deselects on (#11352), the Pen's path and a rotated view with the Rotate View tool
+/// each take an Escape before one deselects. With the Pen, the rotated view takes none.
 #[test]
 fn the_pens_path_and_a_rotated_view_end_before_escape_deselects() {
     let mut w = Window::new();
@@ -659,27 +706,41 @@ fn the_pens_path_and_a_rotated_view_end_before_escape_deselects() {
     w.escape(0.2);
     assert!(!w.app.session.tool_ends_on_escape(w.app.view_info()), "the first Escape ends the path");
     assert_eq!((selected(&w.app), w.rotation()), (1, 30.0), "and keeps the path selected");
+    let mut pen = w;
+
+    w = Window::new();
+    w.app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
     w.escape(0.2);
-    assert_eq!((selected(&w.app), w.rotation()), (1, 0.0), "the second resets the view");
+    assert_eq!((selected(&w.app), w.rotation()), (1, 0.0), "with the Rotate View tool, an Escape resets the view");
     w.escape(0.2);
-    assert_eq!(selected(&w.app), 0, "the third deselects");
+    assert_eq!(selected(&w.app), 0, "the next deselects");
+
+    pen.escape(0.2);
+    assert_eq!((selected(&pen.app), pen.rotation()), (0, 30.0), "with the Pen, the second Escape deselects and keeps the view");
 }
 
-/// The Escape that leaves the Artboard tool leaves the view as it is; the next resets it.
+/// The Escape that leaves the Artboard tool leaves the view as it is, and so does the next, with the
+/// Selection tool it goes back to.
 #[test]
-fn escape_after_leaving_the_artboard_tool_resets_the_view() {
+fn escape_after_leaving_the_artboard_tool_keeps_the_view() {
     let mut w = Window::new();
     w.app.select_tool("artboard");
     w.escape(0.0);
     assert_eq!((w.app.session.tool_id(), w.rotation()), ("selection", 30.0), "the first Escape leaves the Artboard tool");
     w.escape(5.0);
-    assert_eq!(w.rotation(), 0.0, "the next resets the view");
+    assert_eq!(w.rotation(), 30.0, "the next keeps the view");
 }
 
-/// An Escape that a dialog or a full screen mode takes leaves the view as it is; the next resets it.
+/// An Escape that a dialog or a full screen mode takes leaves the view as it is. With the Rotate
+/// View tool the next resets it; with another tool it does not.
 #[test]
 fn escape_in_a_dialog_or_a_full_screen_mode_keeps_the_rotation() {
     let mut w = Window::new();
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
     menus::invoke(&mut w.app, "view.rotate", json!({}));
     w.after(0.0, vec![]);
     assert!(w.app.any_dialog_open(), "Rotate View asks for an angle");
@@ -697,24 +758,18 @@ fn escape_in_a_dialog_or_a_full_screen_mode_keeps_the_rotation() {
         w.escape(0.0);
         assert_eq!((w.app.ui.screen_mode, w.rotation()), (0, 30.0), "Escape leaves screen mode {mode}");
         w.escape(0.5);
-        assert_eq!(w.rotation(), 0.0, "the next Escape after screen mode {mode}");
+        assert_eq!(w.rotation(), 30.0, "the next Escape after screen mode {mode}, with the Selection tool");
 
-        // Shift+Escape does not leave a full screen mode, so it resets the view there.
+        // Shift+Escape does not leave a full screen mode, and with the Selection tool it leaves the view too.
         let mut w = Window::new();
         w.app.ui.screen_mode = mode;
         w.after(0.0, vec![]);
-        let shifted = [true, false].map(|pressed| egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers::SHIFT,
-        });
-        w.after(0.0, shifted.to_vec());
-        assert_eq!((w.app.ui.screen_mode, w.rotation()), (mode, 0.0), "Shift+Escape in screen mode {mode}");
+        w.after(0.0, shift_escape());
+        assert_eq!((w.app.ui.screen_mode, w.rotation()), (mode, 30.0), "Shift+Escape in screen mode {mode}");
     }
 
     let mut w = Window::new();
+    w.app.select_tool("rotateView");
     w.app.run("view.presentation", json!({})).unwrap();
     w.after(0.0, vec![]);
     assert_eq!(w.app.ui.screen_mode, 3, "Presentation Mode");

@@ -146,11 +146,21 @@ fn isolation_a_full_screen_mode_and_a_rotated_view_take_escape_before_it_deselec
     assert!(selected(&app) > 0, "and keeps the selection");
 
     app.run("view.rotate", json!({"angle": 30})).unwrap();
+    app.select_tool("rotateView");
     escape(&mut app, &ctx);
-    assert_eq!(app.view().unwrap().rotation, 0.0, "Escape resets the rotated view");
+    assert_eq!(app.view().unwrap().rotation, 0.0, "with the Rotate View tool, Escape resets the rotated view");
     assert!(selected(&app) > 0, "and keeps the selection");
     escape(&mut app, &ctx);
     assert_eq!(selected(&app), 0, "the next Escape deselects");
+}
+
+/// With the Selection tool, a rotated view does not take the Escape: it deselects and leaves the angle.
+#[test]
+fn with_the_selection_tool_escape_deselects_and_keeps_a_rotated_view() {
+    let (mut app, ctx) = app_with_selection(true);
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    escape(&mut app, &ctx);
+    assert_eq!((selected(&app), app.view().unwrap().rotation), (0, 30.0), "Escape deselects and keeps the angle");
 }
 
 #[test]

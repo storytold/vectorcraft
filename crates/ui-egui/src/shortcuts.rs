@@ -247,10 +247,10 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
-/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
-/// is running.
+/// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
+/// the tool when the tool claims it, or else ends the first thing on: pattern editing, isolation, Global Edit, a
+/// rotated view (with the Rotate View tool only) or, for an unmodified Escape, a full screen mode. With Escape Deselects
+/// on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture is running.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
@@ -293,14 +293,11 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
     } else if app.session.active().is_some_and(|d| d.global_edit.is_some()) {
         let _ = app.run("select.globalEdit", json!({}));
     } else if app.session.tool_id() == "rotateView" && escape_resets_rotation(app, ctx) {
-        // With the Rotate View tool, the view resets before a full screen mode ends.
+        // With the Rotate View tool, the view resets before a full screen mode ends. With another tool, Escape leaves a
+        // rotated view as it is, and View › Reset Rotate View resets it.
         let _ = app.run("view.rotateReset", json!({}));
     } else if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
         let _ = app.run("view.screenMode", json!({ "mode": 0 }));
-    } else if escape_resets_rotation(app, ctx) {
-        // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
-        // screen mode, so it resets the view there.
-        let _ = app.run("view.rotateReset", json!({}));
     } else if app.session.prefs.escape_deselects
         && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
         && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
