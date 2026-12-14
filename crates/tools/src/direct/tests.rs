@@ -3194,15 +3194,25 @@ fn a_nearby_front_anchor_wins_hover_and_click_over_a_lone_anchor() {
     doc.insert(Some(layer), 0, Node::path(lone, lone_path, vectorcraft_doc::Appearance::default_art())).unwrap();
     doc.insert(Some(layer), 1, Node::path(front, front_path, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (selection, paint) = (Selection::default(), paint());
+    let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+    let front_pick = vec![Action::Exec("select.anchors".into(), json!({"id": front.0, "anchors": [[0, 0]], "mode": "set"}))];
     let c = ToolContext { selection_tolerance: 1.0, ..cx(&doc, &selection, &paint) };
 
     assert!(hit_test(&doc, at, c.selection_hit_options()).is_none());
-    let mut tool = DirectSelectionTool::new(false);
-    assert_eq!(
-        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
-        vec![Action::Exec("select.anchors".into(), json!({"id": front.0, "anchors": [[0, 0]], "mode": "set"}))]
-    );
+    assert_eq!(DirectSelectionTool::new(false).pointer(&c, &click), front_pick);
     assert_eq!(hovered_anchor(&c, at), Some((front, front_anchor)));
+
+    let fill = doc.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    doc.insert(Some(layer), 0, Node::path(fill, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = ToolContext { selection_tolerance: 1.0, ..cx(&doc, &selection, &paint) };
+    assert_eq!(DirectSelectionTool::new(false).pointer(&c, &click), front_pick);
+    assert_eq!(hovered_anchor(&c, at), Some((front, front_anchor)));
+
+    doc.remove(lone).unwrap();
+    let c = ToolContext { selection_tolerance: 1.0, ..cx(&doc, &selection, &paint) };
+    assert_eq!(hovered_anchor(&c, at), None);
+    assert_eq!(DirectSelectionTool::new(false).pointer(&c, &click), vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]);
 }
 
 #[test]
@@ -3213,19 +3223,25 @@ fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
     let at = Point::new(150.0, 150.0);
     let path = PathData::single(craft_geom::SubPath::polyline(&[at, Point::new(300.0, 150.0)], false));
     let mut node = Node::path(guide, path, vectorcraft_doc::Appearance::default_art());
-    let NodeKind::Path { guide: is_guide, .. } = &mut node.kind else { unreachable!() };
+    let NodeKind::Path { guide: is_guide, .. } = &mut node.kind else { panic!("expected a path for the guide fixture") };
     *is_guide = true;
     doc.insert(Some(layer), 1, node).unwrap();
     let (selection, paint) = (Selection::default(), paint());
     let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
 
     let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    assert_eq!(hovered_anchor(&locked, at), None);
     assert_eq!(DirectSelectionTool::new(false).pointer(&locked, &click), vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]);
     let unlocked = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
     assert_eq!(
         DirectSelectionTool::new(false).pointer(&unlocked, &click),
         vec![Action::Exec("select.anchors".into(), json!({"id": guide.0, "anchors": [[0, 0]], "mode": "set"}))]
     );
+
+    let mut selection = selection;
+    selection.add(guide);
+    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    assert_eq!(hovered_anchor(&locked, at), None);
 }
 
 #[test]

@@ -695,17 +695,19 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
         }
     }
 
-    // 2. A fill can hide an unselected anchor below it. An anchor in front remains pickable
-    // even when its path does not paint anything at the pointer.
+    // 2. A fill can hide an unselected anchor below it. A nearby lone anchor in front of the
+    // fill opens the foreground to anchors on paths without a painted hit, as in hover.
     let unselected = &owners[unselected_idx..];
     if unselected.is_empty() {
         return None;
     }
     let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
+    let fill = hit.as_ref().filter(|h| h.kind == HitKind::Fill);
+    let check_foreground = fill.is_some_and(|h| lone_anchor_near(cx, p, tol, Some(h)));
     let mut candidates = unselected.iter().copied().filter_map(|id| {
         let pd = cx.doc.node(id).and_then(editable_path)?;
         let (si, ai, a) = nearest_anchor(&pd, p, tol, None)?;
-        unoccluded_anchor(cx, id, p, tol, hit.as_ref()).then_some((id, si, ai, a))
+        fill.is_none_or(|h| (check_foreground && above(cx, p, id, h.leaf)) || anchor_in_fill(cx, id, p, tol, h)).then_some((id, si, ai, a))
     });
     let first = candidates.next()?;
     // Only an Intertwine ancestor can lift a later candidate above the first hit.
@@ -734,12 +736,8 @@ fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bool {
     a[at] > b[at]
 }
 
-fn unoccluded_anchor(cx: &ToolContext, id: NodeId, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
-    let Some(fill) = hit.filter(|hit| !cx.outline && hit.kind == HitKind::Fill) else { return true };
-    id == fill.leaf
-        || fill.ancestry.contains(&id)
-        || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
-        || above(cx, p, id, fill.leaf)
+fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) -> bool {
+    id == fill.leaf || fill.ancestry.contains(&id) || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -1731,7 +1729,7 @@ fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
 fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Option<(NodeId, Point)> {
     let tol = cx.point_tol();
     let at = |id| {
-        let path = cx.doc.node(id).and_then(editable_path)?;
+        let path = cx.doc.node(id).filter(|node| cx.guides || !node.is_guide()).and_then(editable_path)?;
         nearest_anchor(&path, p, tol, cx.selection.partial(id)).map(|(.., a)| (id, a))
     };
     // The paths inside a selected group come before an object above them, as a press takes them.
@@ -1743,26 +1741,38 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     {
         return Some(anchor);
     }
-    // A one-point subpath has no segment for the painted hit test to find. Cache its position so a
-    // hover doesn't have to walk every path looking for it.
-    let lone = crate::select::lone_anchors(cx, || {
-        let mut points = vec![];
-        walk_pickable(cx.doc, cx.isolation, |node| {
-            if let Some(path) = node.path_data() {
-                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| part.anchors[0].p));
-            }
-        });
-        points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
-        points.into()
-    });
-    let first = lone.partition_point(|a| a.x.total_cmp(&(p.x - tol)).is_lt());
-    let last = lone.partition_point(|a| !a.x.total_cmp(&(p.x + tol)).is_gt());
-    // When a lone anchor is nearby, a path with no painted hit can still have an anchor in
-    // front of it. Use the press picker to order both candidates.
-    if lone[first..last].iter().any(|a| a.distance(p) <= tol) {
+    // A normal path can have an anchor in front of the lone anchor even without a painted hit.
+    // Use the press picker for the same target when their tolerances overlap.
+    if lone_anchor_near(cx, p, tol, hit) {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
     hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
+}
+
+/// A lone anchor has no segment for the painted hit test to pick. Cache positions and check
+/// visibility only for the anchors within the pointer's reach.
+fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
+    let lone = crate::select::lone_anchors(cx, || {
+        let mut points = vec![];
+        let editable = cx.doc.editable();
+        walk_pickable(cx.doc, cx.isolation, |node| {
+            if editable(node.id)
+                && let Some(path) = node.path_data()
+            {
+                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
+            }
+        });
+        points.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        points.into()
+    });
+    let first = lone.partition_point(|(_, a)| a.x.total_cmp(&(p.x - tol)).is_lt());
+    let last = lone.partition_point(|(_, a)| !a.x.total_cmp(&(p.x + tol)).is_gt());
+    let fill = hit.filter(|h| !cx.outline && h.kind == HitKind::Fill);
+    lone[first..last].iter().any(|&(id, a)| {
+        a.distance(p) <= tol
+            && (cx.guides || cx.doc.node(id).is_some_and(|n| !n.is_guide()))
+            && fill.is_none_or(|h| above(cx, p, id, h.leaf) || anchor_in_fill(cx, id, p, tol, h))
+    })
 }
 
 /// The frame anchors of the selected area type and the path anchors of the selected type on a
