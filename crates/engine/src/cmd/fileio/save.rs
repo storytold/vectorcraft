@@ -162,11 +162,23 @@ fn documents_folder() -> Option<std::path::PathBuf> {
     if cfg!(all(unix, not(target_os = "macos"))) {
         let config =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-        if let Some(dir) = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| xdg_documents(&t, &home)) {
+        if let Some(dir) = read_small(&config.join("user-dirs.dirs")).and_then(|t| xdg_documents(&t, &home)) {
             return Some(dir);
         }
     }
     Some(home.join("Documents"))
+}
+
+/// Returns the text if `path` resolves to a readable regular file of at most 64 KiB.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
 }
 
 /// A Save As after a refused Save starts in Documents, else home, never the refused folder.
@@ -1591,6 +1603,22 @@ mod tests_folders {
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home), None);
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"docs\"", home), None);
         assert_eq!(super::xdg_documents("XDG_MUSIC_DIR=\"$HOME/Musica\"", home), None);
+    }
+
+    /// A `user-dirs.dirs` that is not a regular file, or is over 64 KiB, is not read, so its documents folder is not used.
+    #[test]
+    fn an_oversized_user_dirs_file_is_not_read() {
+        let base = std::env::temp_dir().join(format!("vc-user-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(super::read_small(&base), None);
+        let file = base.join("user-dirs.dirs");
+        let line = "XDG_DOCUMENTS_DIR=\"$HOME/Documenti\"\n";
+        std::fs::write(&file, line).unwrap();
+        assert_eq!(super::read_small(&file).as_deref(), Some(line));
+        std::fs::write(&file, format!("{line}{}", "#".repeat(64 * 1024))).unwrap();
+        assert_eq!(super::read_small(&file), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #4122: File → Open starts in the folder of the last opened file.

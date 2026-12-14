@@ -16,7 +16,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, spec};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
 use crate::VectorcraftApp;
@@ -39,6 +39,9 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
+
+/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
+const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
@@ -308,14 +311,28 @@ impl Live<'_> {
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
-            // typed, or picked where the host has a folder picker (not on the web).
-            PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
+            // The folder rows: typed, or picked where the host has a folder picker (not on the web).
+            PrefKind::Text if FOLDER_ROWS.contains(&key) && crate::file_asks::can(self.app, PickKind::Folder) => {
                 return self.row(key, "", sp.label, RowKind::Custom);
+            }
+            PrefKind::Text if FOLDER_ROWS.contains(&key) => {
+                return self.row(key, label, sp.label, RowKind::Text(self.text_of(key))).placeholder(self.folder_hint(key));
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
         self.row(key, label, sp.label, kind)
+    }
+
+    /// What the empty field of the folder row `key` shows: the folder used while the setting is empty.
+    fn folder_hint(&self, key: &str) -> &'static str {
+        match key {
+            // The web keeps copies in the browser's storage; a desktop app without a default folder keeps none.
+            "recoveryFolder" if crate::io::is_web(self.app) => tl!("Browser storage"),
+            "recoveryFolder" => self.app.session.recovery.default_folder().map_or(tl!("None"), |f| intern(f.to_string())),
+            // No default where there is no home folder (the web).
+            "templatesFolder" => self.w.templates_default.as_deref().map_or(tl!("None"), |f| intern(f.to_string())),
+            _ => tl!("None"),
+        }
     }
 
     /// The row `key` as [`placement`] places it: a UI-only row, a preference, or one of the window's own rows.
@@ -506,7 +523,12 @@ impl PreferencesModel for Live<'_> {
             _ => {
                 // The folder rows: typed, or picked with Browse….
                 let Some(sp) = spec(key) else { return false };
-                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).show(ui).changed;
+                let hint = self.folder_hint(key);
+                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui).changed;
+                if changed {
+                    // Set in the window, so OK writes it even when it is back to the value it was read with.
+                    self.w.touched.insert(key.to_string());
+                }
                 self.w.sync_strings();
                 changed
             }
