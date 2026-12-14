@@ -338,7 +338,7 @@ fn type_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> Vec<Stri
 const PRINT: &str = "file.print";
 
 /// Whether to use PostScript. A named format takes precedence over the path's `.ps` suffix.
-fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
+pub fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
     match format {
         None | Some(Value::Null) => Ok(path.is_some_and(|path| extension(path) == "ps")),
         Some(Value::String(f)) if f == "postscript" => Ok(true),
