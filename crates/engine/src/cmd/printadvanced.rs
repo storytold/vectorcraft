@@ -4,13 +4,16 @@
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 
@@ -63,43 +66,40 @@ pub(crate) fn prepare_noting(
     }
     let Some(mut o) = flattener else { return Ok(None) };
     if composite && set.advanced.overprints == PrintOverprints::Simulate {
-        outline_simulated_characters(printed.to_mut());
+        outline_simulated_characters(cmd, printed.to_mut(), MAX_CHARACTER_OUTLINE_WORK)?;
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
     Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
 }
 
+/// Shared limit on the symbol art a print job can copy for character overprint simulation.
+const MAX_CHARACTER_OUTLINE_WORK: usize = 100_000;
+
 /// The flattener needs the simulated glyphs' blend on their drawn paths. Ordinary vector PDF
 /// printing can simulate them as live text. Mask text has no inks to overprint.
-fn outline_simulated_characters(doc: &mut Document) {
+pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remaining: usize) -> Result<()> {
+    cancel::check()?;
     let white = DiscardWhite::of(doc);
     if !doc.any_node(|node| has_simulated_characters(node, &white)) {
-        return;
+        return Ok(());
     }
+    let mut pass = CharacterOutlines { cmd, doc, white, symbols: doc.symbol_boxes(), remaining, reaches: HashMap::new() };
     let mut placed = doc.clone();
-    // Baked symbol instances can share source IDs. Replace each actual drawn location and
-    // use the source document to allocate IDs and keep any image pixels from their glyphs.
-    for root in placed.art_roots_mut() {
-        replace_simulated_characters(doc, root, &white);
+    // A definition can be drawn at several inline depths. Outline its actual placements and
+    // keep the shared original, including its geometry for inline layout.
+    let symbols = std::mem::take(&mut placed.symbols);
+    let mut roots: Vec<_> = placed.art_roots().cloned().collect();
+    for root in &mut roots {
+        pass.replace(root, &mut placed, MAX_DRAWN_DEPTH)?;
     }
-    placed.raise_next_id(doc.peek_next_id());
-    placed.images = std::mem::take(&mut doc.images);
-    placed.unknown = std::mem::take(&mut doc.unknown);
+    for (root, outlined) in placed.art_roots_mut().zip(roots) {
+        *root = outlined;
+    }
+    placed.symbols = symbols;
+    cancel::check()?;
     *doc = placed;
-}
-
-fn replace_simulated_characters(doc: &mut Document, node: &mut Arc<Node>, white: &DiscardWhite) {
-    if has_simulated_characters(node, white) {
-        outline_character_art(doc, node, white, vectorcraft_doc::depth::MAX_DRAWN_DEPTH, 0);
-        darken_overprints(node, white, &doc.images);
-        clear_overprints(node);
-        *node = Arc::new(doc.reid(node));
-    } else if node.children().is_some() {
-        for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
-            replace_simulated_characters(doc, child, white);
-        }
-    }
+    Ok(())
 }
 
 fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
@@ -110,41 +110,142 @@ fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
     }))
 }
 
-fn outline_character_art(doc: &Document, node: &mut Arc<Node>, white: &DiscardWhite, depth: usize, inline_depth: u32) {
-    if depth == 0 {
-        return;
-    }
-    let has_nested_inlines = inline_depth > 0 && matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|run| run.inline.is_some()));
-    if has_simulated_characters(node, white) || has_nested_inlines {
-        let Some(outlined) = effects::outline_text_with_inlines(doc, node, |art, xf| {
-            if inline_depth >= MAX_INLINE_DEPTH {
-                return None;
+struct CharacterOutlines<'a> {
+    cmd: &'a str,
+    doc: &'a Document,
+    white: DiscardWhite,
+    symbols: SymbolBoxes<'a>,
+    remaining: usize,
+    reaches: HashMap<(&'a str, usize, u32), bool>,
+}
+
+impl<'a> CharacterOutlines<'a> {
+    /// Keep ordinary text and symbol instances live unless this placement reaches simulated ink.
+    fn reaches_ink(&mut self, node: &Node, depth: usize, inline_depth: u32) -> Result<bool> {
+        cancel::check()?;
+        if depth == 0 {
+            return Ok(false);
+        }
+        if has_simulated_characters(node, &self.white) {
+            return Ok(true);
+        }
+        match &node.kind {
+            NodeKind::Text(text) if inline_depth < MAX_INLINE_DEPTH => {
+                for inline in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                    if self.symbol_reaches_ink(&inline.symbol, depth - 1, inline_depth + 1)? {
+                        return Ok(true);
+                    }
+                }
             }
-            let mut placed = art.clone();
-            placed.transform(xf, true);
-            let mut placed = Arc::new(placed);
-            outline_character_art(doc, &mut placed, white, depth - 1, inline_depth + 1);
-            Some(placed)
-        }) else {
-            return;
+            NodeKind::SymbolInstance { symbol, .. } => return self.symbol_reaches_ink(symbol, depth - 1, inline_depth),
+            _ => {
+                for child in node.children().into_iter().flatten() {
+                    if self.reaches_ink(child, depth - 1, inline_depth)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn symbol_reaches_ink(&mut self, name: &str, depth: usize, inline_depth: u32) -> Result<bool> {
+        cancel::check()?;
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        let key = (symbol.name.as_str(), depth, inline_depth);
+        if let Some(&reaches) = self.reaches.get(&key) {
+            return Ok(reaches);
+        }
+        let reaches = self.reaches_ink(&symbol.art, depth, inline_depth)?;
+        self.reaches.insert(key, reaches);
+        Ok(reaches)
+    }
+
+    fn replace(&mut self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
+        cancel::check()?;
+        if depth == 0 {
+            return Ok(());
+        }
+        if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && self.reaches_ink(node, depth, 0)? {
+            self.outline(node, depth, 0)?;
+            darken_overprints(node, &self.white, &placed.images);
+            clear_overprints(node);
+            *node = Arc::new(placed.reid(node));
+        } else if node.children().is_some() {
+            for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
+                self.replace(child, placed, depth - 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve the nodes a placement will copy before transforming or painting the definition.
+    fn charge_copy(&mut self, art: &Node) -> Result<()> {
+        cancel::check()?;
+        self.remaining =
+            self.remaining.checked_sub(1).ok_or_else(|| bad(self.cmd, "Simulated character overprints exceed the print artwork limit"))?;
+        if let Some(mask) = &art.extras().mask {
+            self.charge_copy(&mask.art)?;
+        }
+        for child in art.children().into_iter().flatten() {
+            self.charge_copy(child)?;
+        }
+        Ok(())
+    }
+
+    fn outline(&mut self, node: &mut Arc<Node>, depth: usize, inline_depth: u32) -> Result<()> {
+        cancel::check()?;
+        let Some(depth) = depth.checked_sub(1) else { return Ok(()) };
+        let art = match &node.kind {
+            NodeKind::Text(_) => effects::outline_text_with_inlines(self.doc, node, |art, xf| {
+                cancel::check()?;
+                if inline_depth >= MAX_INLINE_DEPTH {
+                    return Ok(None);
+                }
+                self.charge_copy(art)?;
+                let mut placed = art.clone();
+                placed.transform(xf, true);
+                let mut placed = Arc::new(placed);
+                self.outline(&mut placed, depth, inline_depth + 1)?;
+                Ok::<_, EngineError>(Some(placed))
+            })?,
+            NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
+            _ => {
+                if node.children().is_some() {
+                    for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
+                        self.outline(child, depth, inline_depth)?;
+                    }
+                }
+                return Ok(());
+            }
         };
-        let mut outlined = super::flatten::carry(node, outlined);
-        outlined.knockout = vectorcraft_doc::Knockout::Off;
-        outlined.visible = node.visible;
-        *node = Arc::new(outlined);
-        return;
+        if let Some(mut art) = art {
+            if let Some(projection) = node.projection() {
+                effects::project_leaves(&mut art, &projection, Some(self.doc));
+            }
+            let mut art = super::flatten::carry(node, art);
+            art.knockout = Knockout::Off;
+            art.visible = node.visible;
+            *node = Arc::new(art);
+        }
+        Ok(())
     }
-    if inline_depth > 0
-        && matches!(node.kind, NodeKind::SymbolInstance { .. })
-        && let Some(placed) = effects::outline_object(Some(doc), node)
-    {
-        let mut placed = super::flatten::carry(node, placed);
-        placed.knockout = vectorcraft_doc::Knockout::Off;
-        placed.visible = node.visible;
-        *node = Arc::new(placed);
-    }
-    for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
-        outline_character_art(doc, child, white, depth - 1, inline_depth);
+
+    fn place_instance(&mut self, node: &Node, name: &str, xf: Affine, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
+        self.charge_copy(&symbol.art)?;
+        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        cancel::check()?;
+        let Some(mut placed) = self.doc.place_symbol_art(name, &painted, xf) else { return Ok(None) };
+        let turn = vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf);
+        if turn != 0.0 {
+            placed.turn_boxes(turn);
+        }
+        let mut placed = Arc::new(placed);
+        self.outline(&mut placed, depth, inline_depth)?;
+        let mut group = Node::group(node.id, vec![placed]);
+        group.bbox_angle = node.bbox_angle;
+        Ok(Some(group))
     }
 }
 

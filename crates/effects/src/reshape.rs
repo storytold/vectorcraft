@@ -835,16 +835,25 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
 /// bounding box of those bounds in the document. The group is marked as type's outlines
 /// ([`vectorcraft_doc::NodeExtras::type_outlines`]).
 pub fn outline_text(n: &Node) -> Option<Node> {
-    outline_text_art(None, n, |_, _| None)
+    outline_text_art(None, n, |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
 }
 
 /// Outline glyphs and give each inline graphic to `place_inline`, with the text renderer's transform.
-pub fn outline_text_with_inlines(doc: &Document, n: &Node, place_inline: impl FnMut(&Node, Affine) -> Option<Arc<Node>>) -> Option<Node> {
+/// Stop outlining if the placement callback returns an error.
+pub fn outline_text_with_inlines<E>(
+    doc: &Document,
+    n: &Node,
+    place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Option<Node>, E> {
     outline_text_art(Some(doc), n, place_inline)
 }
 
-fn outline_text_art(doc: Option<&Document>, n: &Node, mut place_inline: impl FnMut(&Node, Affine) -> Option<Arc<Node>>) -> Option<Node> {
-    let NodeKind::Text(t) = &n.kind else { return None };
+fn outline_text_art<E>(
+    doc: Option<&Document>,
+    n: &Node,
+    mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Option<Node>, E> {
+    let NodeKind::Text(t) = &n.kind else { return Ok(None) };
     let resolved = doc.map(|doc| doc.inline_resolved(t));
     let t = resolved.as_deref().unwrap_or(t);
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -879,7 +888,7 @@ fn outline_text_art(doc: Option<&Document>, n: &Node, mut place_inline: impl FnM
             let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
             let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
             let xf = t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol);
-            children.extend(place_inline(&symbol.art, xf));
+            children.extend(place_inline(&symbol.art, xf)?);
         }
     }
     if !all.elements().is_empty() && !above.is_empty() {
@@ -887,7 +896,7 @@ fn outline_text_art(doc: Option<&Document>, n: &Node, mut place_inline: impl FnM
     }
     let mut g = Node::group(n.id, children);
     g.extras_mut().type_outlines = true;
-    Some(g)
+    Ok(Some(g))
 }
 
 /// `art` with `id` for it and all its members, as the other pieces of outlined type have the type's
@@ -1579,8 +1588,8 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
 /// Map every path under `art` (and its gradients), and every path in the art of the linked opacity
 /// masks of the objects under it, through the projective map `h`, curves split finely enough to
 /// follow it. The type and live objects in the art of those masks are outlined and evaluated
-/// first ([`outlined_members`], with the symbols of `doc`).
-fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
+/// first, using the symbols of `doc`.
+pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
     project_art(art, h, doc, false);
 }
 

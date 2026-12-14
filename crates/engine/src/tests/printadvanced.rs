@@ -1,12 +1,16 @@
 //! File → Print › Advanced: simulated overprints print what Overprint Preview shows, Print as
 //! Bitmap prints images of the art, and a flattener preset flattens transparency first.
 
-use craft_geom::Rect;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, CharStyle, Document, InlineArt, Node, NodeKind, PerspectiveAttachment, Symbol, TextObject, TextRun, cancel};
 use vectorcraft_pdf::PrintSettings;
 use vectorcraft_render::{RenderOptions, Renderer};
 
+use crate::cmd::printadvanced::outline_simulated_characters;
 use crate::*;
 
 /// A 200 × 100 CMYK document: a cyan square under a yellow one whose fill overprints, and a
@@ -492,4 +496,158 @@ fn print_as_bitmap_honours_rich_black() {
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     let rich = centre(&crate::cmd::printadvanced::prepare("file.print", doc(&s), &set, &saved, true).unwrap().unwrap());
     assert_eq!(rich, [0, 0, 0, 255], "rich: RGB black");
+}
+
+fn text(doc: &mut Document, overprints: bool, inlines: &[&str]) -> Node {
+    let style = CharStyle { size: 24.0, overprint_fill: overprints, ..Default::default() };
+    let mut text = TextObject::point(Point::new(10.0, 28.0), "H", style);
+    text.runs.extend(inlines.iter().map(|name| TextRun::inline(InlineArt::new(*name), CharStyle::default())));
+    Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+}
+
+fn patch(doc: &mut Document, name: &str, color: Color, rect: Rect) -> Node {
+    let mut node = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    node.name = Some(name.to_string());
+    node
+}
+
+fn define(doc: &mut Document, name: &str, art: Node) {
+    doc.symbols.push(Symbol { name: name.to_string(), art: Arc::new(art), dynamic: false });
+}
+
+fn insert(doc: &mut Document, node: Node) {
+    doc.insert(doc.default_layer(), usize::MAX, node).unwrap();
+}
+
+fn named<'a>(root: &'a Node, name: &str) -> Option<&'a Node> {
+    let mut found = None;
+    root.walk(&mut |node| {
+        if node.name.as_deref() == Some(name) {
+            found = Some(node);
+        }
+    });
+    found
+}
+
+fn instance(doc: &mut Document, name: &str, symbol: &str, xf: Affine) -> Node {
+    let mut node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.to_string(), xf });
+    node.name = Some(name.to_string());
+    node
+}
+
+#[test]
+fn simulated_character_outlines_use_each_placement_depth() {
+    let mut doc = Document::new(300.0, 100.0);
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let fifth = patch(&mut doc, "Fifth", Color::BLACK, rect);
+    define(&mut doc, "S5", fifth);
+    let fourth = patch(&mut doc, "Fourth", Color::BLACK, rect);
+    let carrier = text(&mut doc, false, &["S5"]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(fourth), Arc::new(carrier)]);
+    define(&mut doc, "S4", art);
+    for (name, child, overprints) in [("S3", "S4", false), ("S2", "S3", false), ("S1", "S2", true)] {
+        let art = text(&mut doc, overprints, &[child]);
+        define(&mut doc, name, art);
+    }
+    let inline = text(&mut doc, false, &["S1"]);
+    insert(&mut doc, inline);
+    let ordinary = instance(&mut doc, "Ordinary", "S1", Affine::translate((150.0, 0.0)));
+    insert(&mut doc, ordinary);
+    let definitions = doc.symbols.clone();
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let art = doc.layers[0].children().unwrap();
+    assert!(named(&art[0], "Fourth").is_some(), "the fourth inline draws");
+    assert!(named(&art[0], "Fifth").is_none(), "the fifth inline is outside the limit");
+    assert!(named(&art[1], "Fifth").is_some(), "an ordinary instance has one fewer enclosing inline");
+    assert_eq!(doc.symbols, definitions);
+}
+
+#[test]
+fn simulated_character_outlines_bound_fanout_and_stop_when_cancelled() {
+    let mut doc = Document::new(300.0, 100.0);
+    let dot = patch(&mut doc, "Dot", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+    define(&mut doc, "Dot", dot);
+    let row = text(&mut doc, false, &["Dot"; 4]);
+    define(&mut doc, "Row", row);
+    let grid = text(&mut doc, false, &["Row"; 4]);
+    define(&mut doc, "Grid", grid);
+    let carrier = text(&mut doc, true, &["Grid"; 4]);
+    insert(&mut doc, carrier);
+    let original = doc.clone();
+
+    let mut ample = doc.clone();
+    outline_simulated_characters("file.print", &mut ample, 100).unwrap();
+    assert!(named(&ample.layers[0], "Dot").is_some());
+
+    let over_limit = outline_simulated_characters("file.print", &mut doc, 20);
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    let mut cancelled_doc = original.clone();
+    let stopped = cancel::scope(&token, None, || outline_simulated_characters("file.print", &mut cancelled_doc, 100));
+    let refused = over_limit.as_ref().is_err_and(|error| error.to_string().contains("print artwork limit"));
+    let cancelled = matches!(stopped, Err(EngineError::Cancelled));
+    assert!(refused && cancelled, "fan-out result: {over_limit:?}, cancelled result: {stopped:?}");
+    assert!(doc == original && cancelled_doc == original, "failure leaves the source intact");
+}
+
+fn attach_projection(node: &mut Node, projection: [f64; 9]) {
+    node.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection), ..Default::default() }));
+}
+
+#[test]
+fn simulated_character_outlines_project_placed_glyphs_and_instances() {
+    let mut doc = Document::new(300.0, 100.0);
+    let mut glyph = text(&mut doc, true, &[]);
+    glyph.name = Some("Glyph".into());
+    let shape = patch(&mut doc, "Chip", Color::BLACK, Rect::new(10.0, 30.0, 20.0, 40.0));
+    define(&mut doc, "Chip", shape);
+    let chip = instance(&mut doc, "Instance", "Chip", Affine::IDENTITY);
+    let projection = Homography([[1.0, 0.0, 25.0], [0.0, 1.0, 0.0], [0.003, 0.0, 1.0]]).to_array();
+    let mut projected_glyph = glyph.clone();
+    attach_projection(&mut projected_glyph, projection);
+    let mut projected_chip = chip.clone();
+    attach_projection(&mut projected_chip, projection);
+    for (name, glyph, chip) in [("Flat", glyph, chip), ("Projected", projected_glyph, projected_chip)] {
+        let frame = patch(&mut doc, "Frame", Color::WHITE, Rect::new(0.0, 0.0, 80.0, 60.0));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(glyph), Arc::new(chip)]);
+        define(&mut doc, name, art);
+        let mut carrier = text(&mut doc, false, &[name]);
+        carrier.name = Some(name.to_string());
+        insert(&mut doc, carrier);
+    }
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let shift = |name| {
+        let center = |carrier| {
+            let carrier = named(&doc.layers[0], carrier).unwrap();
+            named(carrier, name).unwrap().geometric_bounds().unwrap().center()
+        };
+        center("Projected").x - center("Flat").x
+    };
+    let (glyph, instance) = (shift("Glyph"), shift("Chip"));
+    assert!(glyph > 1.0 && instance > 1.0, "perspective shifts the glyph ({glyph}) and instance ({instance})");
+}
+
+#[test]
+fn simulated_character_outlines_keep_nested_instance_stains() {
+    let mut doc = Document::new(300.0, 100.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let chip = patch(&mut doc, "Chip", blue, Rect::new(0.0, 0.0, 12.0, 12.0));
+    define(&mut doc, "Chip", chip);
+    let mut stained = instance(&mut doc, "Stained", "Chip", Affine::IDENTITY);
+    stained.appearance.set_fill(Paint::solid(red));
+    let plain = instance(&mut doc, "Plain", "Chip", Affine::translate((15.0, 0.0)));
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(stained), Arc::new(plain)]);
+    define(&mut doc, "Swatches", art);
+    let carrier = text(&mut doc, true, &["Swatches"]);
+    insert(&mut doc, carrier);
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    for (name, ink) in [("Stained", red), ("Plain", blue)] {
+        let placed = named(&doc.layers[0], name).unwrap();
+        let chip = named(placed, "Chip").unwrap();
+        assert_eq!(chip.appearance.fill().unwrap().paint.color(), Some(ink), "{name} printed ink");
+    }
 }
