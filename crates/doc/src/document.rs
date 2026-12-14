@@ -181,10 +181,12 @@ impl Document {
 
     /// Omits removed objects' assignments when writing the native document.
     pub fn prune_svg_source_ids(&mut self) {
-        let gone: std::collections::BTreeSet<_> =
-            self.svg_source_ids.iter().map(|entry| entry.node).filter(|node| self.node(*node).is_none()).collect();
-        if !gone.is_empty() {
-            self.svg_source_ids.retain(|entry| !gone.contains(&entry.node));
+        if self.svg_source_ids.is_empty() {
+            return;
+        }
+        let live = self.index_paths(self.svg_source_ids.iter().map(|entry| entry.node));
+        if live.len() != self.svg_source_ids.len() {
+            self.svg_source_ids.retain(|entry| live.contains_key(&entry.node));
         }
     }
 
