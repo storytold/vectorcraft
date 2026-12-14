@@ -407,8 +407,8 @@ impl Node {
         self.geometric(None)
     }
 
-    /// [`Node::geometric_bounds`] with each symbol instance measured as its transform applied to
-    /// its symbol's art box from `symbols`. An instance is measured as the square when its symbol
+    /// [`Node::geometric_bounds`] with each symbol instance measured by its artwork from `symbols`.
+    /// An instance is measured as the square when its symbol
     /// is missing, when its symbol or a symbol nested in its art holds an instance of itself, and
     /// when symbols nest 32 deep in its art.
     pub fn geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
@@ -462,8 +462,11 @@ impl Node {
             }
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
-                self.projected(Some(xf.transform_rect_bbox(art)))
+                let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
+                    let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
+                    xf.transform_rect_bbox(art)
+                });
+                self.projected(Some(bounds))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),

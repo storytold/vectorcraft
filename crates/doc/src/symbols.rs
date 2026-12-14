@@ -24,6 +24,9 @@ const MAX_DEPTH: usize = 32;
 /// holding instances: past it, an estimate stands in ([`SymbolBoxes::effects_reach`]).
 const MAX_REACHES: usize = 4096;
 
+/// Distinct transformed symbol measurements within one query.
+const MAX_GEOMETRIC_PLACEMENTS: usize = 4096;
+
 /// A symbol's name and the bits of the linear part of a transform that places its art.
 type Placing = (String, [u64; 4]);
 
@@ -92,6 +95,8 @@ pub struct SymbolBoxes<'a> {
     unplaced: RefCell<HashMap<String, f64>>,
     /// How many times [`Self::measure_art`] has run a measure on symbol art ([`Self::art_measured`]).
     runs: Cell<usize>,
+    /// Geometric bounds of symbol art placed by the linear part of its transform.
+    geometric_placements: RefCell<HashMap<Placing, Option<Rect>>>,
     /// The boxes [`Self::sliced_visual`] has measured, by symbol name and the bits of the linear
     /// part of the transform that placed the art.
     sliced: RefCell<HashMap<Placing, Option<Rect>>>,
@@ -251,6 +256,7 @@ impl Document {
             farthest: RefCell::default(),
             unplaced: RefCell::default(),
             runs: Cell::new(0),
+            geometric_placements: RefCell::default(),
             sliced: RefCell::default(),
             sliced_placed: Cell::new(0),
             sliced_most: MAX_SYMBOL_NODES,
@@ -466,6 +472,34 @@ impl<'a> SymbolBoxes<'a> {
     /// the symbol are then measured by [`SYMBOL_SQUARE`].
     pub fn art_bounds(&self, name: &str) -> Option<Rect> {
         self.art(name).map(|a| a.geometric)
+    }
+
+    /// Measure the symbol's transformed artwork when its axes are oblique to the measuring axes.
+    /// Reuse measurements for nested placements, with art boxes as the fallback past the limit.
+    pub(crate) fn placed_geometric(&self, name: &str, xf: Affine) -> Option<Rect> {
+        let [a, b, c, d, e, f] = xf.as_coeffs();
+        if self.quick.get() || (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0) {
+            return None;
+        }
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        let cached = self.geometric_placements.borrow().get(&key).copied();
+        let bounds = match cached {
+            Some(bounds) => bounds,
+            None => {
+                {
+                    let mut placements = self.geometric_placements.borrow_mut();
+                    if placements.len() >= MAX_GEOMETRIC_PLACEMENTS {
+                        return None;
+                    }
+                    placements.insert(key.clone(), None);
+                }
+                let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+                let bounds = self.measure_art(name, |art| art.bounds_in(self, linear, false)).flatten();
+                self.geometric_placements.borrow_mut().insert(key, bounds);
+                bounds
+            }
+        };
+        bounds.map(|rect| Affine::translate((e, f)).transform_rect_bbox(rect))
     }
 
     /// Whether the art of the symbol named `name`, or of a symbol an instance in it shows, has a

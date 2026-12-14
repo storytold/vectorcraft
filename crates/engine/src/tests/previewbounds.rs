@@ -945,6 +945,63 @@ fn page_bounds_can_scale_an_unlinked_axis_made_only_by_a_stroke() {
 }
 
 #[test]
+fn a_fixed_linked_stroke_axis_cannot_resize_the_other_axis() {
+    let mut s = session();
+    let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    let before = s.transform_bounds(&[id]).unwrap();
+    let mut params = json!({"basis": "page", "width": 20, "proportional": true, "strokes": false});
+    let error = s.execute("object.setBounds", &params).unwrap_err().to_string();
+    assert!(error.contains("linked width cannot change"), "{error}");
+    assert!(close(s.transform_bounds(&[id]).unwrap(), before));
+
+    params["strokes"] = json!(true);
+    run(&mut s, "object.setBounds", params);
+    let fitted = s.transform_bounds(&[id]).unwrap();
+    assert!((fitted.width() - 20.0).abs() < 1e-6 && (fitted.height() - 200.0).abs() < 1e-6, "{fitted:?}");
+}
+
+#[test]
+fn page_preview_clamps_mirrored_width_unless_numeric_sizing_opts_out() {
+    for proportional in [false, true] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 100.0, 0.0);
+        preview(&mut s, false);
+        for (clamp, expected) in [(true, 0.01), (false, 0.001)] {
+            let params = json!({"basis": "page", "width": -0.001, "proportional": proportional, "clampPreview": clamp});
+            s.begin_interaction("Set Bounds").unwrap();
+            s.preview("object.setBounds", &params).unwrap();
+            let fitted = s.transform_bounds(&[id]).unwrap();
+            assert!((fitted.width() - expected).abs() < 1e-7, "{params:?}: {fitted:?}");
+            s.cancel_interaction().unwrap();
+        }
+    }
+}
+
+#[test]
+fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
+    let mut s = session();
+    let anchors = json!([{"x": 0, "y": 0}, {"x": 100, "y": 0}, {"x": 0, "y": 100}]);
+    run(&mut s, "path.create", json!({"anchors": anchors, "closed": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Triangle"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.transform", json!({"matrix": Affine::rotate(std::f64::consts::FRAC_PI_4).as_coeffs()}));
+    preview(&mut s, false);
+    let initial = s.transform_bounds(&[id]).unwrap();
+    assert!((initial.height() - 100.0 / 2.0_f64.sqrt()).abs() < 1e-6, "{initial:?}");
+
+    run(&mut s, "object.setBounds", json!({"basis": "page", "height": 100}));
+    let measured = s.transform_bounds(&[id]).unwrap();
+    assert!((measured.height() - 100.0).abs() < 1e-6, "{measured:?}");
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::SymbolInstance { symbol, xf } = &doc.node(id).unwrap().kind else { panic!("expected a symbol instance") };
+    let symbols = doc.symbol_boxes();
+    let actual = symbols.measure_art(symbol, |art| art.bounds_in(&symbols, *xf, false)).flatten().unwrap();
+    assert!(close(measured, actual), "{measured:?} versus {actual:?}");
+}
+
+#[test]
 fn default_box_size_keeps_the_geometrically_empty_axis_fixed() {
     let mut s = session();
     let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));

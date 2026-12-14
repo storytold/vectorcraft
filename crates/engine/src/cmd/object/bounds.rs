@@ -328,8 +328,13 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let linked_axis = if page && proportional {
         let requested = |axis: usize| given(p, keys[axis]);
         let has_size = |axis: usize| current[axis] > 1e-9;
-        let can_scale = |axis: usize| geometric_size[axis] > 1e-9 || strokes && scaling_margins[axis] > 1e-9;
-        (0..2).find(|&axis| requested(axis) && has_size(axis)).or_else(|| (0..2).find(|&axis| requested(axis))).filter(|&axis| can_scale(axis))
+        let axis = (0..2).find(|&axis| requested(axis) && has_size(axis)).or_else(|| (0..2).find(|&axis| requested(axis)));
+        if let Some(axis) = axis
+            && !scalable_axis(axis)
+        {
+            return Err(bad("object.setBounds", format!("the linked {} cannot change with the current scaling options", keys[axis])));
+        }
+        axis
     } else {
         None
     };
@@ -441,7 +446,14 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         }
     };
     // Apply the preview minimum to both axes of a linked scale, even if one has no geometry.
-    let keep = |s: f64, axis| if (linked_axis.is_some() || scalable_axis(axis)) && (0.0..least).contains(&s) { least } else { s };
+    let keep = |s: f64, axis| {
+        let magnitude = if page { s.abs() } else { s };
+        if (linked_axis.is_some() || scalable_axis(axis)) && (0.0..least).contains(&magnitude) {
+            if page { least.copysign(s) } else { least }
+        } else {
+            s
+        }
+    };
     let (kx, ky) = (keep(sx, 0), keep(sy, 1));
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
     let new_rp = if (kx, ky) == (sx, sy) {
