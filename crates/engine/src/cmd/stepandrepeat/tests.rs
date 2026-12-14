@@ -313,6 +313,33 @@ fn alternating_tapered_contours_nest_with_the_requested_clearance() {
 }
 
 #[test]
+fn contour_spacing_rejects_an_enveloped_path_before_copying_but_allows_groups() {
+    let (mut s, cut) = setup();
+    let art = s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let params = json!({"spacing": "contour", "cutId": cut, "columns": 2, "gap": 15});
+    assert_eq!(s.execute(CMD, &params).unwrap()["count"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap();
+    for (index, y) in [(1, 0), (3, 30)] {
+        s.execute("object.envelope.setMeshPoint", &json!({"id": envelope, "index": index, "x": 100, "y": y})).unwrap();
+    }
+    let (left, _, right, _) = bounds(&s, envelope);
+    assert!(right - left > 65.0, "the deformed contour is wider than the undeformed pitch");
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_steps(&s);
+    let err = s.execute(CMD, &params).unwrap_err();
+    assert!(err.to_string().contains("expand the envelope before measuring contour spacing"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), undo);
+}
+
+#[test]
 fn contour_spacing_requires_a_closed_path_and_nonnegative_gaps() {
     let (mut s, cut) = setup();
     let before = s.doc().unwrap().doc.clone();
