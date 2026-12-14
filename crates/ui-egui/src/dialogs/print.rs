@@ -151,8 +151,44 @@ struct Open {
 type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
-/// the output and color settings, as JSON.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>);
+/// the output and color settings, as JSON, plus the sheet's pixel orientation.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, PixelOrder);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PixelOrder {
+    swap_axes: bool,
+    reverse_x: bool,
+    reverse_y: bool,
+}
+
+impl PixelOrder {
+    /// Paper turns and mirrors only permute the axes. Placement and scale are already in the image's page box.
+    fn from_transform(a: f64, b: f64, c: f64, d: f64) -> Self {
+        if a.abs() >= b.abs() {
+            Self { swap_axes: false, reverse_x: a < 0.0, reverse_y: d < 0.0 }
+        } else {
+            Self { swap_axes: true, reverse_x: c < 0.0, reverse_y: b < 0.0 }
+        }
+    }
+
+    fn apply(self, image: egui::ColorImage) -> egui::ColorImage {
+        if self == Self::default() {
+            return image;
+        }
+        let [width, height] = image.size;
+        let [new_width, new_height] = if self.swap_axes { [height, width] } else { [width, height] };
+        let mut pixels = vec![egui::Color32::TRANSPARENT; image.pixels.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let (column, row) = if self.swap_axes { (y, x) } else { (x, y) };
+                let column = if self.reverse_x { new_width - 1 - column } else { column };
+                let row = if self.reverse_y { new_height - 1 - row } else { row };
+                pixels[row * new_width + column] = image.pixels[y * width + x];
+            }
+        }
+        egui::ColorImage::new([new_width, new_height], pixels)
+    }
+}
 
 /// What the pump took from the dialog this pass.
 struct Drained {
@@ -1174,7 +1210,8 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let texture = art_texture(app, open, layers, area, plate)?;
+    let order = PixelOrder::from_transform(a, b, c, d);
+    let texture = art_texture(app, open, layers, area, plate, order)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1250,6 +1287,7 @@ fn art_texture(
     layers: PrintLayers,
     area: DRect,
     plate: Option<(PrintSettings, &str)>,
+    order: PixelOrder,
 ) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
     // A plate also changes with the output and color settings it is separated with.
@@ -1257,13 +1295,13 @@ fn art_texture(
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated);
+    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)));
+    let image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
@@ -1807,6 +1845,42 @@ mod plate_cache_tests {
     use vectorcraft_engine::Session;
 
     #[test]
+    fn asymmetric_print_preview_art_follows_the_page_transform() {
+        use craft::print::ui::SheetContent;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 60})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#e00000", "ids": [id]})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let mut images = std::collections::HashMap::new();
+        for (name, orientation, emulsion, transverse, (u, v)) in [
+            ("normal", "portrait", "up", false, (0.2, 1.0 / 3.0)),
+            ("emulsion down", "portrait", "down", false, (0.8, 1.0 / 3.0)),
+            ("flipped", "portraitFlipped", "up", false, (0.8, 2.0 / 3.0)),
+            ("transverse", "portrait", "up", true, (2.0 / 3.0, 0.2)),
+            ("mirrored transverse", "portrait", "down", true, (2.0 / 3.0, 0.8)),
+        ] {
+            let settings = json!({"autoRotate": false, "orientation": orientation, "transverse": transverse, "output": {"emulsion": emulsion}});
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
+            let SheetContent::Image { picture, .. } = sheet.content else { panic!("the preview shows a picture") };
+            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+            for (id, deltas) in &delta.set {
+                if let Some(last) = deltas.last() {
+                    images.insert(*id, last.image.clone());
+                }
+            }
+            delta.clear();
+            let egui::ImageData::Color(image) = &images[&picture.id];
+            let [width, height] = image.size;
+            let pixel = image.pixels[(v * height as f64) as usize * width + (u * width as f64) as usize];
+            assert!(pixel.r() > 160 && pixel.g() < 50 && pixel.b() < 50, "{name}: the red patch follows the page transform, got {pixel:?}");
+        }
+    }
+
+    #[test]
     fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1815,26 +1889,29 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), PixelOrder::default()).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), PixelOrder::default()).unwrap().id();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), PixelOrder::default()).unwrap().id();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), PixelOrder::default()).unwrap().id();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), PixelOrder::default()).unwrap().id();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, PixelOrder::default()).unwrap().id();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
         assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), PixelOrder::default()).is_none(),
             "no context cannot upload a new plate"
         );
         app.session = Session::new();
-        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, None, PixelOrder::default()).is_none(),
+            "no document cannot reuse stale art"
+        );
     }
 }
 
