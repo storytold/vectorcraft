@@ -131,6 +131,7 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
             _ => [false, true, true],
         };
         let before = expanded;
+        let direction = title.trim_end_matches([':', '：']);
         let mut changed = false;
         for &(path, label, depth) in TREE {
             let in_fill = path.starts_with("/appearance/fill/");
@@ -144,7 +145,7 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
             Grid::new(ROW_COLUMNS).indent(depth).fill_width().show(ui, |ui, _| {
                 if let Some(index) = group {
                     let output = Disclosure::new(Bind::given(expanded[index])).id_salt((key, path, "disclosure")).show(ui);
-                    output.response().clone().accessible_name(format!("{title} {label} {}", tl!("Options")));
+                    output.response().clone().accessible_name(format!("{label} {}, {direction}", tl!("Options")));
                     if let Some(&open) = output.value() {
                         expanded[index] = open;
                     }
@@ -152,11 +153,11 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
                     empty_cell(ui);
                 }
                 let name = if in_fill {
-                    format!("{title} {} {label}", tl!("Focal Fill"))
+                    format!("{label}, {}, {direction}", tl!("Focal Fill"))
                 } else if in_stroke {
-                    format!("{title} {} {label}", tl!("Focal Stroke"))
+                    format!("{label}, {}, {direction}", tl!("Focal Stroke"))
                 } else {
-                    format!("{title} {label}")
+                    format!("{label}, {direction}")
                 };
                 changed |= option_checkbox(ui, node, (key, path), label, name);
             });
@@ -229,7 +230,7 @@ mod tests {
         assert!(labels(&h.output().shapes, "Dash Pattern").is_empty(), "Appearance starts closed");
         assert_eq!(labels(&h.output().shapes, "Character Style").len(), 2);
 
-        h.get_by_label("Eyedropper Picks Up: Appearance Options").click();
+        h.get_by_label("Appearance Options, Eyedropper Picks Up").click();
         h.run_steps(2);
         let dash = labels(&h.output().shapes, "Dash Pattern");
         assert_eq!(dash.len(), 1, "only Picks Up opened");
@@ -239,16 +240,16 @@ mod tests {
         assert_eq!(labels(&h.output().shapes, "Miter Limit").len(), 1);
         assert!(dash[0].left() > labels(&h.output().shapes, "Focal Stroke")[0].left());
 
-        h.get_by_label("Eyedropper Applies: Appearance Options").click();
+        h.get_by_label("Appearance Options, Eyedropper Applies").click();
         h.run_steps(2);
         assert_eq!(labels(&h.output().shapes, "Dash Pattern").len(), 2);
-        h.get_by_label("Eyedropper Applies: Focal Stroke Options").click();
+        h.get_by_label("Focal Stroke Options, Eyedropper Applies").click();
         h.run_steps(2);
         assert_eq!(labels(&h.output().shapes, "Dash Pattern").len(), 1, "only the Applies stroke group closed");
 
-        h.get_by_label("Eyedropper Applies: Focal Stroke").click();
+        h.get_by_label("Focal Stroke, Eyedropper Applies").click();
         h.run_steps(2);
-        h.get_by_label("Eyedropper Picks Up: Focal Stroke Dash Pattern").click();
+        h.get_by_label("Dash Pattern, Focal Stroke, Eyedropper Picks Up").click();
         h.run_steps(2);
         h.get_by_label("OK").click();
         h.run_steps(3);
@@ -259,9 +260,9 @@ mod tests {
         open(h.state_mut());
         h.run_steps(2);
         assert!(labels(&h.output().shapes, "Dash Pattern").is_empty());
-        h.get_by_label("Eyedropper Applies: Appearance Options").click();
+        h.get_by_label("Appearance Options, Eyedropper Applies").click();
         h.run_steps(2);
-        h.get_by_label("Eyedropper Applies: Focal Stroke").click();
+        h.get_by_label("Focal Stroke, Eyedropper Applies").click();
         h.run_steps(2);
         h.get_by_label("Cancel").click();
         h.run_steps(3);
