@@ -261,7 +261,8 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
 }
 
 /// Reads one reply into `buf` after the `len` bytes of it already read: until its ETX, until `buf`
-/// is full, or until a read times out. The length read so far. A cancel is seen before each read.
+/// is full, or until a read times out. Returns the length read so far. Checks for cancellation
+/// before and after each read.
 fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize, control: &Control) -> Result<usize, SendError> {
     while let Some(rest) = buf.get_mut(len..).filter(|rest| !rest.is_empty()) {
         if control.canceled() {
