@@ -19650,13 +19650,15 @@ what `object.blend.options` set with no blend selected (`object.blend.info` read
 else Smooth Color and Align to Page. Smooth Color counts the steps between each pair of keys on its own, from the
 keys' colors and visible bounds rather than along the spine. The counts below are VectorCraft's own values. The
 colors compared are each key's solid fill and stroke, the fills and strokes of two text objects' runs at the same fraction of their characters, and
-those of two groups' members paired in order. When they differ, the count is 255 times the largest change of one
+those of two groups' members paired in order. For a single point paired with a path or compound path that is not one, they are the
+point's own fills and strokes and the ones they replace, so a gradient the point only takes from the other key is not
+compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
 their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
 per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
 and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
-key holds a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
+compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
@@ -19671,7 +19673,8 @@ lie between the keys'; on an edited or replaced spine each step sits on the spin
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
-`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
+`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. So does a
+zero-size live rectangle paired with one that is not zero-size. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
 among the objects takes the others in as more key objects, keeping its options, name, transparency and whether it
@@ -19778,14 +19781,20 @@ A turned key's contours all reverse. A step takes its arrowheads from the first 
 halfway through the color transition and from the second after it, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
-kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
-path), and type, symbol instances and
+kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). When
+both keys are paths or compound paths and either one is a single point (a one-click path or a zero-size rectangle), the
+steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
+rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
+painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
+and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
+one group has grow out of the other's centre), compound paths stay compound paths unless one key is a single point (a step of
+one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
