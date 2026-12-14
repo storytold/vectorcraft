@@ -274,6 +274,20 @@ impl StrokeLayer {
         let p = (profile_t + start).rem_euclid(1.0);
         if p >= 1.0 - 1e-12 { 0.0 } else { p }
     }
+    /// (left, right) factors of `profile` at subpath fraction `path_t`. At a closed subpath's
+    /// shifted seam that is the wider of the one-sided widths the outline draws either side of it
+    /// (the profile's end coming in, its start going out), not an end point neither side uses.
+    pub fn profile_width_at(&self, profile: &WidthProfile, path_t: f64, closed: bool) -> (f64, f64) {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        if start != 0.0 {
+            let u = (path_t - start).rem_euclid(1.0);
+            if u <= 1e-9 || u >= 1.0 - 1e-9 {
+                let ((bl, br), (al, ar)) = (profile.around(1.0).0, profile.around(0.0).1);
+                return (bl.max(al), br.max(ar));
+            }
+        }
+        profile.at(self.profile_t(path_t, closed))
+    }
     /// The stroke's body across a path that is `closed` or open: how far it reaches from the path
     /// at full width (half the weight centred; the whole weight on one side when aligned inside or
     /// outside a closed path, which open paths ignore), and for aligned strokes which side it

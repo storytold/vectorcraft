@@ -341,14 +341,21 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
             // A closed subpath starts after the fan of its first corner and ends with it.
             out.extend(ribs.into_iter().skip(skip));
         } else if before != after {
-            // Partition any sharp-corner fan between `before` and `after` at the middle rib so
-            // adjacent slices/meshes keep the exact corner geometry without overlapping triangles,
-            // while straight segments (1 rib) still emit coincident pre- and post-step ribs.
+            // A width step at a turn: the outline draws the whole join at the width before it and
+            // again at the width after it, so the wider of the two paints the corner's fan. The
+            // straight slices either side keep their own bands through coincident ribs at the
+            // fan's ends (a straight turn is just those two ribs).
             let pre = lay.turn(pts[v], din, dout, reach(v), t, before);
             let post = lay.turn(pts[v], din, dout, reach(v), t, after);
-            let mid = pre.len() / 2;
-            out.extend(pre.into_iter().take(mid + 1));
-            out.extend(post.into_iter().skip(mid));
+            if pre.len() > 1 {
+                let join = (before.0.max(after.0), before.1.max(after.1));
+                out.extend(pre.first().copied());
+                out.extend(lay.turn(pts[v], din, dout, reach(v), t, join));
+                out.extend(post.last().copied());
+            } else {
+                out.extend(pre);
+                out.extend(post);
+            }
         } else {
             out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
         }

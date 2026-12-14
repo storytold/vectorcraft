@@ -1541,5 +1541,19 @@ mod tests {
         // Just before t = 0.25 (at x = 95, y = 0) width approaches 1.0 (half = 5 pt); just after (x = 100, y = 5) it starts near 0.
         assert!(dash_out.contains(Point::new(95.0, -4.0)), "wide tail before shifted seam: {dash_out:?}");
         assert!(!dash_out.contains(Point::new(104.0, 5.0)), "tapered start after shifted seam: {dash_out:?}");
+
+        // A dot on the shifted seam takes the widths drawn either side of it, not an unused end point.
+        let mut dotted = capped(LineCap::Round);
+        dotted.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
+        dotted.profile_start = 0.125;
+        let dot_at = |points: Vec<(f64, f64, f64)>| {
+            let mut st = dotted.clone();
+            st.profile = Some(WidthProfile { points });
+            super::super::line_outline(&sq, &st, 10.0, 0.01).contains(Point::new(50.0, -3.0))
+        };
+        assert!(!dot_at(vec![(0.0, 1.0, 1.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]), "no dot from the unused first width");
+        assert!(dot_at(vec![(0.0, 0.0, 0.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]), "a wide outgoing seam still draws its dot");
+        assert!(dot_at(vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]), "a wide incoming seam still draws its dot");
+        assert!(!dot_at(vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 1.0)]), "no dot from the unused last width");
     }
 }

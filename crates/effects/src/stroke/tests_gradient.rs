@@ -249,6 +249,23 @@ fn slices_cover_everything_the_stroke_paints() {
     assert!((param(&sl_round, Point::new(48.0, -25.0)).unwrap() - 0.25).abs() < 0.05);
 }
 
+/// A shifted seam on a round corner: the join the incoming width paints keeps an Across band
+/// that wide, not the zero-width band after the step.
+#[test]
+fn across_spans_a_round_join_painted_before_a_seam_step() {
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    let mut st = stroke(10.0, StrokeGradientMode::Across);
+    st.join = LineJoin::Round;
+    st.profile = Some(WidthProfile::taper_start());
+    st.profile_start = 0.25;
+    assert_covered(&sq, &st);
+    let sl = slices(&sq, &st);
+    // (103, -1) is about 3.2 pt out on the left (outer) side of the corner: about 0.18 across.
+    let got = param(&sl, Point::new(103.0, -1.0)).unwrap();
+    assert!(got > 0.05 && got < 0.45, "across the painted join: {got}");
+    assert_eq!(sl.iter().filter(|s| s.shape.contains(Point::new(103.0, -1.0))).count(), 1, "join slices must not overlap");
+}
+
 #[test]
 fn meshes_colour_the_stroke_as_the_slices_do() {
     let g = Gradient::default();

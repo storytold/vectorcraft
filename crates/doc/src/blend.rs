@@ -516,6 +516,15 @@ pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
     let tf = t as f32;
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
+    // An open key's strokes ignore their `profile_start`; a copy of them must not carry that
+    // dormant offset onto steps whose contours close.
+    if (if t < 0.5 { closure.0 } else { closure.1 }) == StrokeClosure::Open {
+        for it in &mut out.items {
+            if let AppearanceItem::Stroke(s) = it {
+                s.profile_start = 0.0;
+            }
+        }
+    }
     let same = a.items.len() == b.items.len()
         && a.items.iter().zip(&b.items).all(|(x, y)| {
             matches!((x, y), (AppearanceItem::Fill(_), AppearanceItem::Fill(_)) | (AppearanceItem::Stroke(_), AppearanceItem::Stroke(_)))
@@ -4888,6 +4897,24 @@ mod tests {
         let open_to_sq = stroke(&Lerp::new(&open_uniform, &sq_shifted, (Some(0), Some(0))).at(0.5));
         assert_eq!(open_to_sq.profile_start, 0.0);
         assert!((open_to_sq.profile.as_ref().unwrap().at(0.1875).0 - 0.96875).abs() < 2e-3);
+    }
+
+    #[test]
+    fn a_copied_open_key_stroke_drops_its_dormant_profile_start() {
+        let unstroked = Appearance::default();
+        let mut offset = Appearance::default();
+        offset.set_stroke(Paint::solid(Color::BLACK));
+        if let Some(s) = offset.stroke_mut() {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.125;
+        }
+        let start = |ap: &Appearance| ap.stroke().map_or(f64::NAN, |s| s.profile_start);
+        // Only the open key has a stroke: the step copies it, without the offset it ignored.
+        let copied = lerp_appearance_with_closure(&unstroked, &offset, 0.75, (StrokeClosure::Closed, StrokeClosure::Open));
+        assert_eq!(start(&copied), 0.0);
+        // A mixed key's closed contours use theirs, so it stays.
+        let mixed = lerp_appearance_with_closure(&unstroked, &offset, 0.75, (StrokeClosure::Closed, StrokeClosure::Mixed));
+        assert!((start(&mixed) - 0.125).abs() < 1e-12);
     }
 
     #[test]
