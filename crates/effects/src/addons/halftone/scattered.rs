@@ -9,8 +9,8 @@
 //! dots come close, the sum between them joins them with a rounded neck. The bells of small dots are
 //! narrow, so light tones keep round dots; the spread sets how wide the bells are for their dots'
 //! size and how much the dots' sizes differ ([`Law`]). Where two dots would meet in a point, or
-//! leave a hole too small to stay round, a small dot joins them ([`bridges`]), so every turn of
-//! the outline stays round.
+//! leave a hole too small to stay round, a small dot joins them ([`bridges`]), reducing tight turns in
+//! the outline.
 //!
 //! Everything is placed from the document's origin and the seed, so the same art and settings give
 //! the same dots whatever part of the screen is drawn. Inside this module lengths are in cells.
@@ -1526,12 +1526,12 @@ mod tests {
         }
     }
 
-    /// Large scattered art keeps all four inks in paint order and counts dots from both screen pairs.
+    /// Large scattered art keeps all four inks in paint order and counts dots from every batch.
     #[test]
     fn large_cmyk_art_keeps_all_four_scattered_screens() {
         let cmyk = Halftone { frequency: 288.0, mono: false, ..screen(0.0, 4) };
-        let bounds = Rect::new(0.0, 0.0, 25.01, 25.01);
-        assert!(bounds.area() > 10_000.0 * cmyk.cell().powi(2));
+        let bounds = Rect::new(0.0, 0.0, 60.01, 60.01);
+        assert!(batch_size(bounds, cmyk.cell()) < cmyk.screens().len(), "the four inks must span multiple batches");
         let (region, scale) = cmyk.plan(bounds).unwrap();
         let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
         let s = Samples::new([90u8; 4].repeat(w * hh), (w, hh), region, scale, false, false).unwrap();

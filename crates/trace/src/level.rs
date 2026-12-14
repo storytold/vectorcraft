@@ -19,7 +19,7 @@ pub struct LevelOutline {
     /// The outline goes around a hole of the region, and winds the other way than the region's
     /// outer outlines.
     pub hole: bool,
-    /// A sample of the region next to the outline.
+    /// A grid sample in the region next to the outline, positive in the cut too when present.
     pub sample: (usize, usize),
 }
 
@@ -64,6 +64,10 @@ impl<'a> Level<'a> {
 
     /// The outlines of the region where the field and `cut` are positive, looked for in `squares`
     /// only (each by its top left sample), which must hold every square the outlines cross.
+    /// Each retained component must contain a grid sample positive in both fields. A cap between
+    /// separate field and cut crossings with no such sample is omitted; use a finer grid to
+    /// retain it. The retained region must close inside the grid. An everywhere-positive cut
+    /// preserves the uncut topology.
     /// Zero tolerance keeps the smooth sides as sampled lines.
     pub fn outlines_cut(&self, squares: &[(usize, usize)], cut: Cut, tol: f64) -> Vec<LevelOutline> {
         let (w, h) = (self.w.saturating_sub(1), self.h.saturating_sub(1));
@@ -71,6 +75,9 @@ impl<'a> Level<'a> {
     }
 
     fn fitted(&self, squares: impl Iterator<Item = (usize, usize)>, cut: Option<Cut>, tol: f64) -> Vec<LevelOutline> {
+        if self.w < 2 || self.h < 2 {
+            return Vec::new();
+        }
         let value = |x: usize, y: usize| {
             let f = self.at(x, y) as f32;
             // (The cut is read only where it can matter.)
@@ -543,6 +550,38 @@ mod tests {
         assert!(smooth[0].path.elements().iter().any(|e| matches!(e, PathEl::CurveTo(..))));
         assert!((smooth[0].path.area() - expected.area()).abs() < 1.0);
         assert!(Level::new(&[-1.0; 65], 13, 5).unwrap().outlines(0.0).is_empty());
+    }
+
+    #[test]
+    fn grids_without_squares_do_not_scan_rows_or_read_the_cut() {
+        for (w, h, f) in [(0, usize::MAX, &[][..]), (usize::MAX, 0, &[][..]), (1, 3, &[-1.0; 3][..]), (3, 1, &[-1.0; 3][..])] {
+            let level = Level::new(f, w, h).unwrap();
+            // Fail immediately if fitting tries to consume even an empty row's iterator.
+            let squares = std::iter::from_fn(|| panic!("a grid without squares must not be scanned"));
+            assert!(level.fitted(squares, None, 0.1).is_empty());
+            assert!(level.outlines(0.1).is_empty());
+            assert!(level.outlines_cut(&[(0, 0)], &|_, _| panic!("no cut sample exists"), 0.1).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cut_component_requires_a_shared_positive_sample() {
+        let mut f = [-0.5; 9];
+        f[4] = 0.5;
+        let level = Level::new(&f, 3, 3).unwrap();
+        let squares = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        for tol in [0.0, 0.1] {
+            let original = level.outlines(tol);
+            assert_eq!(original.len(), 1);
+            assert!(original[0].path.area().abs() > 0.0);
+            assert_eq!(level.outlines_cut(&squares, &|_, _| 1.0, tol), original);
+            assert!(level.outlines_cut(&squares, &|x, _| 0.9 - x as f32, tol).is_empty());
+            let retained = level.outlines_cut(&squares, &|x, _| 1.1 - x as f32, tol);
+            assert_eq!(retained.len(), 1);
+            assert!(retained[0].path.area().abs() > 0.0);
+            assert!(retained[0].path.area().abs() < original[0].path.area().abs());
+            assert!(level.outlines_cut(&squares, &|_, _| -1.0, tol).is_empty());
+        }
     }
 
     #[test]
