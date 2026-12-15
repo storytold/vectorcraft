@@ -1794,7 +1794,7 @@ fn a_separations_preview_shows_each_inks_plate() {
         let sheet = &pv["sheets"][index];
         let a: Vec<f64> = sheet["area"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
         let area = craft_geom::Rect::new(a[0], a[1], a[2], a[3]);
-        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())));
+        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())), false);
         let scale = image.size[0] as f64 / area.width();
         [50.0, 150.0].map(|x| {
             let (px, py) = (((x - area.x0) * scale) as usize, ((50.0 - area.y0) * scale) as usize);
@@ -1838,7 +1838,7 @@ fn a_separations_preview_separates_raster_effects() {
     let doc = &s.active().unwrap().doc;
     let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)));
+    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)), false);
     let shadow = |image: &egui::ColorImage| image.pixels[(image.size[1] * 60 / 100) * image.size[0] + image.size[0] * 60 / 100];
     let composite = render(None);
     let p = shadow(&composite);
@@ -1869,8 +1869,9 @@ fn a_separations_preview_preserves_character_overprints() {
         }
         let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
         let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-        let render =
-            |s: &Session, plate: bool| super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")));
+        let render = |s: &Session, plate: bool| {
+            super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")), false)
+        };
         let knockout = render(&s, true);
         let composite = render(&s, false);
         let glyph = knockout.pixels.iter().position(|p| p.r() > 100 && p.r() < 200).expect("the lighter glyph draws over cyan");
