@@ -271,7 +271,7 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
 struct TileDraw<'a> {
     ink: Ink,
     plates: Option<&'a crate::proof::PlateLut>,
-    unseparated: Option<&'a Document>,
+    unseparated: Option<&'a crate::SymbolBoxes<'a>>,
     neutral_marks: bool,
     editor_reference: u8,
     editor_probe: Option<u8>,

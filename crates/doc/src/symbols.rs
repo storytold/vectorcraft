@@ -324,15 +324,14 @@ impl Document {
 
 #[cfg(any(test, feature = "symbol-read-count"))]
 thread_local! {
-    /// How many symbols [`Document::symbol_names`] has read on this thread.
+    /// How many symbol entries name indexing and inline graph validation have read on this thread.
     pub(crate) static SYMBOLS_READ: Cell<usize> = const { Cell::new(0) };
     /// How many art boxes [`SymbolBoxes::art`] has measured on this thread.
     static ART_BOXES_MEASURED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// How many symbols [`Document::symbol_names`] has read on this thread, for other crates' tests
-/// that count how often the symbol list is read to find symbols by name (the `symbol-read-count`
-/// feature, dev-dependencies only).
+/// How many symbol entries name indexing and inline graph validation have read on this thread
+/// (the `symbol-read-count` feature, dev-dependencies only).
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub fn symbols_read() -> usize {
@@ -677,7 +676,7 @@ impl<'a> SymbolBoxes<'a> {
 
     /// [`Document::symbol_slice_map`] with the guides cutting the art box these boxes measure for
     /// the symbol (its geometric part, which does not depend on the mode of the boxes).
-    pub(crate) fn slice_map(&self, name: &str, xf: Affine) -> Option<NineSliceMap> {
+    pub fn slice_map(&self, name: &str, xf: Affine) -> Option<NineSliceMap> {
         let guides = self.doc.symbol_nine_slice(name)?;
         let art = self.art_bounds(name).or_else(|| self.symbol_art(name)?.geometric_bounds())?;
         NineSliceMap::new(guides, art, self.doc.symbol_natural_xf(name), xf)

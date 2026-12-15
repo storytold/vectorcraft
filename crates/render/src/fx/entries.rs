@@ -241,7 +241,7 @@ pub(crate) struct Reads {
     /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
     /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
-    /// ([`crate::proof::overprints`]) and the substitution highlights.
+    /// ([`crate::proof::overprints`]), Discard White Overprint, and the substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found

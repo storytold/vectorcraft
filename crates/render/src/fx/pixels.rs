@@ -32,16 +32,17 @@ pub(super) fn stroke_row_outlines() -> usize {
     STROKE_ROW_OUTLINES.get()
 }
 
-/// A hash of the names of `doc`'s swatches and patterns, of the paints and spot flags of its global
-/// swatches, and of the Spot Colors option those colors depend on.
+/// A hash of `doc`'s swatch and pattern names, global paints, spot ink identities, and the
+/// Spot Colors option those colors depend on.
 pub(crate) fn paint_names(doc: &Document) -> u64 {
     let mut h = DefaultHasher::new();
     doc.spot_use_lab.hash(&mut h);
     doc.swatches_iter().for_each(|s| {
-        s.name.hash(&mut h);
+        (&s.name, s.spot).hash(&mut h);
         if s.global {
-            s.spot.hash(&mut h);
             format!("{:?}", s.paint).hash(&mut h);
+        } else if s.spot {
+            s.paint.color().is_some().hash(&mut h);
         }
     });
     doc.patterns.iter().for_each(|p| p.name.hash(&mut h));
@@ -671,9 +672,9 @@ impl Renderer {
     /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed documents in
     /// the content or its opacity masks, in the symbol and pattern art it shows and in the brush art
     /// it uses, the installed plug-ins that effects in the placed art draw with; for type and
-    /// placed documents the fonts and the hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and Document Setup's substitution
-    /// highlights; and the plug-ins installed, with the names of the document's swatches and
-    /// patterns and its pattern definitions (a plug-in's painted pieces can name them), when an
+    /// placed documents the fonts, hyphenation exceptions, overprint preview, Discard White
+    /// Overprint and substitution highlights; and the plug-ins installed, with the names of the
+    /// document's swatches and patterns and its pattern definitions, when an
     /// object in the content has a plug-in effect, when it uses brushed strokes and an object in the
     /// document's brush art has one, and when it shows symbol or pattern art and an object in the
     /// document's symbol or pattern art has one. When those plug-ins count, an installed plug-in can
@@ -767,7 +768,11 @@ impl Renderer {
                 o.highlight_alternate_glyphs,
             ));
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
-            (vectorcraft_text::layout_inputs(), crate::proof::overprints(f.opts), highlights, o.smooth_images).hash(&mut h);
+            let overprints = crate::proof::overprints(f.opts);
+            (vectorcraft_text::layout_inputs(), overprints, highlights, o.smooth_images).hash(&mut h);
+            if overprints {
+                f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
+            }
         }
         if plugins {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);

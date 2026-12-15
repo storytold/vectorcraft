@@ -4,19 +4,22 @@
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject,
+};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
+use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document};
@@ -85,7 +88,17 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
     if !doc.any_node(has_character_overprint_flags) {
         return Ok(());
     }
-    let mut pass = CharacterOutlines { cmd, doc, white: DiscardWhite::of(doc), symbols: doc.symbol_boxes(), remaining, reaches: HashMap::new() };
+    let symbols = doc.symbol_boxes().quick();
+    let inline_bounds = doc.inline_bounds();
+    let mut pass = CharacterOutlines {
+        cmd,
+        doc,
+        white: DiscardWhite::of(doc),
+        symbols: &symbols,
+        inline_bounds: &inline_bounds,
+        remaining,
+        reaches: HashMap::new(),
+    };
     let placed = pass.run()?;
     cancel::check()?;
     *doc = placed;
@@ -93,30 +106,59 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
 }
 
 fn has_character_overprint_flags(node: &Node) -> bool {
-    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| {
-        run.style.overprint_fill || run.style.overprint_stroke
-    }))
+    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| has_overprint_flags(&run.style)))
 }
 
-fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
+fn has_overprint_flags(style: &CharStyle) -> bool {
+    style.overprint_fill || style.overprint_stroke
+}
+
+fn has_simulated_ink(style: &CharStyle, white: &DiscardWhite) -> bool {
     let inks = |flag: bool, paint: &Paint| flag && !paint.is_none() && !white.discards(paint);
-    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| {
-        let style = &run.style;
-        inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
-    }))
+    inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CharacterScan {
     Flags,
     Ink,
+    /// At the drawing limit, require the run to contribute an outlined glyph or decoration.
+    DrawnInk,
+    PossibleFlags,
+    PossibleInk,
+}
+
+impl CharacterScan {
+    /// A screen ignores the layout and any costly paint overrides.
+    fn possible(self) -> Self {
+        match self {
+            Self::Flags | Self::PossibleFlags => Self::PossibleFlags,
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => Self::PossibleInk,
+        }
+    }
+
+    fn matches_style(self, style: &CharStyle, white: &DiscardWhite) -> bool {
+        match self {
+            Self::Flags | Self::PossibleFlags => has_overprint_flags(style),
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => has_simulated_ink(style, white),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutlineDepth<'a> {
+    remaining: usize,
+    // Added levels on this branch so far, and the enclosing slice groups in this placement.
+    slice_levels: usize,
+    clip_groups: Option<&'a HashSet<*const Node>>,
 }
 
 struct CharacterOutlines<'a> {
     cmd: &'a str,
     doc: &'a Document,
     white: DiscardWhite,
-    symbols: SymbolBoxes<'a>,
+    symbols: &'a SymbolBoxes<'a>,
+    inline_bounds: &'a InlineBounds<'a>,
     remaining: usize,
     reaches: HashMap<(&'a str, usize, u32, CharacterScan), bool>,
 }
@@ -138,34 +180,27 @@ impl<'a> CharacterOutlines<'a> {
         Ok(placed)
     }
 
-    /// Both scans follow the same symbol and inline depth limits.
+    /// The scans follow the same symbol and inline depth limits.
     fn reaches_characters(&mut self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         cancel::check()?;
         if depth == 0 {
             return Ok(false);
         }
-        let matches = match scan {
-            CharacterScan::Flags => has_character_overprint_flags(node),
-            CharacterScan::Ink => has_simulated_characters(node, &self.white),
-        };
-        if matches {
-            return Ok(true);
-        }
         match &node.kind {
-            NodeKind::Text(text) if inline_depth < MAX_INLINE_DEPTH => {
-                for inline in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
-                    if self.symbol_reaches_characters(&inline.symbol, depth - 1, inline_depth + 1, scan)? {
-                        return Ok(true);
-                    }
-                }
+            NodeKind::Text(text) => {
+                return self.text_reaches_characters(text, depth, inline_depth, scan);
             }
-            NodeKind::SymbolInstance { symbol, .. } if scan == CharacterScan::Ink => {
-                return self.instance_reaches_ink(node, symbol, depth - 1, inline_depth);
+            NodeKind::SymbolInstance { symbol, .. } if matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) => {
+                return self.instance_reaches_ink(node, symbol, depth - 1, inline_depth, scan);
             }
-            NodeKind::SymbolInstance { symbol, .. } => return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let scan = if scan == CharacterScan::PossibleInk && repaints(node) { CharacterScan::PossibleFlags } else { scan };
+                return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan);
+            }
             _ => {
                 // Symbol and inline roots draw as placed. Ordinary children obey visibility.
-                for child in node.children().into_iter().flatten().filter(|child| child.visible) {
+                let skip_clip = node.clips() && clipping_text(node).is_none();
+                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| child.visible) {
                     if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
                         return Ok(true);
                     }
@@ -175,10 +210,51 @@ impl<'a> CharacterOutlines<'a> {
         Ok(false)
     }
 
-    fn instance_reaches_ink(&mut self, node: &Node, name: &str, depth: usize, inline_depth: u32) -> Result<bool> {
+    fn text_reaches_characters(&mut self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        let own_ink = text.runs.iter().any(|run| scan.matches_style(&run.style, &self.white));
+        if own_ink && scan != CharacterScan::DrawnInk {
+            return Ok(true);
+        }
+        // Candidate scans recurse through references without layout or repainted copies.
+        let possible = scan.possible();
+        let mut inline_candidate = false;
+        if inline_depth < MAX_INLINE_DEPTH && depth > 1 {
+            for graphic in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, possible)? {
+                    inline_candidate = true;
+                    break;
+                }
+            }
+        }
+        if scan == possible || !(own_ink || inline_candidate) {
+            return Ok(inline_candidate);
+        }
+        let text = self.inline_bounds.resolve(text);
+        let db = FontDb::global();
+        let drawn = layout(db, &text);
+        if own_ink {
+            let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
+            if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))
+                || decorations(&drawn, db, &text).into_iter().any(|(run, _)| inks(run))
+            {
+                return Ok(true);
+            }
+        }
+        if inline_candidate {
+            for inline in drawn.inlines {
+                let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn instance_reaches_ink(&mut self, node: &Node, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         // Placements with unchanged paints share the definition's ink result.
         if !repaints(node) {
-            return self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Ink);
+            return self.symbol_reaches_characters(name, depth, inline_depth, scan);
         }
         // Repainting preserves character flags and symbol references, so reuse the definition's flag result.
         if !self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Flags)? {
@@ -187,7 +263,7 @@ impl<'a> CharacterOutlines<'a> {
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
         self.charge_copy(&symbol.art)?;
         let painted = vectorcraft_render::instance_art(&symbol.art, node);
-        self.reaches_characters(&painted, depth, inline_depth, CharacterScan::Ink)
+        self.reaches_characters(&painted, depth, inline_depth, scan)
     }
 
     fn symbol_reaches_characters(&mut self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
@@ -207,15 +283,29 @@ impl<'a> CharacterOutlines<'a> {
         if depth == 0 || !node.visible {
             return Ok(());
         }
-        if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && self.reaches_characters(node, depth, 0, CharacterScan::Ink)? {
-            self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
+        if let Some(clip) = clipping_text(node)
+            && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
+            && let Some(mut separated) = effects::try_separate_type_clip(node, |child| self.replace(child, placed, depth - 1))?
+        {
+            effects::fresh_ids(placed, &mut separated, &mut Default::default());
+            *node = Arc::new(separated);
+        } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+            && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
+        {
+            self.outline(node, OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None }, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
             *node = Arc::new(placed.reid(node));
         } else if node.children().is_some() {
-            for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
-                self.replace(child, placed, depth - 1)?;
-            }
+            self.replace_children(Arc::make_mut(node), placed, depth - 1)?;
+        }
+        Ok(())
+    }
+
+    fn replace_children(&mut self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
+        let skip = usize::from(node.clips());
+        for child in node.children_mut().into_iter().flatten().skip(skip) {
+            self.replace(child, placed, depth)?;
         }
         Ok(())
     }
@@ -234,16 +324,35 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     fn charge(&mut self, nodes: usize) -> Result<()> {
-        self.remaining =
-            self.remaining.checked_sub(nodes).ok_or_else(|| bad(self.cmd, "Simulated character overprints exceed the print artwork limit"))?;
+        self.remaining = self.remaining.checked_sub(nodes).ok_or_else(|| self.artwork_limit())?;
         Ok(())
     }
 
-    fn outline(&mut self, node: &mut Arc<Node>, depth: usize, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+    fn artwork_limit(&self) -> EngineError {
+        bad(self.cmd, "Simulated character overprints exceed the print artwork limit")
+    }
+
+    fn check_outline_depth(&mut self, node: &Node, depth: OutlineDepth, inline_depth: u32) -> Result<()> {
+        // Outside the drawing budget, only ink the added groups pushed past the boundary
+        // can require simulation. Use the same visibility, layout and effective-ink checks.
+        if self.reaches_characters(node, depth.slice_levels, inline_depth, CharacterScan::DrawnInk)? {
+            return Err(self.artwork_limit());
+        }
+        Ok(())
+    }
+
+    fn outline(&mut self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
         cancel::check()?;
-        let Some(depth) = depth.checked_sub(1) else { return Ok(()) };
+        let Some(remaining) = depth.remaining.checked_sub(1) else {
+            return self.check_outline_depth(node, depth, inline_depth);
+        };
+        let mut depth = OutlineDepth { remaining, ..depth };
+        if depth.clip_groups.is_some_and(|groups| groups.contains(&Arc::as_ptr(node))) {
+            // The enclosing group and the cell group each take one of the source object's levels.
+            depth.slice_levels += 2;
+        }
         let art = match &node.kind {
-            NodeKind::Text(_) => effects::outline_text_with_inlines(self.doc, node, rows, |art, xf| {
+            NodeKind::Text(_) => effects::outline_text_with_inlines(self.symbols, self.inline_bounds, node, rows, |art, xf| {
                 cancel::check()?;
                 if inline_depth >= MAX_INLINE_DEPTH {
                     return Ok(None);
@@ -254,17 +363,12 @@ impl<'a> CharacterOutlines<'a> {
                 placed.transform(xf, true);
                 rows.apply_to_art(self.doc, &mut placed);
                 let mut placed = Arc::new(placed);
-                self.outline(&mut placed, depth, inline_depth + 1, rows)?;
+                self.outline(&mut placed, OutlineDepth { clip_groups: None, ..depth }, inline_depth + 1, rows)?;
                 Ok::<_, EngineError>(Some(placed))
             })?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             _ => {
-                if node.children().is_some() {
-                    for child in Arc::make_mut(node).children_mut().into_iter().flatten().filter(|child| child.visible) {
-                        self.outline(child, depth, inline_depth, rows)?;
-                    }
-                }
-                return Ok(());
+                return self.outline_children(node, depth, inline_depth, rows);
             }
         };
         if let Some(mut art) = art {
@@ -279,17 +383,49 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn place_instance(&mut self, node: &Node, name: &str, xf: Affine, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
+    fn outline_children(&mut self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        let clip = clipping_text(node);
+        if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
+            self.check_outline_depth(clip, depth, inline_depth)?;
+        }
+        let mut outline = |child: &mut Arc<Node>| {
+            if child.visible { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
+        };
+        if clip.is_some()
+            && depth.remaining > 0
+            && let Some(separated) = effects::try_separate_type_clip(node, &mut outline)?
+        {
+            *node = Arc::new(separated);
+            return Ok(());
+        }
+        let skip = usize::from(node.clips());
+        if node.children().is_some()
+            && let Some(children) = Arc::make_mut(node).children_mut()
+        {
+            for child in children.iter_mut().skip(skip) {
+                outline(child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place_instance(&mut self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
         self.charge_copy(&symbol.art)?;
         let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
         painted.visible = true;
         cancel::check()?;
-        if let Some(slice) = self.doc.symbol_slice_map(name, xf) {
-            let estimate = slice.most_placed(&painted, self.doc);
+        let (mut placed, paths) = if let Some(slice) = self.symbols.slice_map(name, xf) {
+            let estimate = slice.most_placed_with(&painted, self.symbols);
+            if estimate > MAX_SYMBOL_NODES {
+                return Err(self.artwork_limit());
+            }
             self.charge(usize::try_from(estimate).unwrap_or(usize::MAX))?;
-        }
-        let Some(mut placed) = self.doc.place_symbol_art(name, &painted, xf) else { return Ok(None) };
+            slice.place_with_clip_groups(&painted, self.symbols)
+        } else {
+            painted.transform(xf, false);
+            (painted, Vec::new())
+        };
         placed.visible = true;
         let turn = vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf);
         if turn != 0.0 {
@@ -297,11 +433,22 @@ impl<'a> CharacterOutlines<'a> {
         }
         let rows = effects::add_instance_row_effects(Some(self.doc), node, &mut placed);
         let mut placed = Arc::new(placed);
+        // Resolve identities after the placement's mutations. A clipping text split can shift
+        // child indices while keeping the original Arc of each child it visits.
+        let clip_groups: HashSet<_> =
+            paths.into_iter().filter_map(|path| path.into_iter().try_fold(&placed, |node, i| node.children()?.get(i))).map(Arc::as_ptr).collect();
+        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
         self.outline(&mut placed, depth, inline_depth, &rows)?;
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))
     }
+}
+
+/// A clipping text's glyph region and painted artwork must be processed separately.
+fn clipping_text(node: &Node) -> Option<&Node> {
+    let first = node.children()?.first()?;
+    (node.clips() && first.visible && matches!(first.kind, NodeKind::Text(_))).then_some(first)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::Hooks;
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, SymbolBoxes, TextObject};
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
 
@@ -856,31 +856,33 @@ pub fn outline_text(n: &Node) -> Option<Node> {
 
 /// Glyph artwork for clipping excludes the frame, even when the type has geometry effects.
 pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<Node> {
-    outline_text_art(None, n, include_frame, &InstanceRowEffects::default(), |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
+    let NodeKind::Text(t) = &n.kind else { return None };
+    outline_text_art(None, n, t, include_frame, &InstanceRowEffects::default(), |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
 }
 
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
-/// with the text renderer's transform.
+/// with the text renderer's transform. Share the symbol lookup and inline bounds across placements.
 /// Stop outlining if the placement callback returns an error.
 pub fn outline_text_with_inlines<E>(
-    doc: &Document,
+    symbols: &SymbolBoxes,
+    bounds: &InlineBounds,
     n: &Node,
     rows: &InstanceRowEffects,
     place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
-    outline_text_art(Some(doc), n, true, rows, place_inline)
+    let NodeKind::Text(t) = &n.kind else { return Ok(None) };
+    outline_text_art(Some(symbols), n, &bounds.resolve(t), true, rows, place_inline)
 }
 
 fn outline_text_art<E>(
-    doc: Option<&Document>,
+    symbols: Option<&SymbolBoxes>,
     n: &Node,
+    t: &TextObject,
     include_frame: bool,
     rows: &InstanceRowEffects,
     mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
-    let NodeKind::Text(t) = &n.kind else { return Ok(None) };
-    let resolved = doc.map(|doc| doc.inline_resolved(t));
-    let t = resolved.as_deref().unwrap_or(t);
+    let doc = symbols.map(SymbolBoxes::document);
     let (runs, all, vectorcraft_text::TextLayout { bounds, inlines, .. }, colours) = laid_out(t);
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
@@ -921,10 +923,8 @@ fn outline_text_art<E>(
     if !all.elements().is_empty() && !below.is_empty() {
         children.insert(0, glyphs(below));
     }
-    if let Some(doc) = doc
-        && !inlines.is_empty()
-    {
-        let symbols = doc.symbol_boxes();
+    if let Some(symbols) = symbols {
+        let doc = symbols.document();
         for inline in &inlines {
             let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
             let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
@@ -1147,38 +1147,57 @@ pub(crate) fn clip_region_path(clip: &Node) -> Option<Node> {
 
 /// Separate a group's or layer's clipping type into its glyph region and painted artwork.
 /// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
-/// above it. Effects
-/// remain live for the caller to evaluate. Source ids are retained until evaluation finishes.
+/// above it. Effects remain live for the caller to evaluate, and source ids are retained.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
-    let (first, rest) = n.children()?.split_first()?;
+    try_separate_type_clip(n, |_| Ok::<_, std::convert::Infallible>(())).ok().flatten()
+}
+
+/// Separate clipping type as in [`separate_type_clip`]. Visit the painted pieces and original
+/// contents at their source depth before assembling any wrapper groups. When there is no glyph
+/// region, only the frame paint and trailing guides survive.
+pub fn try_separate_type_clip<E>(n: &Node, mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
+    let Some((first, rest)) = n.children().and_then(|children| children.split_first()) else { return Ok(None) };
     if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
-        return None;
+        return Ok(None);
     }
     let paint = first.clip_paint();
-    let Some(clip) = clip_region_path(first) else {
-        let mut m = n.clone();
-        let guides = &rest[Node::guide_run_start(rest)..];
-        *m.children_mut()? = paint.background.map(Arc::new).into_iter().chain(guides.iter().cloned()).collect();
-        m.set_clips(false);
-        return Some(m);
-    };
-    let mut m = n.clone();
-    let members = std::iter::once(Arc::new(clip)).chain(paint.fill.map(Arc::new)).chain(rest.iter().cloned()).collect();
-    let stroke = paint.stroke;
-    if stroke.is_none() && paint.background.is_none() {
-        *m.children_mut()? = members;
-        return Some(m);
+    let mut background = paint.background.map(Arc::new);
+    if let Some(frame) = &mut background {
+        visit(frame)?;
     }
-    let mut members = members;
+    let mut m = n.clone();
+    let Some(clip) = clip_region_path(first) else {
+        let guides = &rest[Node::guide_run_start(rest)..];
+        if let Some(children) = m.children_mut() {
+            *children = background.into_iter().chain(guides.iter().cloned()).collect();
+        }
+        m.set_clips(false);
+        return Ok(Some(m));
+    };
+    let mut members = vec![Arc::new(clip)];
+    members.extend(paint.fill.map(Arc::new));
+    members.extend(rest.iter().cloned());
+    for content in &mut members[1..] {
+        visit(content)?;
+    }
+    let mut stroke = paint.stroke.map(Arc::new);
+    if let Some(stroke) = &mut stroke {
+        visit(stroke)?;
+    }
+    if stroke.is_none() && background.is_none() {
+        if let Some(children) = m.children_mut() {
+            *children = members;
+        }
+        return Ok(Some(m));
+    }
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
-        *children =
-            paint.background.map(Arc::new).into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke.map(Arc::new)).chain(guides).collect();
+        *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
-    Some(m)
+    Ok(Some(m))
 }
 
 /// Knockout Group for clip group `m` turned into a group around `inner`, a clip group of its

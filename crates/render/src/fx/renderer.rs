@@ -603,14 +603,13 @@ impl Renderer {
         {
             // Symbol effects outline their type before drawing, so live foreground
             // restoration cannot reach it. Evaluate from source inks before separating.
-            let source = f.unseparated.and_then(|doc| {
-                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (doc, source))).flatten()
+            let source = f.unseparated.and_then(|symbols| {
+                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (symbols, source))).flatten()
             });
             let made = match source {
-                Some((doc, source)) => {
-                    let symbols = doc.symbol_boxes().quick();
-                    let original = self.make_fx_art(&symbols, &Arc::new(source.clone()));
-                    crate::proof::generated_colors(doc, f.opts, &original)
+                Some((symbols, source)) => {
+                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None => crate::proof::generated_black(f.doc, proof, &art),
             };
@@ -629,12 +628,13 @@ impl Renderer {
         }
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
-        let original = f.unseparated.and_then(|doc| {
+        let original = f.unseparated.and_then(|symbols| {
+            let doc = symbols.document();
             let source = f.unseparated_node(a.id)?;
             let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
             let source = match &source.kind {
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    let definition = doc.symbols.iter().find(|s| s.name == *symbol)?;
+                    let definition = f.source_symbol(symbol)?;
                     crate::brush_fx::instance_art(&definition.art, source)
                 }
                 _ => source.clone(),
@@ -643,7 +643,8 @@ impl Renderer {
                 doc.images.contains_key(key)
             })
         });
-        let frame = Frame { unseparated_art: original.as_ref().or(f.unseparated_art), ..*f };
+        let source = original.as_ref().map(crate::frame::SourceArt::new);
+        let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
         let f = &frame;
         // Art the cache did not keep is made again in the next frame.
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));

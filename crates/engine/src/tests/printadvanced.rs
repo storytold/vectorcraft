@@ -970,3 +970,384 @@ fn bitmap_simulation_checks_white_after_an_inline_symbol_override() {
     assert!(knocked_out > overprinted + 10, "the white glyph knocks out cyan: {knocked_out} affected pixels vs {overprinted}");
     assert!(green > 10, "the glyph recolored to yellow overprints cyan: {green} green pixels");
 }
+
+#[test]
+fn simulated_character_outlines_skip_inline_art_omitted_on_an_open_path() {
+    use vectorcraft_doc::{TextKind, symbol_overrides::SymbolOverride};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Glyph", glyph);
+    doc.symbols[0].dynamic = true;
+    let mut painted = instance(&mut doc, "Painted", "Glyph", Affine::IDENTITY);
+    painted.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    define(&mut doc, "Inline", painted);
+    let mut carrier = text(&mut doc, false, &["Inline"]);
+    let NodeKind::Text(t) = &mut carrier.kind else { panic!("expected text") };
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((10.0, 40.0));
+    line.line_to((250.0, 40.0));
+    let path = craft_geom::PathData::from_bezpath(&line);
+    t.kind = TextKind::OnPath { path: path.clone(), start: 0.0, end: None };
+    let mut visible = doc.clone();
+    insert(&mut visible, carrier.clone());
+
+    let NodeKind::Text(t) = &mut carrier.kind else { panic!("expected text") };
+    t.kind = TextKind::OnPath { path, start: -1.0, end: None };
+    insert(&mut doc, carrier);
+    let before = doc.clone();
+    outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+    assert!(doc == before, "the omitted inline needs no copy");
+
+    let error = outline_simulated_characters("file.print", &mut visible, 0).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    outline_simulated_characters("file.print", &mut visible, 20).unwrap();
+    assert!(named(&visible.layers[0], "Painted").is_some(), "visible inline artwork still draws");
+}
+
+#[test]
+fn simulated_character_outlines_keep_glyph_clip_and_paint_roles() {
+    use vectorcraft_doc::TextKind;
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut mask = text(&mut doc, false, &[]);
+    let frame = Rect::new(10.0, 10.0, 180.0, 90.0);
+    let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let style = &mut t.runs[0].style;
+    style.fill = Paint::None;
+    style.stroke = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    style.stroke_width = 4.0;
+    style.overprint_stroke = true;
+    let glyph_clip = effects::clip_outline(&mask).expect("the clip text has glyphs");
+    let art = patch(&mut doc, "Clipped art", Color::rgb(0.0, 1.0, 1.0), frame);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    group.set_clips(true);
+    group.name = Some("Glyph clip".into());
+    insert(&mut doc, group.clone());
+    define(&mut doc, "Clip symbol", group);
+    let placed = instance(&mut doc, "Placed clip", "Clip symbol", Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let direct = &doc.layers[0].children().unwrap()[0];
+    let placed = named(&doc.layers[0], "Placed clip").unwrap();
+    for outlined in [direct.as_ref(), named(placed, "Glyph clip").unwrap()] {
+        let [background, clip, over] = outlined.children().unwrap().as_slice() else { panic!("expected frame, glyph clip and stroke") };
+        assert!(!outlined.clips() && clip.clips() && !background.clips() && !over.clips());
+        let [region, art] = clip.children().unwrap().as_slice() else { panic!("expected glyph region and clipped art") };
+        assert_eq!(effects::clip_outline(region), Some(glyph_clip.clone()));
+        assert!(region.clip_paint().stroke.is_none());
+        assert_eq!(art.name.as_deref(), Some("Clipped art"));
+        assert_eq!(background.geometric_bounds(), Some(frame));
+        let mut darkens = false;
+        over.walk(&mut |node| {
+            darkens |= node.appearance.items.iter().any(|item| item.blend() == vectorcraft_color::BlendMode::Darken);
+        });
+        assert!(darkens, "the separate stroke simulates its ink over the clip");
+    }
+}
+
+/// Wrap art in separately defined symbols to reach the drawing boundary without deep source trees.
+fn nested_instances(doc: &mut Document, mut art: Node, parents: usize) -> Node {
+    for i in 0..parents {
+        let name = format!("Parent {i}");
+        define(doc, &name, art);
+        art = instance(doc, "", &name, Affine::IDENTITY);
+    }
+    art
+}
+
+#[test]
+fn simulated_character_outlines_keep_clip_children_within_depth() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        for placed in [false, true] {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut glyph = text(&mut doc, true, &[]);
+            glyph.name = Some("Deep ink".into());
+            define(&mut doc, "Glyph", glyph);
+            let ink = instance(&mut doc, "", "Glyph", Affine::IDENTITY);
+            let child = nested_instances(&mut doc, ink, MAX_DRAWN_DEPTH - 4 - usize::from(placed));
+
+            let mut mask = text(&mut doc, true, &[]);
+            let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(5.0, 5.0, 150.0, 75.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+            let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(child)]);
+            clip.set_clips(true);
+            let root = if placed {
+                define(&mut doc, "Clip", clip);
+                instance(&mut doc, "", "Clip", Affine::IDENTITY)
+            } else {
+                clip
+            };
+            insert(&mut doc, root);
+
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let ink = named(&doc.layers[0], "Deep ink").expect("the original child fits the drawing depth");
+            assert!(!matches!(ink.kind, NodeKind::Text(_)));
+            let mut darkens = false;
+            ink.walk(&mut |node| darkens |= node.appearance.items.iter().any(|item| item.blend() == BlendMode::Darken));
+            assert!(darkens, "the child keeps its simulated ink (placed={placed})");
+        }
+    });
+}
+
+#[test]
+fn simulated_character_outlines_skip_unneeded_slice_depth() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        for discard in [false, true] {
+            let mut doc = Document::new(300.0, 100.0);
+            doc.setup.discard_white_overprint = discard;
+            let mut ink = text(&mut doc, true, &[]);
+            ink.name = Some("Corner ink".into());
+            let mut other = text(&mut doc, discard, &[]);
+            other.name = Some("Deep ordinary text".into());
+            let NodeKind::Text(t) = &mut other.kind else { panic!("expected text") };
+            // The corner text fits within one cell. Only the large text crosses the guides.
+            t.xf = Affine::translate((100.0, 160.0)) * Affine::scale(5.0);
+            if discard {
+                t.runs[0].style.fill = Paint::solid(Color::WHITE);
+            }
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(ink), Arc::new(other)]);
+            define(&mut doc, "Mixed", group);
+            doc.set_symbol_nine_slice("Mixed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let sliced = instance(&mut doc, "Sliced", "Mixed", Affine::scale_non_uniform(2.0, 1.5));
+            let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 4);
+            insert(&mut doc, art);
+
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let ink = named(&doc.layers[0], "Corner ink").expect("the corner text fits");
+            let mut darkens = false;
+            ink.walk(&mut |node| darkens |= node.appearance.items.iter().any(|item| item.blend() == BlendMode::Darken));
+            assert!(darkens, "the corner text still simulates its ink");
+            let mut live = false;
+            doc.layers[0].walk(&mut |node| {
+                live |= node.name.as_deref() == Some("Deep ordinary text") && matches!(node.kind, NodeKind::Text(_));
+            });
+            assert!(live, "ordinary text beyond the drawing limit keeps its fallback");
+        }
+    });
+}
+
+#[test]
+fn simulated_character_outlines_ignore_inline_already_beyond_slice_depth() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        let glyph = text(&mut doc, true, &[]);
+        define(&mut doc, "Glyph", glyph);
+        let mut ink = text(&mut doc, true, &[]);
+        ink.name = Some("Corner ink".into());
+        let mut carrier = text(&mut doc, false, &["Glyph"]);
+        carrier.name = Some("Carrier".into());
+        carrier.transform(Affine::translate((100.0, 50.0)), true);
+        let mut crossing = text(&mut doc, false, &[]);
+        crossing.name = Some("Across guides".into());
+        crossing.transform(Affine::translate((100.0, 160.0)) * Affine::scale(5.0), true);
+        let mixed = Node::group(doc.alloc_id(), vec![Arc::new(ink), Arc::new(carrier), Arc::new(crossing)]);
+        define(&mut doc, "Mixed", mixed);
+        let sliced = instance(&mut doc, "Sliced", "Mixed", Affine::scale_non_uniform(2.0, 1.5));
+        // Both labels fit, but the carrier's inline starts outside the source drawing depth.
+        let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 4);
+        insert(&mut doc, art);
+
+        for guides in [None, Some(vectorcraft_doc::SymbolNineSlice::default())] {
+            doc.set_symbol_nine_slice("Mixed", guides);
+            let mut job = doc.clone();
+            outline_simulated_characters("file.print", &mut job, 100_000).unwrap();
+            let ink = named(&job.layers[0], "Corner ink").expect("the corner text fits");
+            let mut darkens = false;
+            ink.walk(&mut |node| darkens |= node.appearance.items.iter().any(|item| item.blend() == BlendMode::Darken));
+            assert!(darkens, "the corner text still simulates its ink");
+            let carrier = named(&job.layers[0], "Carrier").expect("the carrier fits");
+            let mut live = false;
+            carrier.walk(&mut |node| live |= matches!(node.kind, NodeKind::Text(_)));
+            assert!(live, "the out-of-depth inline retains its fallback");
+            let mut wrapped = false;
+            job.layers[0].walk(&mut |node| {
+                wrapped |=
+                    node.name.as_deref() == Some("Across guides") && node.children().is_some_and(|cells| cells.iter().any(|cell| cell.clips()));
+            });
+            assert_eq!(wrapped, guides.is_some(), "only the sliced job wraps the neighboring text");
+        }
+    });
+}
+
+#[test]
+fn simulated_character_outlines_report_slice_depth_exhaustion() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        let glyph = text(&mut doc, true, &[]);
+        define(&mut doc, "Glyph", glyph);
+        let sliced = instance(&mut doc, "Sliced", "Glyph", Affine::scale_non_uniform(2.0, 1.5));
+        // The glyph fits unsliced. Slicing it adds two more levels.
+        let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 3);
+        insert(&mut doc, art);
+        let mut unsliced = doc.clone();
+        outline_simulated_characters("file.print", &mut unsliced, 100_000).unwrap();
+        assert!(named(&unsliced.layers[0], "Sliced").is_some_and(|node| node.children().is_some()));
+
+        doc.set_symbol_nine_slice("Glyph", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let before = doc.clone();
+        let error = outline_simulated_characters("file.print", &mut doc, 100_000).unwrap_err();
+        assert!(error.to_string().contains("print artwork limit"), "{error}");
+        assert!(doc == before, "the refusal leaves all character flags intact");
+    });
+}
+
+#[test]
+fn simulated_character_outlines_skip_overset_ink_at_slice_depth() {
+    use vectorcraft_doc::{
+        TextKind,
+        depth::{MAX_DRAWN_DEPTH, with_deep_stack},
+    };
+    use vectorcraft_text::{FontDb, decorations, layout};
+
+    with_deep_stack(|| {
+        for underline in [false, true] {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut area = text(&mut doc, underline, &[]);
+            area.name = Some("Area label".into());
+            let NodeKind::Text(t) = &mut area.kind else { panic!("expected text") };
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 50.0)) };
+            t.runs[0].text = if underline { " \n" } else { "H\n" }.into();
+            t.runs[0].style.underline = underline;
+            t.runs.push(TextRun::new("H", CharStyle { size: 90.0, overprint_fill: true, ..Default::default() }));
+            let db = FontDb::global();
+            let laid_out = layout(db, t);
+            assert!(laid_out.overflow && laid_out.glyphs.iter().all(|g| g.run == 0));
+            assert_eq!(laid_out.glyphs.iter().any(|g| !g.outline.elements().is_empty()), !underline);
+            assert_eq!(!decorations(&laid_out, db, t).is_empty(), underline);
+
+            define(&mut doc, "Area", area);
+            doc.set_symbol_nine_slice("Area", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let sliced = instance(&mut doc, "Sliced", "Area", Affine::scale_non_uniform(2.0, 1.5));
+            let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 3);
+            insert(&mut doc, art);
+            let before = doc.clone();
+            let result = outline_simulated_characters("file.print", &mut doc, 100_000);
+            if underline {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("print artwork limit"), "{error}");
+                assert!(doc == before);
+            } else {
+                result.unwrap();
+                let mut clipped_area = false;
+                doc.layers[0].walk(&mut |node| {
+                    clipped_area |= node.clips()
+                        && node
+                            .children()
+                            .into_iter()
+                            .flatten()
+                            .any(|child| child.name.as_deref() == Some("Area label") && matches!(child.kind, NodeKind::Text(_)));
+                });
+                assert!(clipped_area, "the slice cells keep the live area label at the drawing limit");
+            }
+        }
+    });
+}
+
+#[test]
+fn simulated_character_outlines_share_bounds_for_inline_candidates() {
+    use vectorcraft_doc::TextKind;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Ink", glyph);
+    for i in 0..64 {
+        let other = patch(&mut doc, "Unused", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+        define(&mut doc, &format!("Unused {i}"), other);
+    }
+    let mut carrier = text(&mut doc, false, &["Ink", "Ink", "Missing"]);
+    let NodeKind::Text(t) = &mut carrier.kind else { panic!("expected text") };
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((10.0, 40.0));
+    line.line_to((250.0, 40.0));
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: -1.0, end: None };
+    for _ in 0..12 {
+        let mut frame = carrier.clone();
+        frame.id = doc.alloc_id();
+        insert(&mut doc, frame);
+    }
+
+    let before = doc.clone();
+    let start = vectorcraft_doc::symbols_read();
+    outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+    let reads = vectorcraft_doc::symbols_read() - start;
+    assert!(doc == before, "the omitted inlines need no copies");
+    assert!(reads <= 3 * doc.symbols.len(), "preflight shares its validation and lookup ({reads} symbol entries read)");
+}
+
+#[test]
+fn simulated_character_outlines_use_first_inline_definition() {
+    let mut doc = Document::new(300.0, 100.0);
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let first = patch(&mut doc, "First", Color::BLACK, bounds);
+    define(&mut doc, "Shared", first);
+    let second = patch(&mut doc, "Second", Color::BLACK, bounds);
+    define(&mut doc, "Shared", second);
+    for i in 0..16 {
+        let art = patch(&mut doc, "Unused", Color::BLACK, bounds);
+        define(&mut doc, &format!("Unused {i}"), art);
+    }
+    for offset in [0.0, 100.0, 200.0] {
+        let mut carrier = text(&mut doc, true, &["Shared", "Missing"]);
+        carrier.transform(Affine::translate((offset, 0.0)), true);
+        insert(&mut doc, carrier);
+    }
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Sliced glyph", glyph);
+    doc.set_symbol_nine_slice("Sliced glyph", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    for offset in [0.0, 100.0] {
+        let xf = Affine::translate((offset, 30.0)) * Affine::scale_non_uniform(2.0, 1.5);
+        let sliced = instance(&mut doc, "Sliced", "Sliced glyph", xf);
+        insert(&mut doc, sliced);
+    }
+    let start = vectorcraft_doc::symbols_read();
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let reads = vectorcraft_doc::symbols_read() - start;
+    assert!(reads <= 2 * doc.symbols.len(), "placement and layout share their indexes across the pass ({reads} entries read)");
+    let [left, right, _, sliced_left, sliced_right] = doc.layers[0].children().unwrap().as_slice() else {
+        panic!("expected three outlined texts and two sliced glyphs");
+    };
+    assert!([sliced_left, sliced_right].iter().all(|node| node.children().is_some()));
+    let bounds = |carrier: &Node| named(carrier, "First").unwrap().geometric_bounds().unwrap();
+    assert!(bounds(left).x1 < bounds(right).x0, "each inline keeps its own placement transform");
+    assert!(named(left, "Second").is_none() && named(right, "Second").is_none());
+}
+
+#[test]
+fn simulated_character_outlines_skip_layout_for_unrelated_inline_references() {
+    let mut doc = Document::new(300.0, 100.0);
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Unplaced ink", glyph);
+    let patch = patch(&mut doc, "Mark", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+    define(&mut doc, "Mark", patch);
+    let nested = text(&mut doc, false, &["Mark"]);
+    define(&mut doc, "Nested", nested);
+    for _ in 0..8 {
+        let frame = text(&mut doc, false, &["Nested", "Mark", "Missing"]);
+        insert(&mut doc, frame);
+    }
+
+    let before = doc.clone();
+    let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread();
+    outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+    let started = vectorcraft_text::test_fonts::layouts_on_this_thread() - layouts;
+    assert_eq!(started, 0, "unrelated inline references need no layout in preflight");
+    assert!(doc == before);
+}
