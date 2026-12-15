@@ -82,6 +82,74 @@ fn outlined_type_scales_the_glyphs_and_their_strokes_together() {
 }
 
 #[test]
+fn stretched_character_strokes_keep_their_shape_when_reopened() {
+    for (outline_text, stroke_align) in [(true, StrokeAlign::Center), (true, StrokeAlign::Outside), (false, StrokeAlign::Outside)] {
+        let style = CharStyle { fill: Paint::None, stroke_width: 8.0, stroke_align, stroke_dash: None, ..stroked() };
+        let mut text = TextObject::point(Point::new(20.0, 100.0), "H", style);
+        text.xf = Affine::scale_non_uniform(3.0, 0.5) * text.xf;
+        let svg = export(&text_doc(text, vec![]), &ExportOptions { outline_text, ..Default::default() });
+        let reopened = export(&import(&svg).unwrap(), &ExportOptions::default());
+        let bounds = |svg: &str| usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap().root().abs_stroke_bounding_box();
+        let (before, after) = (bounds(&svg), bounds(&reopened));
+        assert!((before.width() - after.width()).abs() < 0.05, "{stroke_align:?}: {before:?} -> {after:?}");
+        assert!((before.height() - after.height()).abs() < 0.05, "{stroke_align:?}: {before:?} -> {after:?}");
+    }
+}
+
+#[test]
+fn art_sized_svg_contains_stroked_type() {
+    use kurbo::Shape;
+    for (outline_text, stroke_align) in [(true, StrokeAlign::Center), (true, StrokeAlign::Outside), (false, StrokeAlign::Outside)] {
+        for x in [0.5, 3.0] {
+            let style = CharStyle { fill: Paint::None, stroke_width: 8.0, stroke_align, stroke_dash: None, ..stroked() };
+            let mut text = TextObject::point(Point::new(20.0, 100.0), "H", style);
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+            text.cached_bounds = Some(layout.glyphs.first().unwrap().outline.bounding_box());
+            text.xf = Affine::scale_non_uniform(x, 0.5) * text.xf;
+            let svg = export(&text_doc(text, vec![]), &ExportOptions { artboard: None, outline_text, ..Default::default() });
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let (art, size) = (tree.root().abs_stroke_bounding_box(), tree.size());
+            assert!(art.left() >= -0.05 && art.right() <= size.width() + 0.05, "{stroke_align:?} at {x}x: {art:?}, {size:?}");
+            assert!(art.top() >= -0.05 && art.bottom() <= size.height() + 0.05, "{stroke_align:?} at {x}x: {art:?}, {size:?}");
+        }
+    }
+}
+
+#[test]
+fn outlined_tiny_type_keeps_document_space_precision() {
+    let style = CharStyle { size: 0.014, stroke_width: 0.001, stroke_dash: None, ..stroked() };
+    let mut text = TextObject::point(Point::new(0.02, 0.08), "H", style);
+    text.xf = Affine::scale(1000.0) * text.xf;
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+    let svg = export(&text_doc(text.clone(), vec![]), &opts);
+    text.runs[0].style.stroke = Paint::None;
+    let fill_only = export(&text_doc(text, vec![]), &opts);
+    let geometry = |svg: &str| usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap().root().abs_bounding_box();
+    let (stroked, fill) = (geometry(&svg), geometry(&fill_only));
+    assert!((stroked.width() - fill.width()).abs() < 0.01, "{stroked:?} vs {fill:?}");
+    assert!((stroked.height() - fill.height()).abs() < 0.01, "{stroked:?} vs {fill:?}");
+}
+
+#[test]
+fn a_stretched_small_glyph_keeps_the_curves_of_its_stroke() {
+    use craft_svg::tree::draw::resvg;
+    let ink = |size| {
+        let style = CharStyle { size, fill: Paint::None, stroke_width: size * 0.15, stroke_dash: None, ..stroked() };
+        let mut text = TextObject::point(Point::new(60.0, 80.0), "O", style);
+        text.xf *= Affine::scale_non_uniform(42.0 / size, 14.0 / size);
+        let svg = export(&text_doc(text, vec![]), &ExportOptions { outline_text: true, ..Default::default() });
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixels = resvg::tiny_skia::Pixmap::new(150, 110).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+        pixels.pixels().iter().map(|p| p.alpha() >= 128).collect::<Vec<_>>()
+    };
+    let (tiny, ordinary) = (ink(0.014), ink(14.0));
+    let union = tiny.iter().zip(&ordinary).filter(|(a, b)| **a || **b).count();
+    let difference = tiny.iter().zip(&ordinary).filter(|(a, b)| a != b).count();
+    assert!(union > 100 && difference * 100 < union * 2, "{difference} pixels differ out of {union}");
+}
+
+#[test]
 fn a_run_without_the_first_runs_stroke_resets_it() {
     let mut t = TextObject::point(Point::new(20.0, 100.0), "Ab", stroked());
     t.runs.push(TextRun { text: "cd".into(), style: CharStyle { size: 40.0, ..Default::default() }, inline: None });

@@ -675,8 +675,9 @@ impl Node {
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs, and the type path's around it.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
-                let o = self.appearance.outset().max(t.char_stroke_outset()).max(path_outset);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let object_outset = self.appearance.outset().max(path_outset);
+                let chars = t.char_stroke_outsets();
+                self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
             // An image is measured by its frame, without its own fills and strokes.
             NodeKind::Image(_) => self.geometric(symbols),

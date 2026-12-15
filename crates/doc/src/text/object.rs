@@ -389,10 +389,17 @@ impl TextObject {
         let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
         self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max) * k
     }
+    /// The horizontal and vertical visual margins of the character strokes. The transform maps
+    /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
+    pub(crate) fn char_stroke_outsets(&self) -> Vec2 {
+        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either
-    /// axis. The visual bounds take [`Self::char_stroke_outset`].
+    /// axis. The visual bounds take [`Self::char_stroke_outsets`].
     pub fn char_stroke_reach(&self) -> f64 {
         let reach = self.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
         let [a, b, c, d, ..] = self.xf.as_coeffs();

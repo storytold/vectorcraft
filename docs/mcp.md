@@ -1206,7 +1206,8 @@ with the first frame's direction in all of them. When every frame already has th
 undo step.
 
 For SVG/SVGZ, `export`'s top-level `outlineText: true` writes text as paths. The paths and their character strokes scale
-together. DXF and DWG take the same option (their type is outlined anyway unless `preserve: editability`).
+together. When type is stretched or sheared, its character strokes are filled paths so their shape survives reopening.
+DXF and DWG take the same option (their type is outlined anyway unless `preserve: editability`).
 PDF instead uses `options: {"advanced": {"outlineText": true}}`; its default is false (live text).
 
 With `mods.shift`, a marquee dragged with the Selection tool toggles the objects it reaches (the selected ones leave

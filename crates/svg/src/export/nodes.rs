@@ -210,12 +210,44 @@ pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=
 /// (clipping, not inverted): `noclip`, `invert`.
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
+struct ShapePaint {
+    rule: FillRule,
+    bounds: Option<Rect>,
+    stroke_scale: Option<f64>,
+}
+
+fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> StrokePlan {
+    let region = if scale > 1.0 {
+        // Outline at the displayed scale so the geometry tolerance stays in document units.
+        // The returned geometry is mapped back to the paint space for SVG serialization.
+        let mut scaled = stroke.clone();
+        scaled.width *= scale;
+        if let Some(dash) = &mut scaled.dash {
+            dash.scale(scale);
+        }
+        let path = path.transformed(Affine::scale(scale));
+        let outline = stroke::outline_region(&path, rule, &scaled);
+        Affine::scale(scale.recip()) * outline.to_bezpath()
+    } else {
+        stroke::outline_region(path, rule, stroke).to_bezpath()
+    };
+    let outlines = if region.elements().is_empty() { Vec::new() } else { vec![region] };
+    StrokePlan::Written(Written { shape: WrittenShape::Fill(outlines), side: None })
+}
+
 impl Writer<'_> {
     /// Paint a shape (`d`) with a node's appearance stack. `paths` is the same shape in document
     /// space, for strokes that aren't plain (it may be empty when all are). `basic` is the shape
     /// as an SVG basic shape element ([`Writer::basic_shape`]) to paint instead of `<path>`.
     pub(super) fn shape(&mut self, n: &Node, d: &str, basic: Option<(&str, String)>, paths: &[&PathData], rule: FillRule, bounds: Option<Rect>) {
-        self.shape_with_path_data(n, |_| d, basic, paths, rule, bounds);
+        self.shape_with_path_data(n, |_| d, basic, paths, ShapePaint { rule, bounds, stroke_scale: None });
+    }
+
+    /// Write a run of glyph outlines. A native stroke under a stretch would become isotropic
+    /// when reopened, so write the painted region of such strokes as a filled path.
+    pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<f64>) {
+        let d = self.path_d(path, self.xf);
+        self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
 
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
@@ -225,9 +257,9 @@ impl Writer<'_> {
         path_data: impl Fn(&Self) -> &'p str,
         basic: Option<(&str, String)>,
         paths: &[&PathData],
-        rule: FillRule,
-        bounds: Option<Rect>,
+        paint: ShapePaint,
     ) {
+        let ShapePaint { rule, bounds, stroke_scale } = paint;
         let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{}\"", path_data(self))));
         let id = self.id_attr(n);
         let items: Vec<&AppearanceItem> = n
@@ -243,7 +275,10 @@ impl Writer<'_> {
         let plans: Vec<Option<StrokePlan>> = items
             .iter()
             .map(|i| match i {
-                AppearanceItem::Stroke(s) => Some(self.stroke_plan(s, &mut bp, paths)),
+                AppearanceItem::Stroke(s) => match stroke_scale {
+                    Some(scale) => paths.first().map(|path| glyph_stroke_plan(path, rule, s, scale)),
+                    None => Some(self.stroke_plan(s, &mut bp, paths)),
+                },
                 AppearanceItem::Fill(_) => None,
             })
             .collect();
@@ -1044,7 +1079,8 @@ impl Writer<'_> {
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
                 let basic = self.basic_shape(path, xf, dashed);
-                self.shape_with_path_data(n, path_data, basic, &[path], *rule, export_shape_bounds(n));
+                let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
+                self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
             NodeKind::Compound { children, rule } => {
                 let paths: Vec<&PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).filter(|p| !p.is_empty()).collect();

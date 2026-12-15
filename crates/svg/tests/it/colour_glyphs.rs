@@ -1,8 +1,9 @@
 //! Colour bitmap glyphs (emoji): outlined text writes their images; live text leaves them to the
 //! viewer, and embedded fonts don't carry them.
 
-use craft_geom::Point;
+use craft_geom::{Affine, Point};
 use skrifa::raw::TableProvider;
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export_full};
 use vectorcraft_testkit::format::base64_decode;
@@ -27,6 +28,27 @@ fn outlined_text_writes_bitmap_glyphs_as_images() {
     assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
     assert!(svg.contains("width=\"16\" height=\"16\"") && svg.contains("xlink:href=\"data:image/png;base64,"), "{svg}");
     assert!(svg.contains("<path"), "the other glyph is an outline");
+}
+
+#[test]
+fn scaled_stroked_type_keeps_its_bitmap_glyph_transform() {
+    for (size, scale) in [(19.37, 0.0001), (0.014, 1000.0)] {
+        let mut d = doc();
+        let id = d.layers[0].editing_children()[0].id;
+        let NodeKind::Text(type_object) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        type_object.xf *= Affine::scale(scale);
+        type_object.runs[0].style.size = size;
+        type_object.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        type_object.runs[0].style.stroke_width = size * 0.1;
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), type_object);
+        let (_, image_xf) = layout.glyphs.iter().find_map(|glyph| glyph.placed_image()).expect("a bitmap glyph");
+        let expected = image_xf.as_coeffs();
+        let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
+        let image = svg.split("<image ").nth(1).unwrap().split('>').next().unwrap();
+        let xf = image.split("transform=\"matrix(").nth(1).unwrap().split(')').next().unwrap();
+        let actual: Vec<_> = xf.split_whitespace().map(|value| value.parse::<f64>().unwrap()).collect();
+        assert_eq!(actual.as_slice(), expected.as_slice(), "{scale}: {image}");
+    }
 }
 
 #[test]
