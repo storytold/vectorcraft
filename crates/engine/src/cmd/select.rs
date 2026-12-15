@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} the objects linked to the graphic style the first selected object is linked to, a compound shape for its member (compound paths as select.same.fillColor)",
+            "{} the objects linked to the graphic style the first selected object is linked to, a compound shape for its member (compound paths as select.same.fillColor). In isolation within a compound shape, members match by the graphic style that draws them.",
             has_selection,
             same_graphic_style
         ),
@@ -1497,14 +1497,23 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
     ids
 }
 
+/// When isolation is at or inside the object that draws the reference, that owner also draws
+/// every candidate in the walk, so each candidate shares the owner's style and attributes.
+fn candidates_share_appearance_owner(st: &DocState, reference: NodeId, owner: NodeId) -> bool {
+    owner != reference && st.isolation.and_then(|id| st.doc.ancestry(id)).is_some_and(|a| a.contains(&owner))
+}
+
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
     // A member of a compound shape shows the shape's style, as a member of a compound path shows its path's.
-    let refn = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
-    let id = super::style::linked_style(&st.doc, refn).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
-    select_where(s, cmd, &json!({}), |d, n, _| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
+    let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+    let match_owner = candidates_share_appearance_owner(st, refn.id, owner.id);
+    let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
+    select_where(s, cmd, &json!({}), |d, n, _| {
+        match_owner || (n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
+    })
 }
 
 /// An appearance attribute Select > Same > Appearance Attribute matches.
@@ -1528,8 +1537,7 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
         NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
         _ => listed.appearance.items.get(i),
     });
-    let match_owner =
-        row.is_some() && listed.id != refn.id && st.isolation.and_then(|id| st.doc.ancestry(id)).is_some_and(|a| a.contains(&listed.id));
+    let match_owner = row.is_some() && candidates_share_appearance_owner(st, refn.id, listed.id);
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),
@@ -1538,8 +1546,8 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
             Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
         }
     };
-    select_where(s, cmd, p, |d, n, _| match &attr {
-        Attribute::Item(it) if match_owner => super::appearance_owner(d, n).appearance.items.contains(it),
+    select_where(s, cmd, p, |_, n, _| match &attr {
+        Attribute::Item(_) if match_owner => true,
         Attribute::Item(it) => n.appearance.items.contains(it),
         Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
     })

@@ -578,6 +578,22 @@ fn select_same_style_and_attribute_from_a_compound_path_member() {
     assert_eq!(s.doc().unwrap().selection, before);
 }
 
+#[test]
+fn isolated_compound_shape_select_same_uses_the_displayed_graphic_style() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    let b = rect(&mut s, 35.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Compound Look"}));
+    assert_eq!(linked(&mut s, "Compound Look"), vec![compound]);
+
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+}
+
 /// Select > Same > Graphic Style and Appearance Attribute pass over a hidden object selected first
 /// and compare the other objects with the next one.
 #[test]
