@@ -30,7 +30,7 @@ use crate::custom_toolbars::items;
 pub const ADD: &str = "ui.quickActions.add";
 /// Removes a button from the selection's Quick Actions.
 pub const REMOVE: &str = "ui.quickActions.remove";
-/// Moves a button of the selection's Quick Actions one place left or right.
+/// Moves a button of the selection's Quick Actions to the previous or next position.
 pub const MOVE: &str = "ui.quickActions.move";
 /// Shows the default Quick Actions again for a kind of selection.
 pub const RESET: &str = "ui.quickActions.reset";
@@ -109,8 +109,9 @@ fn default_shown(action: &super::QuickAction) -> Shown {
 }
 
 /// The added command `id`, a menu bar item that does something, by the item's own id (a saved menu path finds it);
-/// none for an id that is not one, such as an item a later version took out. The button is on when the command has
-/// a target or can run without one.
+/// none for an id that is not one, such as an item a later version took out.
+/// `Shown.enabled` reflects whether the selection meets the command's [`SELECTION_TARGETS`] requirements,
+/// and the button is enabled when both `Shown.enabled` and the menu's own enabled state for the command are true.
 fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let items = items::menu_bar_items();
     let item = items.find(id).filter(|item| item.built())?;
@@ -613,7 +614,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         MOVE => command_param(p).and_then(|id| {
             let by = match p.get("by").and_then(Value::as_i64) {
                 Some(by @ (-1 | 1)) => by,
-                _ => return Err(format!("by must be -1 (left) or 1 (right) (got {})", p.get("by").unwrap_or(&Value::Null))),
+                _ => return Err(format!("by must be -1 (previous) or 1 (next) (got {})", p.get("by").unwrap_or(&Value::Null))),
             };
             move_by(app, &id, by)
         }),
