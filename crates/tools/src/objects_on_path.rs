@@ -2,7 +2,11 @@
 //! (`object.objectsOnPath.attach`). A path they can attach to is highlighted under the pointer,
 //! and the pointer shows [`Cursor::ObjectsOnPath`] over it. The tool's options, `pivot` (0-8, row
 //! by row from the top left; 4, the center) and `rotate` (degrees), go with each attach, so they
-//! set how the objects attached next attach; groups attached before keep theirs.
+//! set how the objects attached next attach; groups attached before keep theirs. A click that
+//! attaches nothing says why in the status bar: nothing but the object clicked is selected
+//! ([`SELECT_OBJECTS`]), or the click was not on a path the selection can attach to ([`CLICK_PATH`]);
+//! a click that attaches clears either one if the status bar still shows it. A press dragged away
+//! is not a click, even when it comes back.
 //!
 //! The Rotate All widget: with one Objects on Path group selected, the Selection tool and this
 //! tool show a round handle beside the group's first object. Dragging it turns every object of the
@@ -55,6 +59,13 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 
 /// The highlight of the path under the pointer.
 const HIGHLIGHT: [u8; 3] = [0x4f, 0x9d, 0xff];
+
+/// The status of a click that attached nothing because no object other than the one clicked is
+/// selected.
+pub const SELECT_OBJECTS: &str = "Objects on Path: select the objects to attach, then click a path";
+/// The status of a click that attached nothing because it was not on a path the selected objects
+/// can attach to.
+pub const CLICK_PATH: &str = "Objects on Path: click a path to attach the selected objects to it";
 
 /// The Rotate All widget's center sits this far (screen px) beyond the first object, on the side
 /// its top faces.
@@ -935,6 +946,14 @@ pub fn target(cx: &ToolContext, p: Point) -> Option<(NodeId, BezPath)> {
     attachable_path(n).map(|path| (h.leaf, path.to_bezpath()))
 }
 
+/// The status of a click at `p` that attached nothing: [`SELECT_OBJECTS`] when nothing is selected,
+/// or nothing but the path clicked; otherwise [`CLICK_PATH`].
+fn nothing_attached(cx: &ToolContext, p: Point) -> &'static str {
+    let path =
+        vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()).map(|h| h.leaf).filter(|id| cx.doc.node(*id).and_then(attachable_path).is_some());
+    if cx.selection.objects.iter().all(|id| Some(*id) == path) { SELECT_OBJECTS } else { CLICK_PATH }
+}
+
 pub struct ObjectsOnPathTool {
     /// The path under the pointer the selection can attach to, and its outline.
     hover: Option<(NodeId, BezPath)>,
@@ -1051,12 +1070,19 @@ impl Tool for ObjectsOnPathTool {
                 self.press = Some(p);
                 vec![]
             }
+            // A press that moved away is not a click, even when it comes back.
+            PointerKind::Drag => {
+                self.press = self.press.filter(|q| q.distance(p) < cx.tol(3.0));
+                vec![]
+            }
             PointerKind::Up => {
-                // A press that moved away is not a click.
                 let Some(start) = self.press.take().filter(|q| q.distance(p) < cx.tol(3.0)) else { return vec![] };
-                let Some((path, _)) = target(cx, start) else { return vec![] };
+                let Some((path, _)) = target(cx, start) else { return vec![Action::Status(nothing_attached(cx, start).into())] };
                 self.hover = None;
-                vec![Action::Exec("object.objectsOnPath.attach".into(), json!({ "path": path.0, "pivot": self.pivot, "rotate": self.rotate }))]
+                let mut out =
+                    vec![Action::Exec("object.objectsOnPath.attach".into(), json!({ "path": path.0, "pivot": self.pivot, "rotate": self.rotate }))];
+                out.extend([SELECT_OBJECTS, CLICK_PATH].map(|m| Action::ClearStatus(m.into())));
+                out
             }
             _ => vec![],
         }
@@ -1211,7 +1237,9 @@ mod tests {
         assert_eq!(t.overlays(&cx).len(), 1, "the path is highlighted");
         t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
         let acts = t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y));
-        assert!(matches!(acts.as_slice(), [Action::Exec(id, p)] if id == "object.objectsOnPath.attach" && p["path"] == line.0), "{acts:?}");
+        assert!(matches!(acts.as_slice(), [Action::Exec(id, p), ..] if id == "object.objectsOnPath.attach" && p["path"] == line.0), "{acts:?}");
+        let cleared = [SELECT_OBJECTS, CLICK_PATH].map(|m| Action::ClearStatus(m.into()));
+        assert_eq!(acts[1..], cleared, "the attach clears the tool's own messages");
     }
 
     #[test]
@@ -1237,7 +1265,7 @@ mod tests {
         t.set_option("rotate", &json!(45.5));
         t.pointer(&cx, &ev(PointerKind::Down, 200.0, 300.0));
         let acts = t.pointer(&cx, &ev(PointerKind::Up, 200.0, 300.0));
-        assert!(matches!(acts.as_slice(), [Action::Exec(_, p)] if p["pivot"] == 0 && p["rotate"] == 45.5), "{acts:?}");
+        assert!(matches!(acts.as_slice(), [Action::Exec(_, p), ..] if p["pivot"] == 0 && p["rotate"] == 45.5), "{acts:?}");
     }
 
     #[test]
@@ -1266,8 +1294,58 @@ mod tests {
         let mut t = ObjectsOnPathTool::default();
         assert_eq!(t.cursor(&cx, Point::new(200.0, 300.0), Mods::default()), Cursor::Arrow);
         t.pointer(&cx, &ev(PointerKind::Down, 200.0, 300.0));
-        assert!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 300.0)).is_empty());
+        let select_first = vec![Action::Status(SELECT_OBJECTS.into())];
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 300.0)), select_first, "only the path is selected");
         assert!(matches!(d.node(line).map(|n| &n.kind), Some(NodeKind::Path { .. })));
+        let none = Selection::default();
+        let cx = crate::testutil::cx(&d, &none, &paint);
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 300.0));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 300.0)), select_first, "nothing is selected");
+    }
+
+    /// With objects selected, a click away from a path they can attach to says to click a path; a
+    /// press dragged away from where it began, or canceled with Escape, says nothing.
+    #[test]
+    fn a_click_away_from_a_path_says_to_click_one() {
+        let (d, _, square) = doc();
+        let mut sel = Selection::default();
+        sel.set([square]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let mut t = ObjectsOnPathTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 450.0));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 450.0)), vec![Action::Status(CLICK_PATH.into())]);
+        // The selected square itself: nothing else is selected to attach to it.
+        t.pointer(&cx, &ev(PointerKind::Down, 60.0, 60.0));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 60.0, 60.0)), vec![Action::Status(SELECT_OBJECTS.into())]);
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 450.0));
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 260.0, 450.0)).is_empty(), "a drag is not a click");
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 450.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 260.0, 450.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 450.0));
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 450.0)).is_empty(), "a drag that comes back is not a click");
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 450.0));
+        t.key(&cx, ToolKey::Escape, Mods::default());
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 450.0)).is_empty(), "a canceled click");
+    }
+
+    /// A click on selected art that is not a path says to click a path, since the art can attach.
+    #[test]
+    fn a_click_on_selected_art_that_is_not_a_path_says_to_click_a_path() {
+        let (mut d, _, _) = doc();
+        let l = d.layers[0].id;
+        let mesh = d.alloc_id();
+        let grid = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        d.insert(Some(l), 2, Node::new(mesh, NodeKind::Mesh(grid))).unwrap();
+        let mut sel = Selection::default();
+        sel.set([mesh]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let mut t = ObjectsOnPathTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 150.0, 150.0)), vec![Action::Status(CLICK_PATH.into())]);
     }
 
     /// A document holding an Objects on Path group (the line from (0, 300) to (400, 300), with two
@@ -1463,7 +1541,8 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Move, p.0, p.1));
             assert!(t.overlays(&cx).is_empty(), "{what} is not highlighted");
             t.pointer(&cx, &ev(PointerKind::Down, p.0, p.1));
-            assert!(t.pointer(&cx, &ev(PointerKind::Up, p.0, p.1)).is_empty(), "a click on {what} attaches nothing");
+            let acts = t.pointer(&cx, &ev(PointerKind::Up, p.0, p.1));
+            assert_eq!(acts, vec![Action::Status(CLICK_PATH.into())], "a click on {what} attaches nothing");
         }
     }
 

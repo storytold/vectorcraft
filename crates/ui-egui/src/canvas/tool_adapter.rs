@@ -1263,6 +1263,11 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
                         }
                     }
                     vectorcraft_engine::UiRequest::Status(msg) => app.status(msg),
+                    vectorcraft_engine::UiRequest::ClearStatus(msg) => {
+                        if app.ui.status == msg {
+                            app.status("");
+                        }
+                    }
                     vectorcraft_engine::UiRequest::Place(p) => crate::place::place_from_cursor(app, &p),
                     // In the document the press was made in, which may no longer be the active one.
                     vectorcraft_engine::UiRequest::HeldPress { doc, pos, tool } => {
