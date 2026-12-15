@@ -9760,4 +9760,11 @@ fn an_objects_on_path_click_says_why_it_attached_nothing_until_one_attaches() {
     app.status("A newer message");
     click(&mut app, 200.0, 200.0);
     assert_eq!(app.ui.status, "A newer message", "a message set since stays");
+
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 250, "x2": 350, "y2": 250})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    click(&mut app, 200.0, 250.0);
+    assert!(app.ui.status.contains("an object already on a path can't be attached again"), "the refusal replaces the guidance: {}", app.ui.status);
 }

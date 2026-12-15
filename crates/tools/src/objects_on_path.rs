@@ -5,8 +5,9 @@
 //! set how the objects attached next attach; groups attached before keep theirs. A click that
 //! attaches nothing says why in the status bar: nothing but the object clicked is selected
 //! ([`SELECT_OBJECTS`]), or the click was not on a path the selection can attach to ([`CLICK_PATH`]);
-//! a click that attaches clears either one if the status bar still shows it. A press dragged away
-//! is not a click, even when it comes back.
+//! a click that attaches clears either one if the status bar still shows it. Dragging past the
+//! click threshold rules out attachment for that press. The gesture still holds arrow keys until
+//! release or cancellation.
 //!
 //! The Rotate All widget: with one Objects on Path group selected, the Selection tool and this
 //! tool show a round handle beside the group's first object. Dragging it turns every object of the
@@ -954,11 +955,16 @@ fn unattached_status(cx: &ToolContext, p: Point) -> Action {
     if cx.selection.objects.iter().all(|id| Some(*id) == path) { Action::Status(SELECT_OBJECTS.into()) } else { Action::Status(CLICK_PATH.into()) }
 }
 
+struct AttachPress {
+    start: Point,
+    click_eligible: bool,
+}
+
 pub struct ObjectsOnPathTool {
     /// The path under the pointer the selection can attach to, and its outline.
     hover: Option<(NodeId, BezPath)>,
-    /// Where the press was, while the button is down.
-    press: Option<Point>,
+    /// The held press, even after it can no longer attach on release.
+    press: Option<AttachPress>,
     /// The Rotate All widget drag, while the button is down after a press on the widget.
     rotating: Option<RotateAllDrag>,
     /// The Space widget drag, while the button is down after a press on the widget.
@@ -1067,16 +1073,21 @@ impl Tool for ObjectsOnPathTool {
                     self.hover = None;
                     return vec![];
                 }
-                self.press = Some(p);
+                self.press = Some(AttachPress { start: p, click_eligible: true });
                 vec![]
             }
-            // A press that moved away is not a click, even when it comes back.
+            // Crossing the threshold once disqualifies the click for the rest of the press.
             PointerKind::Drag => {
-                self.press = self.press.filter(|q| q.distance(p) < cx.tol(3.0));
+                if let Some(press) = &mut self.press {
+                    press.click_eligible &= press.start.distance(p) < cx.tol(3.0);
+                }
                 vec![]
             }
             PointerKind::Up => {
-                let Some(start) = self.press.take().filter(|q| q.distance(p) < cx.tol(3.0)) else { return vec![] };
+                let click = self.press.take().filter(|press| press.click_eligible && press.start.distance(p) < cx.tol(3.0));
+                let Some(AttachPress { start, .. }) = click else {
+                    return vec![];
+                };
                 let Some((path, _)) = target(cx, start) else { return vec![unattached_status(cx, start)] };
                 self.hover = None;
                 let mut out =
@@ -1236,6 +1247,7 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         assert_eq!(t.overlays(&cx).len(), 1, "the path is highlighted");
         t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
+        t.pointer(&cx, &ev(PointerKind::Drag, on.x + 1.0, on.y));
         let acts = t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y));
         assert!(matches!(acts.as_slice(), [Action::Exec(id, p), ..] if id == "object.objectsOnPath.attach" && p["path"] == line.0), "{acts:?}");
         let cleared = [SELECT_OBJECTS, CLICK_PATH].map(|m| Action::ClearStatus(m.into()));
@@ -1282,6 +1294,34 @@ mod tests {
         t.key(&cx, ToolKey::Escape, Mods::default());
         assert!(!t.busy() && t.overlays(&cx).is_empty());
         assert!(t.pointer(&cx, &ev(PointerKind::Up, 200.0, 300.0)).is_empty(), "the release attaches nothing");
+    }
+
+    /// The canvas gives arrow keys to a busy tool, even after this press stops being a click.
+    #[test]
+    fn an_objects_on_path_drag_keeps_arrow_keys_until_it_ends() {
+        let (d, line, square) = doc();
+        let mut selection = Selection::default();
+        selection.set([square]);
+        let paint = paint();
+        let cx = cx(&d, &selection, &paint);
+        let mut tool = ObjectsOnPathTool::default();
+        let at_path = |kind| ev(kind, 200.0, 300.0);
+        for cancel in [false, true] {
+            tool.pointer(&cx, &at_path(PointerKind::Down));
+            tool.pointer(&cx, &ev(PointerKind::Drag, 200.0, 350.0));
+            assert!(tool.busy(), "crossing the threshold keeps the gesture active");
+            tool.pointer(&cx, &at_path(PointerKind::Drag));
+            assert!(tool.busy(), "returning to the path keeps the gesture active");
+            if cancel {
+                tool.key(&cx, ToolKey::Escape, Mods::default());
+                assert!(!tool.busy(), "Escape ends the gesture while the button is still held");
+            }
+            assert!(tool.pointer(&cx, &at_path(PointerKind::Up)).is_empty(), "release attaches nothing after a drag");
+            assert!(!tool.busy(), "release ends the gesture");
+        }
+        tool.pointer(&cx, &at_path(PointerKind::Down));
+        let acts = tool.pointer(&cx, &at_path(PointerKind::Up));
+        assert!(matches!(acts.as_slice(), [Action::Exec(id, p), ..] if id == "object.objectsOnPath.attach" && p["path"] == line.0), "{acts:?}");
     }
 
     #[test]
