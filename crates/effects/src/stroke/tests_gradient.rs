@@ -516,3 +516,37 @@ fn widest_ahead_is_the_widest_within_the_window() {
         }
     }
 }
+
+#[test]
+fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
+    let sq = poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    let mut dashed = stroke(10.0, StrokeGradientMode::Across);
+    dashed.profile = Some(WidthProfile::taper_start());
+    dashed.profile_start = 0.125;
+    dashed.cap = LineCap::Round;
+    dashed.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
+    let sl = slices(&sq, &dashed);
+    // At (52, 2.5) inside the far half of the radius-5 cap past (50, 0), Across spans (-5..+5) so
+    // half-way below centerline evaluates near 0.25 (or 0.75 depending on normal orientation), not 0/1.
+    let p_cap = Point::new(52.0, 2.5);
+    let u = param(&sl, p_cap).expect("cap half in slices");
+    assert!((u - 0.25).abs() < 0.02 || (u - 0.75).abs() < 0.02, "across cap param {u} should stay near quarter/three-quarter");
+
+    let meshes = gradient_meshes(&sq, FillRule::NonZero, &dashed, &Gradient::default());
+    let row1: Vec<_> = meshes
+        .iter()
+        .flat_map(|m| {
+            let cols = m.cols as usize + 1;
+            m.points[cols..2 * cols].iter()
+        })
+        .collect();
+    assert!(row1.iter().any(|pt| (pt.p.x - 50.0).abs() < 1e-6 && pt.p.y.abs() >= 4.9), "mesh cap start at x=50 must keep +-5 pt band");
+    assert!(row1.iter().any(|pt| (pt.p.x - 55.5).abs() < 1e-6 && pt.p.y.abs() >= 4.9), "mesh cap end at x=55.5 must keep +-5 pt band");
+
+    // Without dashes, the uninterrupted stroke across x=50 keeps distinct outgoing/zero bands past x=50.
+    let mut solid = dashed.clone();
+    solid.dash = None;
+    let solid_sl = slices(&sq, &solid);
+    let s_after = solid_sl.iter().rev().find(|s| s.shape.contains(Point::new(52.0, 0.05))).expect("slice past seam");
+    assert!(s_after.from.distance(s_after.to) < 1.0, "uninterrupted stroke keeps narrow outgoing band past x=50");
+}

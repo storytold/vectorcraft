@@ -47,6 +47,9 @@ pub struct Dashed {
     /// Whether each dash in `spans` came from a closed source subpath.
     pub span_closed: Vec<bool>,
     pub dots: Vec<Dot>,
+    /// Source subpath index for each dash in [`Self::spans`] and each dot in [`Self::dots`].
+    pub(crate) span_sub: Vec<usize>,
+    pub(crate) dot_sub: Vec<usize>,
 }
 
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
@@ -104,10 +107,12 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     // The estimates above trust the fitted scales; this counts the pattern entries actually walked,
     // so entries that fit down to nothing can't keep a subpath looping.
     let mut budget = MAX_STEPS as usize;
-    for plan in &plans {
+    for (sub_ix, plan) in plans.iter().enumerate() {
         if !dash_subpath(&mut out, plan, &pat, phase, keep, &mut budget) {
             return None;
         }
+        out.span_sub.resize(out.spans.len(), sub_ix);
+        out.dot_sub.resize(out.dots.len(), sub_ix);
     }
     Some(out)
 }

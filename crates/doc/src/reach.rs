@@ -143,37 +143,6 @@ fn side_factor((l, rt): (f64, f64), seg: &PathSeg, t: f64, p: Point) -> f64 {
     }
 }
 
-/// (left, right) width factors where `p`'s nearest point on the subpath `segs` sits (segment `i`
-/// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
-/// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
-/// meeting point, which can lie outside the exact width all along the segment.
-fn profile_at(
-    (profile, start): (&WidthProfile, f64),
-    segs: &[PathSeg],
-    lens: &[f64],
-    total: f64,
-    (closed, i, t): (bool, usize, f64),
-    (p, corner_reach): (Point, f64),
-) -> (f64, f64) {
-    let n = segs.len();
-    let before = lens[..i].iter().sum::<f64>();
-    let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
-    let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
-    let starts = n > 1 && corner((i + n - 1) % n, i);
-    let ends = n > 1 && corner(i, (i + 1) % n);
-    // A closed subpath's last segment ends where it starts.
-    let end = if i + 1 == n { 0.0 } else { before + lens[i] };
-    for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
-        if is {
-            let (l, r) = join_sample_at(profile, start, closed, at / total);
-            if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
-                w = (w.0.max(l), w.1.max(r));
-            }
-        }
-    }
-    w
-}
-
 /// Checks whether any capped dash/dot center in `[s_nr - win, s_nr + win]` along `seg` reaches `p`.
 fn cap_window_hits(
     (pr, ps): (&WidthProfile, f64),
@@ -543,21 +512,17 @@ impl StrokeLayer {
                 let nr = s.nearest(p, 1e-9);
                 (nr.distance_sq.sqrt() <= full + tol).then_some((i, nr))
             });
-            // The lengths are only needed when a profiled candidate reaches `p`; compute them
-            // once for the whole subpath rather than once per candidate.
-            let mut lengths: Option<(Vec<f64>, f64)> = None;
+            // The prefix lengths are only needed when a profiled candidate is tested; compute them
+            // lazily once for the whole subpath rather than summing per candidate.
+            let mut lengths: Option<SubpathArcLen> = None;
             for (i, nr) in near {
                 let d = nr.distance_sq.sqrt();
                 let local = self.profile.as_ref().map_or(1.0, |pr| {
-                    let (lens, total) = lengths.get_or_insert_with(|| {
-                        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-                        let total = lens.iter().sum::<f64>().max(1e-12);
-                        (lens, total)
-                    });
+                    let al = lengths.get_or_insert_with(|| SubpathArcLen::new(&segs));
                     let corner_reach =
                         half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 } + tol;
                     side_factor(
-                        profile_at((pr, self.profile_start_norm()), &segs, lens, *total, (closed, i, nr.t), (p, corner_reach)),
+                        profile_at_prefix((pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_reach)),
                         &segs[i],
                         nr.t,
                         p,
@@ -569,11 +534,11 @@ impl StrokeLayer {
                     return true;
                 }
                 if let (Some(cap_scale), Some(pr)) = (dash_caps, &self.profile)
-                    && let Some((lens, total)) = &lengths
+                    && let Some(al) = &lengths
                     && on_side(region, d)
                     && cap_window_hits(
                         (pr, self.profile_start_norm()),
-                        (segs[i], lens[i], lens[..i].iter().sum(), *total, closed),
+                        (segs[i], al.lens[i], al.prefix[i], al.total, closed),
                         (nr.t, p, full + tol),
                         (half * cap_scale, tol),
                     )
@@ -1274,7 +1239,8 @@ impl SubpathArcLen {
     }
 }
 
-/// O(1) prefix-indexed equivalent of [`profile_at`].
+/// Width factors where `p`'s nearest point on subpath `segs` sits (using prefix lengths `al`),
+/// widening at corners via incoming and outgoing limits when `p` falls within `corner_reach`.
 fn profile_at_prefix(
     (profile, start): (&WidthProfile, f64),
     segs: &[PathSeg],

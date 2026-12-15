@@ -21,6 +21,7 @@ use vectorcraft_doc::color::{Gradient, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
 use vectorcraft_doc::{GradientMesh, LineCap, LineJoin, MeshPoint, StrokeAlign, StrokeGradientMode, StrokeLayer};
 
+use super::dash::{Dashed, dash};
 use super::width::{flatten, left, length, split_at};
 use super::{aligned_width, arrow, cap_extent, is_closed, segments, subpaths, unit};
 
@@ -125,20 +126,55 @@ impl Lay<'_> {
         self.half(t, closed) * diag + self.margin
     }
 
+    fn signed_profile_pos(ps: f64, t: f64, closed: bool) -> (bool, f64) {
+        if !closed {
+            return (false, t.clamp(0.0, 1.0));
+        }
+        let raw = t - ps;
+        let signed = raw - raw.round();
+        if signed.abs() <= 1e-12 {
+            (true, 0.0)
+        } else if signed < 0.0 {
+            (false, (1.0 + signed).min(1.0 - 1e-12))
+        } else {
+            (false, signed.max(1e-12))
+        }
+    }
+
+    fn clip_band(&self, (l, r): (f64, f64), side: Option<bool>) -> (f64, f64) {
+        let (l, r) = (self.hw * l.max(0.0), self.hw * r.max(0.0));
+        match side {
+            None => (l, r),
+            Some(true) => (l, 0.0),
+            Some(false) => (0.0, r),
+        }
+    }
+
+    /// One-sided across band at an emitted dash endpoint (`outgoing`: true at dash start, false at end).
+    fn endpoint_band(&self, t: f64, outgoing: bool, closed: bool, side: Option<bool>) -> (f64, f64) {
+        let Some(p) = &self.st.profile else {
+            return self.clip_band((1.0, 1.0), side);
+        };
+        let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
+        let (at_seam, u) = Self::signed_profile_pos(ps, t, closed);
+        let step_at_u = p.points.windows(2).any(|w| (w[1].0 - w[0].0).abs() <= 1e-9 && (u - w[0].0).abs() <= 1e-12);
+        let f = if at_seam {
+            if outgoing { p.around(0.0).1 } else { p.around(1.0).0 }
+        } else if step_at_u {
+            let (b, a) = p.around(u);
+            if outgoing { a } else { b }
+        } else {
+            p.at(u)
+        };
+        self.clip_band(f, side)
+    }
+
     /// Incoming and outgoing across bands at fraction `t` of a subpath whose visible side is `side`
     /// (`Some(true)`: left; `None`: both, a centred stroke). They differ at a closed seam or a
     /// discontinuous width step.
     fn bands(&self, t: f64, closed: bool, side: Option<bool>) -> ((f64, f64), (f64, f64)) {
         let ((bl, br), (al, ar)) = self.around(t, closed);
-        let clip = |(l, r): (f64, f64)| {
-            let (l, r) = (self.hw * l.max(0.0), self.hw * r.max(0.0));
-            match side {
-                None => (l, r),
-                Some(true) => (l, 0.0),
-                Some(false) => (0.0, r),
-            }
-        };
-        (clip((bl, br)), clip((al, ar)))
+        (self.clip_band((bl, br), side), self.clip_band((al, ar), side))
     }
 
     /// The across band at fraction `t` of a subpath whose visible side is `side` (`Some(true)`:
@@ -209,6 +245,147 @@ impl Lay<'_> {
     }
 }
 
+/// Unpainted gap interval `[lo, hi]` along a subpath covered by an emitted dash cap or dot,
+/// holding that endpoint's fixed one-sided Across band.
+#[derive(Clone, Copy, Debug)]
+struct CapZone {
+    lo: f64,
+    hi: f64,
+    band: (f64, f64),
+}
+
+fn push_cap_zone(out: &mut Vec<CapZone>, total: f64, closed: bool, lo: f64, hi: f64, band: (f64, f64)) {
+    if band.0 <= 1e-12 && band.1 <= 1e-12 {
+        return;
+    }
+    if !closed {
+        let (a, b) = (lo.max(0.0), hi.min(total));
+        if b - a > 1e-9 {
+            out.push(CapZone { lo: a, hi: b, band });
+        }
+        return;
+    }
+    let len = (hi - lo).min(total);
+    if len <= 1e-9 {
+        return;
+    }
+    let a = lo.rem_euclid(total);
+    let b = a + len;
+    if b <= total + 1e-9 {
+        out.push(CapZone { lo: a, hi: b.min(total), band });
+    } else {
+        out.push(CapZone { lo: a, hi: total, band });
+        out.push(CapZone { lo: 0.0, hi: (b - total).min(total), band });
+    }
+}
+
+fn cap_zones_for_subpath(lay: &Lay, dashed: Option<&Dashed>, sub_ix: usize, total: f64, closed: bool, side: Option<bool>) -> Vec<CapZone> {
+    let Some(dashed) = dashed else { return vec![] };
+    let cap = lay.st.cap;
+    if cap == LineCap::Butt || total <= 1e-12 {
+        return vec![];
+    }
+    let spans: Vec<(f64, f64)> = dashed
+        .spans
+        .iter()
+        .zip(&dashed.span_sub)
+        .zip(&dashed.span_closed)
+        .filter(|&((&(s0, s1), &ix), &sc)| ix == sub_ix && !(closed && sc && (s1 - s0) >= 1.0 - 1e-12))
+        .map(|((&s, _), _)| s)
+        .collect();
+    let dots: Vec<_> = dashed.dots.iter().zip(&dashed.dot_sub).filter(|&(_, &ix)| ix == sub_ix).map(|(d, _)| *d).collect();
+    if spans.is_empty() && dots.is_empty() {
+        return vec![];
+    }
+    let mut zones = vec![];
+    let split_gap = |t_end: f64, t_start: f64, gap: f64, zones: &mut Vec<CapZone>, s_end: f64, s_start: f64| {
+        if gap <= 1e-9 {
+            return;
+        }
+        let b_end = lay.endpoint_band(t_end, false, closed, side);
+        let b_start = lay.endpoint_band(t_start, true, closed, side);
+        let c_end = cap_extent(cap, b_end.0 + b_end.1);
+        let c_start = cap_extent(cap, b_start.0 + b_start.1);
+        let (r_end, r_start) = if c_end + c_start <= gap {
+            let slack = gap - c_end - c_start;
+            let div = if c_end > 0.0 && c_start > 0.0 { 2.0 } else { 1.0 };
+            let re = if c_end > 0.0 { (c_end + lay.margin).min(c_end + slack / div) } else { 0.0 };
+            let rs = if c_start > 0.0 { (c_start + lay.margin).min(gap - re) } else { 0.0 };
+            (re, rs)
+        } else {
+            let denom = (c_end + c_start).max(1e-12);
+            let re = gap * (c_end / denom);
+            (re, gap - re)
+        };
+        if r_end > 1e-9 {
+            push_cap_zone(zones, total, closed, s_end, s_end + r_end, b_end);
+        }
+        if r_start > 1e-9 {
+            push_cap_zone(zones, total, closed, s_start - r_start, s_start, b_start);
+        }
+    };
+    if closed {
+        for (i, &(_a0, a1)) in spans.iter().enumerate() {
+            let (b0, _) = spans[(i + 1) % spans.len()];
+            let gap = (b0 - a1).rem_euclid(1.0) * total;
+            let s_end = a1 * total;
+            split_gap(a1, b0, gap, &mut zones, s_end, s_end + gap);
+        }
+    } else if !spans.is_empty() {
+        let (first0, _) = spans[0];
+        if first0 * total > 1e-9 {
+            let b = lay.endpoint_band(first0, true, false, side);
+            let r = (cap_extent(cap, b.0 + b.1) + lay.margin).min(first0 * total);
+            push_cap_zone(&mut zones, total, false, first0 * total - r, first0 * total, b);
+        }
+        for w in spans.windows(2) {
+            let gap = (w[1].0 - w[0].1) * total;
+            split_gap(w[0].1, w[1].0, gap, &mut zones, w[0].1 * total, w[1].0 * total);
+        }
+        let (_, last1) = spans[spans.len() - 1];
+        if (1.0 - last1) * total > 1e-9 {
+            let b = lay.endpoint_band(last1, false, false, side);
+            let r = (cap_extent(cap, b.0 + b.1) + lay.margin).min((1.0 - last1) * total);
+            push_cap_zone(&mut zones, total, false, last1 * total, last1 * total + r, b);
+        }
+    }
+    if spans.is_empty()
+        && let Some(pr) = &lay.st.profile
+    {
+        for dot in dots {
+            let (l, r) = lay.st.profile_width_at(pr, dot.t, dot.closed);
+            let band = lay.clip_band((l, r), side);
+            let rad = cap_extent(cap, band.0 + band.1) + lay.margin;
+            if rad > 1e-9 {
+                let s = dot.t * total;
+                push_cap_zone(&mut zones, total, closed, s - rad, s + rad, band);
+            }
+        }
+    }
+    zones
+}
+
+fn zone_band_at(zones: &[CapZone], s: f64, after: bool, total: f64) -> Option<(f64, f64)> {
+    const EPS: f64 = 1e-7;
+    zones
+        .iter()
+        .find(|z| if after { s >= z.lo - EPS && s < z.hi - EPS } else { s > z.lo + EPS && s <= z.hi + EPS && s <= total + EPS })
+        .map(|z| z.band)
+}
+
+fn vertex_bands(lay: &Lay, s: f64, t: f64, closed: bool, side: Option<bool>, zones: &[CapZone], total: f64) -> ((f64, f64), (f64, f64)) {
+    let (mut b, mut a) = lay.bands(t, closed, side);
+    if !zones.is_empty() {
+        if let Some(zb) = zone_band_at(zones, s, false, total) {
+            b = zb;
+        }
+        if let Some(za) = zone_band_at(zones, s, true, total) {
+            a = za;
+        }
+    }
+    (b, a)
+}
+
 /// The ribs of each subpath of `bp` (filled with `rule`) under stroke `st`, flattened to `tol`,
 /// reaching `margin` past what the stroke paints. Fractions `marks` of each subpath get ribs of
 /// their own, and no two are more than `max_dt` of it apart.
@@ -218,6 +395,9 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
     if !(hw > 0.0 && hw.is_finite()) {
         return vec![];
     }
+    let dashed = (st.gradient_mode == StrokeGradientMode::Across && st.profile.is_some() && st.cap != LineCap::Butt)
+        .then(|| st.dash.as_ref().and_then(|d| dash(bp, d)))
+        .flatten();
     let heads = (st.head_reach(false), st.head_reach(true));
     // With a tip-aligned arrowhead the stroke's line, and with it the width profile, stops at the
     // head's inset from the tip (`stroke_pieces`).
@@ -250,6 +430,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                 if total <= 1e-12 {
                     continue;
                 }
+                let zones = cap_zones_for_subpath(&lay, dashed.as_ref(), k, total, closed, side);
                 let steps = if max_dt < 1.0 { (1.0 / max_dt).ceil() as usize } else { 1 };
                 let ps = if closed { st.profile_start_norm() } else { 0.0 };
                 let profile = st
@@ -267,6 +448,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                 // across a head run all the way there instead of narrowing towards the next corner
                 // from the head's tip, which leaves the corners of its base outside (#5964).
                 let head_ends = [heads.0, total - heads.1].into_iter().filter(|&s| s > 0.0 && s < total);
+                let zone_ends = zones.iter().flat_map(|z| [z.lo, z.hi]).filter(|&s| s > 0.0 && s < total);
                 let at: Vec<f64> = marks
                     .iter()
                     .copied()
@@ -274,9 +456,10 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                     .chain((1..steps).map(|i| i as f64 / steps as f64))
                     .map(|t| span.0 + (span.1 - span.0) * t)
                     .chain(head_ends)
+                    .chain(zone_ends)
                     .collect();
                 let (pts, _, _) = split_at(&flat, closed, &at, &segs);
-                strip(&lay, &pts, closed, total, side, heads, span)
+                strip(&lay, &pts, (closed, total, side), heads, span, &zones)
             }
         };
         out.push(ribs);
@@ -300,7 +483,14 @@ fn band_on_left(bp: &BezPath, rule: FillRule, pts: &[Point], align: StrokeAlign,
 /// The ribs along one flattened subpath `pts` of length `total` (`heads`: how far arrowheads
 /// reach from its start and end). `span` is the stretch of the subpath the width profile is laid
 /// along: the whole of it, or what is left between tip-aligned arrowheads.
-fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>, heads: (f64, f64), span: (f64, f64)) -> Vec<Rib> {
+fn strip(
+    lay: &Lay,
+    pts: &[Point],
+    (closed, total, side): (bool, f64, Option<bool>),
+    heads: (f64, f64),
+    span: (f64, f64),
+    zones: &[CapZone],
+) -> Vec<Rib> {
     let n = pts.len();
     let seg_count = if closed { n } else { n - 1 };
     let dir: Vec<Vec2> = (0..seg_count).map(|i| unit(pts[(i + 1) % n] - pts[i])).collect();
@@ -324,7 +514,14 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     // subpath is also its end. Ribs near an arrowhead reach across it.
     // The fraction of the profile at how far `s` is along the subpath: the profile spans `span`.
     let t_at = |s: f64| if span.1 > span.0 { ((s - span.0) / (span.1 - span.0)).clamp(0.0, 1.0) } else { 0.0 };
-    let cover: Vec<f64> = (0..n).map(|i| lay.cover(t_at(along[i]), closed)).collect();
+    let diag = if lay.st.dash.is_some() && lay.st.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
+    let cover: Vec<f64> = (0..n)
+        .map(|i| {
+            let (b, a) = vertex_bands(lay, along[i], t_at(along[i]), closed, side, zones, total);
+            let zreach = b.0.max(b.1).max(a.0).max(a.1) * diag + lay.margin;
+            lay.cover(t_at(along[i]), closed).max(zreach)
+        })
+        .collect();
     let window = match lay.st.dash {
         Some(_) if lay.st.profile.is_some() => cap_extent(lay.st.cap, 2.0 * lay.hw * lay.st.profile_max()),
         _ => 0.0,
@@ -347,7 +544,7 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     };
     let mut out = Vec::with_capacity(n + 4);
     if !closed {
-        let (d, b) = (dir[0], lay.band(0.0, closed, side));
+        let (d, b) = (dir[0], vertex_bands(lay, 0.0, 0.0, closed, side, zones, total).1);
         out.push(Rib::square(pts[0] - d * lay.ext.0, d, reach(0), 0.0, b));
         out.push(Rib::square(pts[0], d, reach(0), 0.0, b));
     }
@@ -355,7 +552,7 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
-        let (before, after) = lay.bands(t, closed, side);
+        let (before, after) = vertex_bands(lay, along[v], t, closed, side, zones, total);
         let (din, dout) = (dir[(v + seg_count - 1) % seg_count], dir[v % seg_count]);
         if closed && i == 0 {
             let ribs = lay.turn(pts[v], din, dout, reach(v), t, after);
@@ -369,7 +566,8 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
         }
     }
     if closed {
-        let (before, after) = lay.bands(1.0, closed, side);
+        let before = vertex_bands(lay, total, 1.0, closed, side, zones, total).0;
+        let after = vertex_bands(lay, 0.0, 0.0, closed, side, zones, total).1;
         let (din, dout) = (dir[seg_count - 1], dir[0]);
         if before != after {
             lay.step_turn(&mut out, (pts[0], din, dout, reach(0), 1.0), (before, after), false);
@@ -377,7 +575,7 @@ fn strip(lay: &Lay, pts: &[Point], closed: bool, total: f64, side: Option<bool>,
             out.extend(lay.turn(pts[0], din, dout, reach(0), 1.0, before));
         }
     } else {
-        let (d, b) = (dir[seg_count - 1], lay.bands(1.0, closed, side).0);
+        let (d, b) = (dir[seg_count - 1], vertex_bands(lay, total, 1.0, closed, side, zones, total).0);
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));
         out.push(Rib::square(pts[n - 1] + d * lay.ext.1, d, reach(n - 1), 1.0, b));
     }
