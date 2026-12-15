@@ -525,7 +525,8 @@ layout holding `tool` (omitting `floating` toggles). A new strip requires severa
 that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with
 the Tools panel and reopens each strip if a group in the current layout starts with the strip's first tool, even
 when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
-toolbar does not have. While a group floats, the presses
+toolbar does not have, and so does an Edit Toolbar edit or reset that changes the toolbar and leaves no group
+starting with the strip's first tool. While a group floats, the presses
 that open its flyout raise the strip instead. The strips (`ui.floating_flyouts` in `ui.inspect`: the group's tools
 and the strip's top-left corner) are saved with the preferences and in user workspaces; the built-in workspaces
 float none.
