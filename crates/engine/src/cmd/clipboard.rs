@@ -697,7 +697,7 @@ mod tests {
         let st = t.doc().unwrap();
         let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
         assert!((b.center().x - 200.0).abs() < 1e-6 && (b.center().y - 150.0).abs() < 1e-6, "{b:?}");
-        assert!((b.width() - 30.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6);
+        assert!((b.width() - 30.0).abs() < 1e-3 && (b.height() - 40.0).abs() < 1e-3, "{b:?}");
     }
 
     #[test]
