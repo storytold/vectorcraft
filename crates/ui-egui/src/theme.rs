@@ -67,7 +67,7 @@ impl Accent {
         Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
     }
     /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    fn seed_hex(self, dark: bool) -> u32 {
+    pub(crate) fn seed_hex(self, dark: bool) -> u32 {
         match (self, dark) {
             (Accent::Coral, true) => 0xf06a52,
             (Accent::Coral, false) => 0xd9472f,
