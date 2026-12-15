@@ -13047,6 +13047,7 @@ Preferences. `prefs.reset` resets the preferences at once, without the question.
 fields changed in the dialog since it opened or since its last Apply, so a preference, Smart Guides, Snap to Grid,
 Enable Contextual Task Bar or the document's units changed some other way while it is open (a command, a panel menu,
 a script) keeps its new value when its dialog field is unchanged. A field changed both ways takes the dialog's value.
+A folder picked with Browse… counts as a change to its field even when it is the folder the field already shows.
 An opening-time correction of Hold Shortcut Delay does not overwrite a later command change. Apply refreshes the
 dialog's baseline from the current preferences and UI values. OK also saves an opening-time Hold Shortcut Delay
 correction when no later command changed that value. With no field change or delay correction, OK writes nothing

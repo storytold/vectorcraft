@@ -2498,6 +2498,38 @@ fn browse_picks_a_folder_and_cancel_keeps_the_field() {
     }
 }
 
+/// Picking the folder already shown overrides a later `prefs.set` when OK saves. Canceling the picker keeps the `prefs.set` value.
+#[test]
+fn browsing_for_the_draft_folder_overrides_a_later_prefs_set() {
+    let key = "fontsFolder";
+    let original = temp_folder("browse-draft-fonts");
+    let other = temp_folder("browse-external-fonts");
+    let original_path = original.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    for canceled in [true, false] {
+        let mut a = app();
+        let picker = crate::tests::picks::scripted(&mut a);
+        a.run("prefs.set", json!({"key": key, "value": original_path})).unwrap();
+        open(&mut a, Some("Type"));
+        a.run("prefs.set", json!({"key": key, "value": other_path})).unwrap();
+        let (browse, _) = folder_row(&mut a, key, "Additional Fonts Folder");
+        assert_eq!(field(&a, key), json!(original_path));
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        let expected = if canceled {
+            picker.cancel();
+            other_path
+        } else {
+            picker.answer(&[original_path]);
+            original_path
+        };
+        settled_tree(&mut a);
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(expected), "canceled: {canceled}");
+    }
+    let _ = std::fs::remove_dir_all(&original);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
 /// A folder typed into the field is in the draft once the field is left, and OK saves it.
 #[test]
 fn a_typed_folder_is_saved() {

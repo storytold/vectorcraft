@@ -691,13 +691,14 @@ impl PreferencesModel for Live<'_> {
                 // The folder rows: typed, or picked with Browse….
                 let Some(sp) = spec(key) else { return false };
                 let hint = self.folder_hint(key);
-                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui).changed;
-                if changed {
-                    // Set in the window, so OK writes it even when it is back to the value it was read with.
+                let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
+                let touched = output.changed || output.picked.is_some();
+                if touched {
+                    // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
                     self.w.touched.insert(key.to_string());
                 }
                 self.w.sync_strings();
-                changed
+                touched
             }
         }
     }
