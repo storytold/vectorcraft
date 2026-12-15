@@ -164,7 +164,7 @@ fn missing_fonts_are_asked_about_after_the_missing_links() {
 }
 
 /// A PDF whose text opened as type says that it can open with its text as outlines, and where the
-/// PDF Text preference is (`pdfOutlines`); a VectorCraft document does not.
+/// Import PDF Text As preference is (`pdfOutlines`); a VectorCraft document does not.
 #[test]
 fn a_pdf_with_editable_text_points_to_the_pdf_text_preference() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};

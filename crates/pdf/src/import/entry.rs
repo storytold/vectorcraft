@@ -661,7 +661,7 @@ fn reopen_with_groups_on(
     let mut visibility_changes = false;
     if hide {
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
-            visibility_changes |= reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream())?;
+            visibility_changes |= reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream())?;
             if visibility_changes {
                 break;
             }
