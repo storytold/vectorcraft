@@ -9807,3 +9807,44 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
 }
+
+/// An Objects on Path click that attaches nothing says why in the status bar. The click that then
+/// attaches clears that message, and leaves a message set since in place.
+#[test]
+fn an_objects_on_path_click_says_why_it_attached_nothing_until_one_attaches() {
+    use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 200, "x2": 350, "y2": 200})).unwrap();
+    let square = id(app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("objectsOnPath");
+    let view = app.view_info();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, SELECT_OBJECTS, "nothing is selected");
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH, "the click missed the path");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "", "the click that attaches clears the message");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    app.status("A newer message");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "A newer message", "a message set since stays");
+
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 250, "x2": 350, "y2": 250})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    click(&mut app, 200.0, 250.0);
+    assert!(app.ui.status.contains("an object already on a path can't be attached again"), "the refusal replaces the guidance: {}", app.ui.status);
+}

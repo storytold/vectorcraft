@@ -1068,6 +1068,35 @@ fn package_copies_the_fonts_of_the_type_on_a_linked_pdf_page() {
 }
 
 #[test]
+fn a_cancelled_placed_pdf_read_stops_the_package_before_writing() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("package-cancel-placed-pdf");
+    let path = dir.file("art/flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 80.0, "0 0 1 rg 10 10 20 20 re f")], None));
+    let mut s = session();
+    run(&mut s, "file.place", json!({"path": path}));
+    save(&mut s, &dir.file("poster.vectorcraft"));
+
+    for (copy_links, copy_fonts) in [(true, false), (false, true)] {
+        let params = json!({"folder": dir.file("out"), "copyLinks": copy_links, "copyFonts": copy_fonts, "report": false});
+        let package = s.prepare_package(&params).unwrap();
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        let mut writes = 0;
+        let result = cancel::scope(&token, None, || {
+            package.write(&mut |_, _| {
+                writes += 1;
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)), "copyLinks {copy_links}, copyFonts {copy_fonts}: {result:?}");
+        assert_eq!(writes, 0);
+        assert!(!dir.0.join("out").exists());
+    }
+}
+
+#[test]
 fn package_copies_the_fonts_of_each_page_of_a_pdf_that_two_documents_place() {
     let dir = Folder::new("package-placed-pdf-pages");
     let mut src = session();
