@@ -310,13 +310,14 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
-/// moves with every command run, the document and its revision, the tool, isolation mode and the Quick Actions the
-/// user arranged.
+/// moves with every command run, the document and its revision, the tool, whether a text is being edited, isolation
+/// mode and the Quick Actions the user arranged.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::menus::model::state_key(app, None).hash(&mut h);
     app.session.tool_id().hash(&mut h);
+    app.session.tool_wants_text().hash(&mut h);
     app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
     app.ui.quick_actions.hash(&mut h);
     h.finish()

@@ -6628,20 +6628,21 @@ The Properties panel keeps its Quick Actions for each kind of selection: `multip
 A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
 and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. The
-Image Trace button of one image, and the Embed and Unembed… buttons of several images, stand before the Quick Actions;
-they can't be moved or removed, and `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves
-out the Type menu's font lists and the commands of installed plug-ins. A click on a row runs it, and its Add to Quick
-Actions submenu adds a row's command to the Quick Actions. An added command from a submenu shows the innermost
-submenu's translated name before its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left,
+Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions.
+The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
+`ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
+the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
+command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
+its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left,
 Move Right and Remove from Quick Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items
 for each button, which the keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick
 Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in the app's window, and headless
 automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
-  Quick Action's command or any menu bar item, also one More Quick Actions leaves out, by the id `toolbar.addCommand`
-  takes for it. A default Quick Action that this selection does not offer, such as Expand Shape for a path that is not
-  a live shape, is an error.
+  Quick Action's command or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
+  leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
+  such as Expand Shape for a path that is not a live shape, is an error.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` moves a button one place left (`by` -1) or right (1).

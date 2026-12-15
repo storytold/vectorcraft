@@ -115,12 +115,25 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
     let items = items::menu_bar_items();
     let item = items.find(id).filter(|item| item.built())?;
     let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| without == Without::Runs || has_target(app));
-    let label = item.shown_label(lang);
+    let label = item_label(app, item, &item.label, lang);
     let label = match item.path.as_slice() {
         [_, .., title] => format!("{}: {label}", crate::i18n::tr(lang, title)),
         _ => label,
     };
     Some(Shown { id: item.id.clone(), label, run: item.run(), enabled })
+}
+
+/// The item's label in the interface language, with the menu's state-dependent title when it changes.
+fn item_label(app: &VectorcraftApp, item: &items::MenuBarItem, label: &str, lang: crate::i18n::Lang) -> String {
+    let id = &item.command.id;
+    let shown = crate::menus::display_label(app, id, &item.label);
+    if shown != item.label && shown != crate::i18n::tr_id(lang, id, &item.label) {
+        shown
+    } else if label == item.label {
+        item.shown_label(lang)
+    } else {
+        crate::i18n::tr(lang, label).to_string()
+    }
 }
 
 /// The default Quick Action's id for a menu item that runs the same action, or the given id.
@@ -148,7 +161,7 @@ fn trace_button_run(app: &VectorcraftApp) -> Option<CommandRef> {
 /// What a command of [`SELECTION_TARGETS`] does without a target in the selection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Without {
-    /// It is an error or has nothing to change, so its button is off.
+    /// It is an error, has nothing to change or only sets the paint of new art, so its button is off.
     Fails,
     /// It acts on the whole document or sets defaults, so its button stays on.
     Runs,
@@ -384,8 +397,7 @@ impl Walk<'_> {
                         continue;
                     }
                     seen.insert(id.to_string());
-                    // The row's label on this platform, as Add Menu Item shows it.
-                    let shown_label = if *label == item.label { item.shown_label(lang) } else { crate::i18n::tr(lang, label).to_string() };
+                    let shown_label = item_label(self.app, item, label, lang);
                     let run = item.run();
                     let offer = if self.shown.iter().any(|s| s.id == id) || self.trace.is_some_and(|t| t.key() == run.key()) {
                         Offer::Shown
@@ -413,8 +425,8 @@ fn flattened(rows: &[MoreRow], out: &mut Vec<(Shown, Offer)>) {
 }
 
 /// The commands of `ids` that run now and require a selection in the current document ([`probe_acting`]), asked again
-/// only after the menus' state, the document, its revision or its selection changed: the More Quick Actions menu asks
-/// at every frame while it is open.
+/// only when the menus' state, the document, its revision, its selection or whether a text is being edited changes.
+/// The More Quick Actions menu asks at every frame while it is open.
 fn acting_on_selection<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<&'a str> {
     use std::cell::RefCell;
     use std::hash::{Hash, Hasher};
@@ -425,6 +437,7 @@ fn acting_on_selection<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> H
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::menus::model::state_key(app, None).hash(&mut h);
     app.session.active().map(|st| (st.uid, st.revision, st.selections)).hash(&mut h);
+    app.session.tool_wants_text().hash(&mut h);
     let mut sorted: Vec<&str> = ids.iter().copied().collect();
     sorted.sort_unstable();
     sorted.hash(&mut h);

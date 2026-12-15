@@ -199,22 +199,27 @@ fn inline_symbol_needs_a_text_edit_and_a_symbol() {
     app.run("symbol.new", json!({"ids": [rectangle], "name": "Mark"})).unwrap();
     let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [text]})).unwrap();
-    let inline = ["text.insertInline"];
-    let selected = !listed_of(&mut app, inline).is_empty();
+    app.session.select_tool("type", Default::default()).unwrap();
+    let inline = "text.insertInline";
+    app.run(ADD, json!({"command": inline})).unwrap();
+    // Call the listing directly so the command counter stays the same between calls.
+    let lists_inline = |app: &mut VectorcraftApp| list(app).unwrap()["more"].as_array().unwrap().iter().any(|row| row["command"] == inline);
+    let pinned_enabled =
+        |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).into_iter().find(|action| action.id == inline).unwrap().enabled;
+    assert!(!lists_inline(&mut app));
+    assert!(!pinned_enabled(&mut app));
 
     let edit_text = |app: &mut VectorcraftApp| {
-        app.session.select_tool("type", Default::default()).unwrap();
         app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 0, "caret": 0}));
         assert!(crate::panels::character::text_editing(app).is_some());
     };
     edit_text(&mut app);
-    let editing = !listed_of(&mut app, inline).is_empty();
+    assert_eq!((lists_inline(&mut app), pinned_enabled(&mut app)), (true, true), "the menu and the added button");
 
     let names: Vec<_> = app.session.active().unwrap().doc.symbols.iter().map(|s| s.name.clone()).collect();
     app.run("symbol.delete", json!({"names": names})).unwrap();
     edit_text(&mut app);
-    let without_symbol = !listed_of(&mut app, inline).is_empty();
-    assert_eq!((selected, editing, without_symbol), (false, true, false), "type selected, type edited, type edited with no symbol");
+    assert!(!lists_inline(&mut app));
 }
 
 /// The More Quick Actions menu offers a Size preset while type is selected.
@@ -269,6 +274,28 @@ fn the_more_menu_offers_reset_for_a_selected_envelope() {
     let more = listed["more"].as_array().unwrap();
     assert!(more.iter().any(|m| m["command"] == "object.envelope.resetWithWarp"), "{more:?}");
     assert!(!more.iter().any(|m| m["command"] == "object.envelope.makeWithWarp"), "{more:?}");
+}
+
+/// Edit Contents changes its label in More Quick Actions and on the pinned button while the contents are edited.
+#[test]
+fn envelope_edit_labels_follow_the_edit_mode() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let edit = "object.envelope.editContents";
+    // Pin the command for both the path and the envelope, which have separate Quick Actions.
+    app.run(ADD, json!({"command": edit})).unwrap();
+    app.session.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
+    app.run(ADD, json!({"command": edit})).unwrap();
+    let check_labels = |app: &mut VectorcraftApp, label: &str| {
+        let listed = list(app).unwrap();
+        let more = listed["more"].as_array().unwrap();
+        assert!(more.iter().any(|row| row["command"] == edit && row["label"] == label), "{more:?}");
+        let button = super::super::shown_quick_actions(app).into_iter().find(|action| action.id == edit).unwrap();
+        assert_eq!(button.label, format!("Envelope Distort: {label}"));
+    };
+    check_labels(&mut app, "Edit Contents");
+    app.session.execute(edit, &json!({})).unwrap();
+    check_labels(&mut app, "Edit Envelope");
 }
 
 /// Add to Quick Actions in the More menu puts the command at the end of the Quick Actions, for that kind of selection
@@ -512,6 +539,15 @@ fn saved_quick_actions_read_what_they_can() {
     let expected: BTreeMap<String, Vec<String>> =
         [("blend".to_string(), vec![]), ("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
     assert_eq!(read.quick_actions, expected);
+}
+
+/// A saved list of 65 distinct commands keeps its first 64 in order.
+#[test]
+fn saved_quick_actions_keep_the_first_64_commands() {
+    let ids: Vec<_> = (0..65).map(|i| format!("command.{i}")).collect();
+    let saved = json!({"quick_actions": {"path": ids}});
+    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
+    assert_eq!(read.quick_actions["path"].as_slice(), &ids[..64]);
 }
 
 /// The More Quick Actions menu lists Flatten Transparency and Graph Design for a selected path.
