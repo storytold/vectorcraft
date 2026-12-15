@@ -466,8 +466,8 @@ fn color_model_maps_straight_color_before_rounding_coverage() {
     }
 }
 
-/// Bitmap on a transparent background makes a black and transparent image: a dark pixel at least
-/// half covered is opaque black, and a light pixel or one less than half covered is transparent.
+/// Bitmap on a transparent background turns a dark pixel with at least 50% alpha opaque black
+/// and clears every other pixel.
 #[test]
 fn bitmap_on_a_transparent_background_is_black_and_transparent() {
     let bitmap = |p| color_model_pixel(p, RasterColorModel::Bitmap, false);
@@ -475,10 +475,10 @@ fn bitmap_on_a_transparent_background_is_black_and_transparent() {
     assert_eq!(bitmap([0.0, 0.0, 0.0, 1.0]), [0, 0, 0, 255]);
     assert_eq!(bitmap([1.0, 0.0, 0.0, 1.0]), [0, 0, 0, 255], "red is dark");
     assert_eq!(bitmap([0.0, 1.0, 0.0, 1.0]), [0; 4], "green is light");
-    assert_eq!(bitmap([0.0, 0.0, 0.0, 0.5]), [0, 0, 0, 255], "a half-covered black pixel is opaque black");
+    assert_eq!(bitmap([0.0, 0.0, 0.0, 0.5]), [0, 0, 0, 255], "black at 50% alpha is opaque black");
     let dark = 127.0 / 255.0;
-    assert_eq!(bitmap([dark * 0.25, dark * 0.25, dark * 0.25, 0.25]), [0; 4], "a dark pixel a quarter covered is transparent");
-    assert_eq!(bitmap([0.5, 0.5, 0.5, 0.5]), [0; 4], "a half-covered white pixel is transparent");
+    assert_eq!(bitmap([dark * 0.25, dark * 0.25, dark * 0.25, 0.25]), [0; 4], "a dark pixel at 25% alpha is transparent");
+    assert_eq!(bitmap([0.5, 0.5, 0.5, 0.5]), [0; 4], "white at 50% alpha is transparent");
     assert_eq!(bitmap([0.0; 4]), [0; 4]);
     // A pale solid's light pixels are transparent and its dark ones black.
     let pale = solid_square(super::super::EXTRUDE, Color::rgb(0.9, 0.9, 0.7), json!({}));

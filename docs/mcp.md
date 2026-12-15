@@ -8422,8 +8422,8 @@ values), `resolution` (`null` for Document Raster Effects Settings › Resolutio
 `background` (`"transparent"`, the default, or `"white"`) and `colorModel` (`"document"`, the default, for RGB
 pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for an image with two
 pixel values). The color model applies after the background. Grayscale leaves each pixel's transparency as it is.
-Bitmap makes each pixel black or white with `"white"`, and black or transparent with `"transparent"`, where a dark
-pixel at least half covered is black and every other pixel is transparent. In a CMYK document the `"document"` image
+Bitmap makes each pixel black or white with `"white"`. With `"transparent"`, a dark pixel with at least 50% alpha
+becomes opaque black and every other pixel becomes transparent. In a CMYK document the `"document"` image
 is made in RGB and is converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap
 images are stored as 8-bit gray PNGs, with an 8-bit alpha channel unless every pixel is opaque. A quality whose
 samples would pass 16,777,216 pixels
@@ -13981,12 +13981,12 @@ paths; `create: true` makes the folder first. `applyTemplate`'s `name` takes eit
 `document.rasterEffectsSettings` holds how raster effects (shadows, glows, blurs, feathers) become images when PDF
 export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New Document's `rasterEffectsPpi`; a
 file's value outside that range opens as the nearer end), `colorModel`
-(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`: every pixel is black or white on a white background, and black
-or transparent on a transparent one, where dark art that covers at least half a pixel makes it black),
+(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`),
 `background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
 the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
-nearer end) and `preserveSpotColors` (below). They are
-also the defaults of `object.rasterize`, whose params override them (its
+nearer end) and `preserveSpotColors` (below). In `bitmap`, pixels drawn on white become black or white. On a
+transparent background, a dark pixel with at least 50% alpha becomes opaque black. All other pixels become
+transparent. These settings also provide the defaults of `object.rasterize`, whose params override them (its
 `clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
 them; any of them changes them
 in one undo step.
@@ -14041,13 +14041,20 @@ and smaller ones are averaged. A larger image is made from the art drawn at the 
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
 model. Dark art drawn into smaller pixels in a transparent `bitmap` image keeps its alpha, so a larger image can show
-partly transparent art. Object › Rasterize always makes black and clear pixels for a transparent `bitmap` image.
-Expand Appearance does too when Rasterize is applied to the object itself, is its only raster effect, and makes an
-image of at most 64 million pixels and at most 32,768 pixels per side. The other images it makes can keep that alpha.
+partly transparent art. Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black only when
+its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
+fully covered black pixel at 40% opacity becomes transparent.
+Expand Appearance applies the cutoff to the pixels going into the image when Rasterize is applied to the object
+itself, is its only raster effect, and makes an image of at most 64 million pixels and at most 32,768 pixels per
+side. It applies the target object's own opacity to the finished image. For example, a fully covered pixel from a
+black rectangle with the effect and 40% object opacity becomes opaque black in the image and is drawn at 40%
+opacity. If the effect is on a group and the rectangle is a 40%-opaque child, that same pixel becomes transparent
+where the rectangle is the only art. Where Expand Appearance uses a coarser grid for a larger image, dark pixels
+can keep their alpha inside the image.
 PDF export and SVG export make transparent `bitmap` images as Expand Appearance does, except where a PDF setting
 flattens transparency or resamples images.
-In a CMYK document with Separations Preview off, only the outermost transparent `bitmap` effect, the last one in its
-stack, reads its content blended in inks. The ones inside that content or above it in the stack read screen colors.
+When a CMYK document is drawn in ink planes, the outermost transparent `bitmap` effect reads its content blended
+in inks. Earlier effects in the same stack and effects nested inside it read screen colors.
 Where a pattern fills art that is blended in inks, the outermost transparent `bitmap` effects in the pattern's tile
 also read their content blended in inks.
 With Separations Preview on, all of them read the preview's colors.

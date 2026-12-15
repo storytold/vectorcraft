@@ -223,6 +223,63 @@ fn rasterize_bitmap_is_black_and_clear_on_a_transparent_background() {
     }
 }
 
+fn transparent_bitmap(s: &mut Session, expand: bool) -> (image::RgbaImage, f32) {
+    if expand {
+        let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+    } else {
+        s.execute("object.rasterize", &json!({"colorModel": "bitmap", "background": "transparent", "ppi": 72})).unwrap();
+    }
+    let doc = &s.doc().unwrap().doc;
+    let node = &doc.layers[0].children().unwrap()[0];
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("rasterized to an image (expand: {expand})") };
+    (rgba(&doc.images[&im.key].bytes), node.opacity)
+}
+
+#[test]
+fn rasterize_transparent_bitmap_tests_alpha_on_fully_covered_pixels() {
+    for expand in [false, true] {
+        let mut s = session(20.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, expand);
+        assert_eq!(bitmap.get_pixel(5, 5)[3], 0, "40% child opacity clears a fully covered pixel (expand: {expand})");
+        assert_eq!(bitmap.get_pixel(15, 5).0, [0, 0, 0, 255], "60% child opacity yields opaque black (expand: {expand})");
+    }
+}
+
+#[test]
+fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() {
+    for expand in [false, true] {
+        let mut s = session(10.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+
+        let (bitmap, opacity) = transparent_bitmap(&mut s, expand);
+        let center = bitmap.get_pixel(5, 5);
+        if expand {
+            assert_eq!(center.0, [0, 0, 0, 255], "Expand Appearance stores opaque black");
+            assert_eq!(opacity, 0.4, "Expand Appearance keeps the target's opacity on the image");
+        } else {
+            assert_eq!(center[3], 0, "Object Rasterize clears the pixel at 40% rendered alpha");
+            assert_eq!(opacity, 1.0, "Object Rasterize applies the source opacity to the pixels");
+        }
+    }
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
 /// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
 /// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same

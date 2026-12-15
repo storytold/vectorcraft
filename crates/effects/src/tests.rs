@@ -2184,8 +2184,7 @@ fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
     const K: [u8; 4] = [0, 0, 0, 255];
     const W: [u8; 4] = [255; 4];
     const O: [u8; 4] = [0; 4];
-    // `art`, rows of `w` raster pixels `px` points wide, drawn as the 72 ppi image of `bounds` in a
-    // view that is turned half a circle when `turned`.
+    // `art` has rows of `w` raster pixels `px` points wide. The view transform is `to_doc`.
     let apply = |params: Value, art: &[[u8; 4]], w: usize, px: f64, to_doc: Affine, bounds: Rect, source_anti_alias: bool| {
         let mut p = json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"});
         p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
@@ -2219,7 +2218,7 @@ fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
     let quarter = apply(json!({}), &art, 4, 0.5, turned, area, true);
     assert!(quarter.iter().all(|p| [K, O].contains(p)), "{quarter:?}");
     assert!(quarter.iter().filter(|p| **p == K).count() == 8, "{quarter:?}");
-    // At 100%, black that covers half a pixel fills it.
+    // At 100%, a black pixel with at least 50% alpha becomes opaque.
     let half = [0, 0, 0, 128];
     let quarter_black = [0, 0, 0, 64];
     let row = [W, K, half, quarter_black];

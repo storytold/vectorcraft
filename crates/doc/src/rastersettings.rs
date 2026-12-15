@@ -32,7 +32,7 @@ impl RasterColorModel {
 
     /// Convert premultiplied RGBA8 `pixels` to this model. `opaque`: they are drawn on an opaque
     /// background, which is already in them. Bitmap pixels on a transparent background become
-    /// opaque black where the art is dark and covers at least half the pixel, and clear elsewhere.
+    /// opaque black when they are dark and their input alpha is at least 50%, and clear elsewhere.
     pub fn convert_pixels(self, pixels: &mut [u8], opaque: bool) {
         if self == Self::Document {
             return;
@@ -157,9 +157,9 @@ mod tests {
         assert_eq!(bitmap([255; 4]), [0; 4], "white");
         assert_eq!(bitmap([255, 0, 0, 255]), [0, 0, 0, 255], "red is dark");
         assert_eq!(bitmap([0, 255, 0, 255]), [0; 4], "green is light");
-        assert_eq!(bitmap([0, 0, 0, 127]), [0; 4], "black less than half covered");
-        assert_eq!(bitmap([0, 0, 0, 128]), [0, 0, 0, 255], "black half covered");
-        assert_eq!(bitmap([128; 4]), [0; 4], "white half covered");
+        assert_eq!(bitmap([0, 0, 0, 127]), [0; 4], "black just below 50% alpha");
+        assert_eq!(bitmap([0, 0, 0, 128]), [0, 0, 0, 255], "black just above 50% alpha");
+        assert_eq!(bitmap([128; 4]), [0; 4], "white just above 50% alpha");
         assert_eq!(bitmap([0; 4]), [0; 4], "nothing");
     }
 

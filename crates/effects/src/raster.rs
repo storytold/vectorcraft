@@ -261,9 +261,11 @@ impl Rasterize {
     /// Turn `data`, `w` × `h` premultiplied RGBA8 pixels of the object lying in the document as
     /// `space` says, into its image over `bounds` (what the object covers after the effects before
     /// this one), when the image is too large to draw on its own grid. Each pixel of the image more
-    /// than a raster pixel wide takes the mean of the raster pixels whose centers lie in it
-    /// (anti-aliased) or the raster pixel at its center (not anti-aliased). Smaller pixels are left
-    /// as drawn. Then the background and the color model apply as Object › Rasterize applies them
+    /// than a raster pixel wide takes either the mean of its raster samples with anti-aliasing
+    /// or the raster pixel at its center with hard edges. For an axis-aligned transparent Bitmap
+    /// made from smooth-edged art, the mean includes partial samples at the image boundary and
+    /// weights their contribution to the sample area by the overlap. Smaller pixels are left as
+    /// drawn. Then the background and the color model apply as Object › Rasterize applies them
     /// (dark Bitmap art on nothing keeps its alpha in the raster pixels that are wider than the
     /// image's). What lies outside the image becomes transparent, and in a view that isn't turned
     /// the raster pixels along its edges keep the share of them it covers. Does nothing when the
