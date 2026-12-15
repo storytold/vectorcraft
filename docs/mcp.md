@@ -2132,16 +2132,18 @@ to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their 
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
 visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
-desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Losing the source drawing cancels the check, and a replacement waits
-for it to finish. The web checks the document in line without a background job and shows the result on the next frame.
+desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another
+drawing cancels the check. The dialog waits for the canceled check to end before starting another. The web checks the
+document in line without a background job and shows the result on the next frame.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings) once that check ends, and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
-downloads the file under that name. The button writes nothing when an option or a saved PDF or
-flattener preset changes before the check ends (even when a later change restores it), when the document then has other
-content than at the press, or when the check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or
-PDF preset editor to `path` and returns `{path, bytes}`. It uses the Summary the section last drew when the fields,
-document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read roots)
-match. It waits for a matching check that is still running and computes the settings and runs its own check if there is no
+downloads the file under that name. The button writes nothing when a frame or an automation request leaves an option
+changed or another drawing active before the check ends (even when a later one restores it), when a command changes a
+saved PDF or flattener preset before then, when the document then has other content than at the press, or when the check
+fails. `ui.pdfSummary.save {path}` writes the same text for the open
+Save PDF dialog or PDF preset editor to `path` and returns `{path, bytes}`. It reuses the last finished check when the
+fields, document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read
+roots) have not changed since. It waits for a matching check that is still running and computes the settings and runs its own check if there is no
 match. No such dialog open, a `path` that is missing, empty or not a string, a path outside the automation write roots and
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
 not change.

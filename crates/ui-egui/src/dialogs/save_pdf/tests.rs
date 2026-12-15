@@ -705,16 +705,17 @@ fn a_page_of_the_arts_bounds_shows_the_title_only_when_it_is_the_documents_own()
 
 #[test]
 fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
-    use std::cell::Cell;
     use std::io::Cursor;
     use std::sync::Arc;
 
     use craft::pdf::syntax::object::{Name, Object};
     use craft_geom::Affine;
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
     use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
 
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread") {
+        return;
+    }
     let mut edit_page_counts = Vec::new();
     for with_image in [true, false] {
         let (mut app, written) = app();
@@ -755,19 +756,10 @@ fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
         set_field(&app, "section", json!("compression"));
         pump(&mut app);
 
-        // The PDF writer reports page starts through a thread-local sink. A worker's reports cannot reach this one.
         let counts = [300, 150, 150].map(|ppi| {
             set_field(&app, "compression.color.ppi", json!(ppi));
             assert_eq!(fget(&app, "compression.color.ppi").as_f64(), Some(f64::from(ppi)));
-            let pages = Rc::new(Cell::new(0));
-            let seen = pages.clone();
-            let progress: ProgressSink = Rc::new(move |_, _, step| {
-                if step.starts_with("Writing page ") {
-                    seen.set(seen.get() + 1);
-                }
-            });
-            scope(&CancelToken::new(), Some(progress), || pump(&mut app));
-            pages.get()
+            pages_on_this_thread(&mut app, pump)
         });
         assert!(written.borrow().is_empty(), "DPI edits never write the final file");
         edit_page_counts.push(counts);
@@ -981,6 +973,45 @@ fn a_summary_check_is_canceled_when_the_source_drawing_is_left() {
     assert_eq!(written.borrow().len(), 1);
 }
 
+/// Automation that activates another drawing and returns before the next frame cancels the check and a pending press, as
+/// a frame drawn in between does, in Save PDF and in the preset editor. Requests that stay on the drawing keep both.
+#[test]
+fn a_round_trip_to_another_drawing_between_frames_drops_the_check_and_the_press() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_round_trip_to_another_drawing_between_frames_drops_the_check_and_the_press") {
+        return;
+    }
+    let cases = [("ui.savePdfDialog", 1, false), ("ui.savePdfDialog", 0, true), ("ui.pdfPresetDialog", 1, false), ("ui.pdfPresetDialog", 0, true)];
+    for (dialog, other, writes) in cases {
+        let (mut app, written) = app();
+        app.run("file.new", json!({})).unwrap();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let jobs = holding_jobs(&mut app);
+        save_panel(&mut app, |_| Some("/tmp/round-trip-summary.txt".into()));
+        app.run(dialog, json!({})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.count(), 1);
+        let token = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().cancel.clone();
+
+        let ctx = app.ui_ctx.clone().expect("a UI context");
+        for index in [other, 0] {
+            let (req, _) =
+                craft::automation::ControlRequest::new("engine.execute", json!({"command": "document.activate", "params": {"index": index}}));
+            let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("answered later") };
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        pump(&mut app);
+        assert_eq!(token.is_cancelled(), !writes, "{dialog}, drawing {other}");
+        jobs.run_all();
+        pump(&mut app);
+        jobs.run_all();
+        pump(&mut app);
+        assert_eq!(written.borrow().len() == 1, writes, "{dialog}, drawing {other}: {}", app.ui.status);
+        assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
+        assert!(!summary(&app).contains(CHECKING), "the Summary shows a finished check");
+    }
+}
+
 /// A dropped check refuses the pending save. Another press with the same fields checks again.
 #[test]
 fn save_summary_retries_a_dropped_check() {
@@ -1117,10 +1148,14 @@ fn a_pending_save_summary_is_dropped_when_the_artboard_range_changes() {
     let jobs = holding_jobs(&mut app);
     save_panel(&mut app, |_| Some("/tmp/changed-range-summary.txt".into()));
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    pump(&mut app);
     set_field(&app, "artboards", json!("range"));
     set_field(&app, "range", json!("1"));
     set_field(&app, "section", json!("summary"));
+    // Lay out the section before the click looks for its button.
+    pump(&mut app);
     let settings = with_pdf(&app, |d| d.settings().clone());
+    assert_eq!((fget(&app, "artboards"), fget(&app, "range")), (json!("range"), json!("1")));
     press(&mut app, "Save Summary…");
     assert_eq!(jobs.count(), 1);
     assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_some());
@@ -1198,6 +1233,7 @@ fn a_pending_save_summary_is_dropped_when_a_saved_preset_changes_and_changes_bac
         pump(&mut app);
         assert!(app.ui.status.contains("Save Summary was canceled"), "{command}: {}", app.ui.status);
         assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
+        assert_eq!(jobs.count(), 1, "{command}: the check of the presets before the change is replaced");
         jobs.run_all();
         pump(&mut app);
         assert!(written.borrow().is_empty(), "a preset changed and restored with {command} drops the press");
@@ -1249,6 +1285,8 @@ fn the_summary_checks_the_artboards_in_the_range() {
         set_field(&app, "artboards", json!("range"));
         set_field(&app, "range", json!(range));
         set_field(&app, "section", json!("summary"));
+        // Lay out the section before the click looks for its button.
+        pump(&mut app);
         press_save_summary(&mut app);
         assert_eq!((fget(&app, "artboards"), fget(&app, "range")), (json!("range"), json!(range)));
         assert_eq!(written.borrow().len() == 1, writes, "range {range}: {}", app.ui.status);
@@ -1554,13 +1592,14 @@ fn the_end_of_the_check_is_announced() {
     }
     let start = tl!("Checking the document for the Summary.");
     let end = tl!("The document check finished. The Summary lists its warnings.");
+    let missing_preset = "unknown preset `Mine Flat`";
     let status = |app: &mut VectorcraftApp| {
         let ctx = app.ui_ctx.clone().expect("a test app has a window");
         let out = crate::testing::part_frame(app, &ctx, Default::default(), |app, ui| app.ui(ui));
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let announced =
             |message: &str| nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Status && n.label().is_some_and(|l| l.contains(message)));
-        (announced(start), announced(end))
+        (announced(start), announced(end), announced(WRONG_DOCUMENT) || announced(CHECK_STOPPED) || announced(missing_preset))
     };
     for save in [false, true] {
         let (mut app, _) = app();
@@ -1569,7 +1608,7 @@ fn the_end_of_the_check_is_announced() {
         app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
         set_field(&app, "section", json!("summary"));
         pump(&mut app);
-        let (started, finished) = status(&mut app);
+        let (started, finished, _) = status(&mut app);
         assert!(started, "the start of the check is announced while it runs");
         assert!(!finished, "the end of the check is announced only once it ends");
         jobs.run_all();
@@ -1582,6 +1621,52 @@ fn the_end_of_the_check_is_announced() {
             pump(&mut app);
         }
         assert!(status(&mut app).1, "the end of the check is announced (save: {save})");
+    }
+
+    // A check that another drawing cancels, or whose job is discarded, did not finish: the reason is announced instead.
+    for (dropped, save) in [(false, false), (true, false), (true, true)] {
+        let (mut app, _) = app();
+        let host = app.host.as_ref().clone();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        assert!(status(&mut app).0);
+        if dropped {
+            jobs.drop_all();
+        } else {
+            app.run("file.new", json!({})).unwrap();
+        }
+        if save {
+            let ctx = app.ui_ctx.clone().expect("a test app has a window");
+            let _host = host.install_scoped(&ctx);
+            assert!(app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).is_err());
+        } else {
+            pump(&mut app);
+        }
+        let (_, finished, reason) = status(&mut app);
+        assert!(reason && !finished, "the reason the check did not finish is announced (dropped: {dropped}, save: {save})");
+    }
+
+    for save in [false, true] {
+        let (mut app, _) = app();
+        let jobs = holding_jobs(&mut app);
+        app.run("flattener.presets.save", json!({"name": "Mine Flat", "preset": "Low Resolution"})).unwrap();
+        app.run("ui.savePdfDialog", json!({"compatibility": "1.3", "flattenerPreset": "Mine Flat"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        assert!(status(&mut app).0);
+        app.run("flattener.presets.delete", json!({"name": "Mine Flat"})).unwrap();
+        jobs.run_all();
+        if save {
+            let error = app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap_err();
+            assert!(error.contains(missing_preset), "{error}");
+        } else {
+            pump(&mut app);
+        }
+        assert!(summary(&app).contains(missing_preset));
+        let (_, finished, reason) = status(&mut app);
+        assert!(reason && !finished, "the missing preset error is announced (save: {save})");
     }
 }
 

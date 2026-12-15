@@ -1250,6 +1250,7 @@ const DOCKING_ACTION: &str = "action";
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
     app.held_before = Hiding::default();
+    crate::dialogs::save_pdf::observe(app);
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
@@ -1632,9 +1633,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if method == "ui.dialog.set"
                 && let Some(r) = crate::dialogs::save_pdf::dialog_set(app, &params)
             {
-                if r.is_ok() {
-                    crate::dialogs::save_pdf::observe_dialog_edit(app);
-                }
                 return wrap(r);
             }
             // A script's ScriptUI dialog gives the script an event and stays open.
@@ -1656,7 +1654,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             };
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let mut held_set = None;
-            let mut pdf_edited = false;
             let reply = dialogs.with(|host| {
                 // A Color Picker whose Recolor Artwork row changed while it was open refuses OK.
                 if method == "ui.dialog.confirm"
@@ -1689,7 +1686,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 {
                     return Some(wrap(Err(reason)));
                 }
-                let pdf = pdf.filter(|&id| craft::automation::dialogs::dialog_id(host, &params) == Ok(id));
                 let sets = params.as_object().is_some_and(|o| o.keys().any(|k| k != "dialog"));
                 let set = if answer.is_none() || sets {
                     // A Save PDF settings object keeps the options it leaves out.
@@ -1702,7 +1698,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 } else {
                     Some(Ok(Value::Null))
                 };
-                pdf_edited = pdf.is_some() && matches!(&set, Some(Ok(_)));
                 match (set, answer) {
                     // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
@@ -1736,9 +1731,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 }
             });
             app.held_set = held_set;
-            if pdf_edited {
-                crate::dialogs::save_pdf::observe_dialog_edit(app);
-            }
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {

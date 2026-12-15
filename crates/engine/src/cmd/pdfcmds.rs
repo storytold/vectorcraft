@@ -96,10 +96,10 @@ impl Session {
         builtin_preset(name, APP).is_some() || self.pdf_saved_index(name).is_some_and(|i| Some(i) != except)
     }
 
-    /// A number that grows each time the saved PDF or flattener presets change: saved, deleted or
-    /// imported by `pdf.preset.*` and `flattener.presets.*`, replaced with the preferences or read from
-    /// the preset store. A save that leaves the presets as they were keeps the number, and a change
-    /// that is later undone by another one still counts.
+    /// A number that grows by one with each command that changes the saved PDF or flattener presets
+    /// (`pdf.preset.*` and `flattener.presets.*` saves, deletes and imports), and when replacing the
+    /// preferences or reading the preset store changes them. A save that leaves the presets as they
+    /// were keeps the number, and a change that is later undone by another one still counts.
     pub fn export_presets_revision(&self) -> u64 {
         self.export_presets_revision
     }
@@ -233,7 +233,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = bool_or(p, "replace", false);
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
-    let before = s.prefs.pdf_presets.clone();
+    // Compared one preset at a time: a file can name a preset twice and leave it as it was.
+    let mut changed = false;
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
@@ -242,6 +243,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(slot) = s.prefs.pdf_presets.get_mut(i) {
                     preset.name = slot.name.clone();
                     imported.push(preset.name.clone());
+                    changed |= *slot != preset;
                     *slot = preset.clone();
                     s.store_pdf_preset(Some(&preset.name), &preset);
                 }
@@ -251,10 +253,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 imported.push(preset.name.clone());
                 s.store_pdf_preset(None, &preset);
                 s.prefs.pdf_presets.push(preset);
+                changed = true;
             }
         }
     }
-    if s.prefs.pdf_presets != before {
+    if changed {
         s.export_presets_changed();
     }
     Ok(json!({ "imported": imported }))

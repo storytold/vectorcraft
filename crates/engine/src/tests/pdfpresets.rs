@@ -223,10 +223,18 @@ fn export_presets_revision_counts_every_change() {
     ] {
         assert_eq!(changes(&mut s, save, first.clone()), 1, "{save} makes a preset");
         assert_eq!(changes(&mut s, save, first.clone()), 0, "{save} with the same settings");
-        assert_eq!(changes(&mut s, save, other), 1, "{save} changes it");
+        assert_eq!(changes(&mut s, save, other.clone()), 1, "{save} changes it");
         assert_eq!(changes(&mut s, save, first.clone()), 1, "{save} changes it back");
         let text = s.execute(export, &json!({"names": ["Mine"]})).unwrap()["data"].as_str().unwrap().to_string();
         assert_eq!(changes(&mut s, import, json!({"data": text, "replace": true})), 0, "{import} of the same preset");
+        // A file that names the preset twice: changed first, then as it was.
+        s.execute(save, &other).unwrap();
+        let changed = s.execute(export, &json!({"names": ["Mine"]})).unwrap()["data"].as_str().unwrap().to_string();
+        s.execute(save, &first).unwrap();
+        let mut twice: Value = serde_json::from_str(&changed).unwrap();
+        let restored: Value = serde_json::from_str(&text).unwrap();
+        twice["presets"].as_array_mut().unwrap().push(restored["presets"][0].clone());
+        assert_eq!(changes(&mut s, import, json!({"data": twice.to_string(), "replace": true})), 1, "{import} that changes it and restores it");
         assert_eq!(changes(&mut s, import, json!({"data": text})), 1, "{import} adds a numbered copy");
         let before = s.export_presets_revision();
         assert!(s.execute(save, &json!({"name": "Mine", "newName": ""})).is_err());
