@@ -1901,6 +1901,35 @@ fn a_character_toggle_settles_a_scrub_in_threaded_text() {
     assert_eq!(distinct(underlines(&app)), [0.0], "the toggle removes the underline from the characters that stay");
 }
 
+/// An unavailable Bold face leaves the size scrub open, so Escape restores the text with no undo step.
+#[test]
+fn unavailable_bold_leaves_a_size_scrub_open_in_threaded_text() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let family = HEIGHT_FAMILY;
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "story": true, "font": family, "style": "Regular"})).unwrap();
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, 0, len);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let preview = app.session.active().unwrap().doc.clone();
+    assert_ne!(preview, before);
+    assert_eq!(app.run("type.bold", json!({})), Err(format!("{family} has no Bold style")));
+    assert!(app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, preview);
+    assert_eq!(undo_steps(&app), undo);
+
+    cancel_scrub(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
 /// A scrub in threaded text keeps the edit another caller makes while it runs, as its own undo step, and goes on from
 /// it: its next value, its release and the removal of its field each leave both.
 #[test]

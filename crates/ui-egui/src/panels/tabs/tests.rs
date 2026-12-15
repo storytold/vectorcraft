@@ -1916,6 +1916,47 @@ fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
     assert_eq!(app.session.active().unwrap().doc, before);
 }
 
+/// A size scrub brings the caret's paragraph back into its frame, and Tabs shows its stops.
+#[test]
+fn tabs_show_the_caret_paragraph_that_a_size_scrub_brings_back() {
+    use super::super::character::{apply_text_event, format, text_editing};
+    use craft::behavior::{CancelReason, Mixed};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let first = "Wide text.\n";
+    let text = format!("{first}Second.");
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "font": "JetBrains Mono", "area": {"width": 110, "height": 50}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let caret = first.len() + 1;
+    for (at, position) in [(0, 36), (caret, 90)] {
+        app.run("text.tabs.set", json!({"id": a, "start": at, "end": at, "stops": [{"position": position}]})).unwrap();
+    }
+    app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": caret, "caret": caret}));
+    assert_eq!(stop_positions(&app), [90.0]);
+
+    // The larger first word pushes the rest of its paragraph out of the frame.
+    let word_end = "Wide".len();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": word_end, "size": 36})).unwrap();
+    let frame_end = text_of(&app, a).plain_text().len();
+    assert!((word_end..first.len()).contains(&frame_end));
+    assert_eq!(stop_positions(&app), [36.0]);
+
+    let id = GestureId::new(1);
+    let size = |app: &mut VectorcraftApp, value: &f64| format(app, json!({"size": value}));
+    apply_text_event(&mut app, &EditEvent::begin(id, Mixed::Same(36.0), "Size".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(id, 12.0), size);
+    assert_eq!(text_editing(&app), Some((NodeId(a), frame_end, frame_end)));
+    let shown = text_of(&app, a);
+    assert!(shown.plain_text().len() > caret);
+    assert_ne!(shown.paragraphs_in(frame_end, frame_end).start, shown.paragraphs_in(caret, caret).start);
+    assert_eq!(stop_positions(&app), [90.0]);
+    apply_text_event(&mut app, &EditEvent::cancel(id, CancelReason::Escape, None), size);
+}
+
 /// An X value typed with the Type tool's insertion point in the first paragraph and not yet
 /// entered is dropped when the insertion point moves to the second paragraph, or the selection
 /// grows over both, though both paragraphs hold the same stops.

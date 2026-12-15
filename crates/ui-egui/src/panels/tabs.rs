@@ -219,7 +219,7 @@ fn append_story_targets(doc: &Document, story: &[NodeId], targets: &mut Vec<Inde
 /// story is listed once, in story order ([`append_story_targets`]).
 fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
     let mut targets = Vec::new();
-    if let Some((_, a, b)) = super::character::text_editing(app) {
+    if let Some((_, a, b)) = super::character::text_editing_shown(app) {
         if let (Some(story), Some(st)) = (super::character::text_story(app), app.session.active()) {
             append_story_targets(&st.doc, &story, &mut targets);
         } else if let NodeKind::Text(text) = &node.kind {
@@ -384,7 +384,9 @@ fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentCha
     if entries.is_empty() {
         return;
     }
-    super::character::end_typing(app);
+    if super::character::text_editing_kept(app).is_err() {
+        return;
+    }
     let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
     if let Err(e) = app.run("command.batch", json!({"label": label, "commands": [command]})) {
         app.status(e);
@@ -403,7 +405,7 @@ fn current(app: &VectorcraftApp) -> Option<(Node, Vec<TabStop>, f64)> {
 /// the first selected text object, also when that text is in a selected group or follows a
 /// selected object that is not text.
 fn current_para(app: &VectorcraftApp) -> Option<(Node, ParaStyle, f64)> {
-    let editing = super::character::text_editing(app);
+    let editing = super::character::text_editing_shown(app);
     let n = match editing {
         Some((id, _, _)) => app.session.active()?.doc.node(id)?.clone(),
         None => super::character::first_selected_text_node(app)?.clone(),
@@ -422,7 +424,7 @@ fn current_para(app: &VectorcraftApp) -> Option<(Node, ParaStyle, f64)> {
 /// The index of the paragraph of text `t` whose stops the panel shows: the paragraph of the Type
 /// tool's insertion point, else the first.
 fn shown_paragraph(app: &VectorcraftApp, t: &TextObject) -> usize {
-    super::character::text_editing(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
+    super::character::text_editing_shown(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
 }
 
 /// The edit target of the panel's fields for text `n`: the active document with how many times
@@ -437,7 +439,7 @@ fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
         _ => 0,
     };
     let document = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, &st.selection.objects));
-    let typed = (super::character::text_editing(app), super::character::text_story(app));
+    let typed = (super::character::text_editing_shown(app), super::character::text_story(app));
     egui::IdSalt::new((document, typed, n.id, para))
 }
 

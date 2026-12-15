@@ -52,7 +52,11 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
     let state = app.session.active()?;
     // Hover changes the canvas, but the picker compares its next row click against the committed font. The
     // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
-    let doc = field_range_doc(app, state);
+    text_style_in(app, state, field_range_doc(app, state))
+}
+
+/// [`text_style`] read from `doc`.
+fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::Document) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
     if let Some((id, a, b)) = editing_in(app, doc)
         && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
@@ -592,9 +596,20 @@ fn pick_face<'a>(styles: &'a [String], bold: bool, italic: bool, like: &str) -> 
 /// to its regular weight (upright) when it already is bold (italic). No fake bold or slant: a family
 /// without that face is left as it is, and the message says so (#724).
 pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value, String> {
+    // A face missing from the text on show leaves the field's preview open for cancellation.
+    if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
+        toggled_face(text_style_in(app, st, &st.doc), face)?;
+    }
     // The typing Real-time Drawing off left unapplied is applied before the text is read.
     text_editing_kept(app)?;
-    let (s, _) = text_style(app).ok_or("select some type first")?;
+    let name = toggled_face(text_style(app), face)?;
+    style(app, json!({ "style": name }));
+    Ok(json!({ "style": name }))
+}
+
+/// The face [`toggle_face`] sets on text of `style`, or the message when the family has none.
+fn toggled_face(style: Option<(CharStyle, vectorcraft_doc::ParaStyle)>, face: Face) -> Result<String, String> {
+    let (s, _) = style.ok_or("select some type first")?;
     let styles = vectorcraft_text::FontDb::global().styles(&s.font_family);
     let (bold, _, italic, _) = face_of(&s.font_style);
     let (want_bold, want_italic) = match face {
@@ -610,9 +625,7 @@ pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value,
         };
         return Err(format!("{} has no {} style", s.font_family, wanted));
     };
-    let name = name.to_string();
-    style(app, json!({ "style": name }));
-    Ok(json!({ "style": name }))
+    Ok(name.to_string())
 }
 
 /// The Character panel fields that the Highlight Font Name, Highlight Font Size (Type › Size ›
@@ -910,6 +923,11 @@ pub(crate) fn shown_paragraphs(app: &VectorcraftApp) -> Option<Vec<(NodeId, usiz
 /// ([`edited_doc`]).
 pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
     editing_in(app, edited_doc(app.session.active()?))
+}
+
+/// The Type tool's selection clamped to the text on show, including the field preview.
+pub(crate) fn text_editing_shown(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, &app.session.active()?.doc)
 }
 
 /// [`text_editing`] clamped to the text a live preview edits ([`preview_base`]).
