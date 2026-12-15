@@ -2,7 +2,7 @@
 //! summary of its own depth and its deepest references. Reverse edges keep a change local to
 //! the art that actually draws it, including text that uses it as an inline graphic.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
@@ -131,6 +131,7 @@ pub(super) struct PlacementDepth {
     patterns: HashMap<String, usize>,
     structural_symbols: HashMap<usize, StructuralHeight>,
     source_counts: RefCell<HashMap<String, (Weak<Node>, usize)>>,
+    drawn_definitions: RefCell<Option<Vec<DefinitionRoot>>>,
     starts_over_depth: bool,
 }
 
@@ -204,13 +205,47 @@ impl PlacementDepth {
         self.propagate(queue, None);
     }
 
-    /// Symbols that surviving inline graphics use in the indexed art.
-    pub(super) fn inline_symbols(&self) -> HashSet<String> {
-        self.symbols
+    /// Definitions drawn from the printed layers, in document order with patterns first.
+    pub(super) fn definition_roots(&self) -> Ref<'_, [DefinitionRoot]> {
+        if self.drawn_definitions.borrow().is_none() {
+            self.drawn_definitions.replace(Some(self.reachable_definitions()));
+        }
+        Ref::map(self.drawn_definitions.borrow(), |roots| roots.as_deref().unwrap_or_default())
+    }
+
+    fn reachable_definitions(&self) -> Vec<DefinitionRoot> {
+        let mut reached = vec![None; self.art.len()];
+        let mut inline = vec![false; self.art.len()];
+        let mut pending: Vec<_> = self.layers.iter().map(|&id| (id, INLINE_LEVELS - 1)).collect();
+        while let Some((id, remaining)) = pending.pop() {
+            if reached[id].is_some_and(|previous| previous >= remaining) {
+                continue;
+            }
+            reached[id] = Some(remaining);
+            for reference in self.art[id].summary.uses.keys() {
+                match reference.kind {
+                    ReferenceKind::Art => pending.push((reference.target, remaining)),
+                    ReferenceKind::Inline if remaining > 0 => {
+                        inline[reference.target] = true;
+                        pending.push((reference.target, remaining - 1));
+                    }
+                    // The effective art of an overridden instance already contributes its own edges.
+                    ReferenceKind::Inline | ReferenceKind::Overridden => {}
+                }
+            }
+        }
+        let mut roots: Vec<_> = self
+            .art
             .iter()
-            .filter(|&(_, &id)| self.art[id].users.iter().any(|&(_, kind)| kind == ReferenceKind::Inline))
-            .map(|(name, _)| name.clone())
-            .collect()
+            .enumerate()
+            .filter_map(|(id, art)| match art.root {
+                Some(ArtRoot::Definition(root @ DefinitionRoot::Pattern(..))) if reached[id].is_some() => Some(root),
+                Some(ArtRoot::Definition(root @ DefinitionRoot::InlineSymbol(_))) if inline[id] => Some(root),
+                _ => None,
+            })
+            .collect();
+        roots.sort_unstable();
+        roots
     }
 
     fn add_art(&mut self) -> usize {
@@ -332,6 +367,10 @@ impl PlacementDepth {
 
     fn set_summary(&mut self, id: usize, summary: Summary) -> Summary {
         let old = std::mem::replace(&mut self.art[id].summary, summary);
+        let uses = &self.art[id].summary.uses;
+        if uses.len() != old.uses.len() || old.uses.keys().any(|r| !uses.contains_key(r)) {
+            *self.drawn_definitions.get_mut() = None;
+        }
         for reference in old.uses.keys() {
             self.art[reference.target].users.remove(&(id, reference.kind));
         }
@@ -756,10 +795,14 @@ impl PlacementDepth {
     fn set_depth(&mut self, id: usize, reference: Option<Reference>, at: usize) {
         if let Some(r) = reference {
             if at == 0 {
-                self.art[id].summary.uses.remove(&r);
+                if self.art[id].summary.uses.remove(&r).is_some() {
+                    *self.drawn_definitions.get_mut() = None;
+                }
                 self.art[r.target].users.remove(&(id, r.kind));
             } else {
-                self.art[id].summary.uses.insert(r, at);
+                if self.art[id].summary.uses.insert(r, at).is_none() {
+                    *self.drawn_definitions.get_mut() = None;
+                }
                 self.art[r.target].users.insert((id, r.kind));
             }
         } else {
@@ -1255,10 +1298,11 @@ mod tests {
             }
             doc.insert(doc.default_layer(), usize::MAX, user).unwrap();
             let mut index = PlacementDepth::of(&doc);
-            assert!(!index.inline_symbols().contains("Late"));
+            let late = DefinitionRoot::InlineSymbol(1);
+            assert!(!index.definition_roots().contains(&late));
             let result = index.replace_definition(&doc, DefinitionRoot::InlineSymbol(0), &placed);
             assert_eq!(result, !depth, "a newly visible graphic must also pass the draw depth check");
-            assert_eq!(index.inline_symbols().contains("Late"), !depth, "refresh inline users and roll back on refusal");
+            assert_eq!(index.definition_roots().contains(&late), !depth, "refresh inline users and roll back on refusal");
 
             assert_eq!(super::super::place_repainted_instances(&mut doc, false), depth);
             assert_eq!(matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), depth);

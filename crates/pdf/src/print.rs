@@ -253,14 +253,18 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
 /// ([`vectorcraft_doc::symbol_overrides::SymbolOverride`]) or fill stain repaint its symbol's art
 /// ([`repaints`]), or whose symbol's art holds such an instance or a sampled Repeater at any depth, with that art as
 /// the instance prints it ([`Placing::instance`]). Then the same is done inside the art of the
-/// symbols type shows as inline graphics ([`PlacementDepth::inline_symbols`]), which draw their symbol's art as it
-/// is. The PDF writer draws definition roots regardless of their visibility flag.
+/// symbols type shows as inline graphics, which draw their symbol's art as it is. Only definitions that printing
+/// layers can reach are placed ([`PlacementDepth::definition_roots`]). The PDF writer draws such roots regardless of visibility.
 /// Live arrangements that contain these objects are evaluated before their source art changes.
 /// Once the layers and patterns, with the art placed for symbols already, hold
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
 /// Returns whether a limit prevented placement.
 fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool {
+    place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize)
+}
+
+fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> bool {
     let holders = repainting_symbols(doc, overprint_black);
     let patterns = || doc.patterns.iter().flat_map(|p| p.art.iter());
     if holders.is_empty()
@@ -269,18 +273,21 @@ fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool 
     {
         return false;
     }
-    let held = doc.layers.iter().chain(patterns()).map(|n| n.count_with_masks() as u64).fold(0u64, u64::saturating_add);
+    let held = doc.layers.iter().map(|n| n.count_with_masks() as u64).fold(0u64, u64::saturating_add);
     let mut placing = Placing {
         holders,
         overprint_black,
         heights: PlacementDepth::of(doc),
-        budget: vectorcraft_doc::MAX_SYMBOL_NODES.saturating_sub(held),
-        generation_left: vectorcraft_doc::MAX_SYMBOL_NODES as usize,
+        budget: (limit as u64).saturating_sub(held),
+        generation_left: limit,
         limited: false,
     };
-    // The art placed for an instance holds the instances inside it: each pass places those, up
-    // to the depth objects are drawn to.
+    let mut counted_patterns = HashSet::new();
+    let mut refused_definitions = HashSet::new();
+    // Placement can expose new instances, patterns or inline graphics. Revisit the drawing
+    // graph after each pass, up to the drawing depth limit.
     for _ in 0..=vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        placing.charge_patterns(doc, &mut counted_patterns);
         let mut changed = false;
         for i in 0..doc.layers.len() {
             if let Some(layer) = placing.subtree(doc, &doc.layers[i], Some(1)) {
@@ -289,18 +296,26 @@ fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool 
                 changed = true;
             }
         }
-        changed |= placing.patterns(doc);
+        placing.charge_patterns(doc, &mut counted_patterns);
+        let roots = placing.heights.definition_roots().to_vec();
+        let layer_limited = std::mem::take(&mut placing.limited);
+        for root in roots {
+            if placing.heights.definition_roots().binary_search(&root).is_err() {
+                continue;
+            }
+            changed |= placing.definitions(doc, &[root]);
+            if std::mem::take(&mut placing.limited) {
+                refused_definitions.insert(root);
+            } else {
+                refused_definitions.remove(&root);
+            }
+        }
+        placing.limited = layer_limited;
         if !changed {
             break;
         }
     }
-    for _ in 0..=vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
-        let inline = placing.heights.inline_symbols();
-        if !placing.inline_symbols(doc, &inline) {
-            break;
-        }
-    }
-    placing.limited
+    placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root))
 }
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
@@ -380,7 +395,7 @@ struct Placing {
     limited: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum DefinitionRoot {
     Pattern(usize, usize),
     InlineSymbol(usize),
@@ -408,16 +423,12 @@ impl Placing {
         result
     }
 
-    fn patterns(&mut self, doc: &mut Document) -> bool {
-        let roots: Vec<_> =
-            doc.patterns.iter().enumerate().flat_map(|(p, pattern)| (0..pattern.art.len()).map(move |i| DefinitionRoot::Pattern(p, i))).collect();
-        self.definitions(doc, &roots)
-    }
-
-    fn inline_symbols(&mut self, doc: &mut Document, inline: &HashSet<String>) -> bool {
-        let roots: Vec<_> =
-            doc.symbols.iter().enumerate().filter(|(_, s)| inline.contains(&s.name)).map(|(i, _)| DefinitionRoot::InlineSymbol(i)).collect();
-        self.definitions(doc, &roots)
+    fn charge_patterns(&mut self, doc: &Document, counted: &mut HashSet<DefinitionRoot>) {
+        for &root in self.heights.definition_roots().iter().take_while(|root| matches!(root, DefinitionRoot::Pattern(..))) {
+            if counted.insert(root) {
+                self.budget = self.budget.saturating_sub(root.art(doc).count_with_masks() as u64);
+            }
+        }
     }
 
     fn definitions(&mut self, doc: &mut Document, roots: &[DefinitionRoot]) -> bool {
@@ -1112,6 +1123,19 @@ fn marks_art(doc: &Document, marks: &PrinterMarks, l: &Layout, ink: Option<&Prin
 mod repeater_review_tests {
     use super::*;
 
+    fn test_definition_roots(doc: &Document, inline: bool) -> Vec<DefinitionRoot> {
+        if inline {
+            doc.symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, symbol)| matches!(symbol.name.as_str(), "Sampled" | "Independent"))
+                .map(|(index, _)| DefinitionRoot::InlineSymbol(index))
+                .collect()
+        } else {
+            doc.patterns.iter().enumerate().flat_map(|(p, tile)| (0..tile.art.len()).map(move |root| DefinitionRoot::Pattern(p, root))).collect()
+        }
+    }
+
     #[test]
     fn separations_place_repainted_art_at_forced_definition_roots() {
         use craft_geom::shapes;
@@ -1164,6 +1188,40 @@ mod repeater_review_tests {
             }
             assert!(matches!(doc.node(hidden_id).unwrap().kind, NodeKind::Repeat(_)));
         }
+    }
+
+    #[test]
+    fn separations_place_only_definitions_reached_from_printed_art() {
+        use craft_geom::{Point, shapes};
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, InlineArt, PatternDef, RepeatKind, RepeatSpec, Symbol, TextObject};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(square(doc.alloc_id()))], Arc::new(square(doc.alloc_id())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let unused_tile = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(repeat.clone())));
+        let inline_art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(repeat)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Inline".into(), art: inline_art.clone() });
+        doc.patterns.push(PatternDef::new("Unused", vec![unused_tile.clone()]));
+        let mut label = TextObject::point(Point::ZERO, "\u{FFFC}", Default::default());
+        label.runs[0].inline = Some(InlineArt::new("Inline"));
+        let label = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(label))));
+        doc.patterns.push(PatternDef::new("Label", vec![label]));
+        let printed = square(doc.alloc_id());
+        let id = printed.id;
+        doc.insert(doc.default_layer(), usize::MAX, printed).unwrap();
+
+        assert!(!place_repainted_instances_bounded(&mut doc, false, 2), "unused definitions cannot trigger a placement limit");
+        assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile));
+        assert!(Arc::ptr_eq(&doc.symbols[0].art, &inline_art), "the unused pattern's inline reference cannot require placement");
+
+        doc.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Label"));
+        assert!(place_repainted_instances_bounded(&mut doc, false, 2), "the printed inline art cannot fit the same placement limit");
+        assert!(!place_repainted_instances(&mut doc, false));
+        assert!(matches!(doc.symbols[0].art.kind, NodeKind::Group { .. }), "the printed pattern's inline art must be placed");
+        assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile), "an unrelated pattern stays live");
     }
 
     #[test]
@@ -1316,7 +1374,8 @@ mod repeater_review_tests {
                 limited: false,
             };
             depth::SUMMARIES.with(|count| count.set(0));
-            assert!(!placing.patterns(&mut doc));
+            let roots = placing.heights.definition_roots().to_vec();
+            assert!(!placing.definitions(&mut doc, &roots));
             assert!(placing.limited);
             assert_eq!(placing.budget, 1000);
             depth::SUMMARIES.with(std::cell::Cell::get)
@@ -1442,9 +1501,7 @@ mod repeater_review_tests {
         assert_eq!(old_depth, MAX_DRAWN_DEPTH + usize::from(!fits));
         let mut placing =
             Placing { holders: HashSet::new(), overprint_black: true, heights, budget: 1000, generation_left: usize::MAX, limited: false };
-        let place = |placing: &mut Placing, doc: &mut Document| {
-            if inline { placing.inline_symbols(doc, &HashSet::from([name.into()])) } else { placing.patterns(doc) }
-        };
+        let place = |placing: &mut Placing, doc: &mut Document| placing.definitions(doc, &test_definition_roots(doc, inline));
         if independent {
             use vectorcraft_color::{Color, Paint};
             use vectorcraft_doc::symbol_overrides::SymbolOverride;
@@ -1489,11 +1546,7 @@ mod repeater_review_tests {
                 doc.patterns.push(PatternDef::new("Independent", vec![painted]));
             }
             placing.heights = PlacementDepth::of(&doc);
-            let changed = if inline {
-                placing.inline_symbols(&mut doc, &HashSet::from([name.into(), "Independent".into()]))
-            } else {
-                placing.patterns(&mut doc)
-            };
+            let changed = place(&mut placing, &mut doc);
             assert!(changed, "the independent definition is still placed");
             assert!(placing.limited, "the depth refusal stays reportable");
             assert_placement_preserves_siblings(&mut doc, inline, name, &deep, siblings, rejected);
