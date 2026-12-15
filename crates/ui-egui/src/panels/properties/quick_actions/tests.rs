@@ -717,7 +717,26 @@ fn listed_of<'a, const N: usize>(app: &mut VectorcraftApp, ids: [&'a str; N]) ->
     ids.into_iter().filter(|id| more.iter().any(|m| m["command"] == *id)).collect()
 }
 
-/// Release All Containers is listed for a plain group and leaves out a Live Paint group selected alone.
+/// Edit Points Only is listed for a group whose only path is a guide, while guides are unlocked, and not for type.
+#[test]
+fn edit_points_only_takes_an_unlocked_guide_path_in_a_group() {
+    let edit_points = ["addon.select.editPointsOnly"];
+    let mut app = new_app();
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    let guide = rect(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [guide]})).unwrap();
+    app.run("view.guides.make", json!({})).unwrap();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    assert!(listed_of(&mut app, edit_points).is_empty());
+    app.run("select.set", json!({"ids": [guide, text]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert_eq!(listed_of(&mut app, edit_points), edit_points);
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    assert!(listed_of(&mut app, edit_points).is_empty());
+}
+
+/// Release All Containers is listed for a plain group on an unlocked artboard and leaves out a Live Paint group selected alone.
 #[test]
 fn release_all_needs_a_releasable_container() {
     let mut app = new_app();
@@ -725,6 +744,17 @@ fn release_all_needs_a_releasable_container() {
     app.run("select.set", json!({"ids": [back, front]})).unwrap();
     app.run("object.group", json!({})).unwrap();
     let release = ["addon.cleanup.releaseAll"];
+    assert_eq!(listed_of(&mut app, release), release);
+
+    // Set the artboard lock directly so the overlapping group stays selected.
+    let set_lock = |app: &mut VectorcraftApp, locked| {
+        let st = app.session.active_mut().unwrap();
+        std::sync::Arc::make_mut(&mut st.doc).artboards[0].locked = locked;
+        st.revision = st.revision.wrapping_add(1);
+    };
+    set_lock(&mut app, true);
+    assert!(listed_of(&mut app, release).is_empty());
+    set_lock(&mut app, false);
     assert_eq!(listed_of(&mut app, release), release);
 
     let plain = rect(&mut app, 120.0);

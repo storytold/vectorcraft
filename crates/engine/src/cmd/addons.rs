@@ -17,6 +17,7 @@ mod typetools;
 mod units;
 
 pub use cleanup::selection_has_releasable_container;
+pub use select::selection_has_edit_points_target;
 
 pub(crate) use color::screen_marks::{
     LAYER_NAME as SCREEN_MARKS_LAYER, adopt_layer as adopt_screen_marks_layer, copied_owners as screen_marks_copied, layer_id as screen_marks_layer,

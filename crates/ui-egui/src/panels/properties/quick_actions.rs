@@ -19,7 +19,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_engine::cmd::{selected_root_ids, selection_has_releasable_container};
+use vectorcraft_engine::cmd::{selected_root_ids, selection_has_edit_points_target, selection_has_releasable_container};
 use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
@@ -233,7 +233,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("addon.color.strokeToFill", Without::Fails, has_selected_objects),
     ("addon.packaging.check", Without::Runs, has_selected_objects),
     ("addon.pathtools.cornerSet", Without::Fails, |app| vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok()),
-    ("addon.select.editPointsOnly", Without::Fails, |app| vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok()),
+    ("addon.select.editPointsOnly", Without::Fails, |app| selection_has_edit_points_target(&app.session)),
 ];
 
 /// What command `id` does without a target in the selection, and what finds one there; none for a command that is not

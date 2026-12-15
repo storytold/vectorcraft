@@ -192,8 +192,8 @@ pub(crate) fn is_trace(n: &Node) -> bool {
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
-/// What Trace acts on in the active document, and whether any selected object is an Image Trace
-/// object (wherever it is in the selection).
+/// What Trace acts on in the active document, and whether any outermost selected object is an
+/// Image Trace object.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Target {
     /// Present even with nothing selected, so Revert can retire that document's old drafts.
