@@ -2,7 +2,7 @@
 
 use craft::ui::contract::Role;
 use craft::ui::dialog::{DialogHost, HeldOk, dialog_id};
-use egui::{Key, Modifiers};
+use egui::{Event, Key, Modifiers, PointerButton};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_tools::distort::perspective::PerspectiveGrid;
@@ -670,6 +670,24 @@ fn a_scripted_named_scale_keeps_define_grids_focused_fields_until_focus_leaves_t
             assert_eq!(shown_scale(&panel), custom(["1", real_world]), "a canceled edit goes back to the committed ratio");
         }
     }
+}
+
+/// A script's named scale set between the press that focuses Real World and the next frame keeps the fields.
+#[test]
+fn a_scripted_named_scale_keeps_define_grids_fields_after_a_pointer_press() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    let pos = panel.rect_role("Real World:", Role::SPIN_BUTTON).center();
+    panel.frame_with(vec![Event::PointerMoved(pos)]);
+    panel.frame_with(vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+    panel.frame();
+    assert_eq!(shown_scale(&panel), custom(["1", "4"]), "the fields stay under the press");
+    assert!(panel.focused_role("Real World:", Role::SPIN_BUTTON));
+    panel.release();
 }
 
 /// Tabbing away during a wheel edit keeps both custom scale fields visible until the different ratio commits.

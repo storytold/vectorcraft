@@ -340,7 +340,7 @@ impl GridDialog {
 
     /// Sets a field as `GridDefinition::merged` reads it; `units` converts the lengths. The angle takes no input
     /// in a one-point grid, nor the third vanishing point outside a three-point one.
-    fn set_field(&mut self, field: &str, value: Value) -> Result<(), String> {
+    fn set_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         let known = serde_json::to_value(&self.draft.def).map_err(|e| e.to_string())?;
         if known.get(field).is_none() {
@@ -359,7 +359,11 @@ impl GridDialog {
         if field == "scale" {
             self.draft.write = self.draft.write.saturating_add(1);
             self.draft.writes = [self.draft.write; 2];
-            self.draft.scale_row = if self.scale_fields.held { ScaleRow::WhileFocused(self.draft.def.scale) } else { ScaleRow::AtOtherRatios };
+            self.draft.scale_row = if self.scale_fields.held || self.scale_fields.has_focus(ctx) {
+                ScaleRow::WhileFocused(self.draft.def.scale)
+            } else {
+                ScaleRow::AtOtherRatios
+            };
         }
         Ok(())
     }
@@ -622,10 +626,10 @@ impl StackDialog for GridDialog {
     }
 
     /// Restores the whole draft, including Custom's display mode, when any field is refused.
-    fn set_json_fields(&mut self, _ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
         let before = self.draft.clone();
         for (field, value) in fields {
-            if let Err(reason) = self.set_field(field, value.clone()) {
+            if let Err(reason) = self.set_field(ctx, field, value.clone()) {
                 self.draft = before;
                 return Err(reason);
             }
