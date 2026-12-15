@@ -401,6 +401,15 @@ mod tests {
             assert!(exported.contains("id=\"custom-path\"") && exported.contains("data-name=\"Path Name\""), "{exported}");
         }
 
+        for id in ["Logo-2", "u012345abcd-Logo-2"] {
+            let input = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="{id}" data-name="Logo" d="M10 10 L50 10 L50 50 Z"/></svg>"#);
+            let doc = crate::import(&input).unwrap();
+            let path = &doc.layers[0].children().unwrap()[0];
+            assert_eq!(path.extras().attrs.as_ref().and_then(|attrs| attrs.svg_id.as_deref()), Some(id));
+            let exported = crate::export(&doc, &Default::default());
+            assert!(exported.contains(&format!(r#"id="{id}" data-name="Logo""#)), "{exported}");
+        }
+
         let root = r#"<svg xmlns="http://www.w3.org/2000/svg" id="custom-root" data-name="Root Layer" width="120" height="100">
             <path d="M10 10 L50 10 L50 50 Z"/>
         </svg>"#;
@@ -413,7 +422,6 @@ mod tests {
         for (id, label) in [
             ("Layer_Name", "Layer Name"),
             ("u0123456789-Layer_Name", "Layer Name"),
-            ("u012345abcd-Layer_Name-3", "Layer Name"),
             ("custom:layer", "Layer Name"),
             (&"a".repeat(257), "Layer Name"),
             ("unchanged", ""),
@@ -433,6 +441,29 @@ mod tests {
                 });
                 assert!(found, "{input}");
             }
+        }
+
+        let input = r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <path id="Logo_A" data-name="Logo A" d="M10 10 L50 10 L50 50 Z"/>
+            <path id="second" d="M60 10 L100 10 L100 50 Z"/>
+        </svg>"#;
+        let mut original = crate::import(input).unwrap();
+        original.node_mut_at(&[0, 1]).unwrap().name = Some("Logo_A".into());
+        for opts in [ExportOptions::default(), ExportOptions { object_ids: crate::ObjectIds::Unique, ..Default::default() }] {
+            let exported = crate::export(&original, &opts);
+            assert!(exported.contains(r#"Logo_A" data-name="Logo A""#), "{exported}");
+            assert!(exported.contains(r#"Logo_A-2" data-name="Logo_A""#), "{exported}");
+            let mut imported = crate::import(&exported).unwrap();
+            let children = imported.layers[0].children().unwrap();
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].name.as_deref(), Some("Logo A"));
+            assert_eq!(children[1].name.as_deref(), Some("Logo_A"));
+            for child in children {
+                assert!(child.extras().attrs.as_ref().is_none_or(|attrs| attrs.svg_id.is_none()), "{exported}");
+            }
+            imported.node_mut_at(&[0, 1]).unwrap().name = Some("Renamed Logo".into());
+            let renamed = crate::export(&imported, &opts);
+            assert!(renamed.contains(r#"Renamed_Logo" data-name="Renamed Logo""#), "{renamed}");
         }
     }
 

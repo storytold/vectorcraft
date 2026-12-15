@@ -137,18 +137,15 @@ impl Importer {
             return;
         }
         let base = crate::export::sanitize_id(&label.name);
-        let derived = |candidate: &str| {
+        // Unique export IDs prepend `u`, ten lowercase hex digits and a hyphen.
+        let matches_name = |candidate: &str| {
             candidate == base
-                || candidate.strip_prefix(&base).and_then(|rest| rest.strip_prefix('-')).is_some_and(|suffix| {
-                    !suffix.starts_with('0') && suffix.bytes().all(|b| b.is_ascii_digit()) && suffix.parse::<usize>().is_ok_and(|n| n >= 2)
+                || candidate.strip_prefix('u').and_then(|rest| rest.split_once('-')).is_some_and(|(hex, name)| {
+                    name == base && hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 })
         };
-        // Unique export IDs prepend `u`, ten lowercase hex digits and a hyphen.
-        let without_prefix = id
-            .strip_prefix('u')
-            .and_then(|rest| rest.split_once('-'))
-            .and_then(|(hex, rest)| (hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(rest));
-        if id != base && !without_prefix.is_some_and(derived) {
+        let generated = matches_name(id) || (label.has_unsuffixed_id && id.rsplit_once('-').is_some_and(|(stem, _)| matches_name(stem)));
+        if !generated {
             node.edit_attrs(|attrs| attrs.svg_id = Some(id.to_owned()));
         }
     }

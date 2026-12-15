@@ -488,12 +488,15 @@ pub(super) fn link(n: &mut Node, url: &str) {
 pub(super) struct Label {
     pub(super) name: String,
     pub(super) from_data_name: bool,
+    /// This id ends in an export collision suffix and its unsuffixed id also exists.
+    pub(super) has_unsuffixed_id: bool,
 }
 
 /// The names apps keep beside element ids, by id: `data-name`, `inkscape:label`, `serif:id` or
 /// `aria-label` (the first one present).
 pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, Label> {
     const SERIF: &str = "http://www.serif.com/";
+    let ids: HashSet<&str> = xml.descendants().filter_map(|n| n.attribute("id")).collect();
     xml.descendants()
         .filter_map(|n| {
             let id = n.attribute("id").filter(|id| !id.is_empty())?;
@@ -502,7 +505,10 @@ pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, Label> {
                 .or_else(|| n.attribute((INKSCAPE, "label")))
                 .or_else(|| n.attribute((SERIF, "id")))
                 .or_else(|| n.attribute("aria-label"))?;
-            Some((id.to_string(), Label { name: name.to_string(), from_data_name: data_name.is_some() }))
+            let has_unsuffixed_id = id.rsplit_once('-').is_some_and(|(stem, suffix)| {
+                matches!(suffix.as_bytes(), [b'2'..=b'9'] | [b'1'..=b'9', _, ..]) && suffix.bytes().all(|b| b.is_ascii_digit()) && ids.contains(stem)
+            });
+            Some((id.to_string(), Label { name: name.to_string(), from_data_name: data_name.is_some(), has_unsuffixed_id }))
         })
         .collect()
 }
