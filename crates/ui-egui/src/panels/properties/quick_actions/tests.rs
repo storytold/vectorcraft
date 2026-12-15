@@ -157,6 +157,31 @@ fn clipping_mask_quick_action_checks_group_members_and_selected_roots() {
     assert!(err.contains("needs a visible path"), "{err}");
 }
 
+/// The clipping mask edit commands can find a containing clip group, while Release takes a selected clip group.
+#[test]
+fn clipping_mask_edit_and_release_actions_require_targets() {
+    let release = "object.clippingMask.release";
+    let edit = ["object.clippingMask.editContents", "object.clippingMask.editMask"];
+    let commands = [release, edit[0], edit[1]];
+    let mut app = new_app();
+    let (art, mask) = front_rect(&mut app);
+    app.run(ADD, json!({"command": release})).unwrap();
+    let listed = listed_of(&mut app, commands);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(shown(&mut app).iter().any(|action| action.id == release && !action.enabled));
+
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    assert_eq!(listed_of(&mut app, commands), commands);
+    app.run(edit[0], json!({})).unwrap();
+    assert_eq!(listed_of(&mut app, commands), edit);
+    app.run(edit[1], json!({})).unwrap();
+
+    app.run(release, json!({"ids": [clip]})).unwrap();
+    assert!(listed_of(&mut app, commands).is_empty());
+    let error = app.run(edit[0], json!({})).unwrap_err();
+    assert!(error.contains("select a clip group"), "{error}");
+}
+
 /// Path actions can be re-added for a group containing a path, but cannot be added for a raster image.
 #[test]
 fn path_quick_actions_need_a_path() {

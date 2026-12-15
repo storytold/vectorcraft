@@ -6708,7 +6708,7 @@ Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in th
 automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
-  Quick Action's command or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
+  Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
   leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
   such as Make Clipping Mask with a raster image in front, is an error. Adding `select.globalEdit` is an error because
   the Global Edit control already runs it. This applies even when the control is hidden.

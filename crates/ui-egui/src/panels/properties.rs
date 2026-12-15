@@ -356,7 +356,7 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     default_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
 }
 
-/// Every default Quick Action in order, each with whether the selection offers it ([`quick_actions`] lists those).
+/// Every default Quick Action in order, paired with whether the selection offers it.
 pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
     #[cfg(test)]
     QUICK_ACTION_LISTS.with(|n| n.set(n.get() + 1));

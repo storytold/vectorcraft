@@ -3,9 +3,9 @@
 //! (`ui.quickActions.move`) from a button's context menu, and the default ones shown again with Reset Quick Actions
 //! in the panel menu (`ui.quickActions.reset`). `ui.quickActions.list` lists them.
 //!
-//! A kind the user has not changed shows the default Quick Actions ([`super::quick_actions`]). Once changed, the
-//! kind keeps its whole list in the preferences: every default Quick Action the user has not removed, each still
-//! shown only while the selection offers it, and the commands added, in the user's order.
+//! A kind the user has not changed shows the default Quick Actions offered by [`super::default_actions`]. Once
+//! changed, the preferences keep the kind's whole list in the user's order, including retained defaults and added
+//! commands. Each retained default appears only while the selection offers it.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -182,6 +182,9 @@ type HasTarget = fn(&VectorcraftApp) -> bool;
 /// The commands whose own check passes with nothing selected although they act on the selection: what each does
 /// without a target there, and whether the selection holds one.
 const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
+    ("object.clippingMask.release", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_release_target(&app.session)),
+    ("object.clippingMask.editContents", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_edit_target(&app.session, false)),
+    ("object.clippingMask.editMask", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_edit_target(&app.session, true)),
     ("imageTrace.make", Without::Fails, has_trace_target),
     ("imageTrace.makeAndExpand", Without::Fails, has_trace_target),
     ("imageTrace.release", Without::Fails, crate::panels::image_trace::any_trace_selected),

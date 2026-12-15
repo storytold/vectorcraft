@@ -1,3 +1,5 @@
+use crate::DocState;
+
 use super::{
     Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Result, Session, Value, json, ok, selected_roots,
 };
@@ -362,12 +364,21 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "id": gid.0 }))
 }
 
+/// Whether Release Clipping Mask can act on an outermost selected object.
+pub fn selection_has_clipping_release_target(s: &Session) -> bool {
+    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| releases_clipping_mask(&st.doc, id))))
+}
+
+fn releases_clipping_mask(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(Node::clips) || stray_clipping_path(d, id)
+}
+
 pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     // With no clip group and no stray clipping path selected, the document and its undo history
     // stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(Node::clips) || stray_clipping_path(d, *id)) {
+    if !ids.iter().any(|id| releases_clipping_mask(d, *id)) {
         return ok();
     }
     s.edit("Release Clipping Mask", |d, sel| {
@@ -426,25 +437,33 @@ fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
     marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 
-/// Selects the clipping path (`mask`) or the clipped contents of every selected clip group (or of the
-/// clip group containing a selected object), like Illustrator's Edit Contents / Edit Clipping Path toggle.
+/// The children of the nearest clip group at or above `id`.
+fn clip_group_children(d: &Document, id: NodeId) -> Option<&[Arc<Node>]> {
+    let mut ancestors = std::iter::successors(Some(id), |id| d.position(*id).and_then(|(parent, _, _)| parent));
+    ancestors.find_map(|id| match &d.node(id)?.kind {
+        NodeKind::Group { children, clip: true } => Some(children.as_slice()),
+        _ => None,
+    })
+}
+
+fn clip_edit_targets(st: &DocState, mask: bool) -> impl Iterator<Item = NodeId> + '_ {
+    st.selection
+        .objects
+        .iter()
+        .filter_map(|id| clip_group_children(&st.doc, *id))
+        .filter_map(move |children| if mask { children.get(..1) } else { children.get(1..) })
+        .flatten()
+        .map(|n| n.id)
+}
+
+/// Whether a selected clip group or its selected member supplies a clipping path or clipped contents.
+pub fn selection_has_clipping_edit_target(s: &Session, mask: bool) -> bool {
+    s.active().is_some_and(|st| clip_edit_targets(st, mask).next().is_some())
+}
+
+/// Selects the clipping path (`mask`) or clipped contents of the nearest clip group for each selected object.
 pub(super) fn clip_edit(s: &mut Session, mask: bool) -> Result<Value> {
-    let st = s.doc()?;
-    let mut ids = vec![];
-    for id in st.selection.objects.iter().copied() {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            if let Some(NodeKind::Group { children, clip: true }) = st.doc.node(c).map(|n| &n.kind) {
-                if mask {
-                    ids.extend(children.first().map(|c| c.id));
-                } else {
-                    ids.extend(children.iter().skip(1).map(|c| c.id));
-                }
-                break;
-            }
-            cur = st.doc.position(c).and_then(|(par, _, _)| par);
-        }
-    }
+    let mut ids: Vec<_> = clip_edit_targets(s.doc()?, mask).collect();
     ids.dedup();
     if ids.is_empty() {
         return Err(EngineError::Other("select a clip group".into()));

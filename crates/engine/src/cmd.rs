@@ -300,9 +300,8 @@ pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
 }
-/// The selected objects a command that takes whole objects acts on ([`edit::selected_roots`]): in paint order, without
-/// an object inside another selected one. Empty with no document or nothing selected, and while an object of a dynamic
-/// symbol instance's art is selected, which those commands refuse.
+/// The outermost selected objects in paint order, for commands that act on whole objects.
+/// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
 pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
     edit::selected_roots(s).unwrap_or_default()
 }
@@ -1017,6 +1016,7 @@ pub(crate) use object::bounds_rewrite;
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{selection_has_clipping_edit_target, selection_has_clipping_release_target};
 pub(crate) use paint::{asks_defaults_only, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
