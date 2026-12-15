@@ -70,9 +70,9 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws for a patch against a web frame with bounded view-sensitive art.
-    /// The renderer of the whole frame keeps its raster and derived-art caches across these patches.
-    pub web_patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
+    /// renderer keeps its raster and derived-art state across both operations.
+    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.

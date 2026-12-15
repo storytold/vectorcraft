@@ -167,6 +167,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "ctrlClickSelectsBehind",
         "With the Selection tool, Cmd/Ctrl-click selects the object under the selected one at the pointer; each further click goes one object deeper.",
     ),
+    (
+        "keepDrawingToolDuringSelectionHold",
+        "While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.",
+    ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
     (
         "moveLockedWithArtboard",
@@ -309,6 +313,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller and their names larger."),
+    (
+        "regularWidthTabTitles",
+        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
+    ),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",

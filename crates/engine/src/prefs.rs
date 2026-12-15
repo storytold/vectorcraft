@@ -156,6 +156,7 @@ pub struct Prefs {
     pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
+    pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
@@ -281,6 +282,9 @@ pub struct Prefs {
     pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
+    /// User Interface › Document Tabs › Regular-width Tab Titles. Off by default. This changes standard-size tab titles
+    /// to the semibold label face on builds that embed the condensed tab-title face.
+    pub regular_width_tab_titles: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -695,6 +699,7 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
+            keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
@@ -774,6 +779,7 @@ impl Default for Prefs {
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            regular_width_tab_titles: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
