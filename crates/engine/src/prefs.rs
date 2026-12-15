@@ -160,6 +160,11 @@ pub struct Prefs {
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
+    /// On (the default), while the Selection tool is active, one object is selected and Global Edit
+    /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
+    /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
+    /// is on.
+    pub highlight_similar_objects: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
@@ -464,6 +469,10 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
+    /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
+    /// format when that format saves back; off, the document opens untitled and its first Save asks.
+    pub host_save_in_place: bool,
     /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -700,6 +709,7 @@ impl Default for Prefs {
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
+            highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
@@ -846,6 +856,7 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
