@@ -1326,7 +1326,13 @@ from −100 to 100 and is 50 when left out with `lengthX` and `lengthY`, or 100 
 `y1`, `x2`, `y2` the arc runs from the first point to the second: with `baseAlong` `x` it leaves the first point along
 the x axis, convex toward (`x2`, `y1`) and closed through (`x1`, `y2`); with `y` it leaves along the y axis, convex
 toward (`x1`, `y2`) and closed through (`x2`, `y1`). A negative `slope` bends either arc the other way, so it leaves
-the first point along the other axis, and a `slope` of 0 draws a straight chord. A
+the first point along the other axis, and a `slope` of 0 draws a straight chord. Both forms take `easeEnds`
+(default: the `easeArcEnds` preference, off by default). With `easeEnds: true`, an open arc whose `slope` is between
+0 and ±100 is the quarter ellipse of a `slope` of 100 (−100 for a negative `slope`) blended with the straight chord
+between its ends, the chord weighted by 1 − |`slope`|/100, so each end leaves between its base axis and the chord. A
+narrow or shallow arc then turns less sharply at its ends, where a thick stroke shows a hook when the arc turns on a
+radius smaller than half the stroke. A closed arc, and a `slope` of ±100 or 0, draw the same arc either way, and a saved
+step without `easeEnds` draws as with it false. An `easeEnds` other than true or false is an error. A
 `reference` or `baseAlong` given as anything else, null included, is an error naming the key (for example
 `` `baseAlong` must be one of x, y ``), as is a `slope` outside its range; the arc is not drawn and no undo step is
 added.
@@ -2367,7 +2373,10 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. Art outside them goes to a layer per page (except the opaque white page a `.ai`
+(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
+around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
+that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
@@ -8422,8 +8431,8 @@ values), `resolution` (`null` for Document Raster Effects Settings › Resolutio
 `background` (`"transparent"`, the default, or `"white"`) and `colorModel` (`"document"`, the default, for RGB
 pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for an image with two
 pixel values). The color model applies after the background. Grayscale leaves each pixel's transparency as it is.
-Bitmap makes each pixel black or white with `"white"`, and black or transparent with `"transparent"`, where a dark
-pixel at least half covered is black and every other pixel is transparent. In a CMYK document the `"document"` image
+Bitmap makes each pixel black or white with `"white"`. With `"transparent"`, a dark pixel with at least 50% alpha
+becomes opaque black and every other pixel becomes transparent. In a CMYK document the `"document"` image
 is made in RGB and is converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap
 images are stored as 8-bit gray PNGs, with an 8-bit alpha channel unless every pixel is opaque. A quality whose
 samples would pass 16,777,216 pixels
@@ -12482,6 +12491,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handle, a center point, a mesh point or a blend's spine point, on a fill, or on a wide stroke or an effect's outline
   farther from the path, adds nothing and does what it did before. Group Selection is unchanged. Off, a Direct
   Selection double-click on a segment adds nothing.
+- `easeArcEnds` (General › Ease Arc Ends Toward the Chord, off by default): the default of the `easeEnds` param of
+  `shape.arc`, so an Arc tool drag and the dialog a click with the tool opens follow it, and so does the picture in Arc
+  Segment Tool Options. On, an open arc whose slope is between 0 and ±100 is the quarter ellipse of a slope of 100 (−100
+  for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
+  its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
+  way. Off, each end leaves along its base axis.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,
@@ -12538,8 +12553,11 @@ before, after any drag in progress; a quicker press chooses the tool for good. W
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
 when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
 pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
-or full screen mode takes, pressed while no mouse button is held, runs `select.none`, and with nothing selected it runs
-nothing. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
+or full screen mode takes runs `select.none` if something is selected and no mouse button is held or released in that
+frame. A rotated view takes an Escape with the Rotate View tool. With another tool, the second of two Escape presses
+in a row resets the view, including from a floating Tools window. The first press deselects if nothing else takes it.
+A click, another key or shortcut, a change of document, tool or angle, or loss of window focus starts the count again.
+Repeats from a held Escape leave the count alone. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
@@ -14020,16 +14038,19 @@ paths; `create: true` makes the folder first. `applyTemplate`'s `name` takes eit
 
 ## Document Raster Effects Settings
 
-`document.rasterEffectsSettings` holds how raster effects (shadows, glows, blurs, feathers) become images when PDF
-export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New Document's `rasterEffectsPpi`; a
-file's value outside that range opens as the nearer end), `colorModel`
-(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`), `background` (`white` makes the images opaque), `antiAlias`
-(off: hard edges), `clippingMask` (the white stays under the art only), `addAround` (0 to 1,000 points of room
-around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (below). They are
-also the defaults of `object.rasterize`, whose params override them (its
-`clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
-them; any of them changes them
-in one undo step.
+`document.rasterEffectsSettings` controls how PDF export, SVG export and Expand Appearance finish images of raster
+effects such as shadows, glows, blurs and feathers. The settings are `resolution` (1 to 2,400 ppi, also New Document's
+`rasterEffectsPpi`; a file's value outside that range opens as the nearer end), `colorModel`
+(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`),
+`background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
+the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
+nearer end) and `preserveSpotColors` (below). When the document's `bitmap` model is applied to an effect image,
+pixels drawn on white become black or white. On a transparent background, dark pixels with at least 50% alpha
+become opaque black and the rest become transparent. The description of Effect › Rasterize below explains when
+its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
+whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
+clip group with the art's outline. With no params, `document.rasterEffectsSettings` reports the settings. Changes
+take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
 inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
@@ -14074,13 +14095,48 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 `none`), `clippingMask` and `addAround` (points). The image covers the object's bounds and the room around them,
 its first pixel at their top-left corner. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
-are part of the image, and the shadows and glows below it are cast by the image. The canvas draws an image of up to
-8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
-screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
-(lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn.
-When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
-images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
-options otherwise. SVG export and `object.rasterize` always make process-color images.
+are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
+JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the
+view's zoom or the export's resolution: an image pixel wider than a screen or export pixel shows as one flat square,
+and smaller ones are averaged. A larger image is made from the art drawn at the resolution of the canvas or export.
+The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
+Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
+model. Where the Bitmap grid is finer than the drawing grid, dark pixels keep their alpha on a transparent
+background, so a larger image can show partly transparent art.
+Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black only when
+its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
+fully covered black pixel at 40% opacity becomes transparent.
+Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
+only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
+32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
+those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
+so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
+object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
+40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
+and the rectangle is a 40%-opaque child, that same pixel becomes transparent
+where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
+on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
+finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
+dark pixels before the document's color model and background are applied.
+On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
+making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
+the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
+per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
+raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
+Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
+If another visible raster effect stays on the parent or the grid exceeds either limit, PDF and SVG also finish
+the image with Document Raster Effects Settings and fill the gap with white.
+PDF settings can also flatten transparency or resample images.
+When a CMYK document is drawn in ink planes, the outermost transparent `bitmap` effect reads its content blended
+in inks. Earlier effects in the same stack and effects nested inside it read screen colors.
+Where a pattern fills art that is blended in inks, the outermost transparent `bitmap` effects in the pattern's tile
+also read their content blended in inks.
+With Separations Preview on, all of them read the preview's colors.
+When Expand Appearance and PDF export use the Rasterize effect's own options, they make spot-ink images when the
+preservation rules above apply, or the process-color image `object.rasterize` makes with those options. SVG export
+and `object.rasterize` always make process-color images.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"rasterize","params":{"useDocumentResolution":false,"resolution":150,"background":"white"}}}}
@@ -14902,13 +14958,14 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
-picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?}` →
-`{pages, path | dataBase64, bytes, warnings}`; `print.preview {settings?}`
-answers what it would print without writing it: `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
+picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?, format?}`
+returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?}`
+describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings, layout: {settings, imageable}}`. The preview's `layout.settings` records the resolved paper settings,
+settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+The preview's `layout.settings` records the resolved paper settings,
 and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
@@ -14989,9 +15046,9 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
 and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area, type in a fallback font, transparency flattened for PostScript). The notes on the options follow: an
-option not applied or applied another way, such as halftone screens, a fixed flatness or copies per sheet that don't
-fit. Each kind keeps the order it is given in.
+imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
+fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -16261,11 +16318,14 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
-{settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
-`transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
-and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
-`inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
-sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
+{settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
+scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
+and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
+points (`copyOffsets`), plus `tiles`, the `inks` of a separation and `warnings`. The option notes use `format`, which
+defaults to `pdf` and also accepts `postscript`.
+`file.print {settings?, path?, format?}` writes the job as PDF or PostScript (one page per sheet, tile, ink and copy).
+An explicit format overrides the default, which is PostScript for a `.ps` path and PDF otherwise. Without a path,
+headless output returns `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
