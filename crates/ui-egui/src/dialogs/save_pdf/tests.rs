@@ -1832,6 +1832,11 @@ fn an_error_before_the_check_starts_is_announced() {
             set_field(&app, "section", json!("general"));
             pump(&mut app);
         }
+        // Save Summary… refused by the error already shown says why again.
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        press(&mut app, "Save Summary…");
+        assert_eq!(status(&mut app), (false, false, true), "the refused press is announced (command: {command})");
         assert_eq!(jobs.count(), 0, "no check started");
     }
 }

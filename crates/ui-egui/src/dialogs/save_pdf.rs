@@ -381,6 +381,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     let outcome = done.as_ref().filter(|_| filed.showing_summary).map(Result::is_ok);
     let save_summary = done.and_then(|done| open.save_summary_for.take().map(|pending| (pending, done)));
     let words = save_summary.is_some().then(|| app.host.words().set::<PdfExportWords>());
+    // Whether `show_warnings` announces the outcome this frame.
+    let announced = outcome.is_some() && open.outcome_due;
     let summary = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
         show_presets(app, open, d);
@@ -388,8 +390,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         words.as_ref().map(|words| d.summary_text(words))
     });
     if let Some((PendingSummary { scope, automated, .. }, done)) = save_summary {
-        // The Summary announces a failed check when it shows; another section says why the press wrote nothing.
-        let unannounced = done.is_err() && !filed.showing_summary;
+        // A failed check refuses the press: say why, unless the Summary announces that error this frame.
+        let unannounced = done.is_err() && !announced;
         // The button is taken as a request; format its text with this frame's settings and warnings.
         let saved = done.and_then(|()| {
             let text = summary.ok_or(NOT_OPEN)?;
