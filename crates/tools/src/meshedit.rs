@@ -494,8 +494,8 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 90.0, 210.0)), vec![Action::Commit]);
     }
 
-    /// Direct Selection's Highlight anchors on mouse over marks a selected mesh envelope's point
-    /// under the pointer, and nothing over the focused point's handle, which a press drags instead.
+    /// Highlight anchors on mouse over marks points on selected mesh and warp envelopes.
+    /// On the mesh envelope, the focused point's handle takes the press and clears the ring.
     #[test]
     fn direct_selection_highlights_a_selected_envelopes_point_but_not_a_handle() {
         let (d, e) = doc_with_envelope();
@@ -504,13 +504,13 @@ mod tests {
         let p = paint();
         let c = cx(&d, &s, &p);
         let point = Point::new(200.0, 100.0);
-        let ring_at_point = |t: &crate::direct::DirectSelectionTool| {
-            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(point) < 1e-6))
+        let ring_at_point = |t: &crate::direct::DirectSelectionTool, c: &ToolContext, point: Point| {
+            t.overlays(c).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(point) < 1e-6))
         };
         let mut t = crate::direct::DirectSelectionTool::new(false);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 202.0, 101.0));
         assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, filled: false, .. } if *p == point)));
-        assert!(ring_at_point(&t), "hovering the point shows its ring");
+        assert!(ring_at_point(&t, &c, point), "hovering the mesh envelope point shows its ring");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, point.x, point.y));
         t.pointer(&c, &PointerEvent::new(PointerKind::Up, point.x, point.y));
         let handle = t.overlays(&c).into_iter().find_map(|o| match o {
@@ -519,9 +519,18 @@ mod tests {
         });
         let handle = handle.expect("the clicked point is focused and shows a handle");
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, point.x, point.y));
-        assert!(ring_at_point(&t), "the focused point still shows its ring on hover");
+        assert!(ring_at_point(&t, &c, point), "the focused point still shows its ring on hover");
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, handle.x, handle.y));
-        assert!(!ring_at_point(&t), "hovering the focused point's handle clears the ring");
+        assert!(!ring_at_point(&t, &c, point), "hovering the focused point's handle clears the ring");
+
+        let (d, e) = doc_with_warp();
+        s.set([e]);
+        let c = cx(&d, &s, &p);
+        let point = grid_of(d.node(e).unwrap()).unwrap().points[6].p;
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        assert!(!ring_at_point(&t, &c, point), "the warp envelope point has no ring before hovering");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, point.x, point.y));
+        assert!(ring_at_point(&t, &c, point), "hovering the warp envelope point shows its ring");
     }
 
     /// The rectangle of [`doc_with_rect`] in an arc warp envelope.

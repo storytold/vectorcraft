@@ -252,9 +252,9 @@ fn reshape_params(items: &[(NodeId, Vec<AnchorRef>)], d: Vec2) -> Value {
 
 /// How far (pt) a snap must move a dragged point for the arrow to say it snapped.
 const SNAPPED: f64 = 1e-9;
-/// The radius in screen pixels of the ring around the point Highlight anchors on mouse over marks:
-/// outside the corners of the largest anchor square (Selection & Anchor Display › Size 7, 9 pixels
-/// wide), so the mark shows over a point the canvas already draws.
+/// The radius in screen points of the ring drawn by Highlight anchors on mouse over.
+/// The ring clears the corners of the largest anchor square (9 screen points wide at
+/// Selection & Anchor Display › Size 7).
 const HOVER_RING: f64 = 7.0;
 
 /// Whether a drag step snapped: the snapped move `d` left where the pointer alone put it
@@ -1861,8 +1861,9 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 }
 
 impl DirectSelectionTool {
-    /// The mark to show in the same view frame. A visible Plane Switching Widget takes priority at
-    /// the cached pointer position, even if it appears after the pointer comes to rest.
+    /// The mark to show now: none once the view or whether its owner is selected differs from when
+    /// the point was picked. A visible Plane Switching Widget takes priority at the cached pointer
+    /// position, even if it appears after the pointer comes to rest.
     fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
         let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
         if cx.selection.contains(hover.owner) != hover.owner_selected {

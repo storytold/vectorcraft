@@ -1,6 +1,7 @@
 //! Perspective Grid definition, presets and view options (`perspective.grid.get` / `define`,
 //! `perspective.presets.*`, View → Perspective Grid toggles, the grid widgets).
 
+use craft_geom::Shape as _;
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
 
@@ -634,7 +635,11 @@ fn direct_selection_leaves_a_mesh_point_under_the_plane_widget_unmarked() {
     run(&mut s, "object.mesh.create", json!({"ids": [rect["id"]], "rows": 1, "cols": 1}));
     s.select_tool("directSelection", view).unwrap();
     let marked = |s: &mut Session, view| {
-        s.overlays(view).iter().any(|o| matches!(o, Overlay::Anchor { p: at, filled: false, .. } if near(at.distance(p), 0.0)))
+        s.overlays(view).iter().any(|o| {
+            let Overlay::Path { path, .. } = o else { return false };
+            // The widget's face outline shares this center, so look for the curved ring.
+            near(path.bounding_box().center().distance(p), 0.0) && path.elements().iter().any(|el| matches!(el, craft_geom::PathEl::CurveTo(..)))
+        })
     };
 
     s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
