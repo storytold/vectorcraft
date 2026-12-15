@@ -712,10 +712,12 @@ fn a_saved_toolbar_with_circle_in_the_ellipse_slot_gives_it_its_own() {
     app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}]})).unwrap();
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["ellipse"], ["circle"]]);
-    // A version that is not a whole number reads as 0 and leaves the rest of the state.
+    // An invalid version leaves a saved group in place through the preferences load.
     for bad in [json!("1"), json!(-1), json!(1.5), json!(u64::from(u32::MAX) + 1)] {
-        let edits: ToolbarEdits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["pen"]]}], "version": bad})).unwrap();
-        assert_eq!((edits.version, edits.basic), (0, Some(vec![cat(Some("Shapes"), &[&["pen"]])])), "{bad}");
+        app.ui.toolbar_edits =
+            serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}], "version": bad})).unwrap();
+        app.ui = std::mem::take(&mut app.ui).sanitized();
+        assert_eq!(slots(&app), [["ellipse", "circle"]], "{bad}");
     }
 }
 
@@ -748,13 +750,13 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((true, Some(true)), (false, Some(false))));
     assert!(crate::toolbar::is_floating(&app, None, "circle"));
     assert_eq!(app.ui.strips_hidden_with.get("toolbar:1"), Some(&vec![circle.clone()]), "the strips hidden with a rail follow");
-    // Showing Tools must leave a Circle strip that is already open where it is.
+    // An open Circle strip in this layout does not consume a pending restore.
     let mut app = old(before.clone());
     app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
     let rail = tools.panel();
     app.ui.strips_hidden_with.insert(rail.clone(), vec![ellipse.clone()]);
     app.ui = std::mem::take(&mut app.ui).sanitized();
-    assert!(app.ui.strips_hidden_with[&rail].is_empty());
+    assert_eq!(app.ui.strips_hidden_with[&rail], std::slice::from_ref(&circle));
     // Preferences without toolbar edits used the old shipped groups.
     let mut app = old(ToolbarEdits::default());
     let mut saved = serde_json::to_value(&app.ui).unwrap();
@@ -793,7 +795,7 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     crate::toolbar::set_shown(&mut app, false);
     crate::workspaces::switch(&mut app, "essentials").unwrap();
     let rail = tools.panel();
-    for hidden in [vec![ellipse.clone()], vec![circle.clone(), ellipse.clone()]] {
+    for hidden in [vec![ellipse.clone()], vec![circle.clone(), ellipse.clone(), circle.clone()]] {
         let mut ui = app.ui.clone();
         ui.strips_hidden_with.insert(rail.clone(), hidden);
         let ui = ui.sanitized();
@@ -825,6 +827,27 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     let mut app = old(ToolbarEdits::default());
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(holds(&app, &ellipse), (true, Some(true)));
+}
+
+#[test]
+fn a_torn_off_ellipse_strip_stays_when_circle_has_no_group_after_the_split() {
+    let mut app = app();
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}],
+        "advanced": [{"slots": [["pen"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+
+    let owner = crate::toolbar::Owner::Tools;
+    let live = crate::panel_docking::layout_of(&app.ui);
+    assert_eq!(
+        (live.contains(&crate::toolbar::strip_id(&owner, "ellipse")), live.contains(&crate::toolbar::strip_id(&owner, "circle"))),
+        (true, false)
+    );
 }
 
 #[test]

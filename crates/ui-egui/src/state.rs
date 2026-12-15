@@ -1459,17 +1459,16 @@ pub struct ToolbarEdits {
     pub basic: Option<Vec<ToolbarCategory>>,
     #[serde(default)]
     pub advanced: Option<Vec<ToolbarCategory>>,
-    /// The layout version the edits were saved in (`edit_toolbar::EDITS_VERSION`); 0 in files saved
-    /// before the field and for a value that is not a whole number from 0 to `u32::MAX`, and
-    /// `edit_toolbar::sanitize` brings such edits up to date.
+    /// The saved layout version. An omitted field defaults to 0 for legacy migration.
+    /// An invalid value uses the current version and skips the legacy rewrite.
     #[serde(default, deserialize_with = "deserialize_toolbar_edits_version")]
     pub version: u32,
 }
 
-/// [`ToolbarEdits::version`] as saved, or 0 for a value that is not a whole number from 0 to `u32::MAX`, so that a
-/// hand-edited version does not drop the rest of the saved interface state.
+/// Read a saved unsigned 32-bit integer. Use the current version for invalid values so toolbar
+/// groups still load and skip the legacy rewrite.
 fn deserialize_toolbar_edits_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    Ok(Value::deserialize(d)?.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
+    Ok(Value::deserialize(d)?.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(crate::edit_toolbar::EDITS_VERSION))
 }
 
 impl Default for ToolbarEdits {
@@ -1478,8 +1477,9 @@ impl Default for ToolbarEdits {
     }
 }
 
-/// [`UiState::toolbar_edits`] for a file saved before the field: the shipped toolbars at version 0, so that
-/// `UiState::sanitized` moves a torn-off strip saved with the older toolbars.
+/// An omitted [`UiState::toolbar_edits`] represents the version 0 shipped toolbars. Basic counts
+/// as having split its old Ellipse group, so [`crate::edit_toolbar::move_circle_strip`] can check
+/// whether to migrate a torn-off strip.
 fn missing_toolbar_edits() -> ToolbarEdits {
     ToolbarEdits { basic: None, advanced: None, version: 0 }
 }

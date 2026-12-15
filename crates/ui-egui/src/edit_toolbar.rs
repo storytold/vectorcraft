@@ -156,12 +156,14 @@ fn slot_led_by<'a>(cats: &'a [ToolbarCategory], first: &str) -> Option<&'a [Stri
     cats.iter().flat_map(|c| &c.slots).find(|s| s.first().is_some_and(|id| id == first)).map(Vec::as_slice)
 }
 
-/// Basic and Advanced share the same dock strip IDs. The old Ellipse strip moves to Circle
-/// in every layout and in the list of strips hidden with Tools when either mode split the old
-/// group, Ellipse leads no multi-tool slot in either mode, and Circle leads a multi-tool slot
-/// in at least one mode. Use each mode's upgraded edits or its shipped toolbar if it has no edits.
-/// A layout that already has the Circle strip open keeps it, and the Ellipse entry leaves the
-/// hidden list instead. `split` is what [`sanitize`] returned, Basic first.
+/// Basic and Advanced share strip IDs, so use one migration decision for every layout.
+/// Move the old Ellipse strip to Circle when either older toolbar split an Ellipse-led group,
+/// neither toolbar still has an Ellipse-led group of several tools, and Circle leads a group
+/// of several tools in at least one toolbar. Check the upgraded edits or the shipped groups
+/// for each toolbar. A layout with the Circle strip already open keeps it. Pending restores
+/// change from Ellipse to Circle and keep one Circle entry per rail.
+/// `split` is what [`sanitize`] returned, Basic first. The Basic flag also covers the older
+/// shipped Basic toolbar when there were no saved Basic edits.
 pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]) {
     if !split.contains(&true) {
         return;
@@ -186,9 +188,7 @@ pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]
 
     let owner = crate::toolbar::Owner::Tools;
     let (from, to) = (crate::toolbar::strip_id(&owner, "ellipse"), crate::toolbar::strip_id(&owner, vectorcraft_tools::circle::ID));
-    let live = std::sync::Arc::make_mut(&mut ui.dock_workspace);
-    let circle_was_open = live.layout().contains(&to);
-    rename_strip(live, &from, &to);
+    rename_strip(std::sync::Arc::make_mut(&mut ui.dock_workspace), &from, &to);
     let set = &mut ui.workspaces.set;
     for saved in &mut set.saved {
         rename_strip(&mut saved.layout, &from, &to);
@@ -197,13 +197,13 @@ pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]
         rename_strip(layout, &from, &to);
     }
     for strips in ui.strips_hidden_with.values_mut() {
-        if circle_was_open || strips.contains(&to) {
-            strips.retain(|strip| strip != &from);
-        } else {
-            for strip in strips.iter_mut().filter(|strip| **strip == from) {
+        let mut seen_circle = false;
+        strips.retain_mut(|strip| {
+            if *strip == from {
                 strip.clone_from(&to);
             }
-        }
+            *strip != to || !std::mem::replace(&mut seen_circle, true)
+        });
     }
 }
 
@@ -228,9 +228,10 @@ fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
 }
 
 /// Bring older layouts up to date ([`upgrade`]), then keep known tools, each once, and known
-/// category names (a hand-edited preferences file). Return whether the upgrade split an
-/// Ellipse-led group in each mode, Basic first and Advanced second. Older Basic preferences without
-/// saved edits count as split: the shipped Basic toolbar held the Circle tool in the Ellipse group.
+/// category names. The flags report whether each older toolbar split an Ellipse-led group,
+/// Basic first and Advanced second. Without saved Basic edits, the flag covers the change
+/// to the old shipped Basic toolbar, which grouped Circle under Ellipse. The flags let
+/// [`move_circle_strip`] check the resulting groups before renaming a strip.
 pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
     let split = [(false, edits.basic.as_deref()), (true, edits.advanced.as_deref())].map(|(advanced, cats)| {
         // In version 0, shipped Basic grouped Circle under Ellipse and shipped Advanced grouped it under Rectangle.

@@ -11062,8 +11062,8 @@ and three points give four to six; with `center`, the one point gives an anchor 
 turn apart. Any other `anchors` value is an error (`` `anchors` must be one of standard, points ``), and nothing
 is drawn.
 
-The Circle tool draws with this command. Its toolbar button comes right after the Ellipse tool in the Basic toolbar
-and after the group that holds the Ellipse tool in the Advanced toolbar. A drag from one point to another, or a click
+The Circle tool draws with this command. In the shipped toolbars, its button follows the Ellipse tool in Basic
+and the group that holds the Ellipse tool in Advanced. A drag from one point to another, or a click
 on each, draws the circle with the two points as the ends of a diameter. A click on a first point, then a press on a
 second point dragged to a third, draws the circle through the three. Shift keeps the second point at 45° steps from the
 first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
@@ -11180,7 +11180,7 @@ radius of 100 screen points draws 20-point teeth at any zoom. The comb draws abo
 the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
 segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
 
-The Curvature Circle tool, after the Circle tool in the Circle tool's toolbar group, draws with this command. The
+The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
