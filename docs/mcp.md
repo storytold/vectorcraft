@@ -14866,11 +14866,15 @@ describes the layout without writing a file. It contains `{pages (copies include
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
-`print.setup {settings?}` saves the settings with the document (one undo step, kept in the native file as `print_setup`).
-It keeps the paper (`media`, `width`, `height`) in the preferences for documents without saved print settings.
-Both other commands apply `settings` over the document's saved print settings or the selected `preset`. A `null` setting
-keeps its previous value. `list_commands` with filter `print.setup` documents every field.
+settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+The preview's `layout.settings` records the resolved paper settings,
+and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
+or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
+settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
+`width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
+the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
+a value). `list_commands` with filter `print.setup`
+documents every field:
 
 - General: `copies` (1–999), `collate`, `reverse`; `artboards: all|range|ignore` with `range: "1-3, 5"` (ignore: all
   the art as one page), `skipBlank`; `media: letter|legal|tabloid|a3|a4|a5|a6|b4|b5|b4 (jis)|b5 (jis)|b6 (jis)|japanese postcard|japanese double postcard|japanese envelope #3|japanese envelope #4|kaku #2|kaku #3|yonroku-ban|custom` (`width`, `height` in pt; a paper is named by its id or its dialog label, any case and spacing, so `B5 (JIS)` works; `b4` and `b5` stay ISO 216 and the JIS sizes are `b4 (jis)`, `b5 (jis)` and `b6 (jis)`),
