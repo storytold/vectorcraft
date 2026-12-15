@@ -1230,7 +1230,7 @@ mod expansion_tests {
     use craft_geom::{Affine, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::node::OpacityMask;
-    use vectorcraft_doc::repeater::BackdropSample;
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
     use vectorcraft_doc::{Appearance, Symbol};
 
     #[test]
@@ -1240,6 +1240,7 @@ mod expansion_tests {
             let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
             let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
             let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
             grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
             Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
         };
@@ -1258,6 +1259,13 @@ mod expansion_tests {
         let mask = instance.extras().mask.as_ref().unwrap().art.id;
         assert!(!original.contains(&child) && !original.contains(&mask));
         assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
+
+        let before = doc.clone();
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+        let mut doc = Arc::new(doc);
+        let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap).unwrap();
+        assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
     }
 }
 
