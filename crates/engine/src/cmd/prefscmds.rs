@@ -496,7 +496,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
     // Web: files the hosting page opens (`vectorcraft:open`, `window.vectorcraft.openFile`)
-    p!("hostSaveInPlace", "File Handling", "Files", "Save files opened by the host page back under their name", bool),
+    p!("hostSaveInPlace", "File Handling", "Files", "Save Files Opened by the Host Page Back Under Their Name", bool),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
     p!("constrainProportions", "General", "Transform Panel", "Constrain Width and Height Proportions", bool),
     p!("singleCornerRadius", "General", "Transform Panel", "Single Corner Radius", bool),

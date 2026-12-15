@@ -12872,7 +12872,10 @@ file name another open document shares asks for a name and a format, suggesting 
 uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
 took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
 choice. With the preference off, the document opens untitled and its first Save asks for a name and a format
-(see `docs/web-embed.md`). `prefs.set` requires a boolean.
+(see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
+The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
+cleaned name opens the document untitled even with the preference on, so its first Save asks for a name
+and a format. `prefs.set` requires a boolean.
 
 ## Width points
 

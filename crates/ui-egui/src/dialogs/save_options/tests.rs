@@ -607,18 +607,27 @@ fn a_page_file_is_read_under_the_name_it_saves_back_under() {
     assert!(written.borrow().is_empty());
 }
 
-/// A page file whose name is longer than the page keeps opens in the format its whole name gives,
-/// untitled, so its first Save asks.
+/// Count characters after cleaning the direct page API's filename. At the limit Save writes
+/// the whole name, and one character over the limit opens untitled and asks on Save.
 #[test]
-fn a_page_file_with_a_name_over_the_host_limit_opens_without_a_save_path() {
-    let (mut app, _, page) = hosted(true);
-    let documents = app.session.documents().len();
-    let name = format!("{}.svg", "a".repeat(252));
-    host_opens(&mut app, &page, &name, HOSTED_SVG);
-    assert!(!app.ui.status.starts_with("Couldn't open"), "{}", app.ui.status);
-    assert_eq!(app.session.documents().len(), documents + 1, "opened as a document");
-    assert_eq!(app.session.active().unwrap().path, None, "opens untitled");
-    assert_eq!(open_dialogs(&mut app), 0);
+fn opening_a_page_file_uses_the_cleaned_names_character_limit() {
+    for (stem_len, keeps_name) in [(251, true), (252, false)] {
+        let (mut app, written, page) = hosted(true);
+        let documents = app.session.documents().len();
+        let name = format!("{}.svg", "é".repeat(stem_len));
+        host_opens(&mut app, &page, &format!("drafts/ {name}"), HOSTED_SVG);
+        assert_eq!(app.session.documents().len(), documents + 1, "opened as SVG");
+        assert_eq!(app.session.active().unwrap().path.as_deref(), keeps_name.then_some(name.as_str()));
+        app.run("file.save", json!({})).unwrap();
+        frame(&mut app);
+        if keeps_name {
+            assert_eq!(open_dialogs(&mut app), 0);
+            assert_eq!(written.borrow().first().map(|(path, _)| path.as_str()), Some(name.as_str()));
+        } else {
+            assert_eq!(open_dialogs(&mut app), 1);
+            assert!(written.borrow().is_empty());
+        }
+    }
 }
 
 /// A name typed over the suggestion is written as typed. After a canceled dialog, the next Save

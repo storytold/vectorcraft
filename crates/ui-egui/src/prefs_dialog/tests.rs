@@ -1883,7 +1883,7 @@ fn script_file_access_draws_only_the_rows_in_view() {
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
 }
 
-/// Save files opened by the host page back under their name shows where a hosting page can hand
+/// Save Files Opened by the Host Page Back Under Their Name shows where a hosting page can hand
 /// files over (the web), and nowhere else.
 #[test]
 fn the_host_save_in_place_row_shows_only_where_a_page_hands_files_over() {

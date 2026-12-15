@@ -47,11 +47,15 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   transferred away or shrank past it). An `ArrayBuffer` already transferred away isn't heard. The `name` is
   cleaned of folders and control characters, and its extension chooses how the file is read
   (`.svg`, `.pdf`, `.ai`, `.vectorcraft`, …), so one without a name, or whose name cleans to
-  nothing, is refused too. The file opens as `window.vectorcraft.openFile`
+  nothing, is refused too. The bridge keeps the first 255 characters of the cleaned name.
+  Send a name of at most 255 characters, including its extension, so the app receives it whole.
+  With `window.vectorcraft.openFile`, a cleaned name longer than 255 characters opens the document
+  untitled even with the preference on. Its first Save asks for a name and a format.
+  The file opens as `window.vectorcraft.openFile`
   opens one, as the page's script: what needs the person (installing a plug-in) still waits for
   them. A file that can't be read shows its error in the app; the host isn't told. By default the
   opened document has no file of its own, so its first Save asks for a name and a format. With
-  Preferences › File Handling › Save files opened by the host page back under their name
+  Preferences › File Handling › Save Files Opened by the Host Page Back Under Their Name
   (`hostSaveInPlace`, off by default) on, the document keeps the file's name (without folders),
   and Save posts `vectorcraft:save` under that name in the file's format without asking, as Save
   does for a file opened from disk. A file in a format Save doesn't write (`.png`, `.dxf`, a

@@ -458,7 +458,7 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
-    /// File Handling → Save files opened by the host page back under their name (web): a document
+    /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
     /// format when that format saves back; off, the document opens untitled and its first Save asks.
     pub host_save_in_place: bool,
