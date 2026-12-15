@@ -482,7 +482,7 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
 
 fn show_bounds_quality(response: &egui::Response, approximate: bool) {
     if approximate {
-        let _ = response.clone().on_hover_text(tl!("The symbol measurement reached its work limit. The displayed bounds are approximate."));
+        let _ = response.clone().on_hover_text(tl!("Bounds measurement reached its work limit. The displayed bounds are approximate."));
     }
 }
 

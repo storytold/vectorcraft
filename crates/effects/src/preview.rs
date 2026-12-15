@@ -99,7 +99,7 @@ pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect
     bounds_using_symbols(&doc.symbol_boxes(), ids, m)
 }
 
-/// Exact transformed symbol geometry exceeded the bounds measurement work limit.
+/// Transformed geometry or preview effects exceeded the bounds measurement work limit.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundsWorkLimit;
 
@@ -113,7 +113,7 @@ pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Res
 fn exact_page_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<Rect>, bool) {
     let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = bounds_using_symbols(&symbols, ids, m);
-    (bounds, symbols.geometric_work_limit_hit())
+    (bounds, symbols.bounds_work_limit_hit())
 }
 
 /// A page-aligned readout and whether its bounds include a work-limit fallback.
@@ -123,8 +123,8 @@ pub struct PageBoundsReadout {
     pub approximate: bool,
 }
 
-/// Measure the page readout using the sizing policy. If transformed symbol measurement reaches
-/// its work limit, retain the fallback rectangle and mark it approximate.
+/// Measure the page readout using the sizing policy. At the work limit, return a marked
+/// estimate that can miss edges of rebuilt geometry or effects.
 pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<PageBoundsReadout> {
     let (bounds, approximate) = exact_page_bounds(doc, ids, m);
     bounds.map(|rect| PageBoundsReadout { rect, approximate })
@@ -149,7 +149,7 @@ pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Optio
 }
 
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
-/// had to fall back to conservative geometry.
+/// or effect expansion had to fall back to an estimate.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let (bounds, limited) = measured_oriented_bounds(doc, ids, m);
     if limited { Err(BoundsWorkLimit) } else { Ok(bounds) }
@@ -158,7 +158,7 @@ pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) 
 fn measured_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<OrientedBox>, bool) {
     let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = oriented_using_symbols(&symbols, ids, m);
-    (bounds, symbols.geometric_work_limit_hit())
+    (bounds, symbols.bounds_work_limit_hit())
 }
 
 fn oriented_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
@@ -184,9 +184,9 @@ pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measur
     if selection.anchors.is_empty() {
         return None;
     }
-    let objects = page_bounds_readout_with(doc, &selection.whole(), m);
-    let rect = union_opt(objects.map(|result| result.rect), selection.anchors_box(doc))?;
-    Some(PageBoundsReadout { rect, approximate: objects.is_some_and(|result| result.approximate) })
+    let (objects, approximate) = exact_page_bounds(doc, &selection.whole(), m);
+    let rect = union_opt(objects, selection.anchors_box(doc))?;
+    Some(PageBoundsReadout { rect, approximate })
 }
 
 /// Measure `n` in the frame `a` maps document coordinates to, with live layouts placed in
@@ -299,6 +299,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self
     }
 
+    fn charge_instance(&self) -> Option<()> {
+        let Some(left) = self.left.get().checked_sub(1) else {
+            self.symbols.mark_preview_work_limit();
+            return None;
+        };
+        self.left.set(left);
+        Some(())
+    }
+
     /// See [`visual_bounds`].
     fn visual_bounds(&self, n: &Node) -> Option<Rect> {
         match self.drawn_art(n) {
@@ -368,8 +377,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.
         let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.projects(n);
         if counted {
-            let left = self.left.get().checked_sub(1)?;
-            self.left.set(left);
+            self.charge_instance()?;
         }
         if self.three_d
             && let Some(art) = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))
@@ -391,8 +399,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     return None;
                 }
                 if !counted {
-                    let left = self.left.get().checked_sub(1)?;
-                    self.left.set(left);
+                    self.charge_instance()?;
                 }
                 let art = self.symbols.measure_art(symbol, Arc::clone)?;
                 // Paint overrides can remove a projected surface or change its stroke outline.

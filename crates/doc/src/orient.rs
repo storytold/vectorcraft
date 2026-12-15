@@ -167,9 +167,14 @@ impl Node {
                 let stroked = visual && self.appearance.painted_strokes().next().is_some();
                 self.editing_children().iter().filter(|c| !self.is_layer() || c.visible || visual).fold(None, |acc, c| {
                     let bounds = c.bounds_after_transform(symbols, a, visual, frame);
-                    let own = if stroked && frame && c.visible && matches!(c.kind, NodeKind::Repeat(_)) {
-                        let outset = self.appearance.outset();
-                        bounds.map(|b| b.inflate(outset, outset))
+                    let own = if stroked && frame {
+                        match &c.kind {
+                            NodeKind::Repeat(_) if c.visible && !c.is_guide() => {
+                                let outset = self.appearance.outset();
+                                bounds.map(|b| b.inflate(outset, outset))
+                            }
+                            _ => c.container_strokes_in_frame(&self.appearance, symbols, a),
+                        }
                     } else if stroked {
                         let mut placed = (**c).clone();
                         placed.transform(a, false);
@@ -202,6 +207,27 @@ impl Node {
                 self.transformed_bounds(symbols, a, visual, frame)
             }
             _ => self.transformed_bounds(symbols, a, visual, frame),
+        }
+    }
+
+    /// Measure a container's inherited strokes along members in the requested frame.
+    pub fn container_strokes_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine) -> Option<Rect> {
+        if !self.visible || self.is_guide() || appearance.painted_strokes().next().is_none() {
+            return None;
+        }
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
+                self.editing_children().iter().filter_map(|c| c.container_strokes_in_frame(appearance, symbols, frame)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Repeat(repeat) => {
+                let outset = appearance.outset();
+                repeat.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
+            }
+            _ => {
+                let mut placed = self.clone();
+                placed.transform(frame, false);
+                placed.painted_by_container(appearance, Some(symbols))
+            }
         }
     }
 
@@ -341,6 +367,37 @@ mod tests {
         assert!(close(g.bbox_angle, -170.0), "wraps to (-180, 180]");
         assert!(close(g.children().unwrap()[0].bbox_angle, 20.0));
         assert!(close(g.extras().mask.as_ref().unwrap().art.bbox_angle, 20.0));
+    }
+
+    #[test]
+    fn inherited_repeat_strokes_use_document_layout_through_subgroups() {
+        let mut d = Document::new(100.0, 100.0);
+        let tile = Arc::new(Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
+        ));
+        let mut grid = crate::RepeatSpec::grid(vec![tile], 5.0, 5.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)));
+        let mut nested = Arc::new(Node::group(d.alloc_id(), vec![repeat.clone()]));
+        let appearance = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let mut group = |child| {
+            let mut group = Node::group(d.alloc_id(), vec![child]);
+            group.appearance = appearance.clone().into();
+            group
+        };
+        let direct = group(repeat);
+        let wrapped = group(nested.clone());
+        Arc::make_mut(&mut nested).visible = false;
+        let hidden = group(nested);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let frame = rot(90.0);
+        let direct = direct.bounds_in_frame(&symbols, frame, true).unwrap();
+        let wrapped = wrapped.bounds_in_frame(&symbols, frame, true).unwrap();
+        assert!((wrapped.width() - direct.width()).abs() < 1e-9, "{wrapped:?} vs {direct:?}");
+        assert!(hidden.bounds_in_frame(&symbols, frame, true).unwrap().width() < wrapped.width());
     }
 
     #[test]

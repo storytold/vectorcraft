@@ -463,6 +463,7 @@ impl Node {
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
+                    // At the work limit this is an estimate of rebuilt live layouts.
                     let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
                     xf.transform_rect_bbox(art)
                 });
@@ -475,6 +476,7 @@ impl Node {
             // copies out by the source's bounds measured without the document.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
@@ -513,8 +515,8 @@ impl Node {
     /// an instance whose art holds brushed strokes grows by as far as their brush art can paint. In
     /// boxes made by [`SymbolBoxes::without_art_strokes`], an instance is measured as its art's
     /// geometric box placed by its transform, grown by its own strokes. With
-    /// [`SymbolBoxes::with_exact_geometry`], these boxes follow the rebuilt outline when live art
-    /// or nested placements change the symbol's measured shape.
+    /// [`SymbolBoxes::with_exact_geometry`], these boxes follow oblique and rebuilt outlines.
+    /// At the work limit, the rectangle is an estimate and can miss edges of rebuilt artwork.
     pub fn visual_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         self.visual(Some(symbols))
     }
@@ -644,6 +646,7 @@ impl Node {
                 let o = crate::live::max_outset(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
+            NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))

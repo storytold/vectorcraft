@@ -25,7 +25,7 @@ impl Session {
         self.selection_page_readout().map(|readout| readout.rect)
     }
 
-    /// The page bounds and whether the transformed symbol work limit leaves an approximate readout.
+    /// The page bounds and whether the work limit for transformed geometry or preview effects leaves an approximate readout.
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();

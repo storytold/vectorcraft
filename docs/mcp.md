@@ -6496,8 +6496,8 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 `{tool, width?, height?, boundsApproximate?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
 on the page in points, square to the page even when its bounding box is rotated. With Direct Selection, the
 measurements include selected anchors and any whole objects. They follow `usePreviewBounds` and are omitted
-when nothing is selected. `boundsApproximate` is true when the bounds reach the transformed symbol measurement limit
-and use a conservative estimate. `readout` is included when the tool has its own value to show:
+when nothing is selected. `boundsApproximate` is true when the bounds reach the transformed geometry or preview effect work limit
+and use an estimate. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
   selection, or the Gradient tool draws a gradient vector on the art.
@@ -11587,16 +11587,26 @@ With preview clamping enabled for whole-object sizing, page basis applies the mi
 Box basis applies it only to nonnegative scales.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
 Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested frame. Repeat copies are laid out
-in document space, then measured along the requested axes.
+in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
+Repeat layouts inside symbols.
 For either basis, a size edit is refused when measuring exact bounds exceeds the work limit. The allowance includes
-copies placed through nine-slice guides for Preview Bounds. The readout still shows an estimate, which position edits can use.
+path geometry, Repeat copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
+use the approximate readout, which can miss edges of rebuilt art.
 With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
-and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying the fit.
+and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
+the fit. If pixel snapping leaves a requested size more than half a point off, the same selection is tried at
+the nearest whole-point size. The retry is kept only if it comes closer. The comparison uses rebuilt linked
+dimensions, connector routes at their bound ports, and Objects on Path members at their stops. Resized copies
+are measured at their own path stops when attached, with any connector bindings released. Box sizing measures whole
+objects along their resulting box axes after placement. Page sizing uses the page axes throughout.
 With either basis, a proportional edit fits the requested side when resizing recuts legacy rounded rectangles inside a symbol.
 With `"page"`, an unlinked one-side edit scales along the page axes and slants art rotated away from them. A proportional
-edit fits the requested side with a single scale (see Constrain proportions). A line's zero-size axis leaves the scale
-unchanged. If a fixed stroke supplies the entire visible size of the requested axis, an edit that would change that size
-reports an error.
+edit fits the requested side with a single scale on both axes (see Constrain proportions). With geometric bounds,
+an unlinked edit uses a scale of one on a zero-size axis. With Preview Bounds on, an unlinked edit can change
+a dimension that comes entirely from a scalable stroke.
+For example, a 100 pt vertical line with a 10 pt butt-cap stroke can reach 20 pt wide with scales of 4 along x
+and 1 along y. If a fixed stroke supplies the entire visible size of the requested axis, an edit that would change
+that size reports an error.
 With Use Registration Point for Symbol, typing W or H for a symbol instance uses its registration point.
 When that point differs from the nearest box reference, the edit passes it as `origin: [x, y]`. If `origin`
 is omitted or `null`, the edit uses the reference point. An `origin` must be two finite numbers
@@ -11637,7 +11647,8 @@ counter-clockwise direction on the page and the 0° starting value are VectorCra
 
 `object.distort` maps the corners of `from` (TL, TR, BR, BL) onto `corners`, which are page coordinates. With
 `angle` (counter-clockwise degrees), `from` is a box in the frame turned by that angle, as a rotated object's bounding
-box is; without `from`, that box is the selection's bounds measured in the turned frame. An `angle` that is not a
+box is; without `from`, that box is the selection's bounds measured in the turned frame. Supply `from` when exact
+measurement reaches its work limit. An `angle` that is not a
 number is an error. Without `angle`, `from` is a box on the page, as before. The Free Transform tool's Perspective Distort and Free Distort send the selection's turned box
 this way, so after a rotation they start from the corners the canvas shows.
 
@@ -18836,7 +18847,8 @@ outside 0 to 100,000 pt opens at the nearer end.
 The link between W and H in the Transform panel, the Properties panel and the Control bar is the
 `constrainProportions` preference (`prefs.get` / `prefs.set`). With it on, those fields send `proportional: true`
 to `object.setBounds` with `basis: "page"` to fit the requested dimension with a single scale on both axes.
-This also applies after Reset Bounding Box.
+This also applies after Reset Bounding Box. A linked edit of a line's zero geometric dimension leaves the
+scale at one when Preview Bounds are off. If both dimensions are supplied, the dimension with size can lead.
 Fixed corner radii or fixed preview margins can change the resulting ratio of page width to height.
 For example, a rotated rounded rectangle keeps its corner radius with Scale Corners off, so its page height
 can change by a different factor than its page width. When calling the command, pass `proportional` and `basis` explicitly.
@@ -22199,7 +22211,7 @@ are points.
 `addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
 square to the page, using visual bounds with Use Preview Bounds. With Direct Selection, the bounds include
 selected anchors and any objects selected whole. It fails with nothing selected. Result: `{width, height}`, each as
-`addon.units.convert` gives a length. A readout that reaches the transformed symbol measurement limit
+`addon.units.convert` gives a length. A readout that reaches the transformed geometry or preview effect work limit
 also includes `boundsApproximate: true`.
 
 The panel has one field per unit. A value typed in any field updates the others as it is typed, and text that does not

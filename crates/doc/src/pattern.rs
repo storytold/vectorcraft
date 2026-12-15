@@ -1026,29 +1026,31 @@ impl RepeatSpec {
     pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
         // Without a document the source's bounds are the ones `source` is: not measured twice.
         let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
-        let copies = transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))));
-        match (&self.kind, self.boundary()) {
-            (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
-                copies?;
-                b.geometric_bounds()
-            }
-            _ => copies,
+        self.placed_boxes(source, &transforms)
+    }
+
+    fn placed_boxes(&self, source: Rect, transforms: &[Affine]) -> Option<Rect> {
+        if let (RepeatKind::Repeater(g), Some(boundary)) = (&self.kind, self.boundary())
+            && g.clipped
+        {
+            return (!transforms.is_empty()).then(|| boundary.geometric_bounds()).flatten();
         }
+        transforms.iter().map(|m| m.transform_rect_bbox(source)).reduce(|a, b| a.union(b))
     }
     /// Measure copies in a rotated frame after laying them out in document space.
     pub(crate) fn bounds_in_frame(&self, symbols: &crate::SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
-        let estimate = || {
+        let estimate = |transforms: &[Affine]| {
             let outset = if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
             let source = symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))?;
-            self.copies_bounds(source, Some(symbols.document())).map(|b| to_frame.transform_rect_bbox(b).inflate(outset, outset))
+            self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b).inflate(outset, outset))
         };
         let repeater = matches!(self.kind, RepeatKind::Repeater(_));
-        if !repeater && symbols.charge_repeat_measurement(self.kind.count() as u64).is_none() {
-            return estimate();
-        }
+        let can_measure = !symbols.geometric_work_limit_hit() && (repeater || symbols.charge_repeat_measurement(self.kind.count() as u64).is_some());
+        // The layout has its own cell and traversal limits. Even for an estimate, the
+        // retained cells determine whether the Repeater is empty.
         let (transforms, layout_count) = self.transforms_and_layout_count(Some(symbols.document()));
-        if repeater && symbols.charge_repeat_measurement(layout_count as u64).is_none() {
-            return estimate();
+        if !can_measure || repeater && symbols.charge_repeat_measurement(layout_count as u64).is_none() {
+            return estimate(&transforms);
         }
         if transforms.is_empty() {
             return None;
@@ -1061,11 +1063,11 @@ impl RepeatSpec {
         let source_work = self
             .repeated()
             .iter()
-            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, to_frame != Affine::IDENTITY)));
+            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, symbols.measures_exact_geometry())));
         // Grid offsets commonly differ only by translation. Measure each distinct linear copy once.
         let mut measured = HashMap::new();
         let mut bounds = None;
-        for xf in transforms {
+        for xf in &transforms {
             let [a, b, c, d, x, y] = xf.as_coeffs();
             let linear = [a, b, c, d];
             let copy = measured.entry(linear.map(f64::to_bits)).or_insert_with(|| {
@@ -1078,7 +1080,7 @@ impl RepeatSpec {
                 }
             });
             if symbols.geometric_work_limit_hit() {
-                return estimate();
+                return estimate(&transforms);
             }
             let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
             bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
@@ -1224,6 +1226,25 @@ mod tests {
         assert!(doc.insert_below(vec![(NodeId(999), vec![copy()])]).is_err());
         assert!(doc.insert_below(vec![(boundary, vec![]), (boundary, vec![])]).is_err());
         assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn repeater_fallback_uses_the_existing_layout_and_retains_empty_results() {
+        let doc = Document::new(200.0, 200.0);
+        let frame = Affine::rotate(0.2);
+        for repeat in [repeater(true), repeater(false), RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0))] {
+            let exact = repeat.bounds_in_frame(&doc.symbol_boxes().with_exact_geometry(), frame, false);
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            let fallback = repeat.bounds_in_frame(&limited, frame, false);
+            assert_eq!(SOURCE_LAYOUTS.with(std::cell::Cell::get), 1);
+            assert_eq!(fallback.is_some(), exact.is_some());
+            if let (Some(bounds), Some(outline)) = (fallback, exact) {
+                let bounds = bounds.inflate(1e-9, 1e-9);
+                assert_eq!(bounds.union(outline), bounds);
+            }
+        }
     }
 
     #[test]

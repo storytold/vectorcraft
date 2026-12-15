@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Selection Size in Units",
             [],
             None,
-            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the combined bounds of those anchors and any objects selected whole), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}, boundsApproximate?: true when measuring the bounds reaches the transformed symbol work limit}",
+            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the combined bounds of those anchors and any objects selected whole), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}, boundsApproximate?: true when measuring the bounds reaches the work limit for transformed geometry or preview effects}",
             has_selection,
             selection_size
         ),

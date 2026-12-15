@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::align::choice;
-use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at, refresh as refresh_pixel_aligned};
+use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
     TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
@@ -10,22 +11,19 @@ use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
     effects, f64_or, json, point_param, selected_roots_to_transform, snaps_after_edit,
 };
+use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     match bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)? {
-        Bounds::Anchors(ids, b) => set_anchor_bounds(s, p, ids, b),
-        Bounds::Mixed(ids, xf) => apply_bounds_transform(s, ids, xf, p, true, warns_on_snap(p)),
+        Bounds::Anchors(ids, xf, _) => apply_bounds_transform(s, ids, xf, p, true, warns_on_snap(p)),
         Bounds::Objects(ids, xf) => apply_bounds_transform(s, ids, xf, p, false, warns_on_snap(p)),
     }
 }
 
 /// What `object.setBounds` does with its values ([`bounds_transform`]).
 enum Bounds {
-    /// With anchors selected with Direct Selection: the objects and the box of the anchors that
-    /// [`set_anchor_bounds`] moves or scales.
-    Anchors(Vec<NodeId>, Rect),
-    /// Whole objects and directly selected anchors fitted together in page coordinates.
-    Mixed(Vec<NodeId>, Affine),
+    /// The objects, their transform, and the page-aligned box of the selected anchors and whole objects.
+    Anchors(Vec<NodeId>, Affine, Rect),
     /// The objects and the transform that gives them the values.
     Objects(Vec<NodeId>, Affine),
 }
@@ -76,7 +74,7 @@ pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Res
 pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
     match bounds_transform(s, p, vec![id], least, false)? {
         Bounds::Objects(_, xf) => Ok(xf),
-        Bounds::Anchors(..) | Bounds::Mixed(..) => Err(EngineError::Other("no bounds".into())),
+        Bounds::Anchors(..) => Err(EngineError::Other("no bounds".into())),
     }
 }
 
@@ -91,20 +89,38 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 /// kept when its snapped size is nearer.
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
-    let Bounds::Objects(ids, xf) = &first else { return Ok(first) };
+    let (ids, xf, anchor_box) = match &first {
+        Bounds::Objects(ids, xf) => (ids, *xf, None),
+        Bounds::Anchors(ids, xf, b) => (ids, *xf, Some(*b)),
+    };
     // Only a width or height given is rounded, so a move needs no second measure.
     if !given(p, "width") && !given(p, "height") {
         return Ok(first);
     }
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let paths = d.index_paths(ids.iter().copied());
     if !transforms_objects(p) || !has_pixel_aligned_art(d, &paths) {
         return Ok(first);
     }
-    let Some(frame) = basis_box(d, ids, s.bounds_measure(), page_basis(p)?)? else { return Ok(first) };
+    let page = page_basis(p)?;
+    let frame = if let Some(b) = anchor_box { Some(OrientedBox::aligned(b)) } else { basis_box(d, ids, s.bounds_measure(), page)? };
+    let Some(frame) = frame else { return Ok(first) };
+    let snapped = |xf| if anchor_box.is_some() { snapped_anchor_box(s, p, xf) } else { snapped_box(s, p, ids, &paths, xf, page) };
+    let Some(b) = snapped(xf) else { return Ok(first) };
     let (w, h) = wanted_size(p, frame.rect);
-    let snapped = |xf: Affine| snapped_box(s, p, d, ids, &paths, xf, &frame);
-    let Some(b) = snapped(*xf) else { return Ok(first) };
+    let Some((size, counts)) = rounded_size(p, frame.rect, b, [w, h]) else { return Ok(first) };
+    // A rounded alternative can put an area frame out of range even when the first fit is valid.
+    let Ok(second) = bounds_transform_sized(s, p, ids.clone(), least, anchors, Some(size)) else { return Ok(first) };
+    let miss = |b: Rect| counts[0] * (b.width() - w).abs() + counts[1] * (b.height() - h).abs();
+    let again = match &second {
+        Bounds::Objects(_, xf) | Bounds::Anchors(_, xf, _) => *xf,
+    };
+    if snapped(again).is_some_and(|nearer| miss(nearer) < miss(b)) { Ok(second) } else { Ok(first) }
+}
+
+/// The nearest whole-point sizes worth retrying and the axes used to compare them.
+fn rounded_size(p: &Value, frame: Rect, b: Rect, [w, h]: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
     // A side that the snap leaves within half a point of the size asked for is as near as whole sizes go.
     // A side not given is not rounded.
     let whole = |key: &str, size: f64, got: f64| {
@@ -115,7 +131,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     // and only that side counts toward how near a size is. A width and height given in the
     // proportion the objects have (Replace with Top Object's proportional fit, Sort Objects by area)
     // keep that proportion too, led by the side the snap leaves further off.
-    let (fw, fh) = (frame.rect.width(), frame.rect.height());
+    let (fw, fh) = (frame.width(), frame.height());
     let in_proportion = given(p, "width") && given(p, "height") && (w * fh - h * fw).abs() <= 1e-6 * (w * fh).abs().max((h * fw).abs());
     let lead = if bool_or(p, "proportional", false) {
         if given(p, "width") && w > 0.0 {
@@ -138,16 +154,22 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         Some(1) if h > 0.0 => (size[0], counts) = (w * size[1] / h, [0.0, 1.0]),
         _ => {}
     }
-    if size == [w, h] {
-        return Ok(first);
+    (size != [w, h]).then_some((size, counts))
+}
+
+/// Measure the selected anchors and whole objects after the edit, pixel snapping and attachment placement.
+fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine) -> Option<Rect> {
+    let st = s.doc().ok()?;
+    let mut after = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let interpolate = xf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] && bool_or(p, "interpolate", s.prefs.interpolate_control_points && !s.replaying());
+    if xf != Affine::IDENTITY {
+        crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
+            .ok()?;
+        finish_snap_candidate(&st.doc, &st.selection, &mut after, &mut selection).ok()?;
     }
-    // A rounded alternative can put an area frame out of range even when the first fit is valid.
-    let Ok(second) = bounds_transform_sized(s, p, ids.clone(), least, anchors, Some(size)) else { return Ok(first) };
-    let miss = |b: Rect| counts[0] * (b.width() - w).abs() + counts[1] * (b.height() - h).abs();
-    match &second {
-        Bounds::Objects(_, again) if snapped(*again).is_some_and(|nearer| miss(nearer) < miss(b)) => Ok(second),
-        _ => Ok(first),
-    }
+    effects::preview::anchor_page_readout_with(&selection, &after, s.bounds_measure()).filter(|r| !r.approximate).map(|r| r.rect)
 }
 
 /// A conservative check before building a transformed candidate for size fitting.
@@ -168,35 +190,31 @@ fn warns_on_snap(p: &Value) -> bool {
     transforms_objects(p) && (page_basis(p).unwrap_or(false) || point_param(p, "origin").is_some())
 }
 
-/// The box of objects `ids`, found at `paths` in `d`'s tree, as `object.setBounds` measures it,
-/// square to `frame`, after `xf` and the snap to the pixel grid that follows it ([`transform_node`]),
-/// the snap of a pixel-aligned compound path whose path is among them included
-/// ([`keep_compound_aligned_at`]), and the snap of pixel-aligned symbols' instances. With `typeAreas`,
+/// The box of objects `ids` after `xf`, pixel snapping and attachment placement. Measure in page
+/// axes for Page sizing and in the placed objects' box axes for Box sizing. With `typeAreas`,
 /// area type is measured with its frame reshaped, as [`apply_bounds_transform`] applies it ([`resize_type_area`]).
-fn snapped_box(
-    s: &Session,
-    p: &Value,
-    d: &Document,
-    ids: &[NodeId],
-    paths: &HashMap<NodeId, Vec<usize>>,
-    xf: Affine,
-    frame: &OrientedBox,
-) -> Option<Rect> {
-    let to_local = frame.to_doc().inverse();
+fn snapped_box(s: &Session, p: &Value, ids: &[NodeId], paths: &HashMap<NodeId, Vec<usize>>, xf: Affine, page: bool) -> Option<Rect> {
+    let st = s.doc().ok()?;
     let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
-    let at: Vec<&[usize]> = ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice).collect();
-    let mut after = d.clone();
-    transform_and_snap(&mut after, at.iter().copied(), xf, sc, bool_or(p, "typeAreas", false));
-    // The pass that follows every edit ([`Session::edit`]): instances of pixel-aligned symbols that the
-    // transform leaves at their symbol's natural size go to whole points.
-    refresh_pixel_aligned(d, &mut after);
-    crate::cmd::symboledit::sync(d, &mut after).ok()?;
-    let symbols = after.symbol_boxes().with_exact_geometry();
-    let bounds = at
-        .iter()
-        .filter_map(|q| after.node_at(q))
-        .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())));
-    if symbols.geometric_work_limit_hit() { None } else { bounds }
+    let mut after = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let copy = bool_or(p, "copy", false);
+    let copied_ids;
+    let copied_paths;
+    let (ids, paths) = if copy {
+        // Copies release connector bindings and can join a path at a different stop.
+        copied_ids = super::duplicate_beside(Arc::make_mut(&mut after), &mut selection, ids, Affine::IDENTITY, false).ok()?;
+        copied_paths = after.index_paths(copied_ids.iter().copied());
+        (copied_ids.as_slice(), &copied_paths)
+    } else {
+        (ids, paths)
+    };
+    let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
+    if xf != Affine::IDENTITY || copy {
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
+        finish_snap_candidate(&st.doc, &st.selection, &mut after, &mut selection).ok()?;
+    }
+    basis_box(&after, ids, s.bounds_measure(), page).ok().flatten().map(|b| b.rect)
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
@@ -241,15 +259,16 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             return Err(symbol_geometry_limit());
         }
         let whole = st.selection.whole();
-        if page
+        let xf = if page
             && sizing
             && !whole.is_empty()
             && let Some(anchors) = st.selection.anchors_box(d)
         {
-            let xf = fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?;
-            return Ok(Bounds::Mixed(ids, xf));
-        }
-        return Ok(Bounds::Anchors(ids, readout.rect));
+            fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?
+        } else {
+            anchor_bounds_transform(p, refi, readout.rect, size)
+        };
+        return Ok(Bounds::Anchors(ids, xf, readout.rect));
     }
     // A move places the reference point of the displayed box. Even when exact symbol
     // geometry is too expensive for a size fit, its approximate readout can be translated.
@@ -354,7 +373,7 @@ fn fitted_size(s: &Session, p: &Value, ids: &[NodeId], least: f64, page: bool, s
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
     let measure = |sx: f64, sy: f64| {
-        if symbols.geometric_work_limit_hit() {
+        if symbols.bounds_work_limit_hit() {
             return None;
         }
         #[cfg(test)]
@@ -371,7 +390,7 @@ fn fitted_size(s: &Session, p: &Value, ids: &[NodeId], least: f64, page: bool, s
                 n.transform(xf, sc);
             }
             bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(&symbols, &n, to_local, how));
-            if symbols.geometric_work_limit_hit() {
+            if symbols.bounds_work_limit_hit() {
                 return None;
             }
         }
@@ -554,7 +573,7 @@ fn fitted_size(s: &Session, p: &Value, ids: &[NodeId], least: f64, page: bool, s
         };
         (measure_art || page).then(measured).flatten().unwrap_or_else(|| closed_fit(kx, ky).2)
     };
-    if symbols.geometric_work_limit_hit() {
+    if symbols.bounds_work_limit_hit() {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -780,16 +799,14 @@ fn given(p: &Value, key: &str) -> bool {
 /// `object.setBounds` with anchors selected with Direct Selection (#1824): the values are those of
 /// `b`, the box around the anchors (and the objects selected whole) square to the page, and only
 /// the anchors, their handles with them, and those objects move or scale.
-fn set_anchor_bounds(s: &mut Session, p: &Value, ids: Vec<NodeId>, b: Rect) -> Result<Value> {
-    let refi = reference_index(p)?;
+fn anchor_bounds_transform(p: &Value, refi: usize, b: Rect, size: Option<[f64; 2]>) -> Affine {
     let rp = craft_geom::reference_point(b, refi);
-    let (w, h) = wanted_size(p, b);
+    let (w, h) = size.map_or_else(|| wanted_size(p, b), |[w, h]| (w, h));
     // A single anchor, or anchors in a line, have no size to scale on that side.
     let ratio = |size: f64, now: f64| if now > 1e-9 { size / now } else { 1.0 };
     let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width()), ratio(h, b.height())));
     let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
-    let xf = Affine::translate(to - rp) * scale;
-    apply_bounds_transform(s, ids, xf, p, true, warns_on_snap(p))
+    Affine::translate(to - rp) * scale
 }
 
 /// Whether `object.setBounds` params `p` measure the box square to the page (`basis` "page") instead of
@@ -810,7 +827,7 @@ fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page:
 }
 
 fn symbol_geometry_limit() -> EngineError {
-    bad("object.setBounds", "the exact bounds exceed the work limit for transformed symbol art")
+    bad("object.setBounds", "the exact bounds exceed the work limit for transformed art or preview effects")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -898,7 +915,7 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Opti
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in_frame(&symbols, to_local, true) };
         craft_geom::union_opt(acc, b)
     });
-    if symbols.geometric_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }
+    if symbols.bounds_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }
 }
 
 #[cfg(test)]

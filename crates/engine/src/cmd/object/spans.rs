@@ -43,7 +43,6 @@ impl Spans {
     pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
         let symbols = d.symbol_boxes().with_exact_geometry();
         let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
-        let art = d.symbol_boxes().quick();
         let to_local = frame.to_doc().inverse();
         let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
             (true, false) => n.geometric_bounds_with(s),
@@ -56,16 +55,10 @@ impl Spans {
             if groups.is_empty() {
                 return None;
             }
-            let placed;
-            let n = if frame.angle == 0.0 {
-                n
-            } else {
-                let mut m = n.clone();
-                m.transform(to_local, false);
-                placed = m;
-                &placed
-            };
-            groups.iter().fold(None, |acc, a| craft_geom::union_opt(acc, n.painted_by_container(a, Some(s))))
+            groups.iter().fold(None, |acc, a| {
+                let b = if frame.angle == 0.0 { n.painted_by_container(a, Some(s)) } else { n.container_strokes_in_frame(a, s, to_local) };
+                craft_geom::union_opt(acc, b)
+            })
         };
         let roots: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
         let mut parts = vec![];
@@ -76,23 +69,20 @@ impl Spans {
         for part in parts {
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
-                    // An unopened instance's preview includes its transformed art box. That box
-                    // scales with the instance, including the space around an oblique outline.
-                    let geometry = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &art } else { &symbols };
-                    let Some(g) = measure(n, geometry, false) else { continue };
+                    let Some(g) = measure(n, &symbols, false) else { continue };
                     let v = craft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
                     let vs = if strokes { craft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
                 }
                 // Measured as the instance's own box measures its art (`Node::visual_bounds_with`):
                 // the strokes at their own weight, those of the plain groups around it in the art
-                // included, and the instances in it by their art boxes.
+                // included, and nested instances measured by their placed outlines.
                 Part::Art(n, xf, grow, kept) => {
                     let mut placed = n.clone();
                     placed.transform(xf, false);
-                    let Some(g) = placed.geometric_bounds_with(&art) else { continue };
-                    let v = placed.visual_bounds_with(&art).map_or(g, |v| v.union(g));
-                    let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&art)).map_or(v, |p| v.union(p))).inflate(grow, grow);
+                    let Some(g) = placed.geometric_bounds_with(&symbols) else { continue };
+                    let v = placed.visual_bounds_with(&symbols).map_or(g, |v| v.union(g));
+                    let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&symbols)).map_or(v, |p| v.union(p))).inflate(grow, grow);
                     let vs = if strokes { g.inflate(grow, grow) } else { g };
                     (g, v, vs)
                 }
@@ -197,7 +187,7 @@ enum Part<'a> {
 /// instance without effects or an opacity mask of its own adds the objects of its art, with plain
 /// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
-/// turned or slanted instance is measured by the box around its turned art box). Anything else is
+/// turned or slanted instance is measured as a single part). Anything else is
 /// one part. Returns false when the parts pass [`MAX_SPANS`].
 fn open<'a>(
     n: &'a Node,

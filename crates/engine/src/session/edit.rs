@@ -19,11 +19,55 @@ pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
 }
 
-fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
+/// Rebuild derived geometry and put changed path attachments back at their stops.
+fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
     let shaper_changed = cmd::shaper::refresh(before, doc)?;
     // A dimension on a generated face measures the geometry from this edit.
     let dimension_changed = cmd::dimension::refresh(before, doc)?;
-    Ok((shaper_changed, dimension_changed))
+    if shaper_changed {
+        cmd::refresh_positional_masks(before, doc);
+    }
+    let rebuilt = shaper_changed || dimension_changed;
+    let snapped = if rebuilt {
+        let placed = cmd::objects_on_path::refresh(before, doc);
+        cmd::keep_aligned_in(doc, &placed)
+    } else {
+        false
+    };
+    Ok((rebuilt, snapped))
+}
+
+/// Refresh art attached to paths and ports after the initial pixel-alignment pass.
+fn refresh_path_attachments(
+    before: &Document,
+    before_sel: &Selection,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    bound_art: Option<&mut Vec<NodeId>>,
+) -> bool {
+    let current = Arc::make_mut(doc);
+    let placed = cmd::objects_on_path::refresh(before, current);
+    let mut snapped = cmd::keep_aligned_in(current, &placed);
+    if let Some(before_route) = cmd::connector::refresh(doc, Some((before, before_sel)), selection, bound_art) {
+        let current = Arc::make_mut(doc);
+        let placed = cmd::objects_on_path::refresh(&before_route, current);
+        snapped |= cmd::keep_aligned_in(current, &placed);
+    }
+    snapped
+}
+
+/// Refresh a resize trial's snapped and derived geometry before measuring its bounds.
+pub(crate) fn finish_snap_candidate(before: &Document, before_sel: &Selection, doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
+    cmd::refresh_pixel_aligned(before, Arc::make_mut(doc));
+    let mut bound_art = Vec::new();
+    refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
+    let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
+    let (rebuilt, _) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    if rebuilt && bound_art_changed(doc, &bound_art) {
+        refresh_connectors_after_art(doc, selection)?;
+    }
+    cmd::symboledit::sync(before, Arc::make_mut(doc))?;
+    Ok(())
 }
 
 fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<bool> {
@@ -226,34 +270,19 @@ impl Session {
             snapped = cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
             cmd::refresh_color_masks(Some(&*before), doc);
-            let placed = cmd::objects_on_path::refresh(&before, doc);
-            // Pixel-aligned members that placing moved go back on the pixel grid.
-            snapped |= cmd::keep_aligned_in(doc, &placed);
-            if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection, Some(&mut bound_art)) {
-                let doc = Arc::make_mut(&mut st.doc);
-                let placed = cmd::objects_on_path::refresh(&before_route, doc);
-                snapped |= cmd::keep_aligned_in(doc, &placed);
-            }
+            snapped |= refresh_path_attachments(&before, &before_sel, &mut st.doc, &mut st.selection, Some(&mut bound_art));
             let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
             (v, bound_art)
         }) {
-            Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
+            Ok((v, bound_art)) => match refresh_rebuilt_art(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
-                Ok((shaper_changed, dim_changed)) => {
-                    if shaper_changed {
-                        cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
-                    }
-                    // Attached Shaper groups whose art was rebuilt go back on their path.
-                    if shaper_changed || dim_changed {
-                        let doc = Arc::make_mut(&mut st.doc);
-                        let placed = cmd::objects_on_path::refresh(&before, doc);
-                        snapped |= cmd::keep_aligned_in(doc, &placed);
-                    }
+                Ok((rebuilt, rebuilt_snap)) => {
+                    snapped |= rebuilt_snap;
                     // Symbol editing: the symbol follows its art on the editing layer, before
                     // inline graphics follow their symbols.
                     let mut symbol_synced = if st.doc.symbol_edit.is_some() {
                         // Store internal routes before instance bounds and inline graphics follow the symbol.
-                        let refreshed = if (shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art) {
+                        let refreshed = if rebuilt && bound_art_changed(&st.doc, &bound_art) {
                             refresh_connectors_after_art(&mut st.doc, &mut st.selection)
                         } else {
                             Ok(false)
@@ -313,7 +342,7 @@ impl Session {
                     }
                     let synced_art = symbol_synced.and_then(|_| {
                         // Final symbol art, Shaper fills and Dimension lines can move ports.
-                        if st.doc.symbol_edit.is_some() || ((shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art)) {
+                        if st.doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(&st.doc, &bound_art)) {
                             let before_route = st.doc.clone();
                             snapped |= refresh_connectors_after_art(&mut st.doc, &mut st.selection)?;
                             if st.doc.symbol_edit.is_some() {
