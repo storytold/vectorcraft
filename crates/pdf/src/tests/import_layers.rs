@@ -231,7 +231,7 @@ fn layer_reopen_keeps_nested_plain_group_art_hidden() {
 }
 
 /// Hidden art blocks reopening when it routes to a visible layer directly, including through a
-/// form, or through a clip first claimed by a tag in hidden content that routes to a visible layer.
+/// form, or through a clip that is first claimed for a visible layer and does not cover the page.
 #[test]
 fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
     let a = first_extra(1);
@@ -267,6 +267,10 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         (format!("q {clip} {blue} /OC /A BDC EMC Q"), "", false),
         // A page-covering clip first claimed in visible content keeps each child's layer.
         (visible_clip.clone(), "", false),
+        // A clip that cuts through hidden art and is first claimed in visible content goes to
+        // that visible layer, with or without an empty visible tag before the hidden art.
+        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC /OC /A BDC EMC {blue} EMC Q /OC /B BDC"), "", true),
+        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC {blue} EMC Q /OC /B BDC"), "", true),
         // The glyph clips the blue rectangle, and the empty visible tag claims the clip.
         (format!("q BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET /OC /A BDC EMC {blue} Q"), "", true),
         // These operators can leave the enclosing clip open and unclaimed.
@@ -303,7 +307,7 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
         results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
     }
-    assert_eq!(results.len(), 17, "{results:?}");
+    assert_eq!(results.len(), 19, "{results:?}");
     assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
 }
 

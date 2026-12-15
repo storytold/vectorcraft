@@ -33,6 +33,8 @@ pub(crate) const MAX_DEPTH: u32 = 50;
 
 /// The most graphics states saved at once (PDF's own limit for nesting is 28; files nest far deeper).
 const MAX_STATES: usize = 65_536;
+/// The interpreter's limit on saved graphics states.
+const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
 /// The most content operators walked per page (a guard against forms drawn within each other
 /// many times over): the art past it can't be told apart by group. A drawing of a million paths
 /// takes a few million; the walk reads about 15 million a second, twice as fast as the
@@ -753,19 +755,89 @@ struct State<'p> {
     /// How many of [`Walker::frames`] are open in this state: restoring the state before it
     /// closes the clips set since.
     frames: usize,
+    /// The current transformation matrix.
+    ctm: Affine,
     images: ImageState<'p>,
 }
 
 /// A clip or a form the builder can gather into one group, as the reopen check follows it.
 #[derive(Default)]
 struct ReopenFrame {
-    /// The first claim is `true` if a tag in hidden content routes to a visible layer. Art and
-    /// other tags claim the frame with `false`.
+    /// Whether the layer of the first tag or art in it (where the builder puts the group) is
+    /// visible.
     claim: Option<bool>,
+    /// Whether the layer of its first art is visible: where its art goes first when the builder
+    /// keeps no group for it.
+    first_art: Option<bool>,
     /// An all-on copy draws art in it.
     art: bool,
     /// Some of that art is hidden in the file.
     hidden_art: bool,
+    /// The clip covers the page, so the builder keeps no group for it ([`Walker::frame_clips`]).
+    covers_page: bool,
+}
+
+/// The path being built, in the builder's page space, as far as the reopen check follows it: a
+/// path that might cover the page in at most 6 elements (the builder's limit for a clip that
+/// clips nothing).
+#[derive(Default)]
+struct PathShape {
+    path: BezPath,
+    /// The check does not follow this path's geometry or transform.
+    other: bool,
+    /// `W` or `W*` made the path a clip once it is painted.
+    clip: bool,
+}
+
+impl PathShape {
+    /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`), mapped by `to_page`, as the interpreter
+    /// builds one: a move, three lines and a close.
+    fn rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, to_page: Affine) {
+        let point = |x: f64, y: f64| to_page * kurbo::Point::new(x, y);
+        self.path.move_to(point(x0, y0));
+        self.path.line_to(point(x1, y0));
+        self.path.line_to(point(x1, y1));
+        self.path.line_to(point(x0, y1));
+        self.path.close_path();
+    }
+
+    /// Follow a path construction operator, its points mapped by `to_page`.
+    fn follow(&mut self, op: &TypedInstruction<'_, '_>, to_page: Affine) {
+        if self.other {
+            return;
+        }
+        let point = |x: f64, y: f64| to_page * kurbo::Point::new(x, y);
+        let closed = matches!(self.path.elements().last(), Some(kurbo::PathEl::ClosePath));
+        match op {
+            TypedInstruction::RectPath(r) if self.path.elements().is_empty() => {
+                let (x, y) = (r.0.as_f64(), r.1.as_f64());
+                self.rect(x, y, x + r.2.as_f64(), y + r.3.as_f64(), to_page);
+            }
+            TypedInstruction::MoveTo(m) if self.path.elements().is_empty() => self.path.move_to(point(m.0.as_f64(), m.1.as_f64())),
+            TypedInstruction::LineTo(l) if !self.path.elements().is_empty() && !closed => self.path.line_to(point(l.0.as_f64(), l.1.as_f64())),
+            TypedInstruction::ClosePath(_) if !self.path.elements().is_empty() && !closed => self.path.close_path(),
+            // The interpreter maps the path by the transform in effect when the path is painted.
+            TypedInstruction::Transform(_) | TypedInstruction::RestoreState(_) if !self.path.elements().is_empty() => self.other = true,
+            TypedInstruction::RectPath(_)
+            | TypedInstruction::MoveTo(_)
+            | TypedInstruction::LineTo(_)
+            | TypedInstruction::CubicTo(_)
+            | TypedInstruction::CubicStartTo(_)
+            | TypedInstruction::CubicEndTo(_)
+            | TypedInstruction::ClosePath(_) => self.other = true,
+            _ => {}
+        }
+        self.other |= self.path.elements().len() > 6;
+    }
+
+    /// The path is painted and ended. For a clip, whether it covers `page`, as the builder decides
+    /// whether to keep a group for it; `None` when it is no clip, or (an empty path) the
+    /// interpreter sets none.
+    fn end(&mut self, page: Option<Rect>) -> Option<bool> {
+        let shape = std::mem::take(self);
+        (shape.clip && !shape.path.elements().is_empty())
+            .then(|| !shape.other && page.is_some_and(|page| page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&shape.path, page, 0.01)))
+    }
 }
 
 /// Tracks whether an open text object has shown glyphs in a clipping mode.
@@ -788,6 +860,16 @@ impl TextClip {
     fn end(&mut self) -> bool {
         self.0.take().unwrap_or_default()
     }
+}
+
+/// A form's `/Matrix` (`dict`), the identity when it has none or it can't be read.
+fn form_matrix(dict: &Dict<'_>) -> Affine {
+    dict.get::<[f64; 6]>(b"Matrix").filter(|m| m.iter().all(|v| v.is_finite())).map_or(Affine::IDENTITY, Affine::new)
+}
+
+/// The matrix a `cm` operator concatenates.
+fn cm_matrix(t: &craft::pdf::syntax::content::ops::Transform) -> Affine {
+    Affine::new([t.0.as_f64(), t.1.as_f64(), t.2.as_f64(), t.3.as_f64(), t.4.as_f64(), t.5.as_f64()])
 }
 
 /// A marked-content tag as [`Scan::tags`] keeps it: its FNV-1a hash (the tags are only compared,
@@ -920,6 +1002,9 @@ pub(crate) struct Walker<'w, 'p> {
     check_reopen: bool,
     /// The clips and forms open, innermost last ([`Self::open_frame`]).
     frames: Vec<ReopenFrame>,
+    /// The page's transform into the builder's page space and the page there, for the reopen
+    /// check ([`Self::frame_clips`]).
+    page_frame: Option<(Affine, Rect)>,
     ops: usize,
     max_ops: usize,
     max_form_bytes: usize,
@@ -944,6 +1029,11 @@ pub(crate) struct Walker<'w, 'p> {
     states: Vec<State<'p>>,
     /// The `q`s past [`MAX_STATES`] whose `Q` has not come.
     unkept: usize,
+    /// A matrix was concatenated after the interpreter may have skipped a save.
+    ctm_lost: bool,
+    /// The saves open in the hidden forms whose walk draws the current one, each form's own
+    /// included ([`Self::walk_hidden_form`]).
+    hidden_saves: usize,
     transfer_seen: bool,
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
@@ -1015,7 +1105,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// Record art that an all-on copy draws. Hidden art routed to a visible layer blocks the
-    /// reopen. Art claims an unclaimed frame with `false`.
+    /// reopen. Art claims an unclaimed frame for its layer.
     fn reopen_drawn(&mut self) {
         let (drawn, layer_on) = self.reopen_level();
         if !self.check_reopen || !drawn {
@@ -1024,26 +1114,26 @@ impl<'p> Walker<'_, 'p> {
         let hidden = !self.is_visible();
         self.reopen_unsafe |= hidden && layer_on;
         if let Some(frame) = self.frames.last_mut() {
-            frame.claim.get_or_insert(false);
+            frame.claim.get_or_insert(layer_on);
+            frame.first_art.get_or_insert(layer_on);
             frame.art = true;
             frame.hidden_art |= hidden;
         }
     }
 
-    /// Let a tag routed to a group claim an unclaimed frame. The claim is `true` when the file
-    /// hides the tagged content and the routed layer is visible.
+    /// Let a tag routed to a group claim an unclaimed frame for that group's layer, visible
+    /// (`layer_on`) or not, as the builder lets the first tag in a clip claim it.
     fn reopen_claim(&mut self, layer_on: bool) {
-        let exposed = !self.is_visible() && layer_on;
         if self.check_reopen
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.claim.get_or_insert(exposed);
+            frame.claim.get_or_insert(layer_on);
         }
     }
 
     /// A clip or a form begins. The builder gathers the art drawn in it into one group on one
-    /// layer, unless the clip turns out to clip nothing.
-    fn open_frame(&mut self) {
+    /// layer, unless the clip clips nothing: one that `covers_page` never does.
+    fn open_frame(&mut self, covers_page: bool) {
         if !self.check_reopen {
             return;
         }
@@ -1051,21 +1141,57 @@ impl<'p> Walker<'_, 'p> {
             self.reopen_unsafe = true;
             return;
         }
-        self.frames.push(ReopenFrame::default());
+        self.frames.push(ReopenFrame { covers_page, ..ReopenFrame::default() });
     }
 
-    /// Close the clips and forms past the first `keep`. A frame blocks reopening when it holds
-    /// hidden art and a tag in hidden content first claims it for a visible layer. A frame passes
-    /// its art to its enclosing frame and its claim if the enclosing frame is unclaimed. A `true`
-    /// claim passes even without art because the interpreter can omit the inner clip.
+    /// End the path `shape` (followed since it began) as it is painted: for a clip, whether it
+    /// covers the page, which the builder keeps no group for ([`PathShape::end`]). A clip set
+    /// after the transform was lost, or while saves past [`MAX_STATES`] are open, counts as not
+    /// covering.
+    fn frame_clips(&self, shape: &mut PathShape) -> Option<bool> {
+        let page = self.page_frame.filter(|_| !self.ctm_lost && self.unkept == 0).map(|(_, page)| page);
+        shape.end(page)
+    }
+
+    /// Map current user space to the builder's page space, or to a point if the transform is uncertain.
+    fn to_page(&self, ctm: Affine) -> Affine {
+        if self.ctm_lost {
+            return Affine::scale(0.0);
+        }
+        self.page_frame.map_or(Affine::IDENTITY, |(init, _)| init) * ctm
+    }
+
+    /// Whether a form's box (`dict`) drawn with `ctm` covers the page. A form that is a
+    /// transparency group can be gathered into a group of its own, so it counts as not covering.
+    fn form_covers_page(&self, dict: &Dict<'_>, ctm: Affine) -> bool {
+        let Some(bbox) = dict.get::<[f32; 4]>(b"BBox") else { return false };
+        if dict.contains_key(b"Group") {
+            return false;
+        }
+        let [x0, y0, x1, y1] = bbox.map(f64::from);
+        let mut shape = PathShape { clip: true, ..PathShape::default() };
+        shape.rect(x0, y0, x1, y1, self.to_page(ctm * form_matrix(dict)));
+        self.frame_clips(&mut shape).unwrap_or_default()
+    }
+
+    /// Close the clips and forms past the first `keep`. A frame the builder can keep as one group
+    /// blocks reopening when it holds hidden art and its first tag or art claims it for a visible
+    /// layer. A frame passes its art to its enclosing frame, and its claim if the enclosing frame
+    /// is unclaimed: a visible claim passes even without art, because the interpreter can omit the
+    /// inner clip. A frame that might not be kept passes a visible claim when either its first tag
+    /// or its first art is on a visible layer.
     fn close_frames(&mut self, keep: usize) {
         while self.frames.len() > keep {
             let Some(frame) = self.frames.pop() else { break };
-            let exposed = frame.claim == Some(true);
-            self.reopen_unsafe |= frame.hidden_art && exposed;
+            let on = frame.claim == Some(true) || frame.first_art == Some(true);
+            let claim = if on { Some(true) } else { frame.claim.or(frame.first_art) };
+            self.reopen_unsafe |= frame.hidden_art && on && !frame.covers_page;
             if let Some(outer) = self.frames.last_mut() {
-                if frame.art || exposed {
-                    outer.claim = outer.claim.or(frame.claim);
+                if frame.art || on {
+                    outer.claim = outer.claim.or(claim);
+                }
+                if frame.art {
+                    outer.first_art = outer.first_art.or(claim);
                 }
                 outer.art |= frame.art;
                 outer.hidden_art |= frame.hidden_art;
@@ -1134,7 +1260,7 @@ impl<'p> Walker<'_, 'p> {
     /// Walk a form drawn inside hidden content, which the interpreter leaves out, for art an
     /// all-on copy would draw onto a visible layer. The scan's records of the page stay as
     /// they are; content past the walk's limits cannot certify the copy.
-    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
+    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64, ctm: Affine) {
         let dict = form.dict();
         let levels = self.visible.len();
         let frames = self.frames.len();
@@ -1144,8 +1270,8 @@ impl<'p> Walker<'_, 'p> {
             top.0 &= drawn;
         }
         if self.reopen_level().0 {
-            self.open_frame();
-            let complete = self.walk_hidden_form(form, res, depth, text_mode);
+            self.open_frame(self.form_covers_page(dict, ctm));
+            let complete = self.walk_hidden_form(form, res, depth, text_mode, ctm * form_matrix(dict));
             self.reopen_unsafe |= !complete;
         }
         self.close_frames(frames);
@@ -1153,8 +1279,9 @@ impl<'p> Walker<'_, 'p> {
         self.reopen.truncate(levels);
     }
 
-    /// [`Self::reopen_hidden_form`]'s walk: `false` when the form could not be read whole.
-    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, mut text_mode: i64) -> bool {
+    /// [`Self::reopen_hidden_form`]'s walk (`ctm`: the form's matrix concatenated): `false` when
+    /// the form could not be read whole.
+    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, mut text_mode: i64, mut ctm: Affine) -> bool {
         if depth >= MAX_DEPTH {
             return false;
         }
@@ -1170,11 +1297,11 @@ impl<'p> Walker<'_, 'p> {
         let inner = Resources::from_scope(own, res.clone());
         // An `EMC` in the form never ends content tagged outside it.
         let levels = self.visible.len();
-        // Each `q` saves the open frame count and the text rendering mode.
+        // Each `q` saves the open frame count, the text rendering mode, and the transform.
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
         let mut has_path = false;
-        let mut pending_clip = false;
+        let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
         let mut iter = TypedIter::new(&data);
         while let Some(op) = iter.next() {
@@ -1185,12 +1312,13 @@ impl<'p> Walker<'_, 'p> {
             if self.hidden_ops > self.max_ops {
                 return false;
             }
+            shape.follow(&op, self.to_page(ctm));
             if let Some(sides) = path_paint(&op, &mut has_path) {
                 if sides != [false; 2] {
                     self.reopen_drawn();
                 }
-                if std::mem::take(&mut pending_clip) {
-                    self.open_frame();
+                if let Some(covers_page) = self.frame_clips(&mut shape) {
+                    self.open_frame(covers_page);
                 }
             }
             match op {
@@ -1207,18 +1335,24 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::BeginMarkedContent(_) => self.begin(true),
                 TypedInstruction::EndMarkedContent(_) if self.visible.len() > levels => self.end(),
-                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), text_mode)),
+                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), text_mode, ctm)),
                 TypedInstruction::SaveState(_) => skipped_saves += 1,
                 TypedInstruction::RestoreState(_) if skipped_saves > 0 => skipped_saves -= 1,
                 TypedInstruction::RestoreState(_) => {
-                    if let Some((frames, mode)) = saved.pop() {
+                    if let Some((frames, mode, matrix)) = saved.pop() {
                         self.close_frames(frames);
                         text_mode = mode;
+                        ctm = matrix;
                     }
                 }
-                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => pending_clip = true,
+                TypedInstruction::Transform(t) => {
+                    let open = self.states.len().saturating_add(self.hidden_saves).saturating_add(saved.len());
+                    self.ctm_lost |= skipped_saves > 0 || open >= MAX_INTERPRETER_SAVED_STATES;
+                    ctm *= cm_matrix(&t);
+                }
+                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => shape.clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(),
+                TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
                 TypedInstruction::TextRenderingMode(mode) => text_mode = mode.0.as_i64(),
                 TypedInstruction::Shading(_) => self.reopen_drawn(),
                 TypedInstruction::ShowText(_)
@@ -1232,7 +1366,11 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
                     if let Some(s) = inner.get_x_object(x.0) {
-                        self.hidden_xobject(&s, &inner, depth, text_mode);
+                        // The interpreter also saves a state for each form it draws.
+                        let open = saved.len().saturating_add(skipped_saves).saturating_add(1);
+                        self.hidden_saves = self.hidden_saves.saturating_add(open);
+                        self.hidden_xobject(&s, &inner, depth, text_mode, ctm);
+                        self.hidden_saves = self.hidden_saves.saturating_sub(open);
                     }
                 }
                 _ => {}
@@ -1251,16 +1389,16 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// An XObject drawn in hidden content, which the interpreter leaves out and an all-on copy
-    /// draws.
-    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
+    /// An XObject drawn in hidden content (`ctm`: the current transformation matrix), which the
+    /// interpreter leaves out and an all-on copy draws.
+    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64, ctm: Affine) {
         if !self.check_reopen || self.reopen_unsafe {
             return;
         }
         let d = xobject.dict();
         match d.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") => self.reopen_drawn_xobject(d),
-            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, text_mode),
+            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, text_mode, ctm),
             _ => {}
         }
     }
@@ -1342,9 +1480,9 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// A clip is set in the current state, or a form's box clips its content.
-    fn open_state_frame(&mut self) {
-        self.open_frame();
+    /// A clip is set in the current state, or a form's box clips its content ([`Self::open_frame`]).
+    fn open_state_frame(&mut self, covers_page: bool) {
+        self.open_frame(covers_page);
         let frames = self.frames.len();
         if let Some(state) = self.states.last_mut() {
             state.frames = frames;
@@ -1987,9 +2125,9 @@ impl<'p> Walker<'_, 'p> {
             state.images.mask = mask;
         }
         let mut has_path = false;
-        let mut pending_clip = false;
+        let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
-        self.walk_ops(&mut iter, res, depth, &mut has_path, &mut pending_clip, &mut text_clip);
+        self.walk_ops(&mut iter, res, depth, &mut has_path, &mut shape, &mut text_clip);
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
         self.states.truncate(saved);
     }
@@ -2006,12 +2144,12 @@ impl<'p> Walker<'_, 'p> {
         let limit = max_window();
         let mut exhausted = false;
         let mut has_path = false;
-        let mut pending_clip = false;
+        let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut has_path, &mut pending_clip, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut has_path, &mut shape, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2059,9 +2197,22 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// The current transformation matrix tracked by the walk.
+    fn ctm(&self) -> Affine {
+        self.states.last().map_or(Affine::IDENTITY, |s| s.ctm)
+    }
+
+    /// Concatenate `matrix` to the current transformation matrix (`cm`, or a form's `/Matrix`).
+    fn concat(&mut self, matrix: Affine) {
+        self.ctm_lost |= self.unkept > 0 || self.states.len() >= MAX_INTERPRETER_SAVED_STATES;
+        if let Some(state) = self.states.last_mut() {
+            state.ctm *= matrix;
+        }
+    }
+
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
-            self.hidden_xobject(s, res, depth, self.state().images.text_mode);
+            self.hidden_xobject(s, res, depth, self.state().images.text_mode, self.ctm());
             return;
         }
         let d = s.dict();
@@ -2106,7 +2257,9 @@ impl<'p> Walker<'_, 'p> {
             self.begin(true);
         }
         self.save();
-        self.open_state_frame();
+        let covers_page = self.form_covers_page(d, self.ctm());
+        self.concat(form_matrix(d));
+        self.open_state_frame(covers_page);
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
         self.restore();
         if mark {
@@ -2120,7 +2273,7 @@ impl<'p> Walker<'_, 'p> {
         res: &Resources<'p>,
         depth: u32,
         has_path: &mut bool,
-        pending_clip: &mut bool,
+        shape: &mut PathShape,
         text_clip: &mut TextClip,
     ) {
         while let Some(op) = iter.next() {
@@ -2129,10 +2282,13 @@ impl<'p> Walker<'_, 'p> {
                 self.out.cut = true;
                 return;
             }
+            if self.check_reopen {
+                shape.follow(&op, self.to_page(self.ctm()));
+            }
             if let Some(sides) = path_paint(&op, has_path) {
                 self.follow_path_paint(sides, res);
-                if std::mem::take(pending_clip) {
-                    self.open_state_frame();
+                if let Some(covers_page) = self.frame_clips(shape) {
+                    self.open_state_frame(covers_page);
                 }
             }
             if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
@@ -2162,7 +2318,7 @@ impl<'p> Walker<'_, 'p> {
                         state.variable_storage = true;
                     }
                     if !matches!(op, TypedInstruction::DashPattern(_)) {
-                        *pending_clip = true;
+                        shape.clip = true;
                     }
                 }
                 TypedInstruction::TextRenderingMode(mode) => {
@@ -2172,7 +2328,8 @@ impl<'p> Walker<'_, 'p> {
                     }
                 }
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(),
+                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(false),
+                TypedInstruction::Transform(t) => self.concat(cm_matrix(&t)),
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore(),
                 TypedInstruction::SetGraphicsState(gs) => {
@@ -2586,7 +2743,7 @@ pub(crate) fn scan_page<'p>(
     fonts: &mut FontNames,
     max_form_bytes: usize,
 ) -> Result<Scan<'p>, PdfError> {
-    let walked = walk_page(page, ocgs, all_on, false, fonts, max_form_bytes);
+    let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
     let scan = walked.out;
@@ -2606,12 +2763,13 @@ pub fn form_content_limit() -> usize {
 }
 
 /// Walk `page` as the interpreter will (`all_on` as for [`scan_page`]). `check_reopen`: also follow
-/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]).
+/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]), on
+/// the page as the import crops it to this box.
 pub(crate) fn walk_page<'w, 'p>(
     page: &Page<'p>,
     ocgs: &'w mut Ocgs,
     all_on: bool,
-    check_reopen: bool,
+    check_reopen: Option<crate::CropTo>,
     fonts: &'w mut FontNames,
     max_form_bytes: usize,
 ) -> Walker<'w, 'p> {
@@ -2627,8 +2785,9 @@ pub(crate) fn walk_page<'w, 'p>(
         reopen: vec![],
         hidden_ops: 0,
         hidden_content: 0,
-        check_reopen,
+        check_reopen: check_reopen.is_some(),
         frames: Vec::new(),
+        page_frame: check_reopen.map(|crop| crate::pages::frame(page, crop)),
         ops: 0,
         max_ops: max_ops(),
         max_form_bytes,
@@ -2649,6 +2808,8 @@ pub(crate) fn walk_page<'w, 'p>(
         reopen_unsafe: false,
         states: vec![State::default()],
         unkept: 0,
+        ctm_lost: false,
+        hidden_saves: 0,
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
@@ -2667,9 +2828,9 @@ pub(crate) fn walk_page<'w, 'p>(
 }
 
 /// Would reopening change visibility that the builder cannot retain through layer routing?
-pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize) -> Result<bool, PdfError> {
+pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, crop: crate::CropTo, max_form_bytes: usize) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
-    let walk = walk_page(page, ocgs, false, true, &mut fonts, max_form_bytes);
+    let walk = walk_page(page, ocgs, false, Some(crop), &mut fonts, max_form_bytes);
     if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.reopen_unsafe) }
 }
 
