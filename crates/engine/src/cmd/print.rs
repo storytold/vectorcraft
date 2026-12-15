@@ -678,6 +678,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(warning_art);
     let doc = flat.as_ref().unwrap_or(warning_art);
@@ -709,6 +710,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             .map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options.
         warnings.extend(r.warnings);
+        warnings.extend(super::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -778,6 +780,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
+    warnings.extend(super::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());

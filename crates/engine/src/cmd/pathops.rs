@@ -792,6 +792,9 @@ pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>)
             _ => LOBE_FALLBACK_WARNING.to_string(),
         };
         fields.insert("warning".into(), json!(warning));
+        if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
+            details.push(json!(LOBE_FALLBACK_WARNING));
+        }
     }
     Ok(result)
 }

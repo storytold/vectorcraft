@@ -24,6 +24,7 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
+pub use fx::rasterize_band_fallbacks;
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -100,6 +101,18 @@ impl InkPanReuse {
 struct FlatLayerBounds {
     layer: std::sync::Weak<Node>,
     children: Option<Arc<[Rect]>>,
+}
+
+/// The state of a Rasterize image drawn in bands ([`RenderOptions::rasterize_bands`]).
+#[derive(Clone, Copy)]
+enum RasterizeBand {
+    /// The bands are being drawn.
+    Drawing,
+    /// A band met an incomplete opacity mask or could not be drawn: the content draws at the frame's resolution.
+    Rejected,
+    /// A band was denied symbol or image-stack work: the content draws at the frame's resolution,
+    /// and what is drawn from it is not kept for later frames.
+    WorkDenied,
 }
 
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
@@ -296,6 +309,12 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// The status of a Rasterize band draw in progress.
+    rasterize_band: Option<RasterizeBand>,
+    /// Symbol nodes charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_symbol_nodes: u64,
+    /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
+    band_extra_stack_work: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).

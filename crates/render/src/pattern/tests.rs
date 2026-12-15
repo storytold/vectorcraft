@@ -90,6 +90,39 @@ fn effects_after_a_pattern_fill_keep_their_place_and_size() {
 }
 
 #[test]
+fn a_rasterize_image_drawn_in_bands_uses_the_export_mode_inside_pattern_tiles() {
+    use crate::encode::{RasterExportOptions, RasterFormat};
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let mut d = doc_with_pattern(TileType::Grid);
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    art.opacity = 0.4;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.patterns[0].art = vec![Arc::new(group)];
+
+    let png = RasterExportOptions::default().render_options(RasterFormat::Png);
+    let export = RenderOptions { supersample: false, artboards: false, ..png };
+    let canvas = RenderOptions { rasterize_bands: false, ..export.clone() };
+    let interacting = RenderOptions { interacting: true, ..export.clone() };
+    let dragging = RenderOptions { dragging: true, ..export.clone() };
+    let mut r = Renderer::new();
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let drawn = DRAWN.get();
+    let samples = [&canvas, &export, &interacting, &dragging, &canvas, &export].map(|opts| r.render(&d, 40, 40, Affine::IDENTITY, opts).pixel(5, 5));
+    RASTERIZE_BUDGET.set(budget);
+
+    let [screen, png, live, drag, screen_again, png_again] = samples;
+    assert!(screen[3] > 0, "the canvas tile retains partially transparent black");
+    assert_eq!(png, [0; 4], "the PNG tile applies the Bitmap cutoff on its own grid");
+    assert_eq!([live, drag, screen_again], [screen; 3], "interacting and dragging use the canvas tile");
+    assert_eq!(png_again, png, "the cached export tile retains the cutoff");
+    assert_eq!(DRAWN.get() - drawn, 2, "only one tile is drawn for each effective mode");
+}
+
+#[test]
 fn pattern_fill_is_periodic() {
     let d = doc_with_pattern(TileType::Grid);
     let r = render(&d, 1.0);

@@ -217,8 +217,11 @@ impl Rasterize {
             (i >= 0.0 && j >= 0.0 && i < cols as f64 && j < rows as f64).then(|| src.get(j as usize * cols + i as usize).copied()).flatten()
         };
         let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
-        // Points across a raster pixel in a turned view: about one an image pixel.
-        let n = (space.px * sx.max(sy)).ceil().clamp(1.0, 8.0) as usize;
+        // Points across a raster pixel in a turned view: about one an image pixel, the same number
+        // for each part of an image drawn in bands.
+        let per = 1.0 / self.cell(space.line);
+        let per = if per.is_finite() && per > 0.0 { per } else { sx.max(sy) };
+        let n = (space.px * per).ceil().clamp(1.0, 8.0) as usize;
         for (k, p) in px.iter_mut().enumerate() {
             let (x, y) = ((k % w) as f64, (k / w) as f64);
             let mut acc = [0.0f64; 4];

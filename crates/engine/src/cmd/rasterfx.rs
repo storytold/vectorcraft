@@ -183,7 +183,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, ..Default::default() };
+    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, rasterize_bands: true, ..Default::default() };
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
@@ -191,6 +191,12 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some("an image couldn't be decoded and is missing from the picture")
+}
+
+/// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution since `before`.
+pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
+    (vectorcraft_render::rasterize_band_fallbacks() != before)
+        .then_some("a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it")
 }
 
 /// Pixels per point of raster effects rendered as images (the document's raster effects

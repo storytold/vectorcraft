@@ -321,6 +321,247 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
 }
 
+/// A Rasterize image composed into a raster one band at a time ([`super::raster::image_bands`])
+/// gives the pixels that composing the whole image gives, in a straight view and in a turned one;
+/// each band reads at most the budget's pixels of the image, and the bands cover every row that
+/// reads the image once.
+#[test]
+fn a_rasterize_image_composed_in_bands_matches_the_whole_image() {
+    use super::raster::image_bands;
+    use vectorcraft_effects::{PixelSpace, Rasterize, pixel::Channels};
+    let r = Rasterize {
+        ppi: Some(720.0),
+        color_model: vectorcraft_doc::RasterColorModel::Bitmap,
+        white: false,
+        anti_alias: true,
+        hinted: false,
+        clipping_mask: false,
+        add_around: 0.0,
+    };
+    let cell = 0.1;
+    let rect = Rect::new(3.0, 2.0, 3.0 + 97.0 * cell, 2.0 + 83.0 * cell);
+    let (cols, rows) = (97, 83);
+    let image: Vec<u8> = (0..cols * rows)
+        .flat_map(|i: usize| {
+            let a = ((i * 37 + i / cols * 11) % 256) as u8;
+            [a / 3, a / 2, a / 5, a]
+        })
+        .collect();
+    for (name, to_doc, budget) in [
+        ("straight", Affine::translate((2.5, 1.7)) * Affine::scale(0.37), 1000.0),
+        ("turned", Affine::translate((6.0, -1.0)) * Affine::rotate(0.4) * Affine::scale(0.29), 6000.0),
+    ] {
+        let (w, h) = (40, 36);
+        let space = PixelSpace { to_doc, px: 0.37, center: Point::ORIGIN, size: Vec2::ZERO, channels: Channels::Rgb, line: cell, extent: 0.0 };
+        let mut whole = vec![0u8; w * h * 4];
+        r.compose(&mut whole, w, h, &space, &image, cols, rows, rect);
+        let bands = image_bands(rect, cell, to_doc, (w, h), budget).expect("bands");
+        assert!(bands.len() > 2, "{name}: {} bands", bands.len());
+        let mut banded = vec![0u8; w * h * 4];
+        let mut next = 0;
+        for (band, part) in &bands {
+            assert!(band.start >= next, "{name}: bands overlap");
+            next = band.end;
+            let (c0, r0) = (((part.x0 - rect.x0) / cell).round() as usize, ((part.y0 - rect.y0) / cell).round() as usize);
+            let (n, m) = ((part.width() / cell).round() as usize, (part.height() / cell).round() as usize);
+            assert!((n * m) as f64 <= budget, "{name}: {n} × {m}");
+            let pixels: Vec<u8> = (r0..r0 + m).flat_map(|y| image[(y * cols + c0) * 4..(y * cols + c0 + n) * 4].to_vec()).collect();
+            let space = PixelSpace { to_doc: to_doc * Affine::translate((0.0, band.start as f64)), ..space };
+            r.compose(&mut banded[band.start * w * 4..band.end * w * 4], w, band.len(), &space, &pixels, n, m, *part);
+        }
+        let differs = whole.iter().zip(&banded).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+        assert_eq!(differs, 0, "{name}");
+        assert!(whole.iter().any(|v| *v > 0), "{name}: the raster shows the image");
+    }
+    // A turned raster samples the image pixels it covers the same number of times whatever
+    // rounding the rect of a band's part carries: 2 × 2 points in a raster pixel two image pixels
+    // wide here.
+    let fine = Rasterize { ppi: Some(576.0), ..r };
+    let at = Rect::new(0.0, 0.0, 97.0 * 0.125, 83.0 * 0.125);
+    let space = PixelSpace {
+        to_doc: Affine::translate((4.0, -2.0)) * Affine::rotate(0.3) * Affine::scale(0.25),
+        px: 0.25,
+        center: Point::ORIGIN,
+        size: Vec2::ZERO,
+        channels: Channels::Rgb,
+        line: 0.125,
+        extent: 0.0,
+    };
+    let (mut exact, mut rounded) = (vec![0u8; 40 * 36 * 4], vec![0u8; 40 * 36 * 4]);
+    fine.compose(&mut exact, 40, 36, &space, &image, cols, rows, at);
+    fine.compose(&mut rounded, 40, 36, &space, &image, cols, rows, Rect { x1: at.x1 - 1e-9, ..at });
+    let differs = exact.iter().zip(&rounded).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+    assert_eq!(differs, 0, "the rounded rect samples as the exact one does");
+    // One row of a raster turned across a wide image reads more than the budget: no bands.
+    assert_eq!(image_bands(rect, cell, Affine::rotate(1.2) * Affine::scale(0.37), (40, 36), 10.0), None);
+    // An image taller than the renderer draws, read by a raster whose rows each span thousands of
+    // its rows, is drawn in bands no taller than that.
+    let tall = Rect::new(0.0, 0.0, 240.0, 40_000.0);
+    let bands = image_bands(tall, 1.0, Affine::scale(33.3), (8, 1202), PIXEL_BUDGET).expect("bands");
+    assert!(bands.len() > 1, "{bands:?}");
+    for (_, part) in &bands {
+        assert!(part.height() <= f64::from(crate::MAX_RASTER_SIDE), "{part:?}");
+    }
+    assert_eq!(bands.iter().map(|(_, part)| part.y0).fold(f64::INFINITY, f64::min), 0.0);
+    assert_eq!(bands.iter().map(|(_, part)| part.y1).fold(0.0, f64::max), 40_000.0);
+    // A raster turned a little across a large image reads nearly the same part of it in each row:
+    // a row's band fits, but the bands together would draw over twice the banded limit.
+    let large = Rect::new(0.0, 0.0, 7000.0, 7000.0);
+    let turned = Affine::rotate(0.1) * Affine::scale(33.0);
+    assert!(image_bands(large, 1.0, turned, (300, 1), PIXEL_BUDGET).is_some_and(|b| b.len() == 1));
+    assert_eq!(image_bands(large, 1.0, turned, (300, 300), PIXEL_BUDGET), None);
+    // Each row fills one band's pixel budget.
+    let one_band_per_row = |h: usize| image_bands(Rect::new(0.0, 0.0, 1.0, h as f64), 1.0, Affine::IDENTITY, (1, h), 1.0);
+    assert_eq!(one_band_per_row(32).map(|bands| bands.len()), Some(32));
+    assert_eq!(one_band_per_row(33), None);
+    // Past 64 million pixels, or wider than the renderer draws, there are none either.
+    let huge = Rect::new(0.0, 0.0, 9000.0, 8000.0);
+    assert_eq!(image_bands(huge, 1.0, Affine::IDENTITY, (40, 36), PIXEL_BUDGET), None);
+    assert_eq!(image_bands(Rect::new(0.0, 0.0, 40_000.0, 1.0), 1.0, Affine::IDENTITY, (40, 36), PIXEL_BUDGET), None);
+}
+
+/// A drop shadow that crosses the boundaries of a group's Rasterize bands, on a child square or
+/// on the group before its Rasterize, draws as the whole image draws it.
+#[test]
+fn a_rasterize_image_drawn_in_bands_keeps_a_childs_shadow_continuous() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    for on_group in [false, true] {
+        let mut d = Document::new(12.0, 12.0);
+        let mut square =
+            |at| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(at), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let art = square(Rect::new(4.0, 4.0, 8.0, 8.0));
+        let corners = [square(Rect::new(0.0, 0.0, 1.0, 1.0)), square(Rect::new(11.0, 11.0, 12.0, 12.0))];
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
+        let shadow = Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 0, "y": 0, "blur": 0.24, "opacity": 100, "mode": "normal"}),
+            visible: true,
+        };
+        let mut child = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        if !on_group {
+            child.appearance.effects.push(shadow.clone());
+        }
+        let mut group = Node::group(d.alloc_id(), corners.into_iter().chain([Arc::new(child)]).collect());
+        if on_group {
+            group.appearance.effects.push(shadow);
+        }
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+        // On one thread, as the images of raster effects for Expand Appearance and PDF export draw.
+        let render = || {
+            let mut r = Renderer::new();
+            r.threads = 0;
+            r.render(&d, 400, 400, Affine::scale(400.0 / 12.0), &opts)
+        };
+        let whole = render();
+        let before = RASTERIZED.get();
+        let budget = RASTERIZE_BUDGET.replace(55_000.0);
+        let banded = render();
+        RASTERIZE_BUDGET.set(budget);
+        assert!(RASTERIZED.get() - before > 2, "on the group: {on_group}");
+
+        let x = 268;
+        assert!((2..254).contains(&whole.pixel(x, 200)[3]), "the sample crosses the shadow outside the square (on the group: {on_group})");
+        for y in 3..397 {
+            let expected = whole.pixel(x, y);
+            let got = banded.pixel(x, y);
+            for (a, b) in expected.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 1, "row {y}: {got:?} instead of {expected:?} (on the group: {on_group})");
+            }
+        }
+    }
+}
+
+/// A drop shadow that reaches past its caster into Rasterize bands holding none of the caster
+/// draws there as the whole image draws it.
+#[test]
+fn a_rasterize_image_drawn_in_bands_keeps_a_shadow_that_reaches_the_next_band() {
+    // The shadow on the caster inside the rasterized group, on the group before its Rasterize, and
+    // on the caster before its own Rasterize.
+    for placement in ["child", "group", "caster"] {
+        shadow_below_its_caster_matches_the_whole_image(placement, false);
+    }
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_keeps_a_masked_childs_shadow_in_the_next_band() {
+    shadow_below_its_caster_matches_the_whole_image("group", true);
+}
+
+/// Draws a caster whose drop shadow, placed as `placement` says, reaches past it into Rasterize
+/// bands, and compares the banded export with the whole image.
+fn shadow_below_its_caster_matches_the_whole_image(placement: &str, masked: bool) {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED};
+
+    let mut d = Document::new(12.0, 12.0);
+    let shadow =
+        Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 3.0, "blur": 1.0, "opacity": 100, "mode": "normal"}), visible: true };
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    let rasterize = Effect { id: "rasterize".into(), params, visible: true };
+    let rect = shapes::rectangle(Rect::new(4.0, 1.0, 8.0, 3.5));
+    let mut caster = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    if masked {
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(4.0, 1.0, 8.0, 3.5)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        caster.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    }
+    if placement != "group" {
+        caster.appearance.effects.push(shadow.clone());
+    }
+    if placement == "caster" {
+        caster.appearance.effects.push(rasterize.clone());
+        d.insert(Some(d.layers[0].id), 0, caster).unwrap();
+    } else {
+        let corners = [Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(11.0, 11.0, 12.0, 12.0)]
+            .map(|at| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(at), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+        let mut group = Node::group(d.alloc_id(), corners.into_iter().chain([Arc::new(caster)]).collect());
+        if placement == "group" {
+            group.appearance.effects.push(shadow);
+        }
+        group.appearance.effects.push(rasterize);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    }
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let render = || {
+        let mut r = Renderer::new();
+        r.threads = 0;
+        r.render(&d, 400, 400, Affine::scale(400.0 / 12.0), &opts)
+    };
+    let whole = render();
+    let before = RASTERIZED.get();
+    // The caster ends at row 117 and its shadow reaches about row 250. Bands of the group's image
+    // hold about 50 rows and those of the caster's own image about 150, starting at row 33, so in
+    // each case a band below the caster holds only the shadow.
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let banded = render();
+    RASTERIZE_BUDGET.set(budget);
+    assert!(RASTERIZED.get() - before > 2, "the image draws in bands (shadow on the {placement})");
+
+    let x = 200;
+    for y in [180, 220] {
+        assert!((2..=255).contains(&whole.pixel(x, y)[3]), "the shadow reaches row {y}, below the caster (shadow on the {placement})");
+    }
+    // A shadow before the Rasterize on the same object is drawn into each band's image and sampled
+    // into the export with that band, which can move a value by 2. A child's shadow differs by 1.
+    let tolerance = if placement == "child" { 1 } else { 2 };
+    for y in 100..260 {
+        let expected = whole.pixel(x, y);
+        let got = banded.pixel(x, y);
+        for (a, b) in expected.into_iter().zip(got) {
+            assert!(a.abs_diff(b) <= tolerance, "row {y}: {got:?} instead of {expected:?} (shadow on the {placement})");
+        }
+    }
+}
+
 /// #2558: while dragging, content and a shadow's region over the drag's budget at their scale
 /// render at a lower scale, within the budget; otherwise their scale stays as it is.
 #[test]
@@ -2081,6 +2322,603 @@ fn rasters_drawn_from_a_kept_rasterize_image_count_the_images_it_could_not_decod
         assert!(crate::paint::decode_failures() > before, "frame {frame}");
     }
     assert_eq!((r.shadows.len(), r.pixel_fx.len()), (1, 1), "the later frames draw from the rasters kept");
+}
+
+/// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
+/// raster kept from that draw counts the images the bands could not decode: later frames drawn
+/// from it count them too.
+#[test]
+fn a_rasterize_image_drawn_in_bands_counts_the_images_it_could_not_decode() {
+    use super::raster::RASTERIZED;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    // A PNG signature with nothing after it.
+    d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
+    let im =
+        ImageObject { key: "cut".into(), width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.appearance.effects = [
+        ("rasterize", json!({"background": "white", "useDocumentResolution": false, "resolution": 2400})),
+        ("blur.gaussian", json!({"radius": 0.5})),
+    ]
+    .into_iter()
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+    let mut r = Renderer::new();
+    for frame in 0..3 {
+        let (before, drawn) = (crate::paint::decode_failures(), RASTERIZED.with(|n| n.get()));
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(crate::paint::decode_failures() > before, "frame {frame}");
+        let bands = RASTERIZED.with(|n| n.get()) - drawn;
+        assert_eq!(bands > 1, frame == 0, "frame {frame}: {bands} images drawn");
+    }
+    assert_eq!(r.pixel_fx.len(), 1, "the later frames draw from the raster kept");
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_leaves_out_an_object_with_an_incomplete_mask() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind, OpacityMask};
+
+    let mut d = Document::new(12.0, 12.0);
+    d.images.insert("cut-mask".into(), ImageBlob::new("image/png", b"truncated mask PNG".to_vec()));
+    let image = ImageObject {
+        key: "cut-mask".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::translate((5.0, 9.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 12.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let image = Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))));
+    let mask_art = Node::group(d.alloc_id(), vec![image]);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_art, false)));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let view = Affine::scale(400.0 / 12.0);
+    let before = crate::paint::decode_failures();
+    let whole = Renderer::new().render(&d, 400, 400, view, &opts);
+    assert_eq!(crate::paint::decode_failures() - before, 1);
+    let mut r = Renderer::new();
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let draws = [(); 2].map(|()| {
+        let before = crate::paint::decode_failures();
+        let band_fallbacks = crate::rasterize_band_fallbacks();
+        let rendered = r.render(&d, 400, 400, view, &opts);
+        assert_eq!(
+            crate::rasterize_band_fallbacks() - band_fallbacks,
+            1,
+            "each frame reports one fallback for the incomplete mask, including when it draws from the kept raster"
+        );
+        (rendered, crate::paint::decode_failures() - before)
+    });
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(whole.pixel(200, 40), [0; 4], "the incomplete mask hides the object above the broken image");
+    for (draw, failures) in draws {
+        assert!(draw.pixels == whole.pixels, "the incomplete mask hides the object in every band");
+        assert_eq!(failures, 1, "only the frame-resolution draw contributes the failure");
+    }
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1, "the second frame draws from the kept raster");
+    assert!(r.pixel_fx.values().any(|e| e.image_left_out), "the kept raster reports incomplete mask art");
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_composes_into_the_effect_raster() {
+    use super::pixels::BAND_DESTINATION;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED};
+
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    let d = doc_with(Rect::new(10.0, 10.0, 22.0, 22.0), Color::BLACK, vec![("rasterize", params)]);
+    let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let before = RASTERIZED.get();
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(RASTERIZED.get() - before > 1);
+    let raster = &r.pixel_fx.values().next().unwrap().image;
+    assert_eq!(BAND_DESTINATION.get(), raster.data().as_ptr() as usize, "the bands write directly into the retained effect raster");
+}
+
+/// A large Rasterize inside a band uses the band's resolution, so only the outer Rasterize draws on its own grid.
+#[test]
+fn a_rasterize_image_drawn_in_bands_uses_the_band_resolution_for_a_large_child_image() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let render = |nested| {
+        let mut d = Document::new(12.0, 12.0);
+        let mut square =
+            |at| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(at), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let art = square(Rect::new(1.0, 1.0, 11.0, 11.0));
+        let corners = [square(Rect::new(0.0, 0.0, 1.0, 1.0)), square(Rect::new(11.0, 11.0, 12.0, 12.0))];
+        let mut child = Node::group(d.alloc_id(), vec![art]);
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+        let effect = Effect { id: "rasterize".into(), params, visible: true };
+        if nested {
+            child.appearance.effects.push(effect.clone());
+        }
+        let mut outer = Node::group(d.alloc_id(), corners.into_iter().chain([Arc::new(child)]).collect());
+        outer.appearance.effects.push(effect);
+        d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+
+        let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+        let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+        Renderer::new().render(&d, 400, 400, Affine::scale(400.0 / 12.0), &opts);
+        let frame_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+        (RASTERIZED.get() - before - frame_draws, frame_draws)
+    };
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let (outer_bands, _) = render(false);
+    let (image_draws, frame_draws) = render(true);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(outer_bands > 1, "the outer Rasterize draws in bands");
+    assert_eq!(image_draws, outer_bands, "only the outer bands draw on their own grid");
+    assert!(frame_draws > 0, "the child Rasterize draws at the band's resolution");
+}
+
+fn rasterized_symbol_group() -> Document {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = Document::new(100.0, 100.0);
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    d
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_charges_for_one_symbol_draw() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let d = rasterized_symbol_group();
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let budget = RASTERIZE_BUDGET.replace(15_000.0);
+    let mut r = Renderer::new();
+    let got = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+    SYMBOL_START.set(start);
+
+    let draws = RASTERIZED.get() - before;
+    assert!(draws > 1, "several bands draw the symbol on the image grid");
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0, "each band can use the last node in the frame's allowance");
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "the image charges one node to the frame");
+    assert_eq!(r.band_extra_symbol_nodes, draws - 1, "each repeated draw charges one extra node");
+    assert_eq!(got.pixel(50, 10), [0, 0, 0, 255], "the symbol covers the top of the image");
+    assert_eq!(got.pixel(50, 90), [0, 0, 0, 255], "the symbol covers the bottom of the image");
+}
+
+#[test]
+fn a_banded_rasterize_image_leaves_room_for_a_later_symbol() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, NodeKind};
+
+    let mut d = rasterized_symbol_group();
+    let later =
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((100.0, 0.0)) * Affine::scale(0.25) });
+    d.insert(Some(d.layers[0].id), 1, later).unwrap();
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 2);
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let mut banded = Renderer::new();
+    let got = banded.render(&d, 125, 100, Affine::IDENTITY, &opts);
+    let (band_draws, fallbacks) = (RASTERIZED.get() - before, RASTERIZED_FROM_FRAME.get() - from_frame);
+    RASTERIZE_BUDGET.set(40_000.0);
+    let before = RASTERIZED.get();
+    let mut whole = Renderer::new();
+    whole.render(&d, 125, 100, Affine::IDENTITY, &opts);
+    let whole_draws = RASTERIZED.get() - before;
+    RASTERIZE_BUDGET.set(budget);
+    SYMBOL_START.set(start);
+
+    assert_eq!(band_draws, 2, "the image draws in two bands");
+    assert_eq!(fallbacks, 0, "both bands complete on the image grid");
+    assert_eq!(whole_draws, 1, "the whole image draws once");
+    assert_eq!(got.pixel(110, 10), [0, 0, 0, 255], "the later instance draws outside the banded image");
+    assert_eq!(banded.symbol_nodes, whole.symbol_nodes, "both drawings charge the frame for the same two instances");
+}
+
+#[test]
+fn a_rasterize_image_retries_bands_when_the_symbol_allowance_is_available() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use crate::renderer::SYMBOL_START;
+
+    let d = rasterized_symbol_group();
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let budget = RASTERIZE_BUDGET.replace(15_000.0);
+    let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES);
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+
+    SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+    let before = RASTERIZED.get();
+    let retried = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let retry_draws = RASTERIZED.get() - before;
+    let retry_fallbacks = RASTERIZED_FROM_FRAME.get() - from_frame - fallback_draws;
+    let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    SYMBOL_START.set(start);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(fallback_draws, 1, "the first frame falls back to the frame grid");
+    assert!(retry_draws > 1, "the second frame draws on the image grid in bands");
+    assert_eq!(retry_fallbacks, 0, "the second frame completes the bands");
+    assert!(retried.pixels == fresh.pixels, "the retried bands match a fresh renderer");
+}
+
+fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
+    use crate::{Frame, ink::Ink};
+    use vectorcraft_effects::Rasterize;
+
+    let d = Document::new(12.0, 12.0);
+    let symbols = d.symbol_boxes().quick();
+    let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+    let rect = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let f = Frame {
+        mt: false,
+        exact_pans: true,
+        patch: None,
+        doc: &d,
+        brush_plate: None,
+        symbols: &symbols,
+        view: Affine::IDENTITY,
+        visible: rect,
+        px: 1.0,
+        opts: &opts,
+        hidden_inputs: Frame::hidden_inputs(&opts),
+        ink: Ink::Display,
+        output: Affine::IDENTITY,
+        plates: None,
+        unseparated: None,
+        unseparated_art: None,
+        neutral_editor_marks: false,
+        editor_reference: 255,
+        editor_marks: None,
+        blended_editor_marks: None,
+        blending_editor_marks: false,
+        editor_probe: None,
+    };
+    let effect = Rasterize {
+        ppi: Some(72.0),
+        color_model: vectorcraft_doc::RasterColorModel::Document,
+        white: true,
+        anti_alias: true,
+        hinted: false,
+        clipping_mask: false,
+        add_around: 0.0,
+    };
+    test(&f, effect);
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_charges_for_one_image_stack_draw() {
+    use super::raster::{RASTERIZE_BUDGET, image_bands};
+    use vectorcraft_effects::{PixelSpace, pixel::Channels};
+
+    with_small_banded_rasterize(|f, effect| {
+        let rect = f.visible;
+        let mut r = Renderer::new();
+        r.set_stack_budget(10);
+        r.stack_work = 2;
+        r.band_extra_stack_work = 6;
+        let space = PixelSpace {
+            to_doc: Affine::IDENTITY,
+            px: 1.0,
+            center: rect.center(),
+            size: rect.size().to_vec2(),
+            channels: Channels::Rgb,
+            line: 1.0,
+            extent: 0.0,
+        };
+        let bands = image_bands(rect, 1.0, space.to_doc, (12, 12), 72.0).unwrap();
+        let mut data = vec![0; 12 * 12 * 4];
+        let mut work = [4, 6].into_iter();
+        let mut charges = Vec::new();
+        let budget = RASTERIZE_BUDGET.replace(72.0);
+        let composed = r.rasterize_bands(f, &effect, rect, &bands, (&mut data, 12, &space), &mut |r, _, _| {
+            charges.push(r.charge_stack_work(work.next().unwrap()));
+        });
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(charges, [true, true], "each band starts with the same frame allowance");
+        assert!(composed, "a band can spend the exact remainder of the extra allowance");
+        assert_eq!(r.stack_work, 8, "the largest band charge counts toward the frame allowance");
+        assert_eq!(r.band_extra_stack_work, 10, "the smaller charge spends the remaining extra allowance");
+    });
+}
+
+#[test]
+fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME, band_work_fallbacks};
+    use crate::rasterize_band_fallbacks;
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let chain = [RasterFx::Rasterize(effect)];
+        let mut r = Renderer::new();
+        r.set_stack_budget(10);
+        r.stack_work = 2;
+        r.band_extra_stack_work = 6;
+        let draw = |r: &mut Renderer| {
+            let (before, from_frame, work_fallbacks) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get(), band_work_fallbacks());
+            let band_fallbacks = rasterize_band_fallbacks();
+            r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &chain, &mut |r, _, _| {
+                if r.rasterize_band.is_some() {
+                    let _ = r.charge_stack_work(5);
+                }
+            });
+            let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+            let work = (RASTERIZED.get() - before - fallback_draws, fallback_draws, band_work_fallbacks() - work_fallbacks);
+            (work, rasterize_band_fallbacks() - band_fallbacks)
+        };
+
+        let budget = RASTERIZE_BUDGET.replace(72.0);
+        let (denied, denied_warnings) = draw(&mut r);
+        let (stack_work, extra) = (r.stack_work, r.band_extra_stack_work);
+        let (skipped, skipped_warnings) = draw(&mut r);
+        r.begin_frame();
+        let ((resumed_bands, resumed_fallbacks, resumed_work_fallbacks), resumed_warnings) = draw(&mut r);
+        // With room for a whole image, the same art no longer needs to try bands.
+        RASTERIZE_BUDGET.set(144.0);
+        let (whole, whole_warnings) = draw(&mut r);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(denied, (2, 1, 1), "the second band exceeds the extra allowance and the image retries on the frame grid");
+        assert_eq!(denied_warnings, 1, "discarding bands after a work denial reports one fallback");
+        assert_eq!(stack_work, 2, "the discarded bands restore the frame allowance");
+        assert_eq!(extra, 16, "all stack work in the discarded attempt counts as extra work");
+        assert_eq!(skipped, (0, 1, 1), "once extra work reaches one allowance, skip bands and mark the retry as a work fallback");
+        assert_eq!(skipped_warnings, 1, "skipping bands after spending the allowance reports one fallback");
+        assert!(resumed_bands > 1, "a new frame can draw bands again");
+        assert_eq!(resumed_fallbacks, 0, "the new frame completes the bands");
+        assert_eq!(resumed_work_fallbacks, 0, "completed bands leave the work fallback count unchanged");
+        assert_eq!(resumed_warnings, 0, "completed bands leave the public fallback count unchanged");
+        assert_eq!(whole, (1, 0, 0), "a successful whole-image draw after band rejection adds no fallback");
+        assert_eq!(whole_warnings, 0, "a successful whole-image draw reports no fallback");
+    });
+}
+
+fn cmyk_rasterized_symbol_group() -> Document {
+    let mut d = rasterized_symbol_group();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let layer = Some(d.layers[0].id);
+    let effect = d.children(layer).unwrap()[0].appearance.effects[0].clone();
+    let mut path = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.5)), Paint::None, 0.0),
+    );
+    path.appearance.effects.push(effect);
+    d.insert(layer, 0, path).unwrap();
+    d
+}
+
+#[test]
+fn cmyk_ink_passes_make_the_same_rasterize_band_decisions() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let draw = |bitmap| {
+        let mut d = cmyk_rasterized_symbol_group();
+        let layer = Some(d.layers[0].id);
+        if bitmap {
+            let children = std::mem::take(d.children_mut(layer).unwrap());
+            let mut group = Node::group(d.alloc_id(), children);
+            let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72});
+            group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+            d.insert(layer, 0, group).unwrap();
+        }
+
+        let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+        let before = RASTERIZED_FROM_FRAME.get();
+        let mut r = Renderer::new();
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (RASTERIZED_FROM_FRAME.get() - before, r.band_extra_symbol_nodes)
+    };
+
+    let budget = RASTERIZE_BUDGET.replace(15_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let extra_start = BAND_EXTRA_SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let [(page_fallbacks, page_extra), (bitmap_fallbacks, bitmap_extra)] = [false, true].map(draw);
+    BAND_EXTRA_SYMBOL_START.set(extra_start);
+    SYMBOL_START.set(start);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(page_extra, MAX_SYMBOL_NODES + 2, "all three discarded symbol draws count as extra work");
+    assert_eq!(bitmap_extra, page_extra, "Bitmap ink passes start with the same extra allowance as page ink passes");
+    assert_eq!(page_fallbacks, 2, "only the symbol group falls back in each page ink pass");
+    assert_eq!(bitmap_fallbacks, 4, "only the symbol group falls back in each of the two Bitmap ink passes per page ink pass");
+}
+
+#[test]
+fn cmyk_ink_passes_get_the_same_stack_allowance_for_rasterize_bands() {
+    use super::pixels::BAND_STACK_WORK;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let mut d = rasterized_symbol_group();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let work = 6;
+    r.set_stack_budget(10);
+    // Each plane's two bands fit, but the two planes' charges together exceed the limit.
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let band_work = BAND_STACK_WORK.replace(work);
+    let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    r.render_region_inks(&d, region, 1.0, &opts);
+    BAND_STACK_WORK.set(band_work);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(
+        (RASTERIZED.get() - before, RASTERIZED_FROM_FRAME.get() - from_frame),
+        (4, 0),
+        "CMY and K start with the same stack allowance so both complete on the Rasterize image grid"
+    );
+    assert_eq!(r.stack_work, 2 * work, "the frame counts the stack work of both ink planes");
+}
+
+#[test]
+fn transparent_bitmap_ink_passes_get_the_same_symbol_allowance_in_a_rasterize_band() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let mut d = rasterized_symbol_group();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let outer = Some(d.layers[0].children().unwrap()[0].id);
+    let children = std::mem::take(d.children_mut(outer).unwrap());
+    let mut bitmap = Node::group(d.alloc_id(), children);
+    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72});
+    bitmap.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(outer, 0, bitmap).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let mut r = Renderer::new();
+    let got = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    SYMBOL_START.set(start);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0, "both Bitmap planes fit in every band");
+    assert!(r.band_extra_symbol_nodes > 0, "the repeated ink pass charges extra symbol work");
+    for y in [10, 90] {
+        let [red, green, blue, alpha] = got.pixel(50, y);
+        assert!(alpha == 255 && red < 128 && green < 128 && blue < 128, "the symbol draws dark in the Bitmap at row {y}");
+    }
+}
+
+#[test]
+fn colored_separation_reference_gets_the_same_rasterize_band_allowance_as_display() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use crate::renderer::BAND_EXTRA_SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, NodeKind};
+
+    let mut d = rasterized_symbol_group();
+    let group = Some(d.layers[0].children().unwrap()[0].id);
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    d.insert(group, 1, guide).unwrap();
+
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        rasterize_bands: true,
+        background: None,
+        artboards: false,
+        color_single_plate: true,
+        guide: ([255, 0, 0], false),
+        proof: Some(proof),
+        ..Default::default()
+    };
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let extra_start = BAND_EXTRA_SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    BAND_EXTRA_SYMBOL_START.set(extra_start);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(r.band_extra_symbol_nodes, MAX_SYMBOL_NODES, "the display draw spends the last extra symbol node");
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 0, "the reference redraw can also complete on the image grid");
+}
+
+#[test]
+fn cmyk_black_coverage_starts_with_the_same_rasterize_band_allowance_as_the_ink_passes() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let d = cmyk_rasterized_symbol_group();
+    let opts = RenderOptions { rasterize_bands: true, rich_black: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(20_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let extra_start = BAND_EXTRA_SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+    let (before, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let fallbacks = RASTERIZED_FROM_FRAME.get() - from_frame;
+    BAND_EXTRA_SYMBOL_START.set(extra_start);
+    SYMBOL_START.set(start);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(fallbacks, 0, "both images complete in bands in the coverage pass as in the ink passes");
+    assert_eq!(RASTERIZED.get() - before, 12, "each pass draws both images in two bands");
+    assert_eq!(r.band_extra_symbol_nodes, MAX_SYMBOL_NODES, "the repeated symbol draw spends the last node of the coverage pass's extra allowance");
+}
+
+/// A symbol confined to the first band uses the allowance before a symbol spanning both bands,
+/// just as it does when Rasterize draws the whole image at once.
+#[test]
+fn a_rasterize_image_drawn_in_bands_admits_the_same_symbols_as_the_whole_image() {
+    use super::raster::RASTERIZED;
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, NodeKind, Symbol};
+
+    for (resolution, banded) in [(720, false), (2400, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+        let top = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::scale(0.2) });
+        let spanning = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(top), Arc::new(spanning)]);
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": resolution});
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+        let before = RASTERIZED.get();
+        let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
+        let got = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        SYMBOL_START.set(start);
+
+        let draws = RASTERIZED.get() - before;
+        assert!(draws > 0, "Rasterize draws on its own grid at {resolution} ppi");
+        assert_eq!(draws > 1, banded, "{draws} image draws at {resolution} ppi");
+        assert_eq!(got.pixel(10, 10), [0, 0, 0, 255], "the top symbol draws at {resolution} ppi");
+        for y in [10, 90] {
+            assert_eq!(got.pixel(50, y), [0; 4], "the spanning symbol is absent at row {y} at {resolution} ppi");
+        }
+    }
 }
 
 /// While interacting, an object that only moved draws its drop shadow and filtered content

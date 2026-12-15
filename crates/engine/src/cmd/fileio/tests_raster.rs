@@ -369,6 +369,93 @@ fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() 
     }
 }
 
+/// A live transparent Bitmap Rasterize whose image holds more than 8.4 million pixels (100 pt at
+/// 2400 ppi) is cut off on the image's own pixels in exports, as Object › Rasterize cuts it off: 40%
+/// black art is clear in a PNG, white in a JPEG, and clear in Expand Appearance and a PDF when a
+/// Gaussian Blur follows the Rasterize.
+#[test]
+fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
+    for blur in [false, true] {
+        let mut s = session(100.0, 100.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [id], "opacity": 40})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        if blur {
+            s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+        }
+        let out = s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap();
+        assert_eq!(out["warnings"], json!([]), "a completed banded draw has no warning");
+        let png = rgba(&b64(&out));
+        assert_eq!(png.get_pixel(50, 50).0, [0; 4], "PNG (blur: {blur})");
+        let jpeg = rgba(&b64(&s.execute("document.export", &json!({"format": "jpg", "ppi": 72})).unwrap()));
+        let white = jpeg.get_pixel(50, 50).0;
+        for c in white {
+            assert!(c >= 250, "JPEG (blur: {blur}): {white:?}");
+        }
+        if !blur {
+            continue;
+        }
+        let pdf = b64(&s.execute("document.export", &json!({"format": "pdf", "preserveEditing": false})).unwrap());
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let expanded = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(expanded.get_pixel(50, 50).0, [0; 4], "Expand Appearance");
+        s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+        let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(shown.get_pixel(50, 50).0, [0; 4], "PDF");
+    }
+}
+
+fn rasterize_with_incomplete_mask() -> Session {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let mut s = session(100.0, 100.0, 1);
+    let mask = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    // The mask belongs to the child, so the bands must render it as part of the Rasterize source.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = doc.remove(mask).unwrap();
+    doc.node_mut(NodeId(art)).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new((*mask).clone(), false)));
+    s
+}
+
+#[test]
+fn a_raster_export_warns_when_an_incomplete_mask_discards_rasterize_bands() {
+    let mut s = rasterize_with_incomplete_mask();
+    let out = s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap();
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "an export reports a Rasterize band fallback: {warnings:?}"
+    );
+}
+
+#[test]
+fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
+    let mut s = rasterize_with_incomplete_mask();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+
+    let out = s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap();
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))),
+        "document.exportPdf warns when an incomplete mask makes a baked Rasterize image use the surrounding drawing's resolution: {warnings:?}"
+    );
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
 /// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
 /// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same

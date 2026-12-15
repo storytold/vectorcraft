@@ -626,6 +626,7 @@ fn encode_carrying_at(
         .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
     let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, set, p, &regions));
@@ -650,6 +651,7 @@ fn encode_carrying_at(
             notes.push(Note::loss(warning));
         }
     }
+    notes.extend(super::super::rasterfx::rasterize_band_warning(band_fallbacks).map(Note::loss));
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
     notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
     Ok((r.bytes, notes))

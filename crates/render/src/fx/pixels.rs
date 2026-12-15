@@ -1,11 +1,13 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
-#[cfg(test)]
-use super::raster::RASTERIZED;
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed,
-    draw_scaled, filter_region, filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, separate_bitmap,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane,
+    content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region, filter_region_within, hard_edged,
+    image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget,
+    restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
 };
+#[cfg(test)]
+use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
@@ -19,12 +21,24 @@ pub(super) enum FilterReach {
     PlainDropShadow(Rect),
 }
 
+/// What a Rasterize first in a content's chain makes of the content ([`Renderer::first_rasterize`]).
+enum Rasterized {
+    /// The image on its own grid, as (pixels, columns, rows), and the rect of the document it covers.
+    Image(std::rc::Rc<(Vec<u8>, usize, usize)>, Rect),
+    /// The raster's pixels with a larger image, drawn in bands on its own grid, composed into them.
+    Composed(vello_cpu::Pixmap),
+}
+
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
 
 #[cfg(test)]
 thread_local! {
     static STROKE_ROW_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The raster buffer the bands compose into.
+    pub(super) static BAND_DESTINATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Image-stack work charged in each band for tests of the ink passes.
+    pub(super) static BAND_STACK_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many stroke rows built a separate outline for their raster effects on this thread.
@@ -143,15 +157,26 @@ impl Renderer {
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks)) =
-            content.kept.and_then(|k| k.image.borrow().clone())
+        if let Some(KeptImage::Raster(
+            image,
+            place,
+            failed,
+            image_left_out,
+            showed_still,
+            lobe_fallback,
+            contour_fallbacks,
+            band_fallbacks,
+            work_fallback,
+        )) = content.kept.and_then(|k| k.image.borrow().clone())
         {
+            note_band_work_fallback(work_fallback);
             crate::pattern::note_still_in_draft(showed_still);
             self.stats.contour_fallbacks += contour_fallbacks;
             crate::paint::add_decode_failures(failed);
             if lobe_fallback {
                 note_lobe_fallback();
             }
+            add_rasterize_band_fallbacks(band_fallbacks);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -308,6 +333,7 @@ impl Renderer {
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
+            add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -337,38 +363,34 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
         let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
+        let band_fallbacks = rasterize_band_fallbacks();
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
-        let mut pm = vello_cpu::Pixmap::new(wu, hu);
+        let work_fallbacks = band_work_fallbacks();
+        let (center, extent) = (content.reach.center(), 0.5 * content.reach.width().hypot(content.reach.height()));
+        // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
+        // evenly, so the centre stays the same.
+        let size = content.object.size().to_vec2();
+        let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
+        let (wz, hz) = (wu as usize, hu as usize);
         let hard_source = hard_edged(&chain, px);
         let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_source;
-        let (mut rasterized, lobe_fallback) = with_lobe_fallback(|| {
-            // A Rasterize first in the chain draws the content on its image's own grid instead, unless
-            // that image is too large.
+        let ((mut grid, mut pm, composed), lobe_fallback) = with_lobe_fallback(|| {
+            // A Rasterize first in the chain draws its content on the image's own grid within the
+            // limits for a whole image or a banded draw.
             let rasterized = match chain.first() {
-                Some(RasterFx::Rasterize(r)) => {
-                    let rect = r.image(content.bounds.unwrap_or(content.reach), line);
-                    let image = self.rasterize_kept_image(f, content, r, rect, paint);
-                    image.map(|image| (image, rect))
-                }
+                Some(RasterFx::Rasterize(r)) => self.first_rasterize(f, content, r, (wu, hu), &space, paint),
                 _ => None,
             };
-            if rasterized.is_none() {
-                #[cfg(test)]
-                if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
-                    RASTERIZED.with(|n| n.set(n.get() + 1));
-                }
-                let opts = hard_source.then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
-                let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..frame };
-                let mut off = source.offscreen_context(wu, hu);
-                self.inside_layer(|r| paint(r, &mut off, &source));
-                off.flush();
-                off.render(&mut pm, &mut self.resources);
+            match rasterized {
+                Some(Rasterized::Composed(pm)) => (None, pm, true),
+                Some(Rasterized::Image(image, rect)) => (Some((image, rect)), vello_cpu::Pixmap::new(wu, hu), false),
+                None => (None, self.content_raster(&frame, &chain, (wu, hu), paint), false),
             }
-            rasterized
         });
         let failed = crate::paint::decode_failures() - decoded;
+        let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -377,18 +399,12 @@ impl Renderer {
         // What the raster is made from, for its object once it moves (`move_pixel_content`): of
         // the rasters cropped to the view or made coarser, only a drag's moves.
         let made = key.map(|_| Made {
-            pixels: if whole || drag_keep { pm.data_as_u8_slice().to_vec() } else { Vec::new() },
+            pixels: if (whole || drag_keep) && !composed { pm.data_as_u8_slice().to_vec() } else { Vec::new() },
             fx: chain.iter().map(|fx| (*fx).clone()).collect(),
             size: content.reach.size(),
             channels: Some(channels),
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
-        let (center, extent) = (content.reach.center(), 0.5 * content.reach.width().hypot(content.reach.height()));
-        // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
-        // evenly, so the centre stays the same.
-        let size = content.object.size().to_vec2();
-        let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
-        let (wz, hz) = (wu as usize, hu as usize);
         // What the content covers after the effects run so far: Rasterize makes its image over it.
         let mut bounds = content.bounds.unwrap_or(content.reach);
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
@@ -411,11 +427,12 @@ impl Renderer {
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, &space),
                 RasterFx::Rasterize(r) => {
-                    match rasterized.take().filter(|_| i == 0) {
+                    match grid.take().filter(|_| i == 0) {
                         Some((image, rect)) => {
                             let (pixels, cols, rows) = &*image;
                             r.compose(pm.data_as_u8_slice_mut(), wz, hz, &space, pixels, *cols, *rows, rect)
                         }
+                        None if i == 0 && composed => {}
                         None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before, source_anti_alias),
                     }
                     if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
@@ -444,9 +461,14 @@ impl Renderer {
         let mut kept_low = None;
         // A cancelled export drew part of the content, and a draft raster around a pattern tile
         // kept at stored quality is not what later drafts draw: neither is kept for later frames.
+        // Nor is a raster whose Rasterize images depended on the band work left in the frame, or
+        // one drawn in a Rasterize band that is being discarded.
         let showed_still = crate::pattern::stills_in_draft() != stills;
+        let work_fallback = band_work_fallbacks() != work_fallbacks;
         if !vectorcraft_doc::cancel::is_cancelled()
             && !showed_still
+            && !work_fallback
+            && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
         {
             let anchor = content.reach.origin();
@@ -473,6 +495,7 @@ impl Renderer {
                 moved,
                 failed,
                 lobe_fallback,
+                rasterize_band_fallbacks: band_fallbacks,
                 image_left_out,
                 contour_fallbacks,
                 stamp,
@@ -485,8 +508,17 @@ impl Renderer {
         match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() =
-                    Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks));
+                *kept.image.borrow_mut() = Some(KeptImage::Raster(
+                    image.clone(),
+                    place,
+                    failed,
+                    image_left_out,
+                    showed_still,
+                    lobe_fallback,
+                    contour_fallbacks,
+                    band_fallbacks,
+                    work_fallback,
+                ));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
@@ -514,21 +546,36 @@ impl Renderer {
 
     /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
     /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
-    /// inks. Both passes start with the same allowances, and nested transparent Bitmap effects,
-    /// including earlier ones in the same appearance stack, paint once in screen colors.
+    /// inks. Both passes start with the same symbol, image-stack, and offscreen allowances.
+    /// In a banded frame, both passes charge their stack work to the frame. Within a band, the
+    /// CMY pass charges extra band work and the K pass charges the band. Nested transparent
+    /// Bitmap effects, including earlier ones in the same appearance stack, paint once in screen colors.
     fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
         let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
         let [cmy_ink, k_ink] = ink.planes();
         let (w, h) = (ctx.width(), ctx.height());
+        let inside_band = self.rasterize_band.is_some();
+        let banded = !inside_band && draws_in_bands(frame.opts);
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let band_extra_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work);
         let mut cmy = vello_cpu::Pixmap::new(w, h);
         paint(self, ctx, &Frame { ink: cmy_ink, ..*frame });
         ctx.flush();
         ctx.render(&mut cmy, &mut self.resources);
         ctx.reset();
-        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+        (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.1, budgets.2, budgets.3);
+        if inside_band {
+            self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(self.symbol_nodes.saturating_sub(budgets.0));
+            self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(self.stack_work.saturating_sub(budgets.4));
+        } else {
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work) = band_extra_work;
+        }
+        self.symbol_nodes = budgets.0;
+        if !banded {
+            self.stack_work = budgets.4;
+        }
         let mut k = vello_cpu::Pixmap::new(w, h);
-        paint(self, ctx, &Frame { ink: k_ink, ..*frame });
+        self.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -548,13 +595,15 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks)) =
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
             content.kept.and_then(|k| k.image.borrow().clone())
         {
+            note_band_work_fallback(work_fallback);
             crate::paint::add_decode_failures(failed);
             if lobe_fallback {
                 note_lobe_fallback();
             }
+            add_rasterize_band_fallbacks(band_fallbacks);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -563,18 +612,28 @@ impl Renderer {
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
+        let band_fallbacks = rasterize_band_fallbacks();
         let fallbacks = self.stats.contour_fallbacks;
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
-        let (image, lobe_fallback) = with_lobe_fallback(|| self.rasterize_image(f, r, rect, paint).map(std::rc::Rc::new));
+        let work_fallbacks = band_work_fallbacks();
+        let (image, lobe_fallback) = with_lobe_fallback(|| self.rasterize_image(f, r, rect, None, paint).map(std::rc::Rc::new));
         let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
-            let failed = crate::paint::decode_failures() - failures;
-            *k.image.borrow_mut() =
-                Some(KeptImage::Grid(image.clone(), failed, left_out, showed_still, lobe_fallback, self.stats.contour_fallbacks - fallbacks));
+            let work_fallback = band_work_fallbacks() != work_fallbacks;
+            *k.image.borrow_mut() = Some(KeptImage::Grid(
+                image.clone(),
+                crate::paint::decode_failures() - failures,
+                left_out,
+                showed_still,
+                lobe_fallback,
+                self.stats.contour_fallbacks - fallbacks,
+                rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                work_fallback,
+            ));
         }
         image
     }
@@ -750,6 +809,7 @@ impl Renderer {
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
     /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
     /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
+    /// whether large Rasterize images can be drawn in bands ([`draws_in_bands`]),
     /// the hidden objects and the instance left out during symbol editing, whether
     /// guides and template layers are left out, the guide color and style, whether Layer Options
     /// show on screen, whether dashed strokes draw as solid lines,
@@ -789,6 +849,7 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
+        draws_in_bands(f.opts).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -999,12 +1060,16 @@ impl Renderer {
     /// pixels of the image): drawn on the image's own grid as Object › Rasterize draws it (with
     /// hard edges when `r` doesn't anti-alias), then given `r`'s background and color model. `None`
     /// when it would hold more than [`PIXEL_BUDGET`] pixels or be wider or taller than
-    /// [`crate::MAX_RASTER_SIDE`]. → (pixels, columns, rows)
+    /// [`crate::MAX_RASTER_SIDE`]. Objects outside `whole_image` (the document rect of the whole
+    /// image when `rect` is one band of it), or else outside `rect`, are not drawn.
+    /// A larger Rasterize inside a band is made from the art drawn at the band's resolution.
+    /// → (pixels, columns, rows)
     fn rasterize_image(
         &mut self,
         f: &Frame,
         r: &effects::Rasterize,
         rect: Rect,
+        whole_image: Option<Rect>,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<(Vec<u8>, usize, usize)> {
         let line = 72.0 / doc_raster_ppi(f.doc);
@@ -1019,9 +1084,10 @@ impl Renderer {
             (true, true) => crate::AntiAlias::Type,
             (true, false) => crate::AntiAlias::Art,
         };
-        let opts = crate::RenderOptions { anti_alias, ..f.opts.clone() };
+        let opts = crate::RenderOptions { anti_alias, rasterize_bands: whole_image.is_none() && f.opts.rasterize_bands, ..f.opts.clone() };
         // The image's pixels are the output's.
-        let frame = Frame { mt: false, exact_pans: true, view, visible: rect, px: cell, opts: &opts, output: view, ..*f };
+        let visible = whole_image.unwrap_or(rect);
+        let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
         let mut off = frame.offscreen_context(w, h);
         self.inside_layer(|s| paint(s, &mut off, &frame));
         off.flush();
@@ -1034,6 +1100,160 @@ impl Renderer {
         crate::group::RASTERIZE_BUFFERS.with(|b| b.set((rendered, pixels.as_ptr() as usize)));
         r.finish(&mut pixels);
         Some((pixels, usize::from(w), usize::from(h)))
+    }
+
+    /// The content `paint` draws in `frame` as a `w` × `h` raster, without anti-aliasing when the
+    /// effects in `chain` draw hard edges.
+    fn content_raster(
+        &mut self,
+        frame: &Frame,
+        chain: &[&RasterFx],
+        (w, h): (u16, u16),
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> vello_cpu::Pixmap {
+        #[cfg(test)]
+        if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
+            RASTERIZED.with(|n| n.set(n.get() + 1));
+            RASTERIZED_FROM_FRAME.with(|n| n.set(n.get() + 1));
+        }
+        let opts = hard_edged(chain, frame.px).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
+        let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..*frame };
+        let mut off = source.offscreen_context(w, h);
+        self.inside_layer(|r| paint(r, &mut off, &source));
+        off.flush();
+        let mut pm = vello_cpu::Pixmap::new(w, h);
+        off.render(&mut pm, &mut self.resources);
+        pm
+    }
+
+    /// What Effect › Rasterize `r`, first in the content's chain, makes of `content` drawn by
+    /// `paint` for a raster of size `(wu, hu)` lying in the document as `space` says: its image on its own
+    /// grid ([`Self::rasterize_kept_image`]), or in a frame drawing for output ([`draws_in_bands`])
+    /// a larger image drawn in bands and composed into the raster's pixels
+    /// ([`Self::rasterize_bands`]). `None` falls back to the frame's resolution. A frame skips
+    /// further band draws once repeated and discarded band work reaches one extra symbol or image-stack allowance.
+    fn first_rasterize(
+        &mut self,
+        f: &Frame,
+        content: &Content,
+        r: &effects::Rasterize,
+        (wu, hu): (u16, u16),
+        space: &effects::PixelSpace,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> Option<Rasterized> {
+        let rect = r.image(content.bounds.unwrap_or(content.reach), space.line);
+        if let Some(image) = self.rasterize_kept_image(f, content, r, rect, paint) {
+            return Some(Rasterized::Image(image, rect));
+        }
+        if !draws_in_bands(f.opts) {
+            return None;
+        }
+        let (w, h) = (usize::from(wu), usize::from(hu));
+        let cell = r.cell(space.line);
+        let bands = image_bands(rect, cell, space.to_doc, (w, h), rasterize_budget())?;
+        if !bands.is_empty()
+            && (self.band_extra_symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
+                || (self.band_extra_stack_work > 0 && self.band_extra_stack_work >= self.stack_budget))
+        {
+            note_band_work_fallback(true);
+            add_rasterize_band_fallbacks(1);
+            return None;
+        }
+        let mut pm = vello_cpu::Pixmap::new(wu, hu);
+        let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
+        composed.then_some(Rasterized::Composed(pm))
+    }
+
+    /// Draw the image Effect › Rasterize `r` makes of the content `paint` draws into `data`,
+    /// premultiplied RGBA8 pixels in rows `w` wide lying in the document as `space` says, one band
+    /// of [`image_bands`] at a time: the band's part of the image drawn on its own grid
+    /// ([`Self::rasterize_image`]) and composed into the rows it decides
+    /// ([`effects::Rasterize::compose`]). Each band starts with the same work allowances, and a
+    /// completed image charges the frame the largest band charge of each kind. Repeated and discarded band work can spend
+    /// one extra allowance in the frame. An incomplete mask or denied charge discards the bands
+    /// and restores the starting allowances for the frame-resolution retry. Stops when the export is canceled.
+    pub(super) fn rasterize_bands(
+        &mut self,
+        f: &Frame,
+        r: &effects::Rasterize,
+        rect: Rect,
+        bands: &[(std::ops::Range<usize>, Rect)],
+        (data, w, space): (&mut [u8], usize, &effects::PixelSpace),
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> bool {
+        use crate::RasterizeBand::{Drawing, Rejected, WorkDenied};
+
+        #[cfg(test)]
+        BAND_DESTINATION.set(data.as_ptr() as usize);
+        let work = (self.symbol_nodes, self.stack_work);
+        let mut largest_charge = (0, 0);
+        // Several bands can each charge up to the stack budget, which may be u64::MAX.
+        let mut total_charge = (0_u128, 0_u128);
+        let live = (self.twice_drawn, self.offscreen_live, self.offscreen_budget);
+        let (stats, image_left_out) = (self.stats, self.image_left_out);
+        let failures = crate::paint::decode_failures();
+        let work_fallbacks = band_work_fallbacks();
+        let band_fallbacks = rasterize_band_fallbacks();
+        let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
+        let marks = [f.editor_marks, f.blended_editor_marks].map(|mark| mark.map(|m| (m, m.get())));
+        self.rasterize_band = Some(Drawing);
+        for (rows, part) in bands {
+            if vectorcraft_doc::cancel::is_cancelled() {
+                break;
+            }
+            (self.symbol_nodes, self.stack_work) = work;
+            #[cfg(test)]
+            if BAND_STACK_WORK.get() > 0 {
+                let _ = self.charge_stack_work(BAND_STACK_WORK.get());
+            }
+            // Cull against the whole image so band boundaries do not change which symbols enter the draw.
+            let image = self.rasterize_image(f, r, *part, Some(rect), paint);
+            (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = live;
+            let charge = (self.symbol_nodes.saturating_sub(work.0), self.stack_work.saturating_sub(work.1));
+            largest_charge = (largest_charge.0.max(charge.0), largest_charge.1.max(charge.1));
+            total_charge.0 += u128::from(charge.0);
+            total_charge.1 += u128::from(charge.1);
+            let extra_symbols = u128::from(self.band_extra_symbol_nodes) + total_charge.0 - u128::from(largest_charge.0);
+            let extra_stacks = u128::from(self.band_extra_stack_work) + total_charge.1 - u128::from(largest_charge.1);
+            if extra_symbols > u128::from(vectorcraft_doc::MAX_SYMBOL_NODES) || extra_stacks > u128::from(self.stack_budget) {
+                self.rasterize_band = Some(WorkDenied);
+            }
+            if !matches!(self.rasterize_band, Some(Drawing)) {
+                break;
+            }
+            let Some((pixels, cols, n)) = image else {
+                self.rasterize_band = Some(Rejected);
+                break;
+            };
+            let Some(out) = data.get_mut(rows.start * w * 4..rows.end * w * 4) else {
+                self.rasterize_band = Some(Rejected);
+                break;
+            };
+            let space = effects::PixelSpace { to_doc: space.to_doc * Affine::translate((0.0, rows.start as f64)), ..*space };
+            r.compose(out, w, rows.len(), &space, &pixels, cols, n, *part);
+        }
+        let rejection = self.rasterize_band.take().filter(|status| matches!(status, Rejected | WorkDenied));
+        let charged = if rejection.is_some() { (0, 0) } else { largest_charge };
+        (self.symbol_nodes, self.stack_work) = (work.0.saturating_add(charged.0), work.1.saturating_add(charged.1));
+        let extra_symbols = u64::try_from(total_charge.0 - u128::from(charged.0)).unwrap_or(u64::MAX);
+        let extra_stacks = u64::try_from(total_charge.1 - u128::from(charged.1)).unwrap_or(u64::MAX);
+        self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(extra_symbols);
+        self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(extra_stacks);
+        if let Some(rejection) = rejection {
+            (self.stats, self.image_left_out) = (stats, image_left_out);
+            crate::paint::restore_decode_failures(failures);
+            restore_band_work_fallbacks(work_fallbacks);
+            restore_rasterize_band_fallbacks(band_fallbacks);
+            crate::pattern::restore_tile_counts(tile_counts.0, tile_counts.1);
+            for (mark, before) in marks.into_iter().flatten() {
+                mark.set(before);
+            }
+            data.fill(0);
+            note_band_work_fallback(matches!(rejection, WorkDenied));
+            add_rasterize_band_fallbacks(1);
+            return false;
+        }
+        true
     }
 
     /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (Feather's clip).
@@ -1053,9 +1273,10 @@ impl Renderer {
     }
 
     /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly
-    /// when the region fits at full resolution, and `draw` applies `composite` (blend mode,
-    /// opacity). Otherwise the source is drawn into a bounded offscreen single-threaded context
-    /// covering `reach` (document space) plus the blur's spread, then composited back.
+    /// when the region fits at full resolution and the source fits within any Rasterize band. In
+    /// that case `draw` applies `composite` (blend mode, opacity). Otherwise the source is drawn into
+    /// a bounded offscreen single-threaded context covering `reach` (document space) plus the
+    /// blur's spread, then composited back.
     /// Destination clips and alpha masks belong outside this call so they keep full resolution.
     /// While dragging, an offscreen context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
     pub(super) fn with_filters(
@@ -1086,7 +1307,10 @@ impl Renderer {
             }
         }
         let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels) else { return };
-        if !f.mt && k == 1.0 {
+        // A mask or group crops its source to the context, so a filter reaching beyond a
+        // Rasterize band draws in the expanded region before compositing onto the band.
+        let band_source = self.rasterize_band.is_some() && device_reach.union(screen) != screen;
+        if !f.mt && k == 1.0 && !band_source {
             return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
         self.stats.view_sized += usize::from(k < 1.0);
@@ -1117,8 +1341,10 @@ impl Renderer {
         };
         let mut off = f.offscreen_context(w, h);
         let view = Affine::scale(k) * Affine::translate((-x0, -y0)) * f.view;
-        // Art is culled against, and long strokes outlined around, the offscreen's own area.
+        // Include the filter source in culling and outlining. A band also culls against the
+        // whole image so every band considers symbols in the same order.
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        let visible = if band_source { visible.union(f.visible) } else { visible };
         let shifted = Frame { mt: false, exact_pans: true, view, visible, px: f.px / k, ..*f };
         self.inside_layer(|r| draw(r, &mut off, &shifted, None));
         off.flush();

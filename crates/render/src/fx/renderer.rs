@@ -5,8 +5,9 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Kep
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key,
-    pan_margin, shade_filter, shadow_filter, silhouette,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi,
+    effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter, shadow_filter,
+    silhouette,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -113,7 +114,7 @@ impl Renderer {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
-        let (image, x, y, scale, moved, cropped, showed_still) = match hit {
+        let (image, x, y, scale, moved, cropped, showed_still, band_work_fallback) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -122,11 +123,12 @@ impl Renderer {
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
+                add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false)
+                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false, false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -186,9 +188,11 @@ impl Renderer {
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let decoded = crate::paint::decode_failures();
+                let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
                 let stills = crate::pattern::stills_in_draft();
+                let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
                 let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
@@ -258,19 +262,21 @@ impl Renderer {
                     moved,
                     failed,
                     lobe_fallback,
+                    rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     image_left_out,
                     contour_fallbacks,
                     stamp,
                 };
-                if !showed_still {
+                let band_work_fallback = band_work_fallbacks() != work_fallbacks;
+                if !showed_still && !band_work_fallback && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing)) {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);
                 }
-                (image, x0, y0, scale, moved, cropped, showed_still)
+                (image, x0, y0, scale, moved, cropped, showed_still, band_work_fallback)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
-        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still })
+        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still, band_work_fallback })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -279,6 +285,7 @@ impl Renderer {
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
         crate::pattern::note_still_in_draft(s.showed_still);
+        note_band_work_fallback(s.band_work_fallback);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
         ctx.set_transform(at);
@@ -740,6 +747,9 @@ impl Renderer {
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         self.symbol_nodes = used;
+        if !room {
+            self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+        }
         room
     }
 
