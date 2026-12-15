@@ -602,7 +602,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbarAdvanced",
         "Toolbar: Advanced / Basic",
         "",
-        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted, toggle between them; returns the new state",
+        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted, toggle between them; an open strip torn off the Tools panel whose group the new toolbar lacks closes; returns the new state",
     ),
     (
         "window.toolbarCompact",
@@ -614,7 +614,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.floatTools",
         "Float Tool Group",
         "",
-        "{tool: id, floating?: bool, toolbar?: name} float the toolbar group holding `tool` (in the current Basic or Advanced layout; with `toolbar`, in that toolbar made with New Toolbar) as its own strip of tool buttons (true), put it back in the toolbar (false) or toggle (omitted), as dragging or clicking a flyout's tear-off bar and the strip's × do; returns the new state",
+        "{tool: id, floating?: bool, toolbar?: name} float the toolbar group holding `tool` (in the current Basic or Advanced layout; with `toolbar`, in that toolbar made with New Toolbar) as its own strip of tool buttons (true), put it back in the toolbar (false) or toggle (omitted), as dragging or clicking a flyout's tear-off bar and the strip's × do; a new strip needs a group of several tools, and a strip that Edit Toolbar left open with one tool can still be put back; returns the new state",
     ),
     (
         "toolbar.show",
