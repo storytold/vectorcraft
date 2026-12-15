@@ -334,6 +334,184 @@ fn outline_stroke_reports_an_outline_failure_in_a_live_stroke_effect() {
 }
 
 #[test]
+fn outline_stroke_reports_a_live_outline_failure_before_transforming_art() {
+    for on_object in [true, false] {
+        let (mut s, id) = filled_path_with_complex_stroke();
+        s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
+        s.edit("Add Outline Stroke and Transform effects", |d, _| {
+            let appearance = &mut d.node_mut(id).unwrap().appearance;
+            let effects = if on_object { &mut appearance.effects } else { &mut appearance.stroke_mut().unwrap().effects };
+            effects.push(vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+            let scale = json!({"strokes": true, "scaleH": 200, "scaleV": 200});
+            effects.push(vectorcraft_render::effects::new_effect("distort.transform", &scale).unwrap());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_outlining_fails_without_changes(&mut s);
+
+        let before = s.doc().unwrap().doc.clone();
+        let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err();
+        assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+        let error = s.execute("object.expand", &json!({"fill": false})).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+        assert_eq!(s.doc().unwrap().doc, before);
+
+        // The same effects can outline a simple shape after the failure.
+        s.edit("Simplify the source path", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+            *path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+            Ok(())
+        })
+        .unwrap();
+        let outlined = outline(&mut s);
+        let mut draws_fill = false;
+        outlined.walk(&mut |n| draws_fill |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none())));
+        assert!(draws_fill);
+    }
+}
+
+#[test]
+fn expand_appearance_checks_transformed_symbol_art_before_adjusting_colors() {
+    let (mut s, _) = filled_path_with_complex_stroke();
+    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": 1})).unwrap();
+    let instance = NodeId(s.execute("symbol.new", &json!({"name": "Outlined"})).unwrap()["id"].as_u64().unwrap());
+    s.execute(
+        "effect.apply",
+        &json!({"ids": [instance.0], "effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200, "strokes": true}}),
+    )
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [instance.0], "effect": "adjust.hueSaturation", "params": {"hue": 45}})).unwrap();
+    let before = s.doc().unwrap();
+    let doc = before.doc.clone();
+    let undo = before.history.undo.len();
+    let selection = before.selection.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [instance.0]})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    let after = s.doc().unwrap();
+    assert_eq!(after.doc, doc);
+    assert_eq!(after.history.undo.len(), undo);
+    assert_eq!(after.selection, selection);
+
+    s.edit("Hide the symbol's live outline", |d, _| {
+        let mut member = None;
+        d.symbols.iter().find(|s| s.name == "Outlined").unwrap().art.walk(&mut |n| {
+            if n.appearance.stroke().is_some_and(|s| !s.effects.is_empty()) {
+                member = Some(n.id);
+            }
+        });
+        d.stored_node_mut(member.unwrap()).unwrap().appearance.stroke_mut().unwrap().effects[0].visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [instance.0]})).unwrap();
+    assert!(!matches!(s.doc().unwrap().doc.node(instance).unwrap().kind, NodeKind::SymbolInstance { .. }));
+}
+
+#[test]
+fn expand_appearance_checks_live_outlines_before_raster_replacement() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+    let before = s.doc().unwrap();
+    let doc = before.doc.clone();
+    let undo = before.history.undo.len();
+    let selection = before.selection.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    let after = s.doc().unwrap();
+    assert_eq!(after.doc, doc);
+    assert_eq!(after.history.undo.len(), undo);
+    assert_eq!(after.selection, selection);
+
+    s.execute("effect.setParams", &json!({"index": 0, "item": 1, "visible": false})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Image(_)));
+}
+
+#[test]
+fn expand_appearance_checks_live_outlines_in_halftone_art() {
+    for raster_parent in [false, true] {
+        let (mut s, id) = filled_path_with_complex_stroke();
+        s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": 1})).unwrap();
+        let sibling = translucent_rectangle(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0, sibling]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 6, "clip": false}})).unwrap();
+        let selected = if raster_parent {
+            let parent = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+            parent
+        } else {
+            group
+        };
+        let before = render(&s).pixels;
+        let doc = s.doc().unwrap().doc.clone();
+
+        let error = s.execute("effect.expandAppearance", &json!({"ids": [selected]})).unwrap_err();
+        assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+        assert_eq!(s.doc().unwrap().doc, doc);
+        assert!(render(&s).pixels == before);
+
+        s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": 1, "visible": false})).unwrap();
+        s.execute("effect.expandAppearance", &json!({"ids": [selected]})).unwrap();
+    }
+}
+
+#[test]
+fn expand_appearance_refuses_incomplete_pattern_renders() {
+    for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
+        let mut s = session();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 72, "height": 72})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Create four nested pattern tiles", |d, _| {
+            let pattern = |depth| Paint::Pattern { pattern: format!("Tile {depth}"), xf: craft_geom::Affine::IDENTITY };
+            let tile = Rect::new(0.0, 0.0, 12.0, 12.0);
+            for depth in (1..=4).rev() {
+                let paint = if depth == 4 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
+                let member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+                d.patterns.push(PatternDef::new(&format!("Tile {depth}"), vec![Arc::new(member)]));
+            }
+            d.node_mut(id).unwrap().appearance = Appearance::basic(pattern(1), Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
+        let before = s.doc().unwrap();
+        let doc = before.doc.clone();
+        let undo = before.history.undo.len();
+
+        let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err();
+
+        assert_eq!(error.to_string(), "Expand Appearance: the pattern nesting limit prevented a complete render", "{effect}");
+        let after = s.doc().unwrap();
+        assert_eq!(after.doc, doc);
+        assert_eq!(after.history.undo.len(), undo);
+
+        let other = s.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 24, "height": 24})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 2}, "item": null})).unwrap();
+        let result = s.execute("effect.expandAppearance", &json!({"ids": [id.0, other]})).unwrap();
+        assert_eq!(result["ids"], json!([other]));
+        assert_eq!(
+            result["warning"],
+            json!("Expand Appearance left some objects as they were because the pattern nesting limit prevented a complete render")
+        );
+        assert_eq!(s.doc().unwrap().doc.node(id), doc.node(id));
+
+        s.edit("Remove one level of pattern nesting", |d, _| {
+            d.node_mut(id).unwrap().appearance.fill_mut().unwrap().paint =
+                Paint::Pattern { pattern: "Tile 2".into(), xf: craft_geom::Affine::IDENTITY };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    }
+}
+
+#[test]
 fn outline_stroke_checks_a_live_stroke_effect_after_its_rectangle_effect() {
     let (mut s, id) = filled_path_with_complex_stroke();
     s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
@@ -540,6 +718,193 @@ fn flatten_transparency_reports_a_complex_stroke_only_on_its_output_page() {
 
 /// Flatten Transparency replaces the translucent rectangle and keeps the disjoint opaque path
 /// with its too-complex stroke intact.
+#[test]
+fn flatten_transparency_checks_the_failing_childs_output_page() {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rectangle = translucent_rectangle(&mut s);
+    s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, rectangle]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let rectangle_page = Rect::new(90.0, 90.0, 150.0, 150.0);
+    let complex_page = Rect::new(-20.0, -20.0, 20.0, 20.0);
+
+    for (opacity, strokes_to_outlines) in [(50, false), (100, true)] {
+        s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+
+        assert!(flatten_expanded_noting_in(doc, &options, &[rectangle_page]).is_ok(), "group opacity {opacity}");
+        let error = flatten_expanded_noting_in(doc, &options, &[complex_page]).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+}
+
+#[test]
+fn flatten_transparency_checks_failed_strokes_inside_their_clip() {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let rectangle = translucent_rectangle(&mut s);
+    s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [stroke.0, rectangle, clip]})).unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let page = Rect::new(-20.0, -20.0, 160.0, 160.0);
+
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+        let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+        flatten_expanded_noting_in(&s.doc().unwrap().doc, &options, &[page]).unwrap();
+    }
+
+    s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+    s.execute("object.move", &json!({"dx": -110, "dy": -110})).unwrap();
+    let error = flatten_expanded_noting_in(&s.doc().unwrap().doc, &FlattenOptions::default(), &[page]).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+}
+
+#[test]
+fn eps_keeps_a_fully_clipped_failed_stroke_outside_the_layer_blur() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [stroke.0, clip]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    translucent_rectangle(&mut s);
+    let layer = s.doc().unwrap().doc.layer_containing(stroke).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    s.execute("artboard.new", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap();
+    let export = json!({
+        "format": "eps", "useArtboards": true, "artboard": 1,
+        "previewFormat": "none", "thumbnails": false, "flattener": {"strokesToOutlines": true},
+    });
+
+    let result = s.execute("document.export", &export).unwrap();
+    assert!(!result["dataBase64"].as_str().unwrap().is_empty());
+
+    s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+    s.execute("object.move", &json!({"dx": -110, "dy": -110})).unwrap();
+    let mut export = export;
+    s.execute("artboard.new", &json!({"x": -20, "y": -20, "width": 40, "height": 40})).unwrap();
+    export["artboard"] = json!(2);
+    let error = s.execute("document.export", &export).unwrap_err();
+    assert!(error.to_string().contains(crate::cmd::pathops::OUTLINE_TOO_COMPLEX), "{error}");
+}
+
+#[test]
+fn eps_checks_the_failed_stroke_after_the_layer_transform() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let rectangle = translucent_rectangle(&mut s);
+    s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+    let layer = s.doc().unwrap().doc.layer_containing(stroke).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "distort.transform", "params": {"moveH": 120}})).unwrap();
+    s.execute("artboard.new", &json!({"x": 210, "y": 90, "width": 60, "height": 60})).unwrap();
+    s.execute("artboard.new", &json!({"x": 115, "y": -10, "width": 10, "height": 20})).unwrap();
+
+    for (opacity, strokes_to_outlines) in [(50, false), (100, true)] {
+        s.execute("transparency.set", &json!({"ids": [stroke.0], "opacity": opacity})).unwrap();
+        let export = |artboard| {
+            json!({
+                "format": "eps", "useArtboards": true, "artboard": artboard,
+                "previewFormat": "none", "thumbnails": false,
+                "flattener": {"strokesToOutlines": strokes_to_outlines},
+            })
+        };
+        let result = s.execute("document.export", &export(1)).unwrap();
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty());
+        let error = s.execute("document.export", &export(2)).unwrap_err();
+        assert!(error.to_string().contains(crate::cmd::pathops::OUTLINE_TOO_COMPLEX), "{error}");
+    }
+}
+
+#[test]
+fn eps_checks_each_translated_layer_copy_on_its_own_page() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let middle = translucent_rectangle(&mut s);
+    s.execute("transparency.set", &json!({"ids": [middle], "opacity": 100})).unwrap();
+    let layer = s.doc().unwrap().doc.layer_containing(stroke).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "distort.transform", "params": {"moveH": 400, "copies": 2}})).unwrap();
+    for (x, width) in [(90, 60), (-20, 40), (380, 40), (780, 40)] {
+        s.execute("artboard.new", &json!({"x": x, "y": -20, "width": width, "height": 170})).unwrap();
+    }
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        s.execute("transparency.set", &json!({"ids": [stroke.0], "opacity": opacity})).unwrap();
+        let export = |artboard| {
+            json!({
+                "format": "eps", "useArtboards": true, "artboard": artboard,
+                "previewFormat": "none", "thumbnails": false,
+                "flattener": {"strokesToOutlines": strokes_to_outlines},
+            })
+        };
+        let result = s.execute("document.export", &export(1)).unwrap();
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty());
+        for page in 2..=4 {
+            let error = s.execute("document.export", &export(page)).unwrap_err();
+            assert!(error.to_string().contains(crate::cmd::pathops::OUTLINE_TOO_COMPLEX), "page {page}: {error}");
+        }
+    }
+}
+
+#[test]
+fn flatten_transparency_keeps_per_stroke_reach_under_color_adjustments() {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let sibling = translucent_rectangle(&mut s);
+    s.execute("transparency.set", &json!({"ids": [sibling], "opacity": 100})).unwrap();
+    let layer = s.doc().unwrap().doc.layer_containing(stroke).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
+    let sibling_page = Rect::new(125.0, 95.0, 175.0, 145.0);
+    let stroke_page = Rect::new(15.0, -15.0, 45.0, 15.0);
+
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        s.execute("transparency.set", &json!({"ids": [stroke.0], "opacity": opacity})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+        flatten_expanded_noting_in(doc, &options, &[sibling_page]).unwrap();
+        let error = flatten_expanded_noting_in(doc, &options, &[stroke_page]).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+}
+
+#[test]
+fn flatten_transparency_checks_kept_strokes_in_the_ancestor_transform() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 120}})).unwrap();
+
+    assert_flatten_reports_stroke_on_effect_page(&s, stroke, group, true);
+}
+
+#[test]
+fn flatten_transparency_checks_strokes_casting_an_on_page_group_shadow() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow", "params": {"x": 120, "y": 0, "blur": 0}})).unwrap();
+
+    assert_flatten_reports_stroke_on_effect_page(&s, stroke, group, false);
+}
+
+fn assert_flatten_reports_stroke_on_effect_page(s: &Session, stroke: NodeId, group: u64, strokes_to_outlines: bool) {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    let doc = &s.doc().unwrap().doc;
+    let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+    let effect_page = Rect::new(115.0, -10.0, 125.0, 10.0);
+    let away_page = Rect::new(300.0, 300.0, 320.0, 320.0);
+    let group = doc.node(NodeId(group)).unwrap();
+    let stroke = doc.node(stroke).unwrap();
+    assert_eq!(vectorcraft_render::painted_bounds(doc, stroke).unwrap().intersect(effect_page).area(), 0.0);
+    assert!(vectorcraft_render::painted_bounds(doc, group).unwrap().intersect(effect_page).area() > 0.0);
+    assert!(flatten_expanded_noting_in(doc, &options, &[away_page]).is_ok());
+
+    let error = flatten_expanded_noting_in(doc, &options, &[effect_page]).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+}
+
 #[test]
 fn flatten_transparency_keeps_a_disjoint_path_with_a_complex_stroke() {
     let (mut s, id) = filled_path_with_complex_stroke();

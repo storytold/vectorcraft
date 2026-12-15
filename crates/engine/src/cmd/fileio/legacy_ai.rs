@@ -149,6 +149,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         if raster.strokes_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
         }
+        if raster.patterns_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        }
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
         }

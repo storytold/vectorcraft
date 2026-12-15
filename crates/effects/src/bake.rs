@@ -980,7 +980,7 @@ pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
-    bake_appearance_as(doc, n, Some(try_outline_region))
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(try_outline_region)))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:

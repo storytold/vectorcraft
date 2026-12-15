@@ -23,7 +23,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, Tex
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
-use super::effectcmd::{STROKE_TOO_COMPLEX, STROKES_LEFT};
+use super::effectcmd::{PATTERN_NESTING_LIMIT, PATTERNS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT};
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency};
@@ -565,8 +565,11 @@ enum AppearanceExpansion {
     NoWarning,
     /// The step's own warning.
     Warning(Value),
-    /// Nothing had its appearance expanded, because a stroke is too complex to outline.
-    StrokeTooComplex(EngineError),
+    /// The step left the selection unchanged and reported why.
+    Skipped {
+        error: EngineError,
+        warning: &'static str,
+    },
 }
 
 impl AppearanceExpansion {
@@ -574,7 +577,12 @@ impl AppearanceExpansion {
     fn run(s: &mut Session) -> Result<Self> {
         match run_raw(s, "effect.expandAppearance", &json!({})) {
             Ok(result) => Ok(result.get("warning").cloned().map_or(Self::NoWarning, Self::Warning)),
-            Err(e) if matches!(&e, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => Ok(Self::StrokeTooComplex(e)),
+            Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
+                Ok(Self::Skipped { error, warning: STROKES_LEFT })
+            }
+            Err(error) if matches!(&error, EngineError::Other(message) if message == PATTERN_NESTING_LIMIT) => {
+                Ok(Self::Skipped { error, warning: PATTERNS_LEFT })
+            }
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),
             Err(_) => Ok(Self::NoWarning),
@@ -584,7 +592,7 @@ impl AppearanceExpansion {
     /// Expand's error when no step changed anything.
     fn no_change_error(self) -> EngineError {
         match self {
-            Self::StrokeTooComplex(e) => e,
+            Self::Skipped { error, .. } => error,
             _ => EngineError::Other(NOTHING_TO_EXPAND.into()),
         }
     }
@@ -593,7 +601,7 @@ impl AppearanceExpansion {
     fn add_warning(self, result: &mut Value) {
         match self {
             Self::Warning(warning) => result["warning"] = warning,
-            Self::StrokeTooComplex(_) => result["warning"] = json!(STROKES_LEFT),
+            Self::Skipped { warning, .. } => result["warning"] = json!(warning),
             Self::NoWarning => {}
         }
     }

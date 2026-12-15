@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles};
+use super::analysis::{
+    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles,
+};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
@@ -22,6 +24,7 @@ pub(super) struct Plan {
     pub(super) transparent: Vec<NodeId>,
     /// The swatches of placed documents' files that the document has none of the name of.
     swatches: Vec<Swatch>,
+    output_regions: Option<Vec<Rect>>,
 }
 
 /// One group of overlapping objects with transparency and what replaces it.
@@ -124,10 +127,10 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     sc.alias_swatches = true;
     let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
         .iter()
-        .map(|n| {
-            let plain = sc.plain(n);
-            let error = sc.outline_error.take().filter(|_| !outside_output(&sc.doc, &plain, regions));
-            (plain, error)
+        .zip(roots)
+        .map(|(n, &id)| {
+            let plain = sc.plain_in(n, regions.map(|rs| OutlineOutput::new(rs, src, id)));
+            (plain, sc.outline_error.take())
         })
         .unzip();
     sc.prepare_patterns();
@@ -146,6 +149,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         work: vec![],
         transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
         swatches: vec![],
+        output_regions: regions.map(<[Rect]>::to_vec),
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -243,13 +247,8 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             });
         }
     }
-    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, regions)).collect();
+    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
     Ok(out)
-}
-
-/// Whether the object's painted bounds miss every output region.
-fn outside_output(doc: &Document, n: &Node, regions: Option<&[Rect]>) -> bool {
-    regions.is_some_and(|rs| vectorcraft_render::painted_bounds(doc, n).is_none_or(|b| rs.iter().all(|r| b.intersect(*r).area() == 0.0)))
 }
 
 /// What the outline and overprint options do to one object without transparency, found in one
@@ -258,8 +257,6 @@ pub(super) struct Kept {
     pub(super) id: NodeId,
     /// Whether the options change it.
     pub(super) changes: bool,
-    /// A failed stroke outline can be left in this object because it is outside the output.
-    off_page: bool,
     /// The type the text option outlines and the stroked paths the stroke option outlines, those
     /// that show and are not pieces of a compound path: what the Flattener Preview highlights.
     pub(super) shown_text: Vec<NodeId>,
@@ -294,11 +291,10 @@ struct At {
 
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
-    fn of(d: &Document, root: NodeId, o: &FlattenOptions, regions: Option<&[Rect]>) -> Kept {
-        let mut k = Kept { id: root, changes: false, off_page: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![] };
+    fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
+        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![] };
         if let Some(n) = d.node(root) {
             k.visit(n, o, At { shown: true, leaf: true, holder: None });
-            k.off_page = o.strokes_to_outlines && !k.steps.is_empty() && outside_output(d, n, regions);
         }
         k
     }
@@ -1430,7 +1426,7 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     }
     let brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
     for k in plan.work {
-        ids.push(outline_kept(d, &brushes, k, o)?);
+        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
@@ -1624,7 +1620,7 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// Do what [`Kept`] `k` found to its object of `d` (`brushes`: the document's brushes, for the
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped. → the id now standing for the object.
-fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions) -> Result<NodeId> {
+fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept, o: &FlattenOptions, regions: Option<&[Rect]>) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
     let dropping = !o.preserve_overprints;
@@ -1665,7 +1661,9 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
                 match try_outline_strokes_with_retry(d, brushes, l) {
                     Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
-                    Err(error) if d.is_visible(l.id) && !k.off_page => return Err(error),
+                    Err(error) if d.is_visible(l.id) && !regions.is_some_and(|rs| OutlineOutput::new(rs, d, l.id).misses(d, l)) => {
+                        return Err(error);
+                    }
                     // A shape hidden or outside the output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
                 }

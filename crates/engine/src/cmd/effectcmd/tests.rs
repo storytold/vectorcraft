@@ -1247,18 +1247,18 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
     assert!(pixels > 10_000, "a 100 pt square at 72 ppi: {pixels}");
 
-    let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, ..super::RasterBudget::new() };
     let rows = n.appearance.items.len();
     assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
-    let mut budget = super::RasterBudget { images: 10, pixels, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 10, pixels, ..super::RasterBudget::new() };
     let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
-    let mut budget = super::RasterBudget { images: 0, pixels, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 0, pixels, ..super::RasterBudget::new() };
     assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
 }
 
@@ -1277,14 +1277,14 @@ fn an_upper_fills_shadow_past_the_budget_leaves_the_object() {
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let n = d.node(id).cloned().unwrap();
     let images = d.images.len();
-    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
     let mut out = vec![];
     assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
     assert_eq!((budget.images, budget.pixels, budget.left), (1, super::MAX_RASTER_PIXELS, 1));
     assert_eq!(d.images.len(), images);
     assert!(out.is_empty());
 
-    let mut budget = super::RasterBudget { images: 2, pixels: super::MAX_RASTER_PIXELS, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 2, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
     let m = super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).expect("the object expands");
     assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 2));
     assert!(super::rasterfx::raster_fx(&m).is_empty());
@@ -1304,11 +1304,11 @@ fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
     assert!(!super::rasterfx::raster_fx(&n).is_empty(), "the group's fill has the shadow");
     let images = d.images.len();
     let mut out = vec![];
-    let mut budget = super::RasterBudget { images: 0, pixels: super::MAX_RASTER_PIXELS, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 0, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
     assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
     assert_eq!((budget.images, budget.left, d.images.len(), out.len()), (0, 1, images, 0));
 
-    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
     assert!(super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).is_some());
     assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 1));
     assert_eq!(out, [(g, 0)]);
@@ -1329,12 +1329,12 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
         let n = d.node(id).cloned().unwrap();
         let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
 
-        let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, left: 0, strokes_left: 0 };
+        let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, ..super::RasterBudget::new() };
         assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
-        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, left: 0, strokes_left: 0 };
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, ..super::RasterBudget::new() };
         assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
 
-        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, left: 0, strokes_left: 0 };
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, ..super::RasterBudget::new() };
         let before = d.images.len();
         assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
         assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
@@ -1368,7 +1368,7 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
         assert!(effects::outer_effects(&before).len() < before.appearance.effects.len(), "each copy carries the shadow");
         let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-        let mut budget = super::RasterBudget { images, pixels: u64::MAX, left: 0, strokes_left: 0 };
+        let mut budget = super::RasterBudget { images, pixels: u64::MAX, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, g, &[], &mut out, &mut budget);
         assert!(budget.left > 0, "{images}: a copy's shadow is left");
@@ -1412,7 +1412,7 @@ fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
         assert!(instances >= 2, "{images}: each copy's instance has the id and its random effect: {instances}");
         let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-        let mut budget = super::RasterBudget { images, pixels: u64::MAX, left: 0, strokes_left: 0 };
+        let mut budget = super::RasterBudget { images, pixels: u64::MAX, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, g, &[], &mut out, &mut budget);
         if images < 2 {
@@ -1456,7 +1456,7 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert!(effects::crop_marks_art(&before).is_some(), "the object has crop marks");
     let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-    let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, left: 0, strokes_left: 0 };
+    let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
     let mut out = vec![];
     super::expand_node(&mut d, id, &[], &mut out, &mut budget);
     assert!(budget.left > 0, "the shadow is left");
@@ -1521,7 +1521,7 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     ];
     t.type_path_paint = Some(Box::new(frame));
     let before = d.clone();
-    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, left: 0, strokes_left: 0 };
+    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
     let mut out = vec![];
     super::expand_node(&mut d, id, &[], &mut out, &mut raster);
     assert!(raster.left > 0, "the frame image exceeds the budget");

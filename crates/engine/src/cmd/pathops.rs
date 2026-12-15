@@ -12,7 +12,7 @@ use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{AnchorRef, Appearance, Document, Effect, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
+use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 
 use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
@@ -1787,29 +1787,6 @@ pub(crate) fn outlined_stroke(
     Ok(Some(n))
 }
 
-/// Check whether any visible live Outline Stroke failed on its input, even if part of it survived.
-fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_render::effects::GeomContext<'_>) -> Result<()> {
-    use vectorcraft_render::effects::{apply_geometry_with, merged_params, stroke::try_outline_region};
-
-    let mut outlines = effects.iter().enumerate().filter(|(_, e)| e.visible && e.id == "path.outlineStroke").peekable();
-    if outlines.peek().is_none() {
-        return Ok(());
-    }
-    let Some(bounds) = path.bounds() else { return Ok(()) };
-    for (i, effect) in outlines {
-        let input = if i == 0 { path.clone() } else { apply_geometry_with(&effects[..i], path, bounds, ctx) };
-        if input.is_empty() {
-            break;
-        }
-        let mut stroke = ctx.stroke.cloned().unwrap_or_else(|| StrokeLayer::new(vectorcraft_color::Paint::None, 1.0));
-        if let Some(width) = merged_params(&effect.id, &effect.params).get("width").and_then(Value::as_f64) {
-            stroke.width = width;
-        }
-        try_outline_region(&input, ctx.rule, &stroke).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
-    }
-    Ok(())
-}
-
 /// Path `source` with its visible strokes that have paint and positive width outlined in
 /// appearance order. Runs of fills stay on copies of the path, and each outlined stroke becomes
 /// its outline (or brush art), grouped when there are several.
@@ -1825,6 +1802,11 @@ fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_ren
 /// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
 /// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
+    vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source))
+        .map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?
+}
+
+fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
@@ -1837,12 +1819,6 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
     let reshaped = reshaped(d, source);
     let l = reshaped.as_ref().unwrap_or(source);
     let Some((path, rule)) = node_path(l) else { return Ok(None) };
-    if reshaped.is_some()
-        && let Some((original, _)) = node_path(source)
-    {
-        let ctx = GeomContext { doc: Some(d), ..GeomContext::of(source) };
-        check_live_outline(&source.appearance.effects, &original, &ctx)?;
-    }
     let ctx = GeomContext::of(l);
     // A fill belongs to the source path, whether open or closed. Converting its stroke
     // preserves that fill on a separate copy (including compound member geometry).
@@ -1872,7 +1848,6 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
                     Some(b) if has_geometry(&st.effects) => {
                         let ctx = ctx.item(item);
                         let (stroked, carry) = apply_geometry_carrying(&st.effects, &path, b, &ctx);
-                        check_live_outline(&st.effects, &path, &ctx)?;
                         // Its raster effects follow only the Transform effects that moved it.
                         carry.hide_skipped(&mut plain.effects);
                         stroked
