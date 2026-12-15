@@ -245,7 +245,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                     all.push(*k);
                 }
             }
-            joining.retain(|n| d.node(*n).is_some());
+            // A path a join selected stays so only while a subpath of it still carries selection: a
+            // later join can take that subpath on to another path.
+            joining.retain(|n| d.node(*n).is_some() && carriers.get(n).is_some_and(|c| !c.is_empty()));
         }
         if let Some((first, rest)) = joining.split_first() {
             // `add` clears what any change to the object selection clears; the rest are new ids.

@@ -1797,3 +1797,17 @@ fn selection_follows_only_the_subpath_that_carries_it() {
     assert!(!exists(&s, h) && exists(&s, a) && exists(&s, b), "{r}");
     assert_eq!(s.doc().unwrap().selection.objects, [a]);
 }
+
+#[test]
+fn a_path_whose_selected_subpath_moves_on_is_not_selected() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let q =
+        NodeId(s.execute("path.create", &json!({"anchors": [], "d": "M100 100 L100 200 L300 200 M0 500 L50 500"})).unwrap()["id"].as_u64().unwrap());
+    let r = line(&mut s, &[(200.0, 200.0), (200.0, 400.0)], false);
+    s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+    let out = s.execute(TRIM, &json!({"rect": [250, 90, 10, 120], "joinEnds": true})).unwrap();
+    assert_eq!(out["joined"], json!(2), "{out}");
+    assert!(!exists(&s, h) && exists(&s, q) && exists(&s, r), "{out}");
+    assert_eq!(s.doc().unwrap().selection.objects, [r]);
+}
