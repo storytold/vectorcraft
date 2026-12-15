@@ -16911,10 +16911,11 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
 proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
-outline and are fitted once. Each near-match lookup for a shape takes up to 50 million point comparisons. All
+outline and are fitted once. Each near-match lookup for a shape has a work budget of 50 million point comparisons. All
 near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
 per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
-element. The search leaves out glyphs it has yet to rank or compare when it runs out of comparisons.
+element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
+out glyphs it has yet to rank or compare when a budget runs out.
 
 The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
 preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
@@ -16928,8 +16929,8 @@ be looked up for near matches, including those with more than 8 contours. Retype
 fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
 and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
 reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
-The retry index has its own budget of 2 billion point comparisons, and each lookup in one font takes at most 50
-million. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
+The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
+million, counted the same way. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
 highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
 above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
 
@@ -16938,7 +16939,8 @@ parts of the original selection that together cover it, with each shape in one p
 same part as nearby shapes that Retype recognized. For outlines, select the shapes of one part at a time. Retype reads a
 whole image, so for an image make a copy for each part and crop it (Crop Image or `object.cropImage` with a `rect`) so
 that the crops do not overlap and no letter is cut, then select one cropped copy at a time and delete the copies when
-done. Before cropping a linked image that shows its stored preview, update its link or relink it to a readable file.
+done. If the image has a color mask that takes its colors from the edges or corners, leave background along the edges
+and corners of each crop, because the mask picks its colors again from the cropped pixels. Before cropping a linked image that shows its stored preview, update its link or relink it to a readable file.
 
 For the main near-match search, Retype indexes at most 1,024 distinct near keys per command. It collects keys from
 outlines and image letters separately, taking whole shapes in piece order before runs of compound path groups. If
