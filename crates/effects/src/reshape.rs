@@ -13,6 +13,7 @@
 //! them ([`image_rows`]): Outline Object follows the outline of the image's opaque area
 //! ([`opaque_area`]).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,9 +392,76 @@ pub struct InstanceRowEffects {
 impl InstanceRowEffects {
     /// Add the inherited effects to a piece of art produced during outlining.
     pub fn apply_to_art(&self, doc: &Document, art: &mut Node) {
-        if let Some(symbol) = &self.symbol {
-            add_row_effects(Some(doc), symbol, art, &self.fill, &self.stroke, true);
+        apply_rows(art, self, RowTransfer { doc: Some(doc), live: true, print: None });
+    }
+}
+
+type ReserveArtwork<'a> = &'a dyn Fn(usize) -> bool;
+
+/// Row-effect transfers that share symbol reachability across print placements.
+pub struct InstanceEffectTransfer<'a> {
+    symbols: &'a SymbolBoxes<'a>,
+    remaining: &'a Cell<usize>,
+    recursive: RefCell<HashMap<String, HashMap<String, bool>>>,
+}
+
+impl<'a> InstanceEffectTransfer<'a> {
+    pub fn new(symbols: &'a SymbolBoxes<'a>, remaining: &'a Cell<usize>) -> Self {
+        Self { symbols, remaining, recursive: RefCell::new(HashMap::new()) }
+    }
+
+    /// Transfer an instance's active effects using the print artwork budget.
+    pub fn transfer_instance(&self, n: &Node, art: &mut Node, reserve: ReserveArtwork<'_>) -> Option<InstanceRowEffects> {
+        add_instance_rows(n, art, self.print_transfer(reserve))
+    }
+
+    /// Transfer the containing instance's effects to its outlined inline artwork.
+    pub fn transfer_inline(&self, rows: &InstanceRowEffects, art: &mut Node, reserve: ReserveArtwork<'_>) -> bool {
+        apply_rows(art, rows, self.print_transfer(reserve))
+    }
+
+    fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>) -> RowTransfer<'b> {
+        RowTransfer { doc: Some(self.symbols.document()), live: true, print: Some((self, reserve)) }
+    }
+
+    fn places_symbol(&self, from: &str, to: &str, reserve: ReserveArtwork<'_>) -> Option<bool> {
+        if let Some(&recursive) = self.recursive.borrow().get(from).and_then(|targets| targets.get(to)) {
+            return Some(recursive);
         }
+        let recursive = self.scan_dependencies(from, to, reserve)?;
+        self.recursive.borrow_mut().entry(from.to_string()).or_default().insert(to.to_string(), recursive);
+        Some(recursive)
+    }
+
+    fn scan_dependencies(&self, from: &str, to: &str, reserve: ReserveArtwork<'_>) -> Option<bool> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let mut pending = vec![from];
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !reserve(0) {
+                return None;
+            }
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(definition) = self.symbols.symbol(name) else { continue };
+            if let Break(result) = definition.art.try_walk(&mut |node| {
+                if !reserve(0) {
+                    return Break(None);
+                }
+                if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                    if symbol == to {
+                        return Break(Some(true));
+                    }
+                    pending.push(symbol);
+                }
+                Continue(())
+            }) {
+                return result;
+            }
+        }
+        Some(false)
     }
 }
 
@@ -410,26 +478,52 @@ impl InstanceRowEffects {
 /// appearance, so the effects never pass round a symbol that holds itself. Without `doc`, no
 /// instance in the art takes them.
 pub fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) -> InstanceRowEffects {
-    add_instance_rows(doc, n, art, true)
+    add_instance_rows(n, art, RowTransfer { doc, live: true, print: None }).unwrap_or_default()
 }
 
 /// [`add_instance_row_effects`] for Direct Selection's parts of a symbol instance's art: live
 /// objects (blends, envelopes, repeats) are left as they are, without the effects, so that every
 /// object keeps its place in the art and the child indices that pick a part still lead to it.
 pub fn add_instance_row_effects_to_parts(doc: Option<&Document>, n: &Node, art: &mut Node) {
-    add_instance_rows(doc, n, art, false);
+    add_instance_rows(n, art, RowTransfer { doc, live: false, print: None });
+}
+
+#[derive(Clone, Copy)]
+struct RowTransfer<'a> {
+    doc: Option<&'a Document>,
+    live: bool,
+    print: Option<(&'a InstanceEffectTransfer<'a>, ReserveArtwork<'a>)>,
 }
 
 /// [`add_instance_row_effects`], evaluating live objects in the art only with `live`.
-fn add_instance_rows(doc: Option<&Document>, n: &Node, art: &mut Node, live: bool) -> InstanceRowEffects {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return InstanceRowEffects::default() };
+fn add_instance_rows(n: &Node, art: &mut Node, transfer: RowTransfer<'_>) -> Option<InstanceRowEffects> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(InstanceRowEffects::default()) };
     let fill = active_fill(n).map_or(vec![], |f| row_effects_of(&f.effects));
     let stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
-    if !fill.is_empty() || !stroke.is_empty() {
-        add_row_effects(doc, symbol, art, &fill, &stroke, live);
-        return InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke };
+    if fill.is_empty() && stroke.is_empty() {
+        return Some(InstanceRowEffects::default());
     }
-    InstanceRowEffects::default()
+    let rows = InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke };
+    add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer).then_some(rows)
+}
+
+fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'_>) -> bool {
+    rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer))
+}
+
+fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
+    let Some((cache, reserve)) = transfer.print else { return Some(evaluated(transfer.doc, n)) };
+    let refused = Cell::new(false);
+    let charge = |nodes| {
+        let accepted = !refused.get() && reserve(nodes);
+        refused.set(!accepted);
+        accepted
+    };
+    let art = vectorcraft_doc::live::expand_deep_hooks(
+        n,
+        Hooks { outline: Some(&outline_text), symbols: transfer.doc, reserve: Some(&charge), remaining: Some(cache.remaining), ..Default::default() },
+    );
+    (!refused.get()).then_some(art)
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -451,22 +545,30 @@ fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String
 /// [`add_instance_row_effects`] of `fill` and `stroke` to `n` and the art in it, the art of an
 /// instance of the symbol named `outer`. Without `live`, live objects are left as they are
 /// ([`add_instance_row_effects_to_parts`]).
-fn add_row_effects(doc: Option<&Document>, outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect], live: bool) {
+fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect], transfer: RowTransfer<'_>) -> bool {
+    if !transfer.print.is_none_or(|(_, reserve)| reserve(0)) {
+        return false;
+    }
     match &n.kind {
-        NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return,
+        NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return true,
         NodeKind::SymbolInstance { symbol, .. } => {
-            if let Some(d) = doc
-                && !places_symbol(d, symbol, outer, &mut HashSet::new())
-            {
+            let allowed = if let Some((cache, reserve)) = transfer.print {
+                let Some(recursive) = cache.places_symbol(symbol, outer, reserve) else { return false };
+                !recursive
+            } else {
+                transfer.doc.is_some_and(|doc| !places_symbol(doc, symbol, outer, &mut HashSet::new()))
+            };
+            if allowed {
                 add_to_instance(n, fill, stroke);
             }
-            return;
+            return true;
         }
         _ if vectorcraft_doc::live::is_live(n) => {
-            if !live {
-                return;
+            if !transfer.live {
+                return true;
             }
-            *n = evaluated(doc, n);
+            let Some(art) = evaluate_row_art(n, transfer) else { return false };
+            *n = art;
         }
         _ => {}
     }
@@ -481,15 +583,15 @@ fn add_row_effects(doc: Option<&Document>, outer: &str, n: &mut Node, fill: &[Ef
     }
     // A compound path paints its members with its own fills and strokes.
     if matches!(n.kind, NodeKind::Compound { .. }) {
-        return;
+        return true;
     }
     // A clip group's first member is its clipping path, whatever its kind.
     let clips = n.clips();
-    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        if !(clips && i == 0) {
-            add_row_effects(doc, outer, Arc::make_mut(c), fill, stroke, live);
-        }
-    }
+    n.children_mut()
+        .into_iter()
+        .flatten()
+        .skip(usize::from(clips))
+        .all(|c| (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, transfer))
 }
 
 /// Add `fill` to the effects of symbol instance `n`'s active fill and `stroke` to those of its
@@ -4337,5 +4439,36 @@ mod review11_marks {
         assert!(actual.unwrap().width() < 200.0);
         let empty = Node::group(NodeId(4), vec![]);
         assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+    }
+}
+
+#[cfg(test)]
+mod row_effect_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn instance_effect_transfer_reuses_dependency_results_and_retries_interrupted_scans() {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, target) in [("First", "Second"), ("Second", "First")] {
+            let art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: target.into(), xf: Affine::IDENTITY });
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let symbols = doc.symbol_boxes().quick();
+        let remaining = Cell::new(0);
+        let transfer = InstanceEffectTransfer::new(&symbols, &remaining);
+        for (target, reaches) in [("Second", true), ("Missing", false)] {
+            assert_eq!(transfer.places_symbol("First", target, &|_| false), None);
+            let visited = Cell::new(0);
+            let reserve = |_| {
+                visited.set(visited.get() + 1);
+                true
+            };
+            assert_eq!(transfer.places_symbol("First", target, &reserve), Some(reaches));
+            assert!(visited.get() > 0);
+            visited.set(0);
+            assert_eq!(transfer.places_symbol("First", target, &reserve), Some(reaches));
+            assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
+        }
+        assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
     }
 }

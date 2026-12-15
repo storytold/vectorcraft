@@ -827,7 +827,9 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
-    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return content.iter().map(|c| (**c).clone()).collect() };
+    // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
+    let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
+    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return members.map(|c| (**c).clone()).collect() };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
@@ -841,7 +843,7 @@ pub(super) fn expand_envelope(
         depth: 0,
         type_outlines: false,
     };
-    content.iter().map(|c| map_node(c, &w)).collect()
+    members.map(|c| map_node(c, &w)).collect()
 }
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).

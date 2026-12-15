@@ -31,6 +31,10 @@ pub struct Hooks<'a> {
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
+    /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
+    pub reserve: Option<&'a dyn Fn(usize) -> bool>,
+    /// The balance used by `reserve`, when available without charging it.
+    pub remaining: Option<&'a std::cell::Cell<usize>>,
 }
 
 impl<'a> From<Outliner<'a>> for Hooks<'a> {
@@ -459,15 +463,82 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 /// [`expand_live_with`] with everything an envelope can ask of the crates above (see [`Hooks`]).
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     let _generating = Generating::enter();
-    match &n.kind {
-        NodeKind::Blend { children, spec } => blend_expand(children, spec),
+    let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
+    if !reserve(0) {
+        return vec![];
+    }
+    let art = match &n.kind {
+        NodeKind::Blend { children, spec } => {
+            if let Some(charge) = hooks.reserve
+                && !charge(blend_cost(children, spec))
+            {
+                return vec![];
+            }
+            return blend_expand(children, spec);
+        }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
-        NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
-        NodeKind::Repeat(r) => r.expand(hooks.symbols),
+        NodeKind::Mesh(m) => {
+            const SUBDIVISION: usize = 8;
+            if let Some(remaining) = hooks.remaining.filter(|_| hooks.reserve.is_some() && m.is_valid()) {
+                let patches = m.rows as usize * m.cols as usize;
+                let upper = patches * m.subdivision(SUBDIVISION).pow(2);
+                let remaining = remaining.get();
+                if upper <= remaining {
+                    return if reserve(upper) { mesh_quad_nodes(m, SUBDIVISION) } else { vec![] };
+                }
+                if patches > remaining && !reserve(patches) {
+                    return vec![];
+                }
+                // Patches can merge quads. Charge the actual output when the bound would refuse it.
+            }
+            mesh_quad_nodes(m, SUBDIVISION)
+        }
+        NodeKind::Repeat(r) => {
+            let Some(charge) = hooks.reserve else { return r.expand(hooks.symbols) };
+            let transforms = r.transforms(hooks.symbols);
+            let cost = if transforms.is_empty() {
+                0
+            } else {
+                let copy = 1 + r.repeated().iter().map(|n| n.count_with_masks()).sum::<usize>();
+                let clip = match (&r.kind, r.boundary()) {
+                    (crate::RepeatKind::Repeater(grid), Some(boundary)) if grid.clipped => 1 + boundary.count_with_masks(),
+                    _ => 0,
+                };
+                copy.saturating_mul(transforms.len()).saturating_add(clip)
+            };
+            return if charge(cost) { r.expand_transforms(transforms) } else { vec![] };
+        }
         NodeKind::PlacedDocument(p) => p.art(n),
         NodeKind::Intertwine { children } => crate::intertwine::expand(children),
         NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
-        _ => vec![n.clone()],
+        _ => return vec![n.clone()],
+    };
+    if hooks.reserve.is_none() || reserve(art.iter().map(Node::count_with_masks).sum()) { art } else { vec![] }
+}
+
+/// Reserve all key copies and bound the size of each interpolated step before preparing the pairs.
+fn blend_cost(keys: &[Arc<Node>], spec: &crate::BlendSpec) -> usize {
+    let keys_cost = keys.iter().map(|k| k.count_with_masks()).sum::<usize>();
+    keys.windows(2)
+        .zip(crate::blend::blend_steps(keys, spec))
+        .filter(|(_, steps)| *steps != 0)
+        .fold(keys_cost, |total, (pair, steps)| total.saturating_add(steps.saturating_mul(blend_step_cost(&pair[0], &pair[1]))))
+}
+
+fn blend_step_cost(a: &Node, b: &Node) -> usize {
+    match (&a.kind, &b.kind) {
+        // Paired groups may retain members from both keys.
+        (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
+            let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
+            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| n.count_with_masks()).sum::<usize>();
+            1 + paired + rest
+        }
+        // Compound interpolation can split the contours into individual members.
+        (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
+            let contours = |nodes: &[Arc<Node>]| nodes.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
+            1 + contours(a).max(contours(b))
+        }
+        _ => a.count_with_masks().max(b.count_with_masks()),
     }
 }
 
@@ -528,6 +599,9 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     };
     if let Some(ch) = out.children_mut() {
         for c in ch.iter_mut() {
+            if !hooks.reserve.is_none_or(|reserve| reserve(0)) {
+                break;
+            }
             // A distorted image with fills, strokes or effects of its own stays an image: whoever
             // draws the art draws it with them, as it draws a distorted image anywhere else.
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
@@ -622,4 +696,93 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
         });
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_mesh_charges_the_bound_only_when_it_fits() {
+        let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
+        let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
+        let patches = 2;
+        let upper = patches * mesh.subdivision(8).pow(2);
+        let node = Node::new(NodeId(1), NodeKind::Mesh(mesh));
+        let exact = expand_live(&node).len();
+        let expand = |budget: usize| {
+            let remaining = std::cell::Cell::new(budget);
+            let offered = std::cell::Cell::new(0);
+            let reserve = |nodes| {
+                offered.set(offered.get() + nodes);
+                remaining.get().checked_sub(nodes).is_some_and(|left| {
+                    remaining.set(left);
+                    true
+                })
+            };
+            let art = expand_live_hooks(&node, Hooks { reserve: Some(&reserve), remaining: Some(&remaining), ..Default::default() });
+            (art.len(), offered.get())
+        };
+        assert_eq!(
+            [expand(upper), expand(exact), expand(exact - 1), expand(patches - 1)],
+            [(exact, upper), (exact, exact), (0, exact), (0, patches)]
+        );
+    }
+
+    #[test]
+    fn print_envelope_skips_hidden_direct_content_and_keeps_group_geometry() {
+        let shape = |id, size, visible| {
+            let mut node = Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+            node.visible = visible;
+            Arc::new(node)
+        };
+        let group = Node::group(NodeId(4), vec![shape(1, 10.0, true), shape(2, 20.0, false)]);
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![shape(3, 30.0, false), Arc::new(group)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 35.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 100.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let ordinary = expand_live(&envelope);
+        let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
+        assert_eq!(actual, ordinary[1..]);
+    }
+
+    #[test]
+    fn repeat_and_blend_charge_before_copying_and_stop_on_refusal() {
+        let mut key = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut mask = crate::OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        mask.linked = false;
+        let mask_art = Arc::clone(&mask.art);
+        key.extras_mut().mask = Some(Box::new(mask));
+        let key = Arc::new(key);
+        let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(vec![key.clone()], 2.0, 2.0));
+        let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(3), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![key.clone(), key], spec: Box::new(spec) };
+        for kind in [repeat, blend] {
+            let node = Node::new(NodeId(3), kind);
+            let charged = std::cell::Cell::new(0);
+            let references = Arc::strong_count(&mask_art);
+            let reserve = |nodes| {
+                assert_eq!(Arc::strong_count(&mask_art), references, "reserve before copying the keys or source");
+                charged.set(charged.get() + nodes);
+                nodes == 0
+            };
+            assert!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }).is_empty());
+            let generated = expand_live(&node).iter().map(Node::count_with_masks).sum::<usize>();
+            assert!(generated > 0 && generated <= charged.get());
+        }
+    }
 }

@@ -4,6 +4,7 @@
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ pub(crate) fn prepare_noting(
     Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
 }
 
-/// Shared limit on the symbol art a print job can copy for character overprint simulation.
+/// Shared limit on artwork copied or generated while outlining simulated character overprints.
 const MAX_CHARACTER_OUTLINE_WORK: usize = 100_000;
 
 /// The flattener needs the simulated glyphs' blend on their drawn paths. Ordinary vector PDF
@@ -90,13 +91,15 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
     }
     let symbols = doc.symbol_boxes().quick();
     let inline_bounds = doc.inline_bounds();
+    let remaining = Cell::new(remaining);
     let mut pass = CharacterOutlines {
         cmd,
         doc,
         white: DiscardWhite::of(doc),
         symbols: &symbols,
         inline_bounds: &inline_bounds,
-        remaining,
+        remaining: &remaining,
+        row_effects: effects::InstanceEffectTransfer::new(&symbols, &remaining),
         reaches: HashMap::new(),
     };
     let placed = pass.run()?;
@@ -159,7 +162,8 @@ struct CharacterOutlines<'a> {
     white: DiscardWhite,
     symbols: &'a SymbolBoxes<'a>,
     inline_bounds: &'a InlineBounds<'a>,
-    remaining: usize,
+    remaining: &'a Cell<usize>,
+    row_effects: effects::InstanceEffectTransfer<'a>,
     reaches: HashMap<(&'a str, usize, u32, CharacterScan), bool>,
 }
 
@@ -312,7 +316,6 @@ impl<'a> CharacterOutlines<'a> {
 
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
     fn charge_copy(&mut self, art: &Node) -> Result<()> {
-        cancel::check()?;
         self.charge(1)?;
         if let Some(mask) = &art.extras().mask {
             self.charge_copy(&mask.art)?;
@@ -323,9 +326,15 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn charge(&mut self, nodes: usize) -> Result<()> {
-        self.remaining = self.remaining.checked_sub(nodes).ok_or_else(|| self.artwork_limit())?;
+    fn charge(&self, nodes: usize) -> Result<()> {
+        cancel::check()?;
+        let remaining = self.remaining.get().checked_sub(nodes).ok_or_else(|| self.artwork_limit())?;
+        self.remaining.set(remaining);
         Ok(())
+    }
+
+    fn row_effect_error(&self) -> EngineError {
+        if cancel::is_cancelled() { EngineError::Cancelled } else { self.artwork_limit() }
     }
 
     fn artwork_limit(&self) -> EngineError {
@@ -361,7 +370,9 @@ impl<'a> CharacterOutlines<'a> {
                 let mut placed = art.clone();
                 placed.visible = true;
                 placed.transform(xf, true);
-                rows.apply_to_art(self.doc, &mut placed);
+                if !self.row_effects.transfer_inline(rows, &mut placed, &|nodes| self.charge(nodes).is_ok()) {
+                    return Err(self.row_effect_error());
+                }
                 let mut placed = Arc::new(placed);
                 self.outline(&mut placed, OutlineDepth { clip_groups: None, ..depth }, inline_depth + 1, rows)?;
                 Ok::<_, EngineError>(Some(placed))
@@ -431,7 +442,8 @@ impl<'a> CharacterOutlines<'a> {
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }
-        let rows = effects::add_instance_row_effects(Some(self.doc), node, &mut placed);
+        let rows =
+            self.row_effects.transfer_instance(node, &mut placed, &|nodes| self.charge(nodes).is_ok()).ok_or_else(|| self.row_effect_error())?;
         let mut placed = Arc::new(placed);
         // Resolve identities after the placement's mutations. A clipping text split can shift
         // child indices while keeping the original Arc of each child it visits.

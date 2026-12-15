@@ -93,10 +93,11 @@ pub use raster::{
     staged_effects, without_geometry,
 };
 pub use reshape::{
-    InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels,
-    geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
-    has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects,
-    outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves, reshape, separate_type_clip, try_separate_type_clip,
+    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, expand_outlined,
+    follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
+    has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
+    needs_outline, outer_effects, outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves, reshape,
+    separate_type_clip, try_separate_type_clip,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

@@ -1351,3 +1351,75 @@ fn simulated_character_outlines_skip_layout_for_unrelated_inline_references() {
     assert_eq!(started, 0, "unrelated inline references need no layout in preflight");
     assert!(doc == before);
 }
+
+#[test]
+fn simulated_character_outlines_budget_row_effect_expansion() {
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec};
+
+    let fixture = |side, effects, inline, hidden: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(0.0, 0.0, 4.0, 4.0));
+        let mut spec = RepeatSpec::grid(vec![Arc::new(chip)], 2.0, 2.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (side, side);
+        }
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        repeat.visible = !hidden;
+        let glyph = text(&mut doc, true, &[]);
+        let art = if inline {
+            let root = if hidden { Node::group(doc.alloc_id(), vec![Arc::new(repeat)]) } else { repeat };
+            define(&mut doc, "Repeat", root);
+            text(&mut doc, true, &["Repeat"])
+        } else {
+            Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(repeat)])
+        };
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        if effects {
+            placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            placed.appearance.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        }
+        define(&mut doc, "Placement", placed);
+        let carrier = text(&mut doc, true, &["Placement"]);
+        insert(&mut doc, carrier);
+        vectorcraft_pdf::printed_document(&doc, &settings(json!({"advanced": {"overprints": "simulate"}}))).into_owned()
+    };
+
+    for inline in [false, true] {
+        let mut doc = fixture(500, true, inline, false);
+        let original = doc.clone();
+        let result = outline_simulated_characters("file.print", &mut doc, 100_000);
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "inline: {inline}");
+        assert!(doc == original, "a refused print leaves the artwork intact");
+
+        let mut hidden = fixture(500, true, inline, true);
+        outline_simulated_characters("file.print", &mut hidden, 20).unwrap();
+        let mut preserved = false;
+        hidden.layers[0].walk(&mut |node| preserved |= !node.visible && matches!(node.kind, NodeKind::Repeat(_)));
+        assert!(preserved, "hidden Repeat stays live with row effects active");
+
+        let mut small = fixture(2, true, inline, false);
+        let mut combined = small.clone();
+        let carrier = combined.layers[0].children().unwrap()[0].clone();
+        let copy = combined.reid(&carrier);
+        insert(&mut combined, copy);
+        let result = outline_simulated_characters("file.print", &mut combined, 20);
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "both placements share the budget");
+
+        outline_simulated_characters("file.print", &mut small, 20).unwrap();
+        let mut painted = 0;
+        small.layers[0].walk(&mut |node| {
+            if node.name.as_deref() == Some("Chip") {
+                assert_eq!(node.appearance.fill().unwrap().effects[0].id, "distort.transform");
+                painted += 1;
+            }
+        });
+        assert_eq!(painted, 4);
+
+        let mut plain = fixture(500, false, inline, false);
+        outline_simulated_characters("file.print", &mut plain, 10).unwrap();
+        let mut live = false;
+        plain.layers[0].walk(&mut |node| live |= matches!(node.kind, NodeKind::Repeat(_)));
+        assert!(live, "without effects to transfer the Repeat stays live");
+    }
+}

@@ -1422,7 +1422,7 @@ impl GradientMesh {
 
     /// The quads per patch side [`Self::quads`] cuts at when `n` is asked: 1 to 64, and coarser
     /// where the patches at `n` would pass [`Self::MAX_QUADS`] (a quad per patch is the least).
-    fn subdivision(&self, n: usize) -> usize {
+    pub(super) fn subdivision(&self, n: usize) -> usize {
         n.clamp(1, 64).min(((Self::MAX_QUADS / self.patches().max(1)) as f64).sqrt() as usize).max(1)
     }
 
