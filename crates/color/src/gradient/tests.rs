@@ -1544,3 +1544,70 @@ fn diamond_pixels_follow_the_squares() {
     assert_eq!(px[5 + 2], px[3 * 5 + 2]);
     assert_eq!(px[2 * 5 + 1], px[5 + 2]);
 }
+
+#[test]
+fn spans_keep_copied_ink_links_but_not_derived_colors() {
+    let mut ink = GradientStop::new(0.5, Color::cmyk(0.8, 0.1, 0.4, 0.0));
+    ink.swatch = Some("Ink".into());
+    ink.tint = 0.7;
+    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), ink.clone(), GradientStop::new(1.0, Color::WHITE)]);
+    for (from, to) in [(0.0, 1.0), (1.0, 0.0), (0.5, 1.0), (0.0, 0.5), (0.5, 0.5)] {
+        let span = g.span(from, to);
+        let linked: Vec<_> = span.stops.iter().filter(|s| s.swatch.is_some()).collect();
+        assert!(!linked.is_empty(), "the copied stop retains its link: {from}..{to}");
+        assert!(linked.iter().all(|s| s.swatch == ink.swatch && s.tint == ink.tint));
+        assert!(linked.iter().all(|s| s.color.to_rgb().iter().zip(ink.color.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-4)));
+        for t in [0.0, 0.25, 0.75, 1.0] {
+            let a: [f32; 3] = span.sample(t).0.to_rgb();
+            let b = g.sample(from + (to - from) * t).0.to_rgb();
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4), "slicing preserves the displayed curve");
+        }
+    }
+    let mut coincident = g.clone();
+    let mut other_ink = ink.clone();
+    other_ink.swatch = Some("Other ink".into());
+    coincident.stops.insert(2, other_ink);
+    let span = coincident.span(0.0, 1.0);
+    let names: Vec<_> = span.stops.iter().filter_map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(names, vec!["Ink", "Other ink"], "coincident stops keep separate source identities");
+    let derived = g.span(0.1, 0.4);
+    assert!(!derived.stops.is_empty(), "a sampled span must contain paint");
+    assert!(derived.stops.iter().all(|s| s.swatch.is_none()), "sampled colors have no source link");
+    let empty = Gradient::new(GradientKind::Linear, vec![]).span(0.2, 0.8);
+    assert!(!empty.stops.is_empty(), "an empty source still produces a constant fallback span");
+    assert!(empty.stops.iter().all(|s| s.swatch.is_none()));
+}
+
+#[test]
+fn indexed_ramps_keep_the_first_matching_span() {
+    for offsets in [
+        [0.0, 0.6, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NAN, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NEG_INFINITY, 0.3, 0.6, f32::INFINITY, 0.9, 0.8, 1.0],
+    ] {
+        let stops: Vec<_> = offsets.iter().enumerate().map(|(i, t)| (*t, [i as f32 / 8.0, 1.0])).collect();
+        let ramp = Ramp::from_stops(stops.clone());
+        for t in [-1.0, 0.0, 0.2, 0.6, 0.60001, 0.8, 0.9, 1.0, 2.0, f32::NAN] {
+            let expected = if t.partial_cmp(&stops[0].0) != Some(std::cmp::Ordering::Greater) {
+                stops[0].1
+            } else if let Some(w) = stops.windows(2).find(|w| t <= w[1].0) {
+                let ((a, ca), (b, cb)) = (w[0], w[1]);
+                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+                std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u)
+            } else {
+                stops.last().unwrap().1
+            };
+            let actual = ramp.at(t);
+            for k in 0..expected.len() {
+                assert!(actual[k] == expected[k] || (actual[k].is_nan() && expected[k].is_nan()), "at {t}, channel {k}");
+            }
+        }
+    }
+    assert_eq!(Ramp::<4>::from_stops(vec![]).at(0.5), [0.0; 4]);
+    let single = Ramp::from_stops(vec![(0.5, [0.3, 0.7])]);
+    assert_eq!(single.at(2.0), single.at(-1.0));
+    let many = Ramp::from_stops((0..16000).map(|i| (i as f32 / 15999.0, [i as f32, 1.0])).collect());
+    RAMP_COMPARISONS.with(|n| n.set(0));
+    assert!(many.at(0.999)[0] > many.at(0.5)[0]);
+    assert!(RAMP_COMPARISONS.with(std::cell::Cell::get) < 40, "span lookup is logarithmic");
+}

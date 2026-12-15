@@ -29,21 +29,28 @@ struct Owner {
     document: (u64, u64),
     selection: Weak<Selection>,
     marked: bool,
+    /// What the interaction previewed after this preview ran: nothing when it failed.
+    preview: Option<Box<(String, Value)>>,
 }
 
 impl LivePreview {
-    /// Whether the active document's interaction is the one this preview ran in.
-    fn owns(&self, app: &VectorcraftApp) -> bool {
+    /// Whether the active document's interaction is the one this preview ran in, no panel's drag has taken it over, and
+    /// it still previews what this preview left there, or nothing (this preview failed, or a command from outside the
+    /// dialog took it off). Another edit that previews in the same interaction owns it from then on.
+    pub(crate) fn owns(&self, app: &VectorcraftApp) -> bool {
         let Some(owner) = &self.owner else { return false };
         app.session.active().is_some_and(|state| {
             (state.uid, state.reverts) == owner.document
                 && state.interaction.as_ref().is_some_and(|interaction| {
-                    owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog)
+                    interaction.dialog_preview
+                        && (owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog))
+                        && (interaction.preview.is_none() || interaction.preview.as_ref() == owner.preview.as_deref())
                 })
         })
     }
 
-    /// Forgets a preview whose interaction has ended (an undo, a switch of document) or was never this one's.
+    /// Forgets a preview whose interaction has ended (an undo, a switch of document), that another edit's preview has
+    /// replaced, or whose interaction was never this one's.
     fn forget_if_gone(&mut self, app: &VectorcraftApp) {
         if !self.owns(app) {
             self.previewed = None;
@@ -55,7 +62,8 @@ impl LivePreview {
     /// or its interaction has ended or changed its document or selection snapshot; `label` names the undo step.
     /// Returns the command's answer when this call ran a preview, and `None` when nothing ran:
     /// the same values and snapshots again, a preview that could not
-    /// begin, another edit in progress, or `on` off, which rolls a shown preview back. Typing in progress is kept as
+    /// begin, another edit in progress, or `on` off, which ends this preview's interaction whether its last preview
+    /// showed or failed. Typing in progress is kept as
     /// its own step first. A refusal's text is written for the user, without the command's id.
     pub(crate) fn run(&mut self, app: &mut VectorcraftApp, on: bool, label: &str, cmd: &str, params: &Value) -> Option<Result<Value, String>> {
         self.forget_if_gone(app);
@@ -92,6 +100,9 @@ impl LivePreview {
             app.status(e);
             return None;
         }
+        if let Some(interaction) = app.session.active_mut().and_then(|state| state.interaction.as_mut()) {
+            interaction.dialog_preview = true;
+        }
         let answer = match crate::addons::dialogs::with_opening_artboard(app, cmd, |app| app.session.preview(cmd, params)) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -107,7 +118,12 @@ impl LivePreview {
         self.owner = app.session.active().and_then(|state| {
             let interaction = state.interaction.as_ref()?;
             self.snapshot = Arc::downgrade(&interaction.doc);
-            Some(Owner { document: (state.uid, state.reverts), selection: Arc::downgrade(&interaction.selection), marked: interaction.dialog })
+            Some(Owner {
+                document: (state.uid, state.reverts),
+                selection: Arc::downgrade(&interaction.selection),
+                marked: interaction.dialog,
+                preview: interaction.preview.clone().map(Box::new),
+            })
         });
         Some(answer)
     }
@@ -161,7 +177,8 @@ impl LivePreview {
         }
     }
 
-    /// Cancel: rolls a shown preview back, and leaves any other edit in progress as it is.
+    /// Cancel: ends this preview's interaction, rolling back what it shows, after a preview that showed or failed. Any
+    /// other edit in progress, including one that previews in this preview's interaction, is left as it is.
     pub(crate) fn cancel(self, app: &mut VectorcraftApp) {
         if self.previewed.is_some() && self.owns(app) {
             let _ = app.session.cancel_interaction();
@@ -251,6 +268,68 @@ mod tests {
         assert_eq!(other_edit(&app).as_deref(), Some("Other edit"), "a refused OK leaves the other edit running");
         assert_eq!(app.session.doc().unwrap().doc, other);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    }
+
+    /// Another edit that previews in the dialog's own interaction, after the dialog's preview ran or failed, takes the
+    /// interaction over: the dialog previews nothing over it, turning Preview off and Cancel leave it, OK is refused,
+    /// and the dialog previews again once that edit is kept.
+    #[test]
+    fn an_edit_that_replaces_the_preview_in_its_interaction_is_left_alone() {
+        let (good, other_fill) = (json!({"color": "#00a000"}), json!({"color": "#a00000"}));
+        for (first, marked) in [(good.clone(), false), (good.clone(), true), (json!({"color": true}), false), (json!({"color": true}), true)] {
+            let case = format!("first preview {first}, outside edits kept: {marked}");
+            let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+            let mut preview = LivePreview::default();
+            let answer = preview.run(&mut app, true, "Fill Color", "paint.setFill", &first).expect("the preview ran");
+            assert_eq!(answer.is_ok(), first == good, "{case}");
+            if marked {
+                preview.keep_outside_edits(&mut app);
+            }
+
+            app.session.preview("paint.setStroke", &json!({"color": "#0000ff", "width": 3})).unwrap();
+            let other = app.session.doc().unwrap().doc.clone();
+            let undo = app.session.doc().unwrap().history.undo.len();
+            let left_alone = |app: &crate::VectorcraftApp, what: &str| {
+                assert!(app.session.in_interaction(), "{case}: {what} ended the other edit");
+                assert_eq!(app.session.doc().unwrap().doc, other, "{case}: {what} changed the other edit's art");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{case}: {what} recorded a step");
+            };
+
+            preview.clone().cancel(&mut app);
+            left_alone(&app, "Cancel");
+            assert!(preview.clone().commit(&mut app, "paint.setFill", good.clone()).is_err(), "{case}: OK waits for the other edit");
+            left_alone(&app, "OK");
+            assert!(preview.clone().run(&mut app, false, "Fill Color", "paint.setFill", &first).is_none());
+            left_alone(&app, "turning Preview off");
+            assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &other_fill).is_none());
+            left_alone(&app, "a new value");
+
+            app.session.commit_interaction().unwrap();
+            assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &good), Some(Ok(_))), "{case}: the dialog previews again");
+            preview.cancel(&mut app);
+            assert!(!app.session.in_interaction(), "{case}");
+            assert_eq!(app.session.doc().unwrap().doc, other, "{case}: Cancel keeps the other edit's own step");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+        }
+    }
+
+    /// An edit that previews the dialog's own command with other values in its interaction takes it over too: Cancel
+    /// leaves that edit's art.
+    #[test]
+    fn an_edit_of_the_same_command_with_other_values_is_left_alone() {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let mut preview = LivePreview::default();
+        assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &json!({"color": "#00a000"})), Some(Ok(_))));
+        app.session.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        let other = app.session.doc().unwrap().doc.clone();
+
+        preview.cancel(&mut app);
+        assert!(app.session.in_interaction(), "Cancel ended the other edit");
+        assert_eq!(app.session.doc().unwrap().doc, other, "Cancel rolled the other edit back");
     }
 
     /// OK without a running preview keeps typing in progress as its own step and then runs the command, instead of

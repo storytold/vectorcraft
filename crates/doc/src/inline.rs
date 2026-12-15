@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock, Weak};
 
 use craft_geom::{Affine, Rect};
 
+use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
 use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 
@@ -32,13 +33,17 @@ impl Document {
     /// art in a 20 × 20 square around the origin and their size as drawn in the document's
     /// `symbolSizes` (an instance is placed with that scale); other symbols are as they are.
     pub fn symbol_natural_xf(&self, name: &str) -> Affine {
-        let size = self.unknown.get(SYMBOL_SIZES).and_then(|m| m.get(name)).and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)));
+        let size = self.symbol_size_metadata(name).and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)));
         match size {
             Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
                 Affine::scale_non_uniform(w / (2.0 * SYMBOL_HALF), h / (2.0 * SYMBOL_HALF))
             }
             _ => Affine::IDENTITY,
         }
+    }
+
+    pub(crate) fn symbol_size_metadata(&self, name: &str) -> Option<&serde_json::Value> {
+        self.placed_reads.symbol_sizes.get(name).or_else(|| self.unknown.get(SYMBOL_SIZES).and_then(|m| m.get(name)))
     }
 
     /// Visual bounds of the art of the symbol named `name` at its natural size (see
@@ -411,67 +416,6 @@ impl InlineGraph {
     fn bounds(&self, d: &Document, name: &str) -> Option<Rect> {
         if self.cyclic.contains(name) { None } else { d.symbol_art_bounds_in(name, &d.symbol_boxes().with_names(&self.names)) }
     }
-}
-
-/// The nodes of the graph `edges` (node → the nodes it depends on), each after the nodes it
-/// depends on except within a cycle, and whether each node is on a cycle (a component of more than
-/// one node, or an edge to itself).
-fn components(edges: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
-    const UNSEEN: usize = usize::MAX;
-    let n = edges.len();
-    let (mut index, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0; n], vec![false; n]);
-    let (mut stack, mut order, mut cyclic) = (vec![], Vec::with_capacity(n), vec![false; n]);
-    let mut next = 0;
-    // The nodes being visited, each with the position of its next edge.
-    let mut calls: Vec<(usize, usize)> = vec![];
-    for root in 0..n {
-        if index[root] != UNSEEN {
-            continue;
-        }
-        index[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        calls.push((root, 0));
-        while let Some(top) = calls.last_mut() {
-            let v = top.0;
-            if let Some(&w) = edges[v].get(top.1) {
-                top.1 += 1;
-                if index[w] == UNSEEN {
-                    index[w] = next;
-                    low[w] = next;
-                    next += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    calls.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            calls.pop();
-            if let Some(&(u, _)) = calls.last() {
-                low[u] = low[u].min(low[v]);
-            }
-            if low[v] == index[v] {
-                let start = order.len();
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    order.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if order.len() - start > 1 || edges[v].contains(&v) {
-                    for &w in &order[start..] {
-                        cyclic[w] = true;
-                    }
-                }
-            }
-        }
-    }
-    (order, cyclic)
 }
 
 /// The symbols [`Document::inline_cycles`] last found, with the name of each symbol and a weak

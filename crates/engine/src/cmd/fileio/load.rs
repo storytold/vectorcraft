@@ -37,6 +37,8 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// The SVG root declares a physical size beside its native editing data.
+    pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
     pub(crate) native_editable_eps: bool,
 }
@@ -224,7 +226,9 @@ fn restore_or_import(
             None => fallback = Some(if intact { EDITING_DAMAGED } else { EDITING_STALE }),
         }
     }
-    let (doc, mut warnings) = import()?;
+    let read = import();
+    vectorcraft_doc::cancel::check()?;
+    let (doc, mut warnings) = read?;
     if let Some(why) = fallback {
         warnings.insert(0, why.to_string());
     }
@@ -258,14 +262,16 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> (Document, Vec<String>, bool) {
-    let Some(layers) = layers else { return (doc, warnings, false) };
+) -> Result<(Document, Vec<String>, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
+    let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
     let (doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names);
+        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+            .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return (doc, warnings, false);
+        return Ok((doc, warnings, false));
     }
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
@@ -276,7 +282,7 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    (doc, warnings, true)
+    Ok((doc, warnings, true))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -339,8 +345,9 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
 /// editing data are off, or the file has no editing data, and followed by why when the file has
 /// editing data that can't be read. Its type is outlines when `opts` asks.
-fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
-    if opts.pages.is_some() || !opts.layers || !opts.editing_data {
+pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
     let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
@@ -349,6 +356,7 @@ fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<
     .and_then(|private| {
         private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
     });
+    vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
             let notes =
@@ -415,34 +423,81 @@ fn every_page(count: usize, opts: &LoadOptions) -> bool {
     parse_range(range, count).is_ok_and(|p| p.len() == count)
 }
 
+/// The intact native attachment of an editing-only AI envelope. Normal PDF exports with Preserve
+/// Editing do not set a PDF compatibility preference in their attachments.
+pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Option<vectorcraft_pdf::Editing> {
+    opened.editing().filter(|e| e.intact && vectorcraft_format::pdf_compatibility_preference(&e.data) == Some(false))
+}
+
+/// A new import flows its story through its frames. A restored document keeps its saved text and
+/// recomputes the frame properties that depend on the rest of the thread.
+fn initialize_file_threads(doc: &mut Document, restored: bool) {
+    if doc.text_threads.is_empty() {
+        return;
+    }
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    if restored {
+        crate::cmd::threads::keep_frame_sizes(doc);
+        crate::cmd::threads::share_optical_margin(doc);
+        crate::cmd::threads::share_orientation(doc);
+        // A continued paragraph starts without the first-line indent or list marker.
+        crate::cmd::threads::mark_continued(doc);
+    } else {
+        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
+    }
+}
+
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
 /// it) → (document, notes, false); for a `.ai` saved without PDF compatibility (its page only a
 /// placeholder), the file `name` read as `document.open` reads it with `opts`' password, from its
-/// editing copy alone → (document, notes, true). So too, read with `opts` but every page, for the
-/// first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy reads; the
-/// error of any other page stays.
+/// editing copy alone → (document, notes, true). VectorCraft records that option in the native
+/// attachment; its PDF pages can still draw backgrounds or marks. So too, read with `opts` but every
+/// page, for the first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy
+/// reads; the error of any other page stays.
 pub(crate) fn page_or_editing_data(
     name: &str,
     bytes: &[u8],
+    opened: Option<&vectorcraft_pdf::Opened>,
     opts: &LoadOptions,
     page_index: usize,
     read: Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
+    vectorcraft_doc::cancel::check()?;
     match read {
-        Ok((doc, notes)) => Ok((doc, notes, false)),
+        Ok((doc, notes)) => {
+            if let Some(editing) = opened.and_then(editing_only_attachment) {
+                let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
+                notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+                initialize_file_threads(&mut doc, true);
+                let fonts = doc.composite_fonts.clone();
+                let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+                for note in Session::refresh_text_bounds(&mut doc) {
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
+                let (doc, notes) = outlined_if_asked(doc, notes, opts);
+                Ok((doc, notes, true))
+            } else {
+                Ok((doc, notes, false))
+            }
+        }
+        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
             Ok((l.doc, l.warnings, true))
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
+            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
         },
         Err(e) => Err(e),
     }
 }
 
-/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF options).
+/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -460,6 +515,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
+    let mut svg_physical_size = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -487,7 +543,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
             let editing = vectorcraft_svg::editing(&text);
             let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
-            let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = editing.map(|e| {
+                svg_physical_size = e.physical_size;
+                (e.intact, move || vectorcraft_format::base64_decode(&e.data))
+            });
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -495,7 +554,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref()))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -504,7 +563,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
+            vectorcraft_doc::cancel::check()?;
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
+            vectorcraft_doc::cancel::check()?;
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
             let recovery_opts = opts;
             // Without `textAs`, `textAsDefault` decides the text of a PDF that carries neither an
@@ -539,7 +600,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
                     let pages = o.trim_pages();
-                    match vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths()) {
+                    vectorcraft_doc::cancel::check()?;
+                    let read = vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths());
+                    vectorcraft_doc::cancel::check()?;
+                    match read {
                         Ok((mut doc, warnings)) => {
                             doc.setup.bleed = pages.bleed;
                             editing_data = true;
@@ -550,6 +614,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 }
                 match imported() {
                     Ok(r) => {
+                        vectorcraft_doc::cancel::check()?;
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -572,13 +637,17 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .flatten()
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
+                        vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
-                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
-                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
+                                    .map(|layers| {
+                                        let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
+                                        layers.with_bounding_source(r.bounding_source).with_pdf_trim(r.graphic_style_trim_transform, sizes)
+                                    });
+                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
                         editing_data = read;
@@ -586,13 +655,16 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
                     // name every page read it as the whole file).
-                    Err(e) if is_placeholder(&e) => opened
-                        .as_ref()
-                        .ok()
-                        .and_then(|o| from_editing_data_alone(o, opts))
-                        .unwrap_or(Err(e))
-                        .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
-                        .inspect(|_| editing_data = true),
+                    Err(e) if is_placeholder(&e) => {
+                        vectorcraft_doc::cancel::check()?;
+                        opened
+                            .as_ref()
+                            .ok()
+                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .unwrap_or(Err(e))
+                            .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
+                            .inspect(|_| editing_data = true)
+                    }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
                     Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
@@ -689,26 +761,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
     doc.type_measured.set(fonts_generation);
-    // Threaded type read from a file flows through its frames (the threaded type of a restored
-    // document keeps its text as saved), and every frame of a thread takes its first frame's
-    // Optical Margin Alignment setting and writing direction. When that changes the direction of a
-    // frame of a restored document, the story flows through that frame's thread again. Threaded
-    // frames keep their size: Auto Size is off for them. The story is laid out in the document's
-    // own composite fonts, and type naming one the document does not define flows as in a missing
-    // font, also when the document defines none.
-    let fonts = if doc.text_threads.is_empty() { Default::default() } else { doc.composite_fonts.clone() };
-    let lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
-    if !doc.text_threads.is_empty() && !restored {
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
-    } else if !doc.text_threads.is_empty() {
-        crate::cmd::threads::keep_frame_sizes(&mut doc);
-        crate::cmd::threads::share_optical_margin(&mut doc);
-        crate::cmd::threads::share_orientation(&mut doc);
-        // A frame whose first paragraph continues from the frame before draws it without the
-        // paragraph's first-line indent and list marker.
-        crate::cmd::threads::mark_continued(&mut doc);
-    }
-    drop(lent);
+    initialize_file_threads(&mut doc, restored);
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }
@@ -741,6 +794,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         editor_copy,
         text_as,
         native_pdf_compatible,
+        svg_physical_size,
         native_editable_eps,
     })
 }
@@ -749,24 +803,22 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// own): rasters stay linked, SVG files become art, missing ones placeholders (see
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    import_svg_finding(text, folder, &std::collections::HashSet::new()).map(|(doc, warnings, _)| (doc, warnings))
+    import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
+        .map(|(doc, warnings, _)| (doc, warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    let lib = match crate::cmd::variablecmds::svg_library(text) {
-        None => return import_svg(text, folder),
-        Some(Err(e)) => {
-            let (doc, mut warnings) = import_svg(text, folder)?;
-            warnings.push(format!("the file's variable data wasn't read: {e}"));
-            return Ok((doc, warnings));
-        }
-        Some(Ok(lib)) => lib,
-    };
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &lib.elements())?;
-    warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, lib, &found));
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+    let library = crate::cmd::variablecmds::svg_library(text);
+    let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
+    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    match library {
+        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
+        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        None => {}
+    }
     Ok((doc, warnings))
 }
 
@@ -775,6 +827,7 @@ fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
+    sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -791,7 +844,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids).map_err(err)
+    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -806,7 +859,7 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
     let update_links = s.prefs.update_links == "automatically";
-    let p = s.prefs.with_pdf_font_choice(p);
+    let p = s.prefs.with_open_import_choices(p);
     open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
 }
 
@@ -893,6 +946,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
         native_editable_eps: false,
     })
 }
@@ -1000,6 +1054,7 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
@@ -1008,7 +1063,14 @@ impl ReadFile {
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
-        self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        let mut doc = self.loaded.doc.clone();
+        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps));
+        if vectorcraft_doc::cancel::is_cancelled() {
+            self.links_left = Some((update_links, low_res_proxy_eps));
+            return;
+        }
+        self.loaded.doc = doc;
+        self.links = links;
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1099,6 +1161,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
         native_editable_eps: false,
     })
 }
@@ -1117,9 +1180,13 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
-/// from there) as a new untitled document.
+/// from there) as a new untitled document. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
-    let mut loaded = load(name, bytes)?;
+    let opts = LoadOptions {
+        svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        ..Default::default()
+    };
+    let mut loaded = load_with(name, bytes, &opts)?;
     if loaded.preview_only {
         return Err(err(
             "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
@@ -1128,7 +1195,8 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
-    open_loaded(s, loaded, links, path.map(str::to_string), &LoadOptions::default(), true, policy_changed)
+    vectorcraft_doc::cancel::check()?;
+    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1144,7 +1212,18 @@ fn open_loaded(
     policy_changed: bool,
 ) -> Result<Value> {
     let Loaded {
-        mut doc, format, warnings, restored, converted, native_pdf_compatible, native_editable_eps, editing_data, editor_copy, text_as, ..
+        mut doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        native_pdf_compatible,
+        svg_physical_size,
+        native_editable_eps,
+        editing_data,
+        editor_copy,
+        text_as,
+        ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
@@ -1192,15 +1271,30 @@ fn open_loaded(
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
+    if matches!(format.id, "svg" | "svgz") {
+        st.svg_open_sizing = opts.svg_sizing;
+        st.svg_open_restored = restored;
+        st.svg_open_physical = restored && svg_physical_size;
+    }
     if saves_back {
         st.format = format.id;
         if native_editable_eps {
             st.save_options.insert("editableEps".into(), json!(true));
         }
-        // An SVG that reopened as the full document saves as one again: Save keeps Preserve
-        // Editing, as it would after a save of this session (#3867).
-        if restored && matches!(format.id, "svg" | "svgz") {
-            st.save_options.insert("preserveEditing".into(), json!(true));
+        if matches!(format.id, "svg" | "svgz") {
+            if restored {
+                // An SVG reopened as the full document keeps Preserve Editing (#3867).
+                st.save_options.insert("preserveEditing".into(), json!(true));
+                if svg_physical_size {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
+            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard {
+                // Give the Save Options dialog a physical size even if the last export used Responsive.
+                st.save_options.insert("responsive".into(), json!(false));
+                if st.doc.units.svg_unit().is_none() {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
+            }
         }
     }
     st.converted = converted;
@@ -1745,9 +1839,15 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
 
 /// The file the document was read from and what reading it left out, when a write to that file
 /// needs `acknowledgeLoss` and `p` does not have it ([`overwrite_losses`]).
-pub(crate) fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
+pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
     let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
     (!bool_or(p, "acknowledgeLoss", false)).then(|| (source.to_string(), st.import_losses.clone()))
+}
+
+/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
+/// losses when `target` is its file. Checks a write after the document may have closed.
+pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
+    same_file(&source.0, target).then_some(source.1.as_slice())
 }
 
 /// None of the files `targets` (every file a save writes, before any is written) is the
@@ -1781,7 +1881,7 @@ pub fn losses_summary(losses: &[String]) -> String {
 }
 
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,

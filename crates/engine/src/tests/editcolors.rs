@@ -172,14 +172,20 @@ fn adjust_balance_refuses_a_channel_that_is_not_a_number() {
     let mut s = session();
     let a = rect(&mut s, json!("#808080"));
     let undo = s.doc().unwrap().history.undo.len();
-    for p in [json!({"mode": "rgb", "r": "40"}), json!({"c": "10"}), json!({"gray": true}), json!({"tint": "5"})] {
+    for p in [
+        json!({"mode": "rgb", "r": "40"}),
+        json!({"c": "10"}),
+        json!({"gray": true}),
+        json!({"tint": "5"}),
+        json!({"mode": "rgb", "r": 20, "g": null}),
+    ] {
         let e = s.execute("edit.colors.adjustBalance", &p).unwrap_err().to_string();
         assert!(e.contains("must be a number"), "{p}: {e}");
     }
     assert_eq!(fill_of(&s, a).to_hex(), "#808080");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    // A null is read as a channel left out.
-    s.execute("edit.colors.adjustBalance", &json!({"mode": "rgb", "r": 20, "g": null})).unwrap();
+    // A channel left out is not changed.
+    s.execute("edit.colors.adjustBalance", &json!({"mode": "rgb", "r": 20})).unwrap();
     assert_eq!(fill_of(&s, a).to_hex(), "#b38080");
 }
 
@@ -200,6 +206,7 @@ fn edit_colors_refuse_a_param_of_the_wrong_type() {
         ("edit.colors.adjustBalance", json!({"tint": 20, "convert": "true"}), "`convert` must be true or false"),
         ("edit.colors.adjustBalance", json!({"tint": 20, "fill": "false"}), "`fill` must be true or false"),
         ("edit.colors.adjustBalance", json!({"mode": 1, "r": 20}), "`mode` must be a string"),
+        ("edit.colors.invert", json!({"fill": null}), "`fill` must be true or false"),
     ];
     for (id, p, want) in cases {
         let e = s.execute(id, &p).unwrap_err().to_string();
@@ -207,8 +214,8 @@ fn edit_colors_refuse_a_param_of_the_wrong_type() {
     }
     assert_eq!(fill_of(&s, a).to_hex(), "#ff0000");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    // A null is read as a switch left out.
-    s.execute("edit.colors.invert", &json!({"fill": null, "stroke": null})).unwrap();
+    // A switch left out takes its default.
+    s.execute("edit.colors.invert", &json!({})).unwrap();
     assert_eq!(fill_of(&s, a).to_hex(), "#00ffff");
 }
 

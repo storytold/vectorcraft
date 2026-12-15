@@ -10,6 +10,9 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod appearance_flyout;
+mod color_flyout;
+
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
 struct Harness {
@@ -1040,7 +1043,7 @@ fn other_function_keys_and_keyboard_guards_keep_their_routes() {
 #[test]
 fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     let mut h = Harness::new();
-    for panel in ["align", "attributes", "character", "color", "gradient", "info", "paragraph", "stroke", "transform"] {
+    for panel in ["align", "attributes", "color", "gradient", "info", "stroke", "transform"] {
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
         assert_eq!(r, json!({"panel": panel, "size": 1, "sizes": 2}), "{panel}");
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
@@ -1059,9 +1062,154 @@ fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
         assert_eq!((r["size"].clone(), r["sizes"].clone()), (json!(size), json!(3)));
     }
     // Thumbnails hidden with the options shown matches no size, so the next step is the largest.
-    crate::panels::set_part_hidden(&mut h.app, "tr-hide-thumbs", true);
+    h.app.ui.transparency_panel.hide_thumbs = true;
     assert_eq!(h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap()["size"], 0);
-    assert!(!crate::panels::part_hidden(&h.app, "tr-hide-thumbs"), "the largest size shows the thumbnails");
+    assert!(!h.app.ui.transparency_panel.hide_thumbs, "the largest size shows the thumbnails");
+}
+
+/// Menu state, tooltip previews and cycling must refer to the flags the panels render.
+#[test]
+fn cycle_options_uses_rendered_panel_flags() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Options"})).unwrap();
+    for panel in ["character", "paragraph", "stroke", "transparency"] {
+        let hidden = |app: &VectorcraftApp| match panel {
+            "character" => app.ui.character_hide_options,
+            "paragraph" => app.ui.paragraph_hide_options,
+            "stroke" => app.ui.stroke_panel.hide_options,
+            _ => app.ui.transparency_panel.hide_options,
+        };
+        match panel {
+            "character" => h.app.ui.character_hide_options = true,
+            "paragraph" => h.app.ui.paragraph_hide_options = true,
+            "stroke" => h.app.ui.stroke_panel.hide_options = true,
+            _ => h.app.ui.transparency_panel.hide_options = true,
+        }
+        // Start with the panel menu's hidden-options state, independently of the old keys.
+        let transparency = panel == "transparency";
+        let action = if transparency { "Hide thumbnails" } else { "Show all options" };
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), action, "{panel}");
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        if transparency {
+            assert!(hidden(&h.app));
+            assert!(h.app.ui.transparency_panel.hide_thumbs);
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!h.app.ui.transparency_panel.hide_thumbs);
+        }
+        assert!(!hidden(&h.app), "{panel}: cycling restores rendered options");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.app.run("window.panel.cycleOptions", params).unwrap();
+        assert!(hidden(&h.app), "{panel}: cycling hides rendered options");
+        let before = hidden(&h.app);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "unknown"})).is_err());
+        assert_eq!(hidden(&h.app), before, "a rejected command leaves options alone");
+    }
+}
+
+#[test]
+fn empty_text_panels_do_not_cycle_display_sizes() {
+    use egui::accesskit::Role;
+
+    for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let mut h = Harness::new();
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+        h.app.run("window.panel.activate", params.clone()).unwrap();
+        h.frames(3);
+        let button = |h: &Harness| {
+            let tab = h.named(title, Role::Tab).expect("the active panel tab");
+            h.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Cycle Display Sizes"))
+                .filter_map(|(_, node)| {
+                    let b = node.bounds()?;
+                    let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                })
+                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .expect("the active panel has a display-size button")
+        };
+        let (disabled, point) = button(&h);
+        assert!(disabled, "{panel} cannot change size without selected text");
+        h.click(point);
+        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+        assert!(!hidden(&h.app), "{panel} did not change its saved size");
+        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id]})).unwrap();
+        h.frames(3);
+        let (disabled, point) = button(&h);
+        assert!(!disabled, "{panel} can change size with selected text");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.click(point);
+        assert!(hidden(&h.app));
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show all options");
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).unwrap()["size"], 0);
+    }
+}
+
+/// Text options remain available in text contexts without highlighted characters.
+#[test]
+fn text_panel_sizes_accept_caret_and_group_text_contexts() {
+    for panel in ["character", "paragraph"] {
+        let mut h = Harness::new();
+        let hidden = |app: &VectorcraftApp| {
+            if panel == "character" { app.ui.character_hide_options } else { app.ui.paragraph_hide_options }
+        };
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "Context"})).unwrap()["id"].clone();
+        h.app.select_tool("type");
+        h.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        h.app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        assert_eq!(crate::panels::character::text_editing(&h.app).map(|(_, a, b)| (a, b)), Some((2, 2)));
+        let params = json!({"panel": panel});
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(hidden(&h.app));
+        h.app.select_tool("selection");
+        let shape = h.app.run("shape.ellipse", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id, shape]})).unwrap();
+        h.app.run("object.group", json!({})).unwrap();
+        assert!(sizes::button(&h.app, panel).unwrap().0);
+        h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+        assert!(!hidden(&h.app));
+        h.app.run("select.none", json!({})).unwrap();
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
+        assert!(!hidden(&h.app));
+    }
+}
+
+#[test]
+fn panels_without_visible_options_do_not_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.select_tool("artboard");
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    h.app.select_tool("selection");
+    h.app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    h.app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert!(!sizes::button(&h.app, "transform").unwrap().0);
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("guide.select", json!({"indexes": []})).unwrap();
+    assert!(sizes::button(&h.app, "transform").unwrap().0);
+    h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).unwrap();
+    assert!(crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("file.close", json!({})).unwrap();
+    let dialog = crate::tests::picks::open_dialogs(&h.app).last().expect("the guide edit needs a save decision").id;
+    crate::tests::picks::answer_dialog(&mut h.app, dialog, &[("choice", json!("dontSave"))], true);
+    assert!(h.app.session.active().is_none(), "the test document closed without saving");
+    for panel in ["transform", crate::panels::flattener_preview::ID] {
+        assert!(!sizes::button(&h.app, panel).unwrap().0);
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
 }
 
 /// The tab strip's Cycle Display Sizes button is named by its label, and no button of a panel's tab
@@ -1092,6 +1240,72 @@ fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
     assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
     h.f7();
     assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
+}
+
+#[test]
+fn selection_properties_focus_reaches_rotate_in_a_collapsed_dock() {
+    let mut h = Harness::new();
+    let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids": [shape.clone()]})).unwrap();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"));
+    h.frame(vec![Event::Text("90".into())]);
+    h.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    let bounds = h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+}
+
+#[test]
+fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
+    for hide in ["close", "tab", "other-flyout", "minimize", "all", "panels"] {
+        let mut h = Harness::new();
+        let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [shape]})).unwrap();
+        h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+        h.frames(1);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        let hide_panel = |h: &mut Harness| match hide {
+            "close" => {
+                h.app.run("window.panel", json!({"panel": "properties", "toggle": true})).unwrap();
+            }
+            "tab" => {
+                apply(&mut h.app, None, vec![Action::activate("layers".into())]).unwrap();
+            }
+            "other-flyout" => {
+                h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+            }
+            "minimize" => {
+                h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": true})).unwrap();
+            }
+            "all" => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+            _ => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+        };
+        hide_panel(&mut h);
+        if hide == "minimize" {
+            h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": false})).unwrap();
+        }
+        reveal_panel(&mut h.app, "properties").unwrap();
+        h.frames(3);
+        let rotate_focused = |h: &Harness| h.nodes.iter().any(|(id, node)| Some(*id) == h.focus && node.label() == Some("Rotate"));
+        assert!(!rotate_focused(&h), "reopening after {hide} must not revive focus");
+        hide_panel(&mut h);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap();
+        assert!(h.app.run("document.node", json!({"id": "missing"})).is_err());
+        h.frames(3);
+        assert!(rotate_focused(&h), "a fresh request works after {hide}");
+    }
 }
 
 /// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
@@ -1183,21 +1397,58 @@ fn body_width(h: &Harness, title: &str) -> f32 {
         .unwrap_or_else(|| panic!("{title}'s body is drawn"))
 }
 
-/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+/// A floating panel stops at its minimum width. Appearance reserves more width for its row controls.
 #[test]
 fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
+    for (panel, title, minimum) in [("stroke", "Stroke", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+        h.frames(3);
+        let before = body_width(&h, title);
+        assert!((before - 400.0).abs() < 1.0, "{title} keeps a width above its minimum: {before}");
+        let rect = floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{title} floats")).rect;
+        let grip = pos2(rect.right() - 1.0, rect.center().y);
+        h.drag(grip, grip - vec2(300.0, 0.0));
+        let after = body_width(&h, title);
+        assert!(after < before - 1.0, "the drag narrowed {title}: {before} to {after}");
+        assert!((after - minimum).abs() < 1.0, "{title} stops at {minimum} points: {after}");
+    }
+}
+
+/// A short docked Repeater form scrolls its last buttons into the visible panel body.
+#[test]
+fn a_short_repeater_panel_scrolls_its_last_controls_into_view() {
     let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    h.app.run("object.repeater.make", json!({})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "repeater"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "transparency", "below": "repeater"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "repeater", "column": 1})).unwrap();
+    let mut layout = h.layout();
+    layout.apply(Action::resize_group("repeater".into(), Some(150.0))).unwrap();
+    h.set_layout(layout);
     h.frames(3);
-    let before = body_width(&h, "Stroke");
-    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
-    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
-    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
-    let grip = pos2(rect.right() - 1.0, rect.center().y);
-    h.drag(grip, grip - vec2(300.0, 0.0));
-    let after = body_width(&h, "Stroke");
-    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
-    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+    let body = h.named("Repeater", egui::accesskit::Role::TabPanel).expect("the Repeater body is drawn");
+    let footer_visible = |h: &Harness| {
+        ["Expand", "Release"]
+            .iter()
+            .all(|label| h.named(label, egui::accesskit::Role::Button).is_some_and(|rect| rect.is_positive() && body.contains_rect(rect)))
+    };
+    assert!(!footer_visible(&h), "the form is taller than its visible body {body:?}");
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(body.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    assert!(footer_visible(&h), "scrolling brings Expand and Release inside the visible panel body");
 }
 
 /// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
@@ -1574,7 +1825,8 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             .filter(|(_, node)| node.label() == Some("Move tab group"))
             .filter_map(|(_, node)| node.bounds())
             .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
-            .rfind(|grip| (grip.center().y - tab.center().y).abs() < 20.0)
+            // The flyout's grip is on its tab row; the icon column's own grips sit above its icon groups, close by.
+            .find(|grip| grip.y_range().contains(tab.center().y) && grip.left() > tab.left())
             .expect("the flyout's grip");
         h.drag(grip.center(), h.canvas().center());
         h.frames(2);
@@ -1689,6 +1941,45 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }
 
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
+}
+
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
 /// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
 /// every pass. A closed popover's body still runs through its exit fade, so the last check is
@@ -1716,4 +2007,32 @@ fn a_discarded_stroke_link_click_opens_stroke_options() {
         h.frames(2);
         assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
     }
+}
+
+/// The expanded icon column in a 790 pt cell keeps each list panel's group at least the list panels' least height
+/// below its tab strip. The dock stacks a column's groups in its cell, or, where their least heights need more, in a
+/// body as tall as those heights that scrolls in the cell.
+#[test]
+fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
+    use craft::ui::docking::{ColumnBar, group_rects, stacked_height};
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let specs = Specs::of(&app);
+    let spec = |panel: &String| specs.spec(panel);
+    let groups = crate::state::ICON_PANEL_GROUPS.iter().map(|group| Group::new(group.iter().map(|panel| (*panel).to_owned()).collect(), 0));
+    let column = Column::new(groups.collect());
+    let sizes = DockSizes::of(&egui::Context::default());
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 790.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&column, &spec, &sizes) + sizes.bar));
+    for (group, rect) in column.groups.iter().zip(group_rects(&column, &spec, room, ColumnBar::Own, &sizes)) {
+        if group.panels.iter().any(|panel| LIST_PANELS.contains(&panel.as_str())) {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
+        }
+    }
+    // A panel outside the list groups still fits a shorter cell.
+    let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, LIST_PANEL_MIN_HEIGHT / 2.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
+    let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
+    assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
 }

@@ -248,27 +248,24 @@ fn add_with_apply_styles_the_selection_in_the_same_undo_step() {
 }
 
 #[test]
-fn add_with_null_ids_and_no_selection_only_adds_style() {
-    let mut omitted = session();
-    let mut null_ids = session();
-    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true});
-    let expected = run(&mut omitted, "graphicStyle.addFromLibrary", params.clone());
-    let mut with_null = params;
-    with_null["ids"] = Value::Null;
-    let actual = run(&mut null_ids, "graphicStyle.addFromLibrary", with_null);
-    assert_eq!(actual, expected);
-    assert_eq!(names(&actual["added"]), ["Halo"]);
-    assert!(actual.get("applied").is_none());
-    assert!(doc(&null_ids).graphic_style("Halo").is_some());
-    assert_eq!(undo_len(&null_ids), undo_len(&omitted));
+fn add_with_null_ids_is_refused_and_adds_nothing() {
+    let mut s = session();
+    let before = undo_len(&s);
+    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null});
+    assert!(s.execute("graphicStyle.addFromLibrary", &params).is_err());
+    assert!(doc(&s).graphic_style("Halo").is_none());
+    assert_eq!(undo_len(&s), before);
+    let added = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!(names(&added["added"]), ["Halo"]);
+    assert!(added.get("applied").is_none());
 }
 
 #[test]
-fn add_with_null_ids_applies_to_selection() {
+fn add_with_ids_left_out_applies_to_selection() {
     let mut s = session();
     let id = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
     let before = undo_len(&s);
-    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null}));
+    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
     assert_eq!(result["applied"], "Halo");
     assert_eq!(undo_len(&s), before + 1);
     let (style, linked) = s.selection_graphic_style().unwrap();
@@ -382,6 +379,76 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     assert_eq!(d.patterns.len(), 2);
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"names": ["Nope"]})).is_err());
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"user": true})).is_err(), "no user folder in a headless session");
+}
+
+#[test]
+fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let tile = doc(&source).pattern("Dots").unwrap().art[0].clone();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let existing = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+    assert_eq!(existing, tile.id, "the source tile's ID must already belong to a canvas object");
+    add_pattern(&mut target, "Dots", 8.0);
+    let existing_tile = doc(&target).pattern("Dots").unwrap().art[0].id;
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let library = loaded["library"].clone();
+    let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [existing.0]}));
+    assert_eq!(first["applied"], "Dotted");
+    let imported = &doc(&target).pattern("Dots 2").unwrap().art[0];
+    assert_ne!(imported.id, existing, "the imported tile must receive a different ID from the canvas object");
+    assert_ne!(imported.id, existing_tile);
+    assert_eq!(imported.kind, tile.kind);
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+
+    let undo_after_add = undo_len(&target);
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(repeat["existing"], json!(["Dotted"]));
+    assert_eq!(repeat["added"], json!([]));
+    assert_eq!(undo_len(&target), undo_after_add);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+    assert!(doc(&target).pattern("Dots 2").is_none());
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+    assert!(doc(&target).node(existing).is_some());
+}
+
+#[test]
+fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let source_tile = doc(&source).pattern("Dots").unwrap().art[0].id;
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let shape = rect(&mut target, 0.0, 0.0, 40.0, 40.0);
+    add_pattern(&mut target, "Equivalent", 4.0);
+    add_pattern(&mut target, "Dots", 4.0);
+    let alternate = doc(&target).pattern("Equivalent").unwrap().art[0].id;
+    let named = doc(&target).pattern("Dots").unwrap().art[0].id;
+    assert_ne!(source_tile, alternate);
+    assert_ne!(source_tile, named);
+    assert_ne!(alternate, named);
+    run(&mut target, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut target, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let undo_before = undo_len(&target);
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+
+    assert_eq!(added["existing"], json!(["Dotted"]), "the existing style names the second equivalent tile");
+    assert_eq!(added["added"], json!([]));
+    assert_eq!(doc(&target).graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots"));
+    assert_eq!(undo_len(&target), undo_before);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
 }
 
 #[test]

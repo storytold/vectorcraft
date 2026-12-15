@@ -42,7 +42,7 @@ use vectorcraft_tools::PaintDefaults;
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
 use crate::VectorcraftApp;
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16).
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_event, apply_number};
 
 /// The Arrowheads row's columns: the start and end heads share the width, and Swap keeps its own.
 const ARROWHEAD_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::Content];
@@ -79,6 +79,24 @@ pub(crate) struct StrokePanel {
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
     scale_gesture: FieldGesture,
+}
+
+/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
+/// panel drops its own while its options are hidden.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    hide_options: bool,
+    editor_gesture: FieldGesture,
+    scale_gesture: FieldGesture,
+}
+
+impl PopupView {
+    /// Exchanges the settings with those of `panel`.
+    pub(crate) fn exchange(&mut self, panel: &mut StrokePanel) {
+        std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
+        std::mem::swap(&mut self.editor_gesture, &mut panel.editor_gesture);
+        std::mem::swap(&mut self.scale_gesture, &mut panel.scale_gesture);
+    }
 }
 
 /// The stroke a weight edit goes to.
@@ -502,7 +520,7 @@ fn may_edit_new_art(app: &VectorcraftApp) -> bool {
     !st.selection.objects.iter().any(|id| edited_path(*id))
 }
 
-fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
+pub(crate) fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     use std::fmt::Write as _;
 
     struct HashSink(DefaultHasher);
@@ -552,19 +570,16 @@ fn weight_ladder(app: &VectorcraftApp) -> Option<&'static Ladder> {
 /// Sends a weight edit of `out` to `target`: a scrub or slider drag is one undo step, a typed, stepped or picked
 /// value commits at once, and while the Type tool edits text the weight goes to the selected characters.
 pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target: WeightTarget) {
-    apply_edits(app, &out.edit, EditPath::Preview, |app, weight: &Option<f64>, phase| {
-        let Some(w) = *weight else { return };
-        match target {
-            WeightTarget::Shown if character::text_editing(app).is_some() => {
-                if matches!(phase, Live::Released) {
-                    set(app, json!({"weight": w}));
-                }
+    apply_number(app, &out.edit, |app, w, phase| match target {
+        WeightTarget::Shown if character::text_editing(app).is_some() => {
+            if matches!(phase, Live::Released) {
+                set(app, json!({"weight": w}));
             }
-            WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
-            WeightTarget::Item(index) => {
-                let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
-                live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
-            }
+        }
+        WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
+        WeightTarget::Item(index) => {
+            let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
+            live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
         }
     });
 }
@@ -585,8 +600,9 @@ fn weight_row(
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
 /// opens the Stroke panel in a popover anchored to it, and whose drag scrubs the weight. The field keeps its name,
 /// Weight: the label beside the Stroke chip says which paint it is the weight of. The popover's body is a dock column
-/// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320).
-pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
+/// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320). Returns whether
+/// the popover is open after this pass.
+pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let target = edit_target(app, ui.ctx());
     let field = weight_row(app, ui, label, side, weight, &target);
@@ -597,9 +613,10 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         open ^= out.link;
     }
     Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
-        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     ui.data_mut(|d| d.insert_temp(open_id, open));
+    open
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the

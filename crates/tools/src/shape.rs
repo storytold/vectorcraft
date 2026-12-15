@@ -600,7 +600,7 @@ impl ShapeTool {
                 }
             }
             "lineSegment" => {
-                let (a, b) = if m.alt { (start - (p - start), p) } else { (start, p) };
+                let (a, b) = line_endpoints(start, p, m.alt);
                 let mut v = json!({ "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y });
                 if self.fill_line {
                     v["fill"] = json!(true);
@@ -621,6 +621,10 @@ impl ShapeTool {
     }
 }
 
+fn line_endpoints(start: Point, end: Point, from_center: bool) -> (Point, Point) {
+    (if from_center { start - (end - start) } else { start }, end)
+}
+
 /// Does the shape command `cmd` with `params` draw something: a box with a width and a height, a
 /// polygon or star with a radius, a line with a length?
 fn draws_something(cmd: &str, params: &Value) -> bool {
@@ -639,11 +643,19 @@ fn draws_something(cmd: &str, params: &Value) -> bool {
 /// axes (`None` for the page's own: 0° or a whole turn, where the box is on the page exactly).
 /// The drawn shape and its size label both come from it.
 pub(crate) fn turned_box(start: Point, p: Point, m: Mods, base: f64) -> (Rect, Option<Affine>) {
+    let ((a, b), axes) = turned_ends(start, p, m, base);
+    (Rect::from_points(a, b), axes)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws ([`drag_ends`]), in the page axes
+/// turned by Constrain Angle `base`, and the axes (`None` for the page's own). [`turned_box`] is
+/// the box with these ends as its corners.
+pub(crate) fn turned_ends(start: Point, p: Point, m: Mods, base: f64) -> ((Point, Point), Option<Affine>) {
     match craft_geom::constrain_axes(base) {
-        None => (drag_rect(start, p, m), None),
+        None => (drag_ends(start, p, m), None),
         Some(axes) => {
             let back = axes.inverse();
-            (drag_rect(back * start, back * p, m), Some(axes))
+            (drag_ends(back * start, back * p, m), Some(axes))
         }
     }
 }
@@ -674,8 +686,16 @@ pub(crate) fn space_moves(start: &mut Point, last: &mut Point, ev: &PointerEvent
 /// The rectangle a drag from `start` to `p` draws: Shift makes it a square, Alt draws it from its
 /// centre.
 pub(crate) fn drag_rect(start: Point, p: Point, m: Mods) -> Rect {
+    let (a, b) = drag_ends(start, p, m);
+    Rect::from_points(a, b)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws, in the drag's direction: the second
+/// end is the pointer (on the square's corner on the pointer's side with Shift), and the first is
+/// `start`, or with Alt the point opposite the second across `start`.
+pub(crate) fn drag_ends(start: Point, p: Point, m: Mods) -> (Point, Point) {
     let d = if m.shift { square(p - start) } else { p - start };
-    if m.alt { Rect::from_points(start - d, start + d) } else { Rect::from_points(start, start + d) }
+    (if m.alt { start - d } else { start }, start + d)
 }
 
 impl Tool for ShapeTool {
@@ -1001,6 +1021,40 @@ impl Tool for ShapeTool {
         // A line on a common tangent shows that snap's guides, and its length and angle.
         let tangent = self.tangent_line.line().filter(|_| self.start.is_some());
         let mut o = if tangent.is_some() { self.tangent_line.guides(cx) } else { self.snap.guides().to_vec() };
+        if let Some(start) = self.start.filter(|_| self.began && self.mods.shift)
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            match self.id {
+                "polygon" | "star" => {
+                    // Shift fixes the orientation independently of the snapped radius.
+                    let axes = craft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
+                    let radius = start.distance(self.last).max(0.01);
+                    let vertex = start + (axes * Point::new(0.0, -radius)).to_vec2();
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
+                }
+                "rectangle" | "roundedRectangle" | "ellipse" => {
+                    // Shift squares the box in the drawing axes, potentially moving its corner
+                    // off the gridline reached by the cursor.
+                    let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
+                    let axes = axes.unwrap_or(Affine::IDENTITY);
+                    let inverse = axes.inverse();
+                    let d = inverse * self.last - inverse * start;
+                    let corner = axes * Point::new(if d.x < 0.0 { r.x0 } else { r.x1 }, if d.y < 0.0 { r.y0 } else { r.y1 });
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [corner]));
+                }
+                _ => {}
+            }
+        }
+        if self.id == "lineSegment"
+            && self.began
+            && tangent.is_none()
+            && let Some(start) = self.start
+        {
+            let (a, b) = line_endpoints(start, self.last, self.mods.alt);
+            o.extend(self.snap.parallel_edge(cx, a, b).into_iter().flatten());
+        }
         o.extend(self.guides.iter().cloned());
         // The points Shift-clicks placed, and after two of them the circle through them and the
         // pointer, dashed (solid when it is too long on screen, as the Circle tool draws it).
@@ -1019,7 +1073,7 @@ impl Tool for ShapeTool {
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
             let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
             let text = if self.id == "lineSegment" {
-                let (a, b) = tangent.unwrap_or((s, self.last));
+                let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)
             } else {
                 // A box's size as drawn (from its centre with Alt, square with Shift).

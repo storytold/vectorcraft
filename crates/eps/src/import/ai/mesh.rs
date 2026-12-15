@@ -276,7 +276,7 @@ impl MeshReader {
                     *slot = v;
                 }
             }
-            MeshPoint { p, color, opacity, handles: h }
+            MeshPoint::new(p, color, opacity, h)
         };
         let points = vec![
             point(a, [(H_DOWN, a.1), (H_RIGHT, a.2)]),
@@ -506,7 +506,7 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
             let (u32_, v32) = (u as f32, v as f32);
             let color = mix(&mix(&ra.3, &rd.3, u32_), &mix(&rb.3, &rc.3, u32_), v32);
             let opacity = (ra.4 * (1.0 - u32_) + rd.4 * u32_) * (1.0 - v32) + (rb.4 * (1.0 - u32_) + rc.4 * u32_) * v32;
-            points.push(MeshPoint { p: surface(u, v).to_point(), color, opacity, handles: h });
+            points.push(MeshPoint::new(surface(u, v).to_point(), color, opacity, h));
         }
     }
     GradientMesh { rows: (vs.len() - 1) as u32, cols: (us.len() - 1) as u32, points }

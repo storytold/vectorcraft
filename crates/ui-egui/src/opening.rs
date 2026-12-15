@@ -2,15 +2,19 @@
 //! Recent, the Home screen, files handed to the app) is decoded on a thread of its own, which also
 //! reads its linked files and lays out its type, while the status bar shows it, and opens in a new tab
 //! once it is ready, as it would at once: the same notes, recent files and errors. A file that takes
-//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar that moves while it is
-//! read (the reader counts no steps), Cancel (also Esc, `file.cancelOpen`: the file doesn't open)
+//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF of several
+//! pages, the pages read and "Page n of N"; else a bar that moves while it is read), Cancel (also Esc, `file.cancelOpen`:
+//! the file doesn't open, and a PDF's import stops before its next page)
 //! and Continue in Background (`file.openInBackground`: it goes on, shown in the status bar). On
 //! wasm (no threads) and in unit tests it opens at once ([`available`]).
 
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cancel::{self, CancelToken};
+use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
 use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -35,6 +39,35 @@ pub struct Pending {
     pub(crate) started: f64,
     /// Runs once the file has been read and opens ([`start_then`]); dropped when opening fails or is canceled.
     then: Option<Then>,
+    /// The pages of a PDF the thread has read so far, which the progress window counts.
+    pages: Arc<PageCount>,
+}
+
+/// How far the thread reading a file has got through a PDF's pages: the counts its import
+/// reports as [`vectorcraft_pdf::PAGE_STEP`] steps. The other steps a read reports are not counted.
+#[derive(Debug, Default)]
+pub(crate) struct PageCount {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl PageCount {
+    /// `(pages read, pages in all)`; `None` until an import of more than one page reports.
+    pub(crate) fn counts(&self) -> Option<(u64, u64)> {
+        let total = self.total.load(Ordering::Relaxed);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    }
+
+    /// The sink that counts the page steps reported on the reading thread into `count`.
+    fn sink(count: &Arc<Self>) -> ProgressSink {
+        let count = Arc::clone(count);
+        Rc::new(move |done, total, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                count.total.store(total, Ordering::Relaxed);
+                count.done.store(done, Ordering::Relaxed);
+            }
+        })
+    }
 }
 
 /// What [`start_then`] runs once the file opens.
@@ -108,6 +141,69 @@ pub struct Opening {
     /// Open documents asked for again while the active one couldn't change: their tabs come to
     /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
     pub activate: Vec<(String, ScopeHandle)>,
+    /// Files picked together, waiting to open one at a time ([`open_queued`]).
+    pub queued: Vec<Queued>,
+    pub(crate) queued_in_background: bool,
+}
+
+/// A file picked with others that waits for the one before it ([`open_queued`]).
+pub struct Queued {
+    /// The file's path, or its name when `bytes` holds its contents.
+    name: String,
+    /// The contents the browser's picker read, else `None`: the file is read from `name`.
+    bytes: Option<Vec<u8>>,
+    /// The automation roots in force where the pick was asked.
+    scope: ScopeHandle,
+    /// Automation asked for the pick ([`VectorcraftApp::automation_asked`]): the file opens as
+    /// automation's, so a plug-in among the files asks a question no one can approve.
+    automated: bool,
+    /// The progress window's Continue in Background was chosen while the file waited
+    /// ([`hide_all`]): its read or conversion starts in the status bar only.
+    background: bool,
+}
+
+/// Queues `files` (paths, or names with the contents the browser read) to open in order
+/// ([`open_queued`]), in the caller's file access scope and as the caller's request (a person's or
+/// automation's), and opens those that may open now.
+pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (String, Option<Vec<u8>>)>) {
+    let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
+    app.opening.queued.extend(files.into_iter().map(|(name, bytes)| Queued { name, bytes, scope: scope.clone(), automated, background: false }));
+    open_queued(app);
+}
+
+/// Opens the queued files in order, each once the file before it has opened: no file is being
+/// read or converted, no plug-in file is being checked in a worker on the web
+/// ([`crate::plugin_runs::checks_started`]), and no dialog asks anything ([`may_switch`]). A
+/// question an open asks (Import PDF, an importer's options, missing fonts, a plug-in's approval)
+/// is answered or canceled before the next file opens, since a second question of the same kind
+/// would replace it. File picker continuations also hold the queue. A closed question holds it
+/// until its answer is consumed. A failure is reported for its own file, and the rest still open.
+pub(crate) fn open_queued(app: &mut VectorcraftApp) {
+    while !app.opening.queued.is_empty()
+        && app.opening.pending.is_empty()
+        && app.opening.converting.is_empty()
+        && crate::plugin_runs::checks_started(app) == 0
+        && app.shortcuts_dialog.is_none()
+        && may_switch(app)
+    {
+        let Queued { name, bytes, scope, automated, background } = app.opening.queued.remove(0);
+        let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
+        scope.run(|| {
+            crate::file_asks::as_automated(app, automated, |app| match bytes {
+                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
+                None => {
+                    let _ = crate::io::open_reporting(app, &name);
+                }
+            })
+        });
+        app.opening.queued_in_background = previous;
+        // The loop starts a file only when nothing is being read or converted, so whatever is
+        // now is this file's.
+        if background {
+            app.opening.pending.iter_mut().for_each(|p| p.hidden = true);
+            app.opening.converting.iter_mut().for_each(|c| c.hidden = true);
+        }
+    }
 }
 
 /// Is a long operation running that should show the busy cursor and status spinner (background
@@ -146,11 +242,15 @@ pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
 pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
-    start_with_then(app, path, bytes, params, None)
+    start_with_visibility(app, path, bytes, params, false)
+}
+
+pub(crate) fn start_with_visibility(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, hidden: bool) -> Value {
+    start_with_then(app, path, bytes, params, hidden, None)
 }
 
 /// Start a read with its completion already attached to the pending file.
-fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, then: Option<Then>) -> Value {
+fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, hidden: bool, then: Option<Then>) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let (tx, done) = channel();
@@ -158,19 +258,21 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     // Update Links (Preferences › File Handling) applies there as it is set now.
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let open_params = app.session.prefs.with_pdf_font_choice(&params);
+    let open_params = app.session.prefs.with_open_import_choices(&params);
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let opener = scope.clone();
     let token = CancelToken::new();
     let raised = token.clone();
+    let pages = Arc::new(PageCount::default());
+    let counted = Arc::clone(&pages);
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
             let r = scope
                 .run(|| {
                     vectorcraft_engine::guard::catch_panic(|| {
-                        cancel::scope(&raised, None, || {
+                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || {
                             // A profile question Edit › Color Settings asks waits for the UI thread.
                             fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
                                 .map_err(|e| e.to_string())
@@ -184,7 +286,7 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, opener, token, then)
+    track(app, path, done, opener, (token, pages), hidden, then)
 }
 
 /// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
@@ -194,31 +296,40 @@ pub(crate) fn start_then(
     path: &str,
     bytes: Vec<u8>,
     params: Value,
+    hidden: bool,
     then: impl FnOnce(&mut VectorcraftApp) + Send + 'static,
 ) -> Value {
-    start_with_then(app, path, bytes, params, Some(Box::new(then)))
+    start_with_then(app, path, bytes, params, hidden, Some(Box::new(then)))
 }
 
 /// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
 /// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
 /// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
 /// status}`.
-pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, then: Option<Then>) -> Value {
+pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, hidden: bool, then: Option<Then>) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
+    let token = CancelToken::new();
+    let raised = token.clone();
+    let pages = Arc::new(PageCount::default());
+    let counted = Arc::clone(&pages);
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
             let mut file = file;
             let r = run
-                .run(|| vectorcraft_engine::guard::catch_panic(|| file.finish_read().map_err(|e| e.to_string())))
+                .run(|| {
+                    vectorcraft_engine::guard::catch_panic(|| {
+                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || file.finish_read().map_err(|e| e.to_string()))
+                    })
+                })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             let r = r.map(|()| file);
             // The app may have quit meanwhile: nothing to hand it to.
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, scope, CancelToken::new(), then)
+    track(app, path, done, scope, (token, pages), hidden, then)
 }
 
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
@@ -266,18 +377,20 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
     app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
-/// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
+/// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
+/// counts, and tells the status bar → `{background: true, status}`.
 fn track(
     app: &mut VectorcraftApp,
     path: &str,
     done: Receiver<Result<ReadFile, String>>,
     scope: ScopeHandle,
-    token: CancelToken,
+    (token, pages): (CancelToken, Arc<PageCount>),
+    hidden: bool,
     then: Option<Then>,
 ) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
     let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden: false, started, then });
+    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden, started, then, pages });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -285,7 +398,17 @@ fn track(
 
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
-    if app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
+    // Deferred questions and unconsumed answers still belong to the current file, even when
+    // no dialog is visibly asking.
+    if app.file_asks.waiting_for_pick()
+        || app.asking_dialog_open()
+        || app.plugin_dialog.is_some()
+        || app.pending_plugin_install.is_some()
+        || app.pending_profile_open.is_some()
+        || !app.queued_profile_opens.is_empty()
+        || !app.ui.text_opens.is_empty()
+        || crate::dialogs::missing_fonts::waiting(app)
+    {
         return false;
     }
     let s = &app.session;
@@ -364,20 +487,25 @@ pub fn poll(app: &mut VectorcraftApp) {
         if app.ui.status == format!("{}…", p.label) {
             app.ui.status.clear();
         }
-        p.scope.run(|| finish(app, &p.path, r, p.then));
+        p.scope.run(|| finish(app, &p.path, r, p.hidden, p.then));
         // A file that opened and asks about its links or fonts holds back the others too.
         if !may_switch(app) {
             return;
         }
     }
+    // The next of the files picked together, once the one before it has opened.
+    open_queued(app);
 }
 
-/// The progress window's Cancel: the files being read don't open, and the DWG drawings being
-/// converted don't open or place. An importer plug-in stops between two slices of its budget; a
-/// built-in reader or a conversion finishes and the result is dropped → `{cancelled: n}`.
+/// The progress window's Cancel: the files being read, and the files picked with them that wait
+/// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
+/// A PDF page import stops before its next page, and reading linked files stops. An importer
+/// plug-in stops between two slices of its budget. Other built-in readers and conversions run to
+/// completion, and their results are dropped. Returns `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
     let converting = std::mem::take(&mut app.opening.converting);
+    let queued = std::mem::take(&mut app.opening.queued).len();
     for p in &cancelled {
         p.token.cancel();
     }
@@ -387,18 +515,25 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             app.ui.status.clear();
         }
     }
-    json!({ "cancelled": cancelled.len() + converting.len() })
+    json!({ "cancelled": cancelled.len() + converting.len() + queued })
 }
 
-/// Can a file being read, or a DWG drawing being converted, be cancelled?
+/// Can a pending read, conversion, or file waiting in a picker batch be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    !app.opening.pending.is_empty() || !app.opening.converting.is_empty()
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || !app.opening.queued.is_empty()
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings
-/// converted, shown in the status bar only → `{hidden: n}`.
+/// converted, shown in the status bar only, and the files picked with them that wait their turn
+/// ([`queue`]) are read in the status bar only too → `{hidden: n}`.
 pub fn hide_all(app: &mut VectorcraftApp) -> Value {
     let mut n = 0;
+    for background in app.opening.queued.iter_mut().map(|q| &mut q.background) {
+        if !*background {
+            *background = true;
+            n += 1;
+        }
+    }
     for hidden in app.opening.pending.iter_mut().map(|p| &mut p.hidden).chain(app.opening.converting.iter_mut().map(|c| &mut c.hidden)) {
         if !*hidden {
             *hidden = true;
@@ -415,17 +550,32 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read, or drawing being converted, it
 /// shows.
-pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
-    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
-    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
-    let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();
-    let &(label, started) = waiting.first()?;
-    let more = waiting.len() - 1;
+pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
+    // These questions hold pending reads in `may_switch`. Give them the dialog slot even
+    // while another read is pending, or progress and the question wait for each other.
+    if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
+        return None;
+    }
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));
+    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
+    let waiting: Vec<_> = pending.chain(converting).collect();
+    let &(label, started, pages) = waiting.first()?;
+    // The files picked with it that wait their turn are counted too.
+    let more = waiting.len() - 1 + app.opening.queued.len();
+    // A PDF of several pages counts them; any other file shows a moving bar.
+    let (fraction, counts) = match pages {
+        Some((done, total)) => {
+            let n = (done + 1).min(total).to_string();
+            let counts = crate::i18n::fmt(tl!("Page {n} of {total}"), &[("n", &n), ("total", &total.to_string())]);
+            (Some(done as f32 / total as f32), Some(counts.to_string()))
+        }
+        None => (None, None),
+    };
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: tl!("Reading the file…").to_string(),
-        fraction: None,
-        counts: None,
+        fraction,
+        counts,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
         started,
         cancel: "file.cancelOpen",
@@ -435,10 +585,11 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 
 /// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once,
 /// after the profile question Edit › Color Settings asks about it, if any
-/// ([`crate::dialogs::profile_mismatch::open_or_ask`]).
+/// ([`crate::dialogs::profile_mismatch::open_or_ask_then`]).
 /// `then` runs once it has opened; when the rest of its read goes on off the UI thread, it waits for that.
-fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, then: Option<Then>) {
-    if let Err(e) = r.and_then(|file| crate::dialogs::profile_mismatch::open_or_ask_then(app, file, Some(path.to_string()), true, then)) {
+fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hidden: bool, then: Option<Then>) {
+    use crate::dialogs::profile_mismatch::{OpenRead, open_or_ask_then};
+    if let Err(e) = r.and_then(|file| open_or_ask_then(app, file, Some(path.to_string()), OpenRead::Background { hidden }, then)) {
         crate::io::report_open_error(app, &fileio::file_name(path), &e);
     }
 }
