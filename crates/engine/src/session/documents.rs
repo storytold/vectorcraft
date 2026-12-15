@@ -142,6 +142,8 @@ impl Session {
             plugin_grants_from_requests: false,
             recent_urls: vec![],
             trace_preset_changes: Default::default(),
+            export_presets_revision: 0,
+            activations: 0,
             ui_language: None,
             journal_note: Default::default(),
             note_depth: 1,
@@ -302,8 +304,17 @@ impl Session {
         order
     }
 
-    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]).
+    /// How many times another document became the current one: by a switch, by opening a document, or by closing
+    /// the current one. Switches inside a batch or a script count, also when a failed batch puts the documents back,
+    /// so a caller that compares two readings learns whether another document was current in between.
+    pub fn activations(&self) -> u64 {
+        self.activations
+    }
+
+    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]), and counts
+    /// the switch to it ([`Session::activations`]).
     fn stamp_activated(&mut self, index: usize) {
+        self.activations = self.activations.wrapping_add(1);
         let next = self.docs.iter().map(|d| d.activated).max().unwrap_or(0) + 1;
         if let Some(st) = self.docs.get_mut(index) {
             st.activated = next;
