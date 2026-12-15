@@ -12919,6 +12919,22 @@ older format version) opens titled `<name> [Converted]`, and Save doesn't write 
 `path` answers with a suggested `.vectorcraft` name (the app asks for one). Off, it opens under its own name and Save
 writes over it.
 
+The File Handling preference `hostSaveInPlace` is off by default and appears when a web host can open files.
+With it on, a document the hosting page opens
+(`vectorcraft:open`, `window.vectorcraft.openFile`) keeps the file's name as its file, so Save sends it back to the page
+under that name and in its format without asking, where a file of that format opened from disk would save back. A
+file whose name another open document already has as its file opens untitled, and on the web Save of a document whose
+file name another open document shares asks for a name and a format, suggesting a numbered name no open document
+uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
+took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
+choice. An automatic save to the hosting page checks every filename it will write, including companion files.
+If a name is taken or too long, the app stops before writing any files.
+With the preference off, the document opens untitled and its first Save asks for a name and a format
+(see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
+The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
+cleaned name opens the document untitled even with the preference on, so its first Save asks for a name
+and a format. `prefs.set` requires a boolean.
+
 ## Width points
 
 `stroke.widthPoint.set {id, t, left, right, index?, adjustAdjoining?}` adds a width point (side widths in points) or,

@@ -437,6 +437,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
     ),
+    (
+        "hostSaveInPlace",
+        "Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.",
+    ),
     // Clipboard Handling
     (
         "copyAsSvg",
