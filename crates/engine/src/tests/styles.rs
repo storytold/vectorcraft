@@ -557,9 +557,6 @@ fn select_same_style_and_attribute_from_a_compound_path_member() {
     run(&mut s, "graphicStyle.apply", json!({"name": "Rough"}));
     let outer = rect(&mut s, 100.0);
     let inner = rect(&mut s, 120.0);
-    for id in [outer, inner] {
-        set_fill(&mut s, id, "#00ff00");
-    }
     run(&mut s, "select.set", json!({"ids": [outer.0, inner.0]}));
     let c = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
     run(&mut s, "graphicStyle.apply", json!({"name": "Rough"}));
@@ -575,9 +572,10 @@ fn select_same_style_and_attribute_from_a_compound_path_member() {
     run(&mut s, "object.isolate", json!({"id": c.0}));
     run(&mut s, "select.set", json!({"ids": [outer.0]}));
     assert!(s.execute("select.same.graphicStyle", &json!({})).is_err());
-    // A row given there is one of the member's own, whose fill the compound path does not have.
-    run(&mut s, "select.same.appearanceAttribute", json!({"item": 0}));
-    assert_eq!(s.doc().unwrap().selection.objects, vec![outer, inner]);
+    // They have no rows either: one given there is not taken from the compound path's stack.
+    let before = s.doc().unwrap().selection.clone();
+    assert!(s.execute("select.same.appearanceAttribute", &json!({"item": 0})).is_err());
+    assert_eq!(s.doc().unwrap().selection, before);
 }
 
 /// Select > Same > Graphic Style and Appearance Attribute pass over a hidden object selected first

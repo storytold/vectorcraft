@@ -420,6 +420,36 @@ fn a_compound_members_annotator_and_click_use_the_compounds_fill_row() {
     assert_eq!(overlays.iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count(), gp.gradient.stops.len());
 }
 
+/// The active row of the first object is the row equal to it in another object, wherever it is in that stack.
+#[test]
+fn a_click_on_another_object_names_the_row_equal_to_the_active_one() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let fill = |paint: Paint| AppearanceItem::Fill(FillLayer::new(paint));
+    let red = || fill(Paint::solid(Color::rgb8(255, 0, 0)));
+    let gradient = || fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, two())))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red()];
+    let other = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let mut n = Node::path(other, path, Appearance::default());
+    n.appearance.items = vec![gradient(), red()];
+    d.insert(Some(d.layers[0].id), 1, n).unwrap();
+    s.add(other);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    // The edits change the red fills, so the other object's gradient has no annotator.
+    assert!(Annotator::of(&context).is_none());
+    let mut t = GradientTool::default();
+    let at = Point::new(270.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (_, params) = exec(&actions[0]);
+    assert_eq!((&params["ids"], &params["item"]), (&json!([other.0]), &json!(1)));
+}
+
 #[test]
 fn a_solid_compound_hides_its_selected_members_gradient_annotator() {
     let (d, mut s, _, _) = compound_with_gradient_member();
@@ -686,6 +716,10 @@ fn a_click_on_a_type_path_in_a_compound_shape_aims_at_the_type() {
     text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)) };
     text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
     d.node_mut(sibling).unwrap().kind = NodeKind::Text(Box::new(text));
+    let shape = d.node_mut(owner).unwrap();
+    let NodeKind::Compound { children, .. } = &shape.kind else { panic!("compound") };
+    shape.kind = NodeKind::Group { children: children.clone(), clip: false };
+    shape.extras_mut().compound_shape = true;
     let mut s = Selection::default();
     s.set_type_paths([sibling]);
     let p = paint();
