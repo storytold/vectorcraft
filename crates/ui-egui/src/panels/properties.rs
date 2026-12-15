@@ -26,7 +26,7 @@ pub struct PropertiesUi {
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
-    quick_actions: Option<(u64, Vec<QuickAction>)>,
+    quick_actions: Option<(u64, Vec<quick_actions::Shown>)>,
     /// The [`content_key`] the sections were last shown for.
     content: Option<u64>,
     /// The document (uid, revision) the sections were last shown for.
@@ -293,6 +293,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
 fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
+    let actions = shown_quick_actions(app);
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
@@ -301,20 +302,23 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
         }
-        for action in shown_quick_actions(app) {
-            Button::command(action.command).label(action.label).show(ui);
+        for (i, action) in actions.iter().enumerate() {
+            quick_actions::button(ui, action, (i, actions.len()));
         }
+        quick_actions::more_button(app, ui, &actions);
     });
 }
 
 /// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
-/// moves with every command run, the document and its revision, the tool and isolation mode.
+/// moves with every command run, the document and its revision, the tool, isolation mode and the Quick Actions the
+/// user arranged.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::menus::model::state_key(app, None).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
+    app.ui.quick_actions.hash(&mut h);
     h.finish()
 }
 
@@ -326,15 +330,15 @@ thread_local! {
     pub(crate) static SECTION_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`quick_actions`], listed again only when [`quick_actions_key`] changed.
-fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+/// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<quick_actions::Shown> {
     let key = quick_actions_key(app);
     if let Some((kept, actions)) = &app.ui.properties_panel.quick_actions
         && *kept == key
     {
         return actions.clone();
     }
-    let actions = quick_actions(app);
+    let actions = quick_actions::shown(app);
     app.ui.properties_panel.quick_actions = Some((key, actions.clone()));
     actions
 }
@@ -346,7 +350,13 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
 
 /// The Quick Actions the selection offers, in order. Lock and Isolate Group are left out while their commands are
 /// off (in isolation mode, while an opacity mask is edited).
+#[cfg(test)]
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    default_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+}
+
+/// Every default Quick Action in order, each with whether the selection offers it ([`quick_actions`] lists those).
+pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
     #[cfg(test)]
     QUICK_ACTION_LISTS.with(|n| n.set(n.get() + 1));
     let n_sel = super::selection_len(app);
@@ -370,11 +380,7 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     let repeat_options = n_sel == 1 && crate::menus::enabled(app, "object.repeat.options");
     let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
     let mut actions = vec![];
-    let mut add = |on: bool, label: &'static str, command: &'static str| {
-        if on {
-            actions.push(QuickAction { label, command });
-        }
-    };
+    let mut add = |on: bool, label: &'static str, command: &'static str| actions.push((QuickAction { label, command }, on));
     add(n_sel > 1, tl!("Group"), "object.group");
     add(n_sel > 1, tl!("Make Clipping Mask"), "object.clippingMask.make");
     add(n_sel > 1 && all_vector, tl!("Unite"), "object.pathfinder.unite");
@@ -409,7 +415,11 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     add(!type_only, tl!("Simplify"), "object.path.simplify");
     add(true, tl!("Arrange: Bring to Front"), "object.arrange.bringToFront");
     add(true, tl!("Lock"), "object.lock");
-    actions.retain(|a| !matches!(a.command, "object.lock" | "object.isolate") || crate::menus::enabled(app, a.command));
+    for (a, on) in &mut actions {
+        if *on && matches!(a.command, "object.lock" | "object.isolate") {
+            *on = crate::menus::enabled(app, a.command);
+        }
+    }
     actions
 }
 
@@ -467,6 +477,7 @@ pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;
 pub(crate) mod graph;
+pub(crate) mod quick_actions;
 pub(crate) mod vertical_align;
 
 #[cfg(test)]

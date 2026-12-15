@@ -6588,6 +6588,45 @@ toolbar, Manage Toolbars' copy keeps them, and `toolbar.removeCommand` and `tool
 {"name":"invoke_menu","arguments":{"command":"toolbar.renameCommand","params":{"command":"object.group","toolbar":"Toolbar 1","label":"Grp"}}}
 ```
 
+## Properties panel Quick Actions
+
+The Properties panel keeps its Quick Actions for each kind of selection: `multiple` (more than one object), `path`
+(a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
+A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
+a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
+and Type menu item for a selection that holds type, that acts on the selection and can run now. More Quick Actions
+leaves out the Type menu's font lists. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
+command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
+its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
+Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, which the
+keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick Actions. These are
+VectorCraft's own.
+
+- `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
+  Quick Action's command or a menu bar item, by the id `toolbar.addCommand` takes for it. A default Quick Action that
+  this selection does not offer, such as Expand Shape for a path that is not a live shape, is an error.
+- `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until the kind is reset.
+- `ui.quickActions.move {command, by}` moves a button one place left (`by` -1) or right (1).
+- `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`, or for the selection's kind
+  without it, and answers `{kind, reset}`.
+- `ui.quickActions.list {}` answers
+  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
+  and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
+  the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
+  image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
+  `addable` is false for every command while the kind holds 64 commands.
+
+`add`, `remove` and `move` answer `{kind, changed, actions}`. Each of them is an error and changes nothing with nothing
+selected, for an unknown command, a command already shown or run by the Image Trace button (`add`) or not shown
+(`remove`, `move`), a `by` other than -1 or 1, a move past either end, or more than 64 commands for one kind. A
+default Quick Action shows only while the selection offers it, also after the user moved it. The changes are kept in
+the preferences, and a kind whose list is back to the default one is not kept.
+
+```json
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.add","params":{"command":"object.hide"}}}
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.move","params":{"command":"object.hide","by":-1}}}
+```
+
 ## Help search
 
 Help › VectorCraft Help… and F1 show the Help panel. `help.discover {query?}` opens it without

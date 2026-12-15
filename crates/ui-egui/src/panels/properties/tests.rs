@@ -1519,8 +1519,8 @@ fn quick_actions_are_listed_again_only_after_a_change() {
         frame(&mut app);
     }
     let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
-    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
-    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().any(|a| a.id == "object.group"));
+    assert_eq!(shown(&app), Some(false), "one object selected: no Group");
     let before = lists();
     frame(&mut app);
     frame(&mut app);
@@ -1530,7 +1530,7 @@ fn quick_actions_are_listed_again_only_after_a_change() {
     frame(&mut app);
     frame(&mut app);
     assert_eq!(lists() - before, 1, "a new selection lists them once");
-    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+    assert_eq!(shown(&app), Some(true), "two objects selected: Group");
 }
 
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes

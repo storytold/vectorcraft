@@ -582,12 +582,17 @@ fn preset_buttons() -> [(&'static str, &'static str); 6] {
     ]
 }
 
+/// What the main part of [`trace_button`] runs: `imageTrace.make` with the Default preset, as Object › Image Trace ›
+/// Make does.
+pub(crate) fn trace_run() -> CommandRef {
+    CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }))
+}
+
 /// The Image Trace button for a selected image (Control bar, Properties): its main part traces it
 /// with the Default preset, its arrow lists the presets to trace it with.
 pub(crate) fn trace_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     let list = presets(app);
-    let trace = CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }));
-    let chosen = SplitButton::command(trace, SplitMenu::Entries(&list.entries))
+    let chosen = SplitButton::command(trace_run(), SplitMenu::Entries(&list.entries))
         .label(tl!("Image Trace"))
         .arrow_label(tl!("Tracing Presets"))
         .tooltip(tl!("Trace the image with the Default preset"))

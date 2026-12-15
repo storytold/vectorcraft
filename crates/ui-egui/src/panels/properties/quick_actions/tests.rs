@@ -1,0 +1,595 @@
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+
+use super::*;
+use crate::tests::panel_harness::Panel;
+
+/// Send to Back in the Object menu.
+const SEND_TO_BACK: &str = "object.arrange.sendToBack";
+
+/// An app with a blank document.
+fn new_app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app
+}
+
+/// Adds a rectangle at `x` and returns its id.
+fn rect(app: &mut VectorcraftApp, x: f64) -> Value {
+    app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40})).unwrap()["id"].clone()
+}
+
+/// Two rectangles, the one in front selected → (back, front).
+fn front_rect(app: &mut VectorcraftApp) -> (Value, Value) {
+    let back = rect(app, 20.0);
+    let front = rect(app, 40.0);
+    app.run("select.set", json!({"ids": [front]})).unwrap();
+    (back, front)
+}
+
+/// Places a PDF of two rectangles and returns the folder that keeps the link available.
+fn place_pdf(app: &mut VectorcraftApp) -> crate::tests_folder::Folder {
+    let mut source = new_app();
+    front_rect(&mut source);
+    let pdf = source.run("document.serialize", json!({"format": "pdf", "preserveEditing": false})).unwrap();
+    let dir = crate::tests_folder::Folder::new("quick-action-pdf");
+    let path = dir.file("placed.pdf", &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+    app.run("file.place", json!({"path": path, "link": true, "page": 1})).unwrap();
+    assert!(matches!(&crate::panels::first_selected(app).unwrap().kind, NodeKind::PlacedDocument(_)));
+    dir
+}
+
+/// The commands of the buttons the panel shows for the selection.
+fn ids(app: &mut VectorcraftApp) -> Vec<String> {
+    shown(app).into_iter().map(|s| s.id).collect()
+}
+
+/// The commands of the default Quick Actions the selection offers.
+fn default_ids(app: &mut VectorcraftApp) -> Vec<String> {
+    super::super::quick_actions(app).iter().map(|a| a.command.to_string()).collect()
+}
+
+/// The UI state after its preferences are saved and read again, as at the next start.
+fn restarted(app: &VectorcraftApp) -> crate::state::UiState {
+    let bytes = serde_json::to_vec(&app.ui).unwrap();
+    crate::state::UiState::read_preferences(&bytes).expect("the preferences read").ui.sanitized()
+}
+
+/// The ids of the first layer's objects, back to front.
+fn top_paint_order(app: &VectorcraftApp) -> Vec<u64> {
+    let st = app.session.active().unwrap();
+    st.doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect()
+}
+
+/// The More Quick Actions menu lists an Object menu command the selection can run, and a click on it runs it.
+#[test]
+fn the_more_menu_lists_the_selections_commands_and_runs_one() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["shown"] == false), "{more:?}");
+    assert!(!more.iter().any(|m| m["command"] == "object.unlockAll"), "Unlock All does not act on the selection: {more:?}");
+    assert!(more.iter().any(|m| m["command"] == "object.lock" && m["shown"] == true), "Lock is shown already: {more:?}");
+    let before = top_paint_order(&app);
+    let pos = |order: &[u64], id: &Value| order.iter().position(|n| Some(*n) == id.as_u64());
+    assert!(pos(&before, &front) > pos(&before, &back), "{before:?}");
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.click("More Quick Actions");
+    for row in ["Object", "Arrange", "Send to Back"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    let after = top_paint_order(&panel.app());
+    assert!(pos(&after, &front) < pos(&after, &back), "the row ran Send to Back: {after:?}");
+}
+
+/// The More Quick Actions menu leaves out Delete All Slices even when the document contains a slice.
+#[test]
+fn the_more_menu_leaves_out_commands_that_act_on_the_document() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    let made = app.run("object.slice.make", json!({})).unwrap();
+    assert_eq!(made["ids"], json!([front]));
+    app.run("select.set", json!({"ids": [back]})).unwrap();
+    let delete_all = "object.slice.deleteAll";
+    assert!(crate::menus::enabled(&app, delete_all));
+
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(!more.iter().any(|m| m["command"] == delete_all), "{more:?}");
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK), "{more:?}");
+}
+
+/// More Quick Actions lists Edit Pattern only when the selected rectangle uses a pattern.
+#[test]
+fn edit_pattern_needs_a_pattern_in_the_selection() {
+    let mut app = new_app();
+    let (plain, patterned) = front_rect(&mut app);
+    app.run("object.pattern.make", json!({"ids": [plain], "name": "Checks", "edit": false})).unwrap();
+    app.run("paint.setFill", json!({"ids": [patterned], "swatch": "Checks"})).unwrap();
+    let edit = "object.pattern.edit";
+    let lists_edit =
+        |app: &mut VectorcraftApp| app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().any(|m| m["command"] == edit);
+    assert!(lists_edit(&mut app));
+    app.run("select.set", json!({"ids": [plain]})).unwrap();
+    assert!(!lists_edit(&mut app));
+}
+
+/// Attach to Active Plane needs an active plane in More Quick Actions and on a saved button.
+#[test]
+fn attach_to_active_plane_needs_a_plane() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 450, "y": 380, "width": 60, "height": 60})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let attach = "perspective.attach";
+    let lists_attach =
+        |app: &mut VectorcraftApp| app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().any(|m| m["command"] == attach);
+    app.run("perspective.plane.set", json!({"plane": "none"})).unwrap();
+    assert!(!lists_attach(&mut app));
+    app.run("perspective.plane.set", json!({"plane": "right"})).unwrap();
+    assert!(lists_attach(&mut app));
+    app.run(ADD, json!({"command": attach})).unwrap();
+    assert!(shown(&mut app).iter().any(|action| action.id == attach && action.enabled));
+    app.run("perspective.plane.set", json!({"plane": "none"})).unwrap();
+    assert!(shown(&mut app).iter().any(|action| action.id == attach && !action.enabled));
+}
+
+/// Added Make buttons include their submenu titles, while the submenu rows read Make.
+#[test]
+fn added_make_buttons_include_their_submenu_titles() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let slice = "object.slice.make";
+    let wrap = "object.textWrap.make";
+    app.run(ADD, json!({"command": slice})).unwrap();
+    app.run(ADD, json!({"command": wrap})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let actions = listed["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a["command"] == slice && a["label"] == "Slice: Make"));
+    assert!(actions.iter().any(|a| a["command"] == wrap && a["label"] == "Text Wrap: Make"));
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == slice && m["label"] == "Make"));
+    assert!(more.iter().any(|m| m["command"] == wrap && m["label"] == "Make"));
+}
+
+/// The More Quick Actions menu offers Smart Punctuation while the selection holds type.
+#[test]
+fn smart_punctuation_is_listed_for_selected_type() {
+    let mut app = new_app();
+    let rectangle = rect(&mut app, 20.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Wait..."})).unwrap()["id"].clone();
+    let lists_smart_punctuation = |app: &mut VectorcraftApp| {
+        let listed = app.run(LIST, json!({})).unwrap();
+        listed["more"].as_array().unwrap().iter().any(|m| m["command"] == "type.smartPunctuation")
+    };
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    assert!(lists_smart_punctuation(&mut app));
+    app.run("select.set", json!({"ids": [rectangle]})).unwrap();
+    assert!(!lists_smart_punctuation(&mut app));
+}
+
+/// The More Quick Actions menu offers a Size preset while type is selected.
+#[test]
+fn a_size_preset_is_listed_for_selected_type() {
+    let mut app = new_app();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+
+    let size = items::current_id(&CommandRef::with_params("text.setStyle", json!({"size": 24})).key());
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == size.as_str() && m["addable"] == true), "{more:?}");
+}
+
+/// Blend Options counts as one shown action, and adding its Object menu command leaves Quick Actions unchanged.
+#[test]
+fn blend_options_counts_as_one_action() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    let blend = app.session.execute("object.blend.make", &json!({"ids": [back, front]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [blend]})).unwrap();
+
+    let menu_id = "object.blend.options";
+    let default_id = "ui.blendOptions";
+    let listed = app.run(LIST, json!({})).unwrap();
+    let rows: Vec<_> = listed["more"].as_array().unwrap().iter().filter(|m| m["command"] == menu_id || m["command"] == default_id).collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["command"], default_id);
+    assert_eq!(rows[0]["shown"], true);
+    assert_eq!(rows[0]["addable"], false);
+    assert!(app.run(ADD, json!({"command": menu_id})).is_err());
+    assert!(app.ui.quick_actions.is_empty());
+    assert_eq!(app.run(LIST, json!({})).unwrap(), listed);
+
+    app.run(MOVE, json!({"command": menu_id, "by": 1})).unwrap();
+    app.run(REMOVE, json!({"command": menu_id})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let rows = listed["more"].as_array().unwrap();
+    assert_eq!(rows[0]["command"], default_id);
+    assert_eq!(rows[0]["addable"], true);
+    assert!(!rows.iter().skip(1).any(|m| m["command"] == menu_id || m["command"] == default_id));
+}
+
+/// Reset with Warp takes the place of Make with Warp in More Quick Actions for a selected envelope.
+#[test]
+fn the_more_menu_offers_reset_for_a_selected_envelope() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.session.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == "object.envelope.resetWithWarp"), "{more:?}");
+    assert!(!more.iter().any(|m| m["command"] == "object.envelope.makeWithWarp"), "{more:?}");
+}
+
+/// Add to Quick Actions in the More menu puts the command at the end of the Quick Actions, for that kind of selection
+/// only, and the preferences keep it.
+#[test]
+fn an_added_action_shows_and_comes_back_after_a_restart() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let defaults = default_ids(&mut app);
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Add to Quick Actions");
+    panel.frame();
+    // The menu's own Object row comes first; the second is the one in Add to Quick Actions.
+    panel.click_role_nth("Object", craft::ui::contract::Role::MENU_ITEM, 1);
+    panel.frame();
+    for row in ["Arrange", "Send to Back"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    assert_eq!(panel.app().ui.quick_actions.get("path").and_then(|l| l.last()).map(String::as_str), Some(SEND_TO_BACK));
+    assert!(panel.shows("Arrange: Send to Back"), "the panel shows the added button: {:?}", panel.texts());
+    let mut app = new_app();
+    app.ui = restarted(&panel.app());
+    front_rect(&mut app);
+    let mut expected = defaults;
+    expected.push(SEND_TO_BACK.to_string());
+    assert_eq!(ids(&mut app), expected, "added at the end, kept after a restart");
+    assert_eq!(app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().find(|m| m["command"] == SEND_TO_BACK).unwrap()["shown"], true);
+    // Another kind of selection keeps its default Quick Actions.
+    let a = rect(&mut app, 100.0);
+    let b = rect(&mut app, 200.0);
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == SEND_TO_BACK));
+    assert_eq!(ids(&mut app), default_ids(&mut app));
+}
+
+/// A pinned Create Object Mosaic button becomes disabled when a placed PDF replaces the raster image in the selection.
+#[test]
+fn a_pinned_dialog_button_follows_its_underlying_command() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    let mosaic = "object.createObjectMosaic";
+    assert_eq!(kind(&app), Some("image"));
+    assert!(crate::menus::enabled(&app, mosaic));
+    app.run(ADD, json!({"command": mosaic})).unwrap();
+    let run = shown(&mut app).into_iter().find(|action| action.id == mosaic).unwrap().run;
+    assert_eq!(run.id, "ui.paramDialog");
+    let ctx = crate::testing::ui_context();
+    crate::menus::model::refresh(&mut app, &ctx);
+    assert!(app.menus.states.get(&run).is_some_and(CommandState::is_enabled));
+
+    let _pdf = place_pdf(&mut app);
+    assert_eq!(kind(&app), Some("image"));
+    assert!(!crate::menus::enabled(&app, mosaic));
+    assert!(shown(&mut app).iter().any(|action| action.run == run));
+    crate::menus::model::refresh(&mut app, &ctx);
+    assert!(!app.menus.states.get(&run).unwrap().is_enabled());
+}
+
+/// A pinned Make and Expand button is enabled for a raster image and disabled for a placed PDF.
+#[test]
+fn a_pinned_trace_button_needs_a_trace_target() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    let run = CommandRef::with_params("imageTrace.makeAndExpand", json!({"preset": "Default"}));
+    app.run(ADD, json!({"command": run.key()})).unwrap();
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    assert!(panel.enabled("Image Trace: Make and Expand"));
+
+    let _pdf = place_pdf(&mut panel.app());
+    panel.frame();
+    assert!(panel.app().menus.states.get(&run).is_some_and(CommandState::is_enabled));
+    assert!(!panel.enabled("Image Trace: Make and Expand"));
+}
+
+/// Object › Image Trace › Make is listed only for an object it can trace. For a raster image it counts as shown, since
+/// the Image Trace button runs it, and adding it there is an error that changes nothing.
+#[test]
+fn image_trace_make_is_listed_only_for_an_image_and_counts_as_the_trace_button() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let trace = crate::panels::image_trace::trace_run();
+    let make = items::current_id(&trace.key());
+    let entry = |app: &mut VectorcraftApp| {
+        let listed = app.run(LIST, json!({})).unwrap();
+        listed["more"].as_array().unwrap().iter().find(|m| m["command"] == make.as_str()).cloned()
+    };
+    assert_eq!(entry(&mut app), None, "a rectangle is not traced");
+
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    assert_eq!(kind(&app), Some("image"));
+    let listed = entry(&mut app).expect("Make is listed for an image");
+    assert_eq!((&listed["shown"], &listed["addable"]), (&json!(true), &json!(false)), "{listed}");
+    assert!(app.run(ADD, json!({"command": &make})).is_err(), "the Image Trace button runs it already");
+    assert!(app.ui.quick_actions.is_empty(), "nothing changed");
+}
+
+/// Image Trace hides the Make button added for a placed PDF while a raster image is selected.
+#[test]
+fn an_added_make_button_is_hidden_when_image_trace_shows() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    let raster = crate::panels::first_selected(&app).unwrap().id.0;
+    let _pdf = place_pdf(&mut app);
+    let make = items::current_id(&crate::panels::image_trace::trace_run().key());
+    app.run(ADD, json!({"command": &make})).unwrap();
+    assert!(ids(&mut app).contains(&make));
+
+    app.run("select.set", json!({"ids": [raster]})).unwrap();
+    assert!(trace_button_run(&app).is_some());
+    assert!(!ids(&mut app).contains(&make));
+    assert!(app.run(REMOVE, json!({"command": &make})).is_err());
+    assert!(app.run(MOVE, json!({"command": &make, "by": -1})).is_err());
+}
+
+/// A removed default stays removed, also for another object of the same kind and after a restart, and the More menu
+/// offers it again; Reset Quick Actions shows the default ones again.
+#[test]
+fn a_removed_default_stays_removed_until_reset() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let defaults = default_ids(&mut app);
+    assert!(defaults.iter().any(|id| id == "object.lock"));
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.secondary_click("Lock");
+    panel.click_menu_item("Remove from Quick Actions");
+    panel.frame();
+    assert!(!panel.shows("Lock"));
+    let mut app = new_app();
+    app.ui = restarted(&panel.app());
+    let other = rect(&mut app, 200.0);
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == "object.lock"), "kept for every path and after a restart");
+    let listed = app.run(LIST, json!({})).unwrap();
+    assert_eq!(listed["changed"], true);
+    let lock = listed["more"].as_array().unwrap().iter().find(|m| m["command"] == "object.lock").cloned();
+    assert_eq!(lock.map(|m| m["shown"].clone()), Some(json!(false)), "the More menu offers it again");
+    assert_eq!(app.run(RESET, json!({})).unwrap(), json!({"kind": "path", "reset": true}));
+    assert_eq!(ids(&mut app), defaults);
+    assert!(app.ui.quick_actions.is_empty());
+    assert_eq!(app.run(RESET, json!({})).unwrap(), json!({"kind": "path", "reset": false}), "nothing left to reset");
+}
+
+/// Move Left and Move Right swap a button with the one shown beside it; a move past either end, a bad `by` and a
+/// command not shown are errors that change nothing.
+#[test]
+fn moves_swap_a_button_with_its_shown_neighbor() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let before = ids(&mut app);
+    let (first, second, last) = (before[0].clone(), before[1].clone(), before[before.len() - 1].clone());
+    app.run(MOVE, json!({"command": second, "by": -1})).unwrap();
+    let after = ids(&mut app);
+    assert_eq!((&after[0], &after[1]), (&second, &first));
+    assert_eq!(after.len(), before.len());
+    let kept = app.ui.quick_actions.clone();
+    for (p, why) in [
+        (json!({"command": second, "by": -1}), "first already"),
+        (json!({"command": last, "by": 1}), "last already"),
+        (json!({"command": first, "by": 2}), "by 2"),
+        (json!({"command": first, "by": "left"}), "by text"),
+        (json!({"command": first}), "no by"),
+        (json!({"command": "object.group", "by": 1}), "not shown for one object"),
+    ] {
+        assert!(app.run(MOVE, p).is_err(), "{why}");
+        assert_eq!(app.ui.quick_actions, kept, "{why}: nothing changed");
+    }
+    // Moving back gives the default order, which is not kept.
+    app.run(MOVE, json!({"command": first, "by": -1})).unwrap();
+    assert_eq!(ids(&mut app), before);
+    assert!(app.ui.quick_actions.is_empty(), "the default order is not kept");
+}
+
+/// A move skips the default Quick Actions the selection does not offer: Group, kept between the buttons for several
+/// objects, is not shown for one, so Simplify moves past it.
+#[test]
+fn a_move_skips_quick_actions_the_selection_does_not_offer() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let shown_before = ids(&mut app);
+    let at = shown_before.iter().position(|id| id == "object.path.simplify").unwrap();
+    let neighbor = shown_before[at - 1].clone();
+    app.run(MOVE, json!({"command": "object.path.simplify", "by": -1})).unwrap();
+    let after = ids(&mut app);
+    assert_eq!(after[at - 1], "object.path.simplify");
+    assert_eq!(after[at], neighbor);
+    // The kept list still holds Group, which shows again for several paths.
+    assert!(app.ui.quick_actions["path"].iter().any(|id| id == "object.group"));
+}
+
+/// Bad calls are errors and change nothing: nothing selected, an unknown or missing command, a command shown already,
+/// a command not shown, and an unknown kind.
+#[test]
+fn bad_calls_change_nothing() {
+    let mut app = new_app();
+    for (id, p) in [(ADD, json!({"command": SEND_TO_BACK})), (REMOVE, json!({"command": "object.lock"})), (LIST, json!({})), (RESET, json!({}))] {
+        assert_eq!(app.run(id, p).unwrap_err(), NOTHING_SELECTED, "{id}");
+    }
+    front_rect(&mut app);
+    for (id, p, why) in [
+        (ADD, json!({"command": "no.such.command"}), "unknown"),
+        (ADD, json!({}), "missing"),
+        (ADD, json!({"command": 3}), "not text"),
+        (ADD, json!({"command": ""}), "empty"),
+        (ADD, json!({"command": "object.lock"}), "shown already"),
+        (REMOVE, json!({"command": SEND_TO_BACK}), "not shown"),
+        (RESET, json!({"kind": "shape"}), "unknown kind"),
+        (RESET, json!({"kind": 1}), "kind not text"),
+    ] {
+        assert!(app.run(id, p).is_err(), "{why}");
+        assert!(app.ui.quick_actions.is_empty(), "{why}: nothing changed");
+    }
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).is_err(), "added twice");
+    assert_eq!(app.ui.quick_actions["path"].iter().filter(|id| *id == SEND_TO_BACK).count(), 1);
+    // A kind other than the selection's resets by name.
+    assert_eq!(app.run("select.none", json!({})).map(|_| ()), Ok(()));
+    assert_eq!(app.run(RESET, json!({"kind": "path"})).unwrap(), json!({"kind": "path", "reset": true}));
+}
+
+/// Saved Quick Actions read leniently: an unknown kind, a list that is not one, commands that are not text, repeated
+/// commands and the rest of the preferences.
+#[test]
+fn saved_quick_actions_read_what_they_can() {
+    let saved = json!({"quick_actions": {
+        "path": ["object.lock", 7, "object.lock", "", SEND_TO_BACK],
+        "group": "object.group",
+        "shape": ["object.lock"],
+    }, "recent_fonts": ["Inter"]});
+    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
+    assert_eq!(read.recent_fonts, vec!["Inter".to_string()], "the rest still reads");
+    let expected: BTreeMap<String, Vec<String>> = [("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
+    assert_eq!(read.quick_actions, expected);
+}
+
+/// The More Quick Actions menu lists a command the app runs itself, not only the engine's: Flatten Transparency… for a
+/// selected path.
+#[test]
+fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    let flatten = more.iter().find(|m| m["command"] == "ui.flattenTransparencyDialog");
+    assert_eq!(flatten.map(|m| m["addable"].clone()), Some(json!(true)), "{more:?}");
+    app.run(ADD, json!({"command": "ui.flattenTransparencyDialog"})).unwrap();
+    assert_eq!(ids(&mut app).last().map(String::as_str), Some("ui.flattenTransparencyDialog"));
+}
+
+/// The More Quick Actions menu leaves out a command the app runs itself that does not act on the selection: Type ›
+/// Show Hidden Characters, a view setting, for selected type, while it lists the Type menu's commands that do.
+#[test]
+fn the_more_menu_leaves_out_view_settings() {
+    let mut app = new_app();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == "type.createOutlines"), "{more:?}");
+    assert!(!more.iter().any(|m| m["command"] == "type.hiddenCharacters"), "{more:?}");
+}
+
+/// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
+/// an error that changes nothing.
+#[test]
+fn a_full_kind_offers_nothing_to_add() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let mut kept = super::default_ids(&mut app);
+    let mut used: HashSet<_> = kept.iter().cloned().collect();
+    used.insert(SEND_TO_BACK.to_string());
+    let items = items::menu_bar_items();
+    let added = items.items.iter().filter(|item| item.built() && used.insert(item.id.clone()));
+    kept.extend(added.take(MAX_ACTIONS - kept.len()).map(|item| item.id.clone()));
+    assert_eq!(kept.len(), MAX_ACTIONS);
+    app.ui.quick_actions.insert("path".to_string(), kept.clone());
+
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["shown"] == false), "{listed}");
+    assert!(!more.iter().any(|m| m["addable"] == true), "{listed}");
+    assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap_err().contains("at most 64"));
+    assert_eq!(app.ui.quick_actions["path"], kept);
+}
+
+/// A default Quick Action the selection does not offer can't be added: Expand Shape, removed for a live rectangle, is
+/// not offered for a path that is not a live shape, so adding it there is an error and the More menu dims it.
+#[test]
+fn a_default_the_selection_does_not_offer_is_not_added() {
+    let mut app = new_app();
+    let (back, _) = front_rect(&mut app);
+    app.run(REMOVE, json!({"command": "object.expandShape"})).unwrap();
+    let kept = app.ui.quick_actions.clone();
+    app.run("select.set", json!({"ids": [back]})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == "object.expandShape"));
+    let err = app.run(ADD, json!({"command": "object.expandShape"})).unwrap_err();
+    assert!(err.contains("does not offer"), "{err}");
+    assert_eq!(app.ui.quick_actions, kept, "nothing changed");
+    let listed = app.run(LIST, json!({})).unwrap();
+    let addable = listed["more"].as_array().unwrap().iter().any(|m| m["command"] == "object.expandShape" && m["addable"] == true);
+    assert!(!addable, "{listed}");
+}
+
+/// A command given with params, as `toolbar.addCommand` takes it, is the same button as its plain id: Lock with empty
+/// params is shown already.
+#[test]
+fn a_command_with_params_is_the_same_button() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    assert_eq!(items::current_id("object.lock {}"), "object.lock");
+    assert!(app.run(ADD, json!({"command": "object.lock {}"})).is_err(), "Lock is shown already");
+    assert!(app.ui.quick_actions.is_empty());
+    assert_eq!(ids(&mut app).iter().filter(|id| *id == "object.lock").count(), 1);
+}
+
+/// A button saved as a command with params shows by its item's id, and Move and Remove find it by that id.
+#[test]
+fn a_button_saved_with_params_moves_and_is_removed_by_its_id() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let mut kept = super::default_ids(&mut app);
+    kept.push(format!("{SEND_TO_BACK} {{}}"));
+    app.ui.quick_actions.insert("path".to_string(), kept);
+    assert_eq!(ids(&mut app).last().map(String::as_str), Some(SEND_TO_BACK));
+    app.run(MOVE, json!({"command": SEND_TO_BACK, "by": -1})).unwrap();
+    let shown_now = ids(&mut app);
+    assert_eq!(shown_now.get(shown_now.len() - 2).map(String::as_str), Some(SEND_TO_BACK));
+    app.run(REMOVE, json!({"command": SEND_TO_BACK})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == SEND_TO_BACK));
+    assert!(!app.ui.quick_actions.get("path").is_some_and(|l| l.iter().any(|id| id.starts_with(SEND_TO_BACK))));
+}
+
+/// Edit Quick Actions in the More menu holds each button's Move Left, Move Right and Remove from Quick Actions, which
+/// the keyboard reaches through the menu.
+#[test]
+fn the_more_menus_edit_submenu_removes_a_button() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.click("More Quick Actions");
+    for row in ["Edit Quick Actions", "Lock", "Remove from Quick Actions"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    assert!(!ids(&mut panel.app()).iter().any(|id| id == "object.lock"), "Lock removed");
+    assert_eq!(panel.app().ui.quick_actions.get("path").map(|l| l.contains(&"object.lock".to_string())), Some(false));
+}
+
+/// Reset Quick Actions in the panel menu is on only while the selection's kind shows changed Quick Actions.
+#[test]
+fn the_panel_menus_reset_is_on_only_after_a_change() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let reset_on = |app: &VectorcraftApp| {
+        let mut states = CommandStates::default();
+        menu_states(app, &mut states);
+        states.get(&CommandRef::new(RESET)).is_some_and(CommandState::is_enabled)
+    };
+    assert!(!reset_on(&app));
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    assert!(reset_on(&app));
+    app.run(RESET, json!({})).unwrap();
+    assert!(!reset_on(&app));
+}

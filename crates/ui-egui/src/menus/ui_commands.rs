@@ -1076,6 +1076,36 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
     ),
     (
+        crate::panels::properties::quick_actions::ADD,
+        "Add to Quick Actions",
+        "",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or a menu bar item, by the id a toolbar made with New Toolbar holds it by (toolbar.addCommand); the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
+    ),
+    (
+        crate::panels::properties::quick_actions::REMOVE,
+        "Remove from Quick Actions",
+        "",
+        "{command: id} take the button for `command` out of the Properties panel's Quick Actions for the kind of the selection, as Remove from Quick Actions in the button's context menu does; a default Quick Action stays out until ui.quickActions.reset; kept in the preferences; nothing selected, or a command the Quick Actions do not show, is an error and changes nothing → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::MOVE,
+        "Move Quick Action",
+        "",
+        "{command: id, by: -1|1} move the button for `command` one place left (-1) or right (1) among the Properties panel's Quick Actions for the selection, as Move Left and Move Right in the button's context menu do; kept in the preferences; nothing selected, a command the Quick Actions do not show, `by` other than -1 or 1, or a move past either end is an error and changes nothing → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::RESET,
+        "Reset Quick Actions",
+        "",
+        "{kind?: multiple|path|group|type|image|blend|symbol|other} show the default Quick Actions again for `kind` (omitted: the kind of the selection), as Reset Quick Actions in the Properties panel menu does; an unknown kind, or no kind with nothing selected, is an error → {kind, reset} (`reset` false when the kind showed the default ones already)",
+    ),
+    (
+        crate::panels::properties::quick_actions::LIST,
+        "List Quick Actions",
+        "",
+        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and can run now (the Type menu's font lists are left out); nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
+    ),
+    (
         "ui.recolorDialog",
         "Recolor Artwork…",
         "",
