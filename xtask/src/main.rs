@@ -50,7 +50,8 @@ commands:
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer and patched Krilla sources
   layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
+                  a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
@@ -59,7 +60,9 @@ commands:
   ci archive      build every shard's tests once and write shard k's nextest archive to
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
-  ci doctests     the doctests of the crates whose library tests the shards run, in one cargo command
+  ci doctests     the doctests of the crates ci archive builds; after ci archive it reuses that
+                  build, since it selects the same packages. Runs nothing when none of the selected
+                  crates has a library whose doctests Cargo can run
   ci after-archive
                   ci doctests, then the tests built without the bundled fonts
                   (no-bundled-fonts-tests), for the gate's build job
@@ -277,17 +280,24 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 }
 
 /// One `cargo check` over the whole wasm set: the crates share one build, and `--keep-going`
-/// reports every crate that fails rather than only the first.
+/// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
+/// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
+/// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
+/// apply.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     let mut c = cargo();
-    c.args(["check", "--target", "wasm32-unknown-unknown", "--keep-going"]);
+    c.args(WASM_CHECK);
     for (_, id) in &set {
         c.args(["-p", id]);
     }
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    cache_units::run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going ({} crates: {})", set.len(), names.join(", ")))
+    let [args @ .., config] = WASM_CHECK;
+    cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
 }
+
+/// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
+const WASM_CHECK: [&str; 6] = ["check", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
 
 /// Whether `cargo nextest` is installed.
 fn has_nextest() -> bool {
@@ -495,8 +505,8 @@ fn cmd_ci_archive() -> Result<(), String> {
     }
     cache_units::record_xtask()?;
     let checked = shards::run()?;
-    let archived = archived_runs(&checked)?;
-    let all = selected(archived_crates(&archived), &selection_skip(), "ci archive");
+    let archived = archived_runs(&checked, "ci archive")?;
+    let all = archive_selection(&archived, &selection_skip(), "ci archive");
     if all.len() < archived_crates(&archived).len() {
         let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
     }
@@ -597,14 +607,14 @@ fn targets_for(crates: &[shards::Member], without_library: Option<&[String]>) ->
 
 /// The run of each shard, whose tests `ci archive` writes to the shard's archive with one cargo
 /// selection. A shard that makes more than one run is an error.
-fn archived_runs(shards: &[shards::Shard]) -> Result<Vec<&shards::Run>, String> {
+fn archived_runs<'a>(shards: &'a [shards::Shard], what: &str) -> Result<Vec<&'a shards::Run>, String> {
     shards
         .iter()
         .enumerate()
         .map(|(i, s)| match s.runs.as_slice() {
             [r] => Ok(r),
             runs => Err(format!(
-                "ci archive: shard {} makes {} runs, and its archive holds the tests of one (xtask/src/shards.rs › GROUPS)",
+                "{what}: shard {} makes {} runs, and its archive holds the tests of one (xtask/src/shards.rs › GROUPS)",
                 i + 1,
                 runs.len()
             )),
@@ -621,6 +631,12 @@ fn archived_crates(runs: &[&shards::Run]) -> Vec<shards::Member> {
         }
     }
     all
+}
+
+/// The crates `ci archive` builds and `ci doctests` selects: those of `runs` without the members in
+/// `skip` (see [`selected`]).
+fn archive_selection(runs: &[&shards::Run], skip: &[String], what: &str) -> Vec<shards::Member> {
+    selected(archived_crates(runs), skip, what)
 }
 
 /// The `cargo test --no-run` command that builds the library, binary and integration tests of
@@ -644,22 +660,33 @@ fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Com
     (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", all_targets(crates).join(" "), crates.len(), file.display()))
 }
 
-/// `cargo xtask ci doctests`: the doctests of the crates whose library tests the shards run, with
-/// one cargo command after `ci archive`, whose build selected every one of them.
+/// `cargo xtask ci doctests`: the doctests of the crates `ci archive` builds. After `ci archive` it
+/// reuses that build, since it selects the same packages. It runs nothing when none of the selected
+/// crates has a library whose doctests Cargo can run.
 fn cmd_ci_doctests() -> Result<(), String> {
-    let shards = shards::assigned()?;
-    let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
-    let crates = archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>());
-    // The members the pull request's selection leaves out were not built (`ci archive`). `cargo test
-    // --doc` fails when no selected package has a library, so a narrowed selection drops those
-    // without one, which have no doctests.
-    let count = crates.len();
-    let mut kept = selected(crates, &selection_skip(), "ci doctests");
-    if kept.len() < count {
-        let without = members_without_library(&metadata()?);
-        kept.retain(|m| !without.contains(&m.id));
+    let crates = archive_selection(&archived_runs(&shards::assigned()?, "ci doctests")?, &selection_skip(), "ci doctests");
+    match archive_doctests(&crates, &members_without_library(&metadata()?)) {
+        Some((c, what)) => run(c, &what),
+        None => {
+            eprintln!("ci doctests: none of the selected crates has a library with doctests Cargo can run");
+            Ok(())
+        }
     }
-    doctest_packages(&kept)
+}
+
+/// The `cargo test --doc` command over every crate of `crates`, as [`archive_build`] selects them,
+/// and its description. Cargo resolves features over the packages a command selects, so leaving
+/// out a crate that has no doctests can turn features off in the dependencies it shares with the
+/// others, and Cargo then compiles those and everything that uses them a second time. Cargo passes
+/// over a crate without a library beside one that has one (with a warning for a `cdylib`), but
+/// fails when none has: `None` when `without_library` ([`members_without_library`]) holds them all.
+fn archive_doctests(crates: &[shards::Member], without_library: &[String]) -> Option<(Command, String)> {
+    if crates.iter().all(|m| without_library.contains(&m.id)) {
+        return None;
+    }
+    let mut c = cargo();
+    c.arg("test").args(shards::select(crates)).arg("--doc");
+    Some((c, format!("cargo test --doc ({} crates: {})", crates.len(), shards::names(crates))))
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -975,7 +1002,7 @@ mod tests {
         ];
         let members = [m("a"), m("b"), m("c"), m("d")];
         let shards = shards::assign(&groups, &members).unwrap();
-        let archived = archived_runs(&shards).unwrap();
+        let archived = archived_runs(&shards, "ci archive").unwrap();
         let all = archived_crates(&archived);
         assert_eq!(all, members, "every crate once, from the runs that name it");
         let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
@@ -1006,7 +1033,7 @@ mod tests {
             ["(package(=a))", "(package(=a))", "(package(=b)) & !kind(test)", "(package(=b)) & kind(test)", "(package(=c) | package(=d))"]
         );
         let real = shards::assigned().unwrap();
-        let archived = archived_runs(&real).unwrap();
+        let archived = archived_runs(&real, "ci archive").unwrap();
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
         assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
@@ -1074,6 +1101,94 @@ mod tests {
         assert_eq!(targets_for(&[engine], None), ["--lib", "--bins", "--tests"]);
     }
 
+    /// Creates a workspace of path-only crates and returns it with its `cargo metadata`.
+    /// The binary-only `app` depends on `lib`, and both depend on `shared`. Only `app` enables
+    /// `shared`'s `extra` feature, as VectorCraft's apps do for the crates they share with the libraries.
+    /// Only the `cdylib` crate `plugin` enables `shared`'s `plug` feature. Omitting either `app` or
+    /// `plugin` from the doctest command changes `shared`'s features and forces a rebuild.
+    fn doctest_workspace() -> (tempfile::TempDir, serde_json::Value) {
+        let dir = tempfile::Builder::new().prefix("xtask-ci-doctests-").tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let package = |name: &str, rest: &str| {
+            let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}");
+            write(&format!("{name}/Cargo.toml"), &manifest);
+        };
+        write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"shared\", \"lib\", \"app\", \"plugin\"]\n");
+        package("shared", "[features]\nextra = []\nplug = []\n");
+        package("lib", "[dependencies]\nshared = { path = \"../shared\" }\n");
+        package("app", "[dependencies]\nlib = { path = \"../lib\" }\nshared = { path = \"../shared\", features = [\"extra\"] }\n");
+        package("plugin", "[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nshared = { path = \"../shared\", features = [\"plug\"] }\n");
+        write("shared/src/lib.rs", "");
+        write("lib/src/lib.rs", "/// ```\n/// assert_eq!(lib::two(), 2);\n/// ```\npub fn two() -> u8 {\n    2\n}\n");
+        write("app/src/main.rs", "fn main() {}\n");
+        write("plugin/src/lib.rs", "");
+        let args = ["metadata", "--no-deps", "--format-version", "1"].map(String::from);
+        let meta = serde_json::from_str(&cargo_stdout(dir.path(), &args)).unwrap();
+        (dir, meta)
+    }
+
+    /// What `cargo <args>`, which must succeed, prints on stdout in the workspace `dir`, with a
+    /// target directory of its own there.
+    fn cargo_stdout(dir: &Path, args: &[String]) -> String {
+        let target = dir.join("target");
+        let mut c = cargo();
+        c.current_dir(dir).env("CARGO_TARGET_DIR", &target).env("CARGO_BUILD_BUILD_DIR", &target);
+        let out = c.args(args).args(["--offline", "--color", "never"]).output().unwrap();
+        assert!(out.status.success(), "cargo {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The target names in the Cargo messages of `stdout`: those the build compiled, then those it
+    /// found fresh.
+    fn compiled_and_fresh(stdout: &str) -> (Vec<String>, Vec<String>) {
+        let (fresh, compiled): (Vec<_>, Vec<_>) = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|m| m["reason"] == "compiler-artifact")
+            .partition(|m| m["fresh"] == true);
+        let names = |ms: Vec<serde_json::Value>| ms.iter().map(|m| m["target"]["name"].as_str().unwrap().to_owned()).collect();
+        (names(compiled), names(fresh))
+    }
+
+    #[test]
+    fn the_doctests_of_a_narrowed_selection_reuse_the_archive_build() {
+        let (dir, meta) = doctest_workspace();
+        // The arguments alone: the build's rustc wrapper is xtask itself, not this test binary.
+        let args = |c: &Command| {
+            c.get_args().map(|a| a.to_string_lossy().into_owned()).chain(["--message-format".into(), "json".into()]).collect::<Vec<_>>()
+        };
+        // Skip only `shared` so both commands select the Rust library, the binary, and the cdylib.
+        let run = shards::Run::all(shards::members(&meta).unwrap());
+        let narrowed = archive_selection(&[&run], &["shared".into()], "test");
+        assert_eq!(shards::names(&narrowed), "lib, app, plugin");
+        let (archive, _) = archive_build(&narrowed, Path::new("/tmp/rustc.lock")).unwrap();
+        let (compiled, _) = compiled_and_fresh(&cargo_stdout(dir.path(), &args(&archive)));
+        assert!(compiled.iter().any(|t| t == "shared"), "{compiled:?}");
+        let (doctests, _) = archive_doctests(&narrowed, &members_without_library(&meta)).unwrap();
+        let ran = cargo_stdout(dir.path(), &args(&doctests));
+        let (compiled, fresh) = compiled_and_fresh(&ran);
+        assert!(compiled.is_empty(), "the doctests compile what the archive built again: {compiled:?}");
+        assert!(["shared", "lib"].iter().all(|t| fresh.iter().any(|f| f == t)), "{fresh:?}");
+        assert!(ran.contains("test result: ok. 1 passed"), "{ran}");
+    }
+
+    #[test]
+    fn a_selection_without_a_library_has_no_doctest_command() {
+        let (_dir, meta) = doctest_workspace();
+        let (members, without) = (shards::members(&meta).unwrap(), members_without_library(&meta));
+        let pick = |names: &[&str]| members.iter().filter(|m| names.contains(&m.name.as_str())).cloned().collect::<Vec<_>>();
+        // `cargo test --doc` fails with "no library targets found" for these.
+        for names in [&["app"][..], &["plugin"], &["app", "plugin"]] {
+            assert!(archive_doctests(&pick(names), &without).is_none(), "{names:?}");
+        }
+        let (_, what) = archive_doctests(&pick(&["lib", "plugin"]), &without).unwrap();
+        assert_eq!(what, "cargo test --doc (2 crates: lib, plugin)");
+    }
+
     #[test]
     fn the_decision_to_skip_the_tests_without_bundled_fonts() {
         let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -1109,7 +1224,8 @@ mod tests {
         let groups =
             [Group::Targets(&[(Targets::Units, &["b"])]), Group::Targets(&[(Targets::All, &["c"]), (Targets::Integration, &["b"])]), Group::Rest];
         let shards = shards::assign(&groups, &[m("b"), m("c"), m("d")]).unwrap();
-        let two = archived_runs(&shards).unwrap_err();
+        let two = archived_runs(&shards, "ci doctests").unwrap_err();
+        assert!(two.starts_with("ci doctests:"), "{two}");
         assert!(two.contains("shard 2 makes 2 runs"), "{two}");
     }
 

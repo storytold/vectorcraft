@@ -135,6 +135,8 @@ pub enum UiRequest {
     /// A message for the status bar: the `warning` of a command the tool ran (Liquify skipping
     /// type under the brush).
     Status(String),
+    /// Clear the status bar when it still shows this message (the tool's [`Action::ClearStatus`]).
+    ClearStatus(String),
     /// Place a file with these `file.place` params: a click or drag of the place cursor, when
     /// [`Session::place_cursor_requests`] is set.
     Place(Value),
@@ -242,6 +244,7 @@ impl Session {
         self.deactivate_tool(view)?;
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
+        self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
         self.freeform_point_pick = None;
@@ -331,7 +334,39 @@ impl Session {
         if is_selection_tool(id) {
             return None;
         }
-        Some(self.last_selection_tool.unwrap_or(if edits_anchors(id) { "directSelection" } else { "selection" }))
+        let temporary = self.lent_selection_override.filter(|_| self.prefs.keep_drawing_tool_during_selection_hold);
+        Some(temporary.or(self.last_selection_tool).unwrap_or(if edits_anchors(id) { "directSelection" } else { "selection" }))
+    }
+
+    /// Whether Switch Selection Tools was handled as a temporary choice. The command returns the
+    /// drawing tool while it borrows a selection tool. A pointer gesture already underway keeps
+    /// the tool that started it.
+    pub fn switch_lent_selection_tool(&mut self, mods: &Mods, hold_is_current: bool) -> Option<&'static str> {
+        if !self.prefs.keep_drawing_tool_during_selection_hold || !mods.cmd || self.active().is_none() {
+            return None;
+        }
+        let drawing = self.lender.as_deref().map_or_else(|| self.tool.id(), |tool| tool.id());
+        if vectorcraft_tools::catalog::is_selection_tool(drawing) {
+            return None;
+        }
+        let current = self.lent_tool(drawing, mods)?;
+        if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
+            self.lent_selection_override = Some(if current == "selection" { "directSelection" } else { "selection" });
+            self.hover_lent = None;
+        }
+        Some(drawing)
+    }
+
+    /// Whether this Cmd/Ctrl hold has an explicit temporary choice.
+    pub fn has_lent_selection_override(&self) -> bool {
+        self.lent_selection_override.is_some()
+    }
+
+    /// End a temporary choice when Cmd/Ctrl is released, leaving any current gesture in place.
+    pub fn clear_lent_selection_override(&mut self) {
+        if self.lent_selection_override.take().is_some() {
+            self.hover_lent = None;
+        }
     }
 
     /// The selection tool a press with `mods` would borrow from the active tool
@@ -827,7 +862,7 @@ impl Session {
             }
             match result {
                 Ok(asks) => {
-                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_)));
+                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_) | UiRequest::ClearStatus(_)));
                     ui.extend(asks);
                     if stop || self.tool_edit_pending() {
                         break;
@@ -1638,6 +1673,11 @@ impl Session {
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
+    /// The current state of a toggle the active tool can change with `key`.
+    pub fn tool_key_toggle_state(&mut self, key: ToolKey, view: ViewInfo) -> Option<bool> {
+        self.with_tool_cx(view, |t, cx| t.key_toggle_state(cx, key))
+    }
+
     /// Has the active tool started something that Escape ends while no button is pressed (see
     /// `Tool::ends_on_escape`)?
     pub fn tool_ends_on_escape(&mut self, view: ViewInfo) -> bool {
@@ -1674,7 +1714,7 @@ impl Session {
             v.splice(0..0, vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place));
         }
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
-        // with the Selection tool, the objects it would take.
+        // with the Selection tool, the objects it would take (none with Highlight Similar Objects off).
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());
         // One overlay per layer color, sharing the kept outlines.
         if ge_on || self.tool.id() == "selection" {
@@ -2225,6 +2265,7 @@ impl Session {
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
                 Action::Status(msg) => ui.push(UiRequest::Status(msg)),
+                Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));

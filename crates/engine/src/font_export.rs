@@ -1,14 +1,157 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
-pub use crate::font_opentype::Features;
+pub use crate::font_opentype::{Features, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
 pub const KEY: &str = "vectorcraftFontDesign";
+pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
 
 pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
     crate::font_design::validate_settings(letters, family, pairs)
+}
+
+pub fn kerning_pairs(input: &str) -> Result<Vec<(char, char, i16)>, String> {
+    crate::font_design::parse_pairs(input)
+}
+
+pub fn group_kerning(mapped: &[(char, usize)], input: &str, left: &str, right: &str, adjustment: i16) -> Result<String, String> {
+    let is_mapped = |ch: char| mapped.binary_search_by_key(&ch, |(key, _)| *key).is_ok();
+    let groups = |text: &str| -> Result<Vec<char>, String> {
+        let mut members = std::collections::BTreeSet::new();
+        for ch in text.chars() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '\u{fffe}' | '\u{ffff}')
+                || !is_mapped(ch)
+                || !members.insert(ch)
+                || members.len() > 64
+            {
+                return Err("Enter up to 64 distinct mapped characters per kerning group.".into());
+            }
+        }
+        if members.is_empty() {
+            return Err("Enter characters in both kerning groups.".into());
+        }
+        Ok(members.into_iter().collect())
+    };
+    let (left, right) = (groups(left)?, groups(right)?);
+    let mut pairs = std::collections::BTreeMap::new();
+    for (a, b, delta) in kerning_pairs(input)? {
+        if !is_mapped(a) || !is_mapped(b) {
+            return Err("Correct unmapped kerning characters before editing groups.".into());
+        }
+        if pairs.insert((a, b), delta).is_some() {
+            return Err("Correct duplicate kerning rules before editing groups.".into());
+        }
+    }
+    let mut changed = false;
+    for a in left {
+        for &b in &right {
+            changed |= pairs.insert((a, b), adjustment) != Some(adjustment);
+            if pairs.len() > MAX_KERNING_PAIRS {
+                return Err("Use at most 10,920 kerning pairs.".into());
+            }
+        }
+    }
+    if !changed {
+        return Ok(input.to_owned());
+    }
+    Ok(pairs.into_iter().map(|((a, b), delta)| format!("{a}{b} {delta}")).collect::<Vec<_>>().join(", "))
+}
+
+pub fn glyph_artboards(doc: &Document, sequence: &str) -> Result<Vec<(char, usize)>, String> {
+    if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
+        return Err("Enter one character for each artboard, in artboard order.".into());
+    }
+    let mut chars = sequence.chars();
+    let mut glyphs = std::collections::BTreeMap::new();
+    for (index, board) in doc.artboards.iter().enumerate() {
+        let name = board.name.trim();
+        let character = if let Some(ch) = chars.next() {
+            ch
+        } else if let Some(code) = name.strip_prefix("U+") {
+            u32::from_str_radix(code, 16).ok().and_then(char::from_u32).ok_or("Invalid Unicode artboard name.")?
+        } else if name.chars().count() == 1 {
+            name.chars().next().ok_or("Missing character.")?
+        } else {
+            continue;
+        };
+        if character.is_whitespace() || character.is_control() || matches!(character, '\u{fffe}' | '\u{ffff}') {
+            return Err(format!("Use a supported character for each glyph artboard.\nU+{:04X}", u32::from(character)));
+        }
+        if glyphs.insert(character, index).is_some() {
+            return Err(format!("Multiple artboards map to this character.\n{character}"));
+        }
+    }
+    Ok(glyphs.into_iter().collect())
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct Coverage {
+    pub missing: Vec<char>,
+    pub unsupported: Vec<char>,
+}
+
+pub fn glyph_coverage(mapped: &[(char, usize)], sample: &str) -> Coverage {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut coverage = Coverage::default();
+    for ch in sample.chars().filter(|ch| seen.insert(*ch)) {
+        if matches!(ch, ' ' | '\r' | '\n') {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') {
+            coverage.unsupported.push(ch);
+        } else if mapped.binary_search_by_key(&ch, |(key, _)| *key).is_err() {
+            coverage.missing.push(ch);
+        }
+    }
+    coverage
+}
+
+pub(crate) fn coverage(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.fontCoverage";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify font coverage options."))?;
+    if options.keys().any(|key| !matches!(key.as_str(), "characters" | "sequence")) {
+        return Err(bad(CMD, "Unknown font coverage option."));
+    }
+    let doc = &session.doc()?.doc;
+    let sequence = p
+        .get("sequence")
+        .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get("sequence")))
+        .map(|value| value.as_str().ok_or_else(|| bad(CMD, "The character sequence must be text.")))
+        .transpose()?
+        .unwrap_or("");
+    let characters = p.get("characters").and_then(Value::as_str).ok_or_else(|| bad(CMD, "Enter characters to check."))?;
+    let mapped = glyph_artboards(doc, sequence).map_err(|error| bad(CMD, error))?;
+    let summary = glyph_coverage(&mapped, characters);
+    let glyphs: Vec<_> = mapped.iter().map(|(ch, index)| json!({"character": ch, "index": index})).collect();
+    Ok(json!({"glyphs": glyphs, "missing": summary.missing, "unsupported": summary.unsupported}))
+}
+
+pub(crate) fn kerning_group(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.groupKerning";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify kerning group options."))?;
+    if options.keys().any(|key| !matches!(key.as_str(), "left" | "right" | "adjustment" | "pairs" | "sequence")) {
+        return Err(bad(CMD, "Unknown kerning group option."));
+    }
+    let doc = &session.doc()?.doc;
+    let text = |key| -> crate::Result<Option<&str>> {
+        p.get(key)
+            .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get(key)))
+            .map(|value| value.as_str().ok_or_else(|| bad(CMD, format!("{key} must be text."))))
+            .transpose()
+    };
+    let mapped = glyph_artboards(doc, text("sequence")?.unwrap_or("")).map_err(|error| bad(CMD, error))?;
+    let delta = p
+        .get("adjustment")
+        .and_then(Value::as_i64)
+        .and_then(|n| i16::try_from(n).ok())
+        .ok_or_else(|| bad(CMD, "Enter an integer adjustment from -32,768 to 32,767."))?;
+    let result = group_kerning(&mapped, text("pairs")?.unwrap_or(""), text("left")?.unwrap_or(""), text("right")?.unwrap_or(""), delta)
+        .map_err(|error| bad(CMD, error))?;
+    Ok(json!({"pairs": result}))
 }
 
 struct Pen(tiny_skia::PathBuilder);
@@ -30,11 +173,34 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
+fn proof_instance(
+    face: &mut ttf_parser::Face<'_>,
+    hb: &harfrust::FontRef<'_>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<harfrust::ShaperInstance, String> {
+    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
+    if !letters.plan.masters.is_empty() {
+        let weight = f32::from(features.preview_weight);
+        let coordinate = ((weight - 400.) * 16384. / 500.).round();
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        set_variation(b"wght", weight)?;
+    }
+    if features.width_axis {
+        set_variation(b"wdth", f32::from(features.preview_width))?;
+    }
+    if features.slant_axis {
+        set_variation(b"slnt", f32::from(features.preview_slant))?;
+    }
+    // Use the outline parser's normalized coordinates in axis order for shaping, too.
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
+    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
+}
+
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    if !letters.plan.masters.is_empty() {
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(features.preview_weight)).ok_or("The weight axis is missing.")?;
-    }
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
@@ -43,10 +209,8 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let data = harfrust::ShaperData::new(&hb);
-    let weight = harfrust::ShaperInstance::from_variations(&hb, [(harfrust::Tag::new(b"wght"), f32::from(features.preview_weight))]);
-    let shaper = data.shaper(&hb).instance(Some(&weight)).build();
+    let shaper = data.shaper(&hb).instance(Some(&instance)).build();
     let text: String = sample.chars().take(80).collect();
     let layers: std::collections::BTreeMap<_, _> =
         letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
@@ -67,7 +231,11 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
             buffer.push_str(run);
             buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
             buffer.guess_segment_properties();
-            let options = [harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+            let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+            options.extend(features.preview_features.iter().filter_map(|tag| {
+                let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+                Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
+            }));
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options));
             if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
                 && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
@@ -118,6 +286,23 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
         }
     }
     Ok(image)
+}
+
+pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
+    if lines.len() == 1 {
+        return proof(bytes, lines[0], letters, features);
+    }
+    if lines.len() > 20 || lines.iter().any(|line| line.chars().take(81).count() > 80) {
+        return Err("Use 1 to 20 proof lines of up to 80 characters each.".into());
+    }
+    let mut sheet = tiny_skia::Pixmap::new(840, 180 * lines.len() as u32).ok_or("Cannot allocate the proof sheet.")?;
+    for (index, line) in lines.iter().enumerate() {
+        let row = proof(bytes, line, letters, features)?;
+        let start = index * row.data().len();
+        sheet.data_mut()[start..start + row.data().len()].copy_from_slice(row.data());
+    }
+    Ok(sheet)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -257,7 +442,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
         let pairs = crate::font_spacing::suggest_pairs(&letters, &sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
-        let unmapped: String = sample.chars().take(80).filter(|ch| *ch != ' ' && !letters.contains_key(ch)).collect();
+        let unmapped: String = sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\n' | '\r') && !letters.contains_key(ch)).collect();
         let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
         return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
@@ -273,7 +458,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let default: String = letters.keys().take(80).collect();
         let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
-        proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
+        proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
     } else {
         if p.get("sample").is_some() {
             return Err(bad(cmd, "Only PNG proofs accept sample text."));
@@ -300,35 +485,21 @@ fn map_artboards(
     auto_space: bool,
     sample: Option<&str>,
 ) -> Result<(Letters, Vec<GlyphBoard>), String> {
-    if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
-        return Err("Enter one character for each artboard, in artboard order.".into());
-    }
     if baseline > 1000 {
         return Err("Use an integer baseline from 0 to 1,000.".into());
     }
     let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default(), plan: Default::default() };
-    let mut chars = sequence.chars();
     let mut boards = Vec::new();
-    for board in &doc.artboards {
-        let name = board.name.trim();
-        let ch = if let Some(c) = chars.next() {
-            c
-        } else if let Some(code) = name.strip_prefix("U+") {
-            u32::from_str_radix(code, 16).ok().and_then(char::from_u32).ok_or("Invalid Unicode artboard name.")?
-        } else if name.chars().count() == 1 {
-            name.chars().next().ok_or("Missing character.")?
-        } else {
-            continue;
-        };
-        let r = board.rect;
+    let mut mapped = glyph_artboards(doc, sequence)?;
+    mapped.sort_unstable_by_key(|(_, index)| *index);
+    for (ch, index) in mapped {
+        let r = doc.artboards[index].rect;
         let scale = 1000. / r.height();
         let width = (r.width() * scale).round();
         if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() {
             return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
         }
-        if letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { width as u16 })).is_some() {
-            return Err(format!("Multiple artboards map to this character.\n{ch}"));
-        }
+        letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { width as u16 }));
         boards.push((ch, r, Affine::new([scale, 0., 0., -scale, -r.x0 * scale, r.y0 * scale + f64::from(baseline)])));
     }
     if boards.is_empty() {
@@ -454,6 +625,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proof_sheet_keeps_each_sample_on_its_own_row() -> Result<(), String> {
+        let block = Rect::new(20., 0., 280., 600.).to_path(0.1);
+        let letters = Letters::from([('A', (block, 500))]);
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let settings = Features::default();
+        let row = proof(&bytes, "A", &letters, &settings)?;
+        let sheet = proof_sample(&bytes, "A\nA", &letters, &settings)?;
+        assert_eq!((sheet.width(), sheet.height()), (840, 360));
+        assert_eq!(&sheet.data()[row.data().len()..], row.data());
+        assert!(proof_sample(&bytes, &"A\n".repeat(21), &letters, &settings).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_uses_character_mappings_and_preserves_missing_order() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "U+00C1".into();
+        let mut board = doc.artboards[0].clone();
+        board.name = "A".into();
+        doc.artboards.push(board);
+        let mapped = glyph_artboards(&doc, "")?;
+        assert_eq!(mapped, vec![('A', 1), ('Á', 0)]);
+        let coverage = glyph_coverage(&mapped, " AΩÁΩβ\u{2003}");
+        assert_eq!(coverage.missing, vec!['Ω', 'β']);
+        assert_eq!(coverage.unsupported, vec!['\u{2003}']);
+        assert_eq!(group_kerning(&mapped, "AA -12", "AÁ", "Á", -22)?, "AA -12, AÁ -22, ÁÁ -22");
+        assert!(group_kerning(&mapped, "", "AA", "Á", -22).is_err());
+        assert!(group_kerning(&mapped, "", "A", "Z", -22).is_err());
+        assert_eq!(glyph_artboards(&doc, "XY")?, vec![('X', 0), ('Y', 1)]);
+        assert!(glyph_artboards(&doc, "XX").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proof_shaping_and_outlines_share_width_and_slant_coordinates() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof Axes", "", "ttf")?;
+        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+
+        for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
+            features.preview_width = width;
+            features.preview_slant = slant;
+            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
+            assert_eq!(outlines.len(), 2);
+            // HarfRust represents an all-default instance with no coordinate entries.
+            let coords = instance.coords();
+            let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
+            assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
         let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
         let mut letters = Letters::from([('A', (rect, 500))]);
@@ -474,6 +703,39 @@ mod tests {
         features.preview_palette = 1;
         let alternate = proof(&bytes, "A", &letters, &features)?;
         assert!(alternate.data().as_chunks::<4>().0.contains(&[0, 128, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn authored_small_caps_fractions_and_context_shape_in_the_proof() -> Result<(), String> {
+        let mut letters = Letters::from(['a', 'A', 'B', 'C', '1', '/', '2', '3', '½', '⅔', 'Z'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch));
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let mut settings = Features {
+            small_caps: "a=A".into(),
+            stylistic_sets: std::collections::BTreeMap::from([(1, "B=C,3=C".into())]),
+            fractions: "1/2=½,1/22=Z,2/3=⅔".into(),
+            contextual: "ABA=C".into(),
+            ..Default::default()
+        };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        settings.preview_features = vec!["smcp".into(), "frac".into(), "ss01".into()];
+        let draw = |sample| proof(&bytes, sample, &letters, &settings);
+        assert!(draw("a")? == draw("A")?);
+        assert!(draw("1/2")? == draw("½")?);
+        assert!(draw("11/2")? != draw("1½")?);
+        assert!(draw("1/22")? == draw("Z")?);
+        assert!(draw("1/222")? != draw("Z2")?);
+        let mut only_style = settings.clone();
+        only_style.preview_features.retain(|tag| tag != "frac");
+        assert!(draw("1/23")? == proof(&bytes, "1/2C", &letters, &only_style)?);
+        assert!(draw("11/2/3")? == draw("11/⅔")?);
+        assert!(draw("B")? == draw("C")?);
+        assert!(draw("ABA")? == draw("ACA")?);
+        settings.preview_features.clear();
+        assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
         Ok(())
     }
     use craft_geom::{Rect, Shape, shapes};

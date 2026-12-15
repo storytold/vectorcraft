@@ -112,10 +112,15 @@ Recovery's folder, the Templates folder) can only be pointed inside the roots by
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race.
 
+For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
+of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.
+`enabledOnly: true` excludes disabled entries, and `brief: true` omits `params`, `schema` and `inputSchema`.
+No matches return an empty array. The result retains catalogue order.
+
 | Method | Params | |
 |---|---|---|
 | `engine.execute` | `{command, params}` | run any engine or UI command (see `engine.commands`). A key of `params` that the command's params description doesn't name is an error naming it and the nearest key the command takes, before anything runs (`unknown parameter `widht`; did you mean `width`?`); see [Parameter keys](mcp.md#parameter-keys) |
-| `engine.commands` | | every command with label, shortcut, params doc, enablement |
+| `engine.commands` | `{filter?, query?, menu?, enabledOnly?, brief?}` | command catalogue with label, shortcut, params doc and enablement. Without options returns the full catalogue |
 | `document.inspect` | `{depth?, childLimit?, ids?, kind?, limit?, offset?}` | layer tree, selection, the key object (`key`, null without one; a key ruler guide as `keyGuide`), history, paint defaults; `depth` / `childLimit` slice the layer tree as `document.node {summary: true}` does; `ids`, `kind`, `limit` and `offset` list just some nodes as `nodes` (with `total`) instead of the whole tree, see [mcp.md](mcp.md). Each node reports `opacity` below 1 and `blend` when it isn't Normal; objects and compound paths report `fill`, `stroke` and `strokeWidth`, a compound path's members `compoundMember: true` instead |
 | `ui.inspect` | | tool, UI state, `screenMode` (0 normal, 1 full screen with menu bar, 2 full screen, 3 Presentation Mode), `taskBar` (`pinned`, and `rect` `[x, y, w, h]` while the Contextual Task Bar shows), `quickPenToolbar` (the same for the Quick Pen toolbar), `freeTransformWidget` (`[x, y, w, h]` while the Free Transform widget shows), view, canvas rect, window size, perf, background saves and exports still running, `nativeMenuBar` (true when the menus are in the macOS menu bar rather than the window; `ui.menu.list` lists the in-window menus either way), `fileDialog` (`"open"`, `"place"`, `"save"` or `"folder"` while a native file dialog is open, `null` otherwise; see below), `opening` (the paths of the documents still being read). Under `--automation-read-root` the reply leaves out the paths outside the read roots (see `docs/mcp.md`) |
 | `ui.menu.list` / `ui.menu.invoke` | `{command, params}` | the full menu tree / invoke an item. With an active document, `ui.menu.invoke` opens a plug-in command's own dialog (key `plugin`) when the command has parameters and the request supplies no params or only `ids`. Otherwise it runs the command as `engine.execute` does |
@@ -516,7 +521,11 @@ Layers | Libraries (`false`). A panel in a collapsed column opens as a flyout fr
 Floating tool groups: dragging or clicking the tear-off bar down a tool group's flyout (or releasing the long press
 that opened it over the bar) floats the group as a strip of tool buttons, moved by the same bar and put back in the
 toolbar by the × at its top; `window.floatTools {tool, floating?}` does the same for the group of the current
-layout holding `tool` (omitted toggles; a tool alone in its slot is an error). While a group floats, the presses
+layout holding `tool` (omitting `floating` toggles). A new strip requires several tools. You can put back a strip
+that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with the Tools panel and
+reopens each strip hidden with it if a group in the current layout starts with the strip's first tool, even
+when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
+toolbar does not have. While a group floats, the presses
 that open its flyout raise the strip instead. The strips (`ui.floating_flyouts` in `ui.inspect`: the group's tools
 and the strip's top-left corner) are saved with the preferences and in user workspaces; the built-in workspaces
 float none.
@@ -568,7 +577,8 @@ the command's name and shortcut, and a screen reader says the label and then the
 when it is the command's label or name. A longer label, a
 label that is not text or a button the toolbar does not have is an error and changes nothing. `toolbar.removeCommand`
 and `toolbar.reset` drop a button's label with it.
-`window.floatTools {tool, toolbar}` floats one of its groups, and a group torn off it shows and hides with it.
+`window.floatTools {tool, toolbar}` floats one of its groups. A strip hides with its toolbar and reopens if a group
+of several tools in the current layout starts with the strip's first tool.
 `window.toolbar.list` returns the toolbars (`ui.custom_toolbars` in `ui.inspect`: name, slots, commands, labels,
 shown flag, two-column flag, top-left corner, the groups torn off it, and `dock` and `dock_right` while docked or once
 docked).
@@ -599,7 +609,7 @@ selection.
 
 The Quick Pen toolbar shows while the Quick Pen tool is active and Window › Quick Pen Toolbar
 (`window.quickPenToolbar`) is on. Its handle drags it as the Contextual Task Bar's does. Its buttons set the tool's
-action and flip the last sharp-corner arc (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
+action and flip an aimed, held, or placed arc with a free starting direction (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
 (`window.quickPenToolbar`), Pin Toolbar Position (`window.quickPenToolbar.pin {pinned?}`) and Reset Toolbar Position
 (`window.quickPenToolbar.reset`). `docs/mcp.md` (Drawing with the Quick Pen tool) says where it sits.
 
@@ -1373,7 +1383,7 @@ app:
 |---|---|
 | `vectorcraft.request(method, params)` | any control method of this document → its `result` |
 | `vectorcraft.execute(command, params)` | `engine.execute` |
-| `vectorcraft.commands()` | `engine.commands` |
+| `vectorcraft.commands()` | `engine.commands` with no options. Use `vectorcraft.request("engine.commands", {filter: "align", brief: true})` for a smaller reply |
 | `vectorcraft.docInspect(params)` / `vectorcraft.uiInspect(params)` | `document.inspect` / `ui.inspect` |
 | `vectorcraft.inspect()` | `ui.inspect` (the name before `uiInspect`) |
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |

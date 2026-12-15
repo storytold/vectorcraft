@@ -883,7 +883,7 @@ fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
 /// stand in one column.
 #[test]
 fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
-    use crate::panel_docking::PANEL_MIN_WIDTH;
+    use crate::panel_docking::APPEARANCE_MIN_WIDTH;
     use crate::tests::panel_harness::{Place, floated};
     let one = |shown: &crate::tests::panel_harness::Shown, name: &str, width: f32| {
         let rects = shown.rects(name);
@@ -900,9 +900,14 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
         ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
     };
     let (wide, _) = links(400.0);
-    let (narrow, row) = links(PANEL_MIN_WIDTH);
+    let (narrow, row) = links(APPEARANCE_MIN_WIDTH);
     for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
-        assert!(narrow[at] >= wide[at] - 0.5, "{name:?} is {} pt wide at {PANEL_MIN_WIDTH} pt and {} pt at 400 pt ({row})", narrow[at], wide[at]);
+        assert!(
+            narrow[at] >= wide[at] - 0.5,
+            "{name:?} is {} pt wide at {APPEARANCE_MIN_WIDTH} pt and {} pt at 400 pt ({row})",
+            narrow[at],
+            wide[at]
+        );
     }
 }
 
@@ -1198,4 +1203,63 @@ fn a_plug_in_parameter_named_texture_path_has_an_editor_row() {
     app.run("plugin.remove", json!({"id": "test.ui.pathkey"})).unwrap();
     assert!(keys.iter().any(|k| k == "on"), "{keys:?}");
     assert!(keys.iter().any(|k| k == "texturePath"), "{keys:?}");
+}
+
+/// Frame rows retain editable item opacity while refusing object opacity and unsupported effects.
+#[test]
+fn type_path_review_panel_exposes_only_supported_edits() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow"})).unwrap();
+    app.run("graphicStyle.redefine", json!({"name": "Default Graphic Style"})).unwrap();
+    let id = app.run("text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.typePath", json!({"ids": [id]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Item(0));
+    let n = node(&app);
+    let mut rows = StackRows::new(Some(&n), &app.session.new_art(), None, &app.ui.appearance_panel.open);
+    assert!(rows.keys().contains(&RowKey::Opacity));
+    rows.restrict_type_path();
+    assert!(!rows.keys().contains(&RowKey::Opacity));
+    assert!(rows.keys().contains(&RowKey::ItemOpacity(0)));
+    let before = app.session.doc().unwrap().doc.clone();
+    toggle_eye(&mut app, RowKey::Effect(0), false);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    assert_ne!(app.session.doc().unwrap().doc, before);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Fill:"));
+    assert!(panel.shows_role("Fill:", craft::ui::contract::Role::LINK));
+    assert_eq!(panel.count_named("Opacity:"), 1, "only the open fill row exposes opacity");
+    let effect = effect_row_label("stylize.dropShadow");
+    assert!(panel.shows_role(&effect, craft::ui::contract::Role::TREE_ITEM));
+    assert!(!panel.shows_role(&effect, craft::ui::contract::Role::LINK));
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Type"));
+}
+
+/// A type-path thumbnail never starts a drag that would copy character paint.
+#[test]
+fn type_path_review_thumbnail_refuses_character_appearance_drag() {
+    use craft::ui::runtime::drag;
+    let app = app_with_a_selected_rectangle();
+    let mut panel = Panel::new(app, show);
+    let thumbnail = |panel: &Panel, label: &str| {
+        panel.part_rect_role(label, craft::ui::contract::Role::TREE_ITEM, ThumbTarget::First.part()).expect("the object thumbnail").center()
+    };
+    let from = thumbnail(&panel, "Rectangle");
+    panel.drag_hold_between(from, from + egui::vec2(90.0, 90.0));
+    assert!(drag::active::<PanelDrag>(panel.ctx()).is_some(), "an ordinary object still supplies its appearance");
+    panel.release();
+    {
+        let mut app = panel.app();
+        let id = app.run("text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.typePath", json!({"ids": [id]})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    }
+    panel.frame();
+    let from = thumbnail(&panel, "Path");
+    panel.drag_hold_between(from, from + egui::vec2(90.0, 90.0));
+    assert!(drag::active::<PanelDrag>(panel.ctx()).is_none());
 }

@@ -668,3 +668,38 @@ fn a_pdf_a_2b_file_keeps_a_knockout_group() {
     let bytes = export(&knockout_squares(3, false, false), &o).unwrap();
     assert_eq!(knockout_groups(&import(&bytes).unwrap()), [3]);
 }
+
+/// Frame brushes, including hidden or empty rows, follow ordinary brush knockout preflight.
+#[test]
+fn type_path_review_knockout_preflight_reads_frame_brushes() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    for (visible, width, painted, expected) in
+        [(true, 2.0, true, true), (false, 2.0, true, false), (true, 0.0, true, false), (true, 2.0, false, false)]
+    {
+        let d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(60.0, 50.0, 160.0, 150.0)) };
+        let mut st = vectorcraft_doc::StrokeLayer::new(if painted { Paint::solid(Color::BLACK) } else { Paint::None }, width);
+        st.brush = Some("3 pt. Round".into());
+        st.visible = visible;
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(st)], ..Default::default() }));
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        assert_eq!(warns_of_brushes(d, text, true), expected, "visible={visible}, width={width}, painted={painted}");
+    }
+}
+
+/// A frame fill whose pattern draws brushes also triggers the knockout fallback.
+#[test]
+fn type_path_review_knockout_preflight_reads_frame_patterns() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    for brushed in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = if brushed { brushed_square() } else { rect(Rect::new(60.0, 50.0, 160.0, 150.0), (1.0, 1.0, 1.0)) };
+        d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(60.0, 50.0, 160.0, 150.0)) };
+        let fill = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+        t.type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+        assert_eq!(warns_of_brushes(d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))), true), brushed);
+    }
+}

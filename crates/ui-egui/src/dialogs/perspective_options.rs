@@ -6,12 +6,12 @@
 //! `anchorPoint` (bool) and `gridlineIntersection` (bool).
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::widget::WidgetCorner;
 
 use super::form;
-use super::host::open_held;
+use super::host::{HeldOk, open_held};
 use crate::VectorcraftApp;
 
 /// The dialog kind of Perspective Grid Options.
@@ -42,15 +42,19 @@ pub fn open(app: &mut VectorcraftApp) {
         app.status("no window".to_string());
         return;
     };
-    let Value::Object(map) = json!(app.session.prefs.perspective_widget) else { return };
-    let dialog = HostedParamDialog::new(&ctx, KIND, form::fields_of(&params(), &map), build);
-    // A refusal keeps the dialog open with the reason under its rows.
-    let ok = |app: &mut VectorcraftApp, r: &craft::ui::patterns::form_dialogs::ParamResult| {
-        app.run(CMD, Value::Object(form::json_of(&params(), &r.fields))).map(|_| ())
-    };
+    let Some((dialog, ok)) = dialog(app, &ctx) else { return };
     if open_held(app, dialog, ok).is_none() {
         app.status("no window".to_string());
     }
+}
+
+/// The dialog with the current options, and what its OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(HostedParamDialog, HeldOk<ParamResult>)> {
+    let Value::Object(map) = json!(app.session.prefs.perspective_widget) else { return None };
+    let dialog = HostedParamDialog::new(ctx, KIND, form::fields_of(&params(), &map), build);
+    // A refusal keeps the dialog open with the reason under its rows.
+    let ok = |app: &mut VectorcraftApp, r: &ParamResult| app.run(CMD, Value::Object(form::json_of(&params(), &r.fields))).map(|_| ());
+    Some((dialog, Box::new(ok)))
 }
 
 #[cfg(test)]

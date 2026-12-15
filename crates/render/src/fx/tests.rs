@@ -2991,7 +2991,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -5148,7 +5148,7 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
     r.render(&d, 640, 400, view, &opts);
-    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
     let (crop, copy, rel) = e.shown.take().unwrap();
     e.image = copy;
     e.k = 1.0;
@@ -5188,4 +5188,57 @@ fn separation_shadow_cache_follows_black_simulation() {
     let cached = renderer.render(&doc, 80, 70, Affine::IDENTITY, &simulated);
     assert_eq!(cached.pixels, fresh.pixels, "interaction invalidates a shadow made for another black simulation");
     assert_eq!(renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain).pixels, before.pixels, "turning simulation off restores the original shadow");
+}
+
+/// Frame resources participate in raster dependencies only when the frame is drawable.
+#[test]
+fn review13_frame_raster_reads() {
+    use super::Reads;
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let mut ap = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::solid(Color::BLACK), 2.0);
+    ap.stroke_mut().unwrap().brush = Some("Brush".into());
+    t.type_path_paint = Some(Box::new(ap));
+    let mut n = Node::new(vectorcraft_doc::NodeId(10), NodeKind::Text(Box::new(t)));
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    assert!(Reads::of(&n).patterns && Reads::of(&n).brushes);
+    n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes, "hidden perspective frames contribute no resource reads");
+    n.extras_mut().perspective = None;
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    t.type_path_paint = None;
+    assert!(!Reads::of(&n).patterns && !Reads::of(&n).brushes);
+}
+
+/// Moving frame paint outside a glyph clip leaves it visible in a distant viewport.
+#[test]
+fn review13_clipping_frame_cull_bounds() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+    for moved in [false, true] {
+        let mut d = Document::new(500.0, 100.0);
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let mut ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        if moved {
+            ap.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH":300}), visible: true });
+        }
+        t.type_path_paint = Some(Box::new(ap));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let g = &d.layers[0].children().unwrap()[0];
+        let bounds = Renderer::new().bounds_of(&d.symbol_boxes(), g).unwrap();
+        assert_eq!(bounds.x1 > 300.0, moved, "{bounds:?}");
+        let image = Renderer::new().render(
+            &d,
+            100,
+            100,
+            Affine::translate((-300.0, 0.0)),
+            &RenderOptions { background: None, artboards: false, ..Default::default() },
+        );
+        assert_eq!(image.pixel(50, 50)[3] > 0, moved);
+    }
 }
