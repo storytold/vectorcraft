@@ -587,7 +587,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
     ),
-    ("window.toolbar", "Tools", "", "{}"),
+    (
+        "window.toolbar",
+        "Tools",
+        "",
+        "{} toggle the Tools panel; a strip hidden with it reopens if a current group starts with the strip's first tool",
+    ),
     (
         "window.toolbarColumns",
         "Toolbar: Single/Double Column",
@@ -670,7 +675,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbar.custom",
         "Show Toolbar",
         "",
-        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); shown after Tab hid the toolbars, it shows alone and the others are turned off; returns the new state",
+        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); a strip hidden with it reopens if a current group of several tools starts with the strip's first tool; shown after Tab hid the toolbars, it shows alone and the others are turned off; returns the new state",
     ),
     (
         "window.toolbar.manage",

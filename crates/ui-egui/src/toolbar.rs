@@ -100,15 +100,21 @@ pub(crate) fn set_shown(app: &mut VectorcraftApp, on: bool) {
     }
 }
 
-/// The strips torn off the rail `owner` hide with it, and those come back when it shows again.
+/// The strips torn off the rail `owner` hide with it and reopen if their groups still qualify.
 pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool) {
     let rail = owner.panel();
     if shown {
-        for strip in app.ui.strips_hidden_with.remove(&rail).unwrap_or_default() {
+        let hidden = app.ui.strips_hidden_with.remove(&rail).unwrap_or_default();
+        let held: Vec<String> = groups_of(app, owner)
+            .iter()
+            .filter(|g| !matches!(owner, Owner::Toolbar(_)) || g.len() > 1)
+            .filter_map(|g| g.first())
+            .map(|first| strip_id(owner, first))
+            .collect();
+        for strip in hidden.into_iter().filter(|strip| held.contains(strip)) {
             if crate::panel_docking::layout_of(&app.ui).contains(&strip) {
                 continue;
             }
-            // A strip whose group has gone meanwhile stays closed.
             app.run("window.panel.dock", json!({ "panel": strip })).ok();
         }
         return;
