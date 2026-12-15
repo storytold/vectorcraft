@@ -543,7 +543,11 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
             (None, None) => (Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
         }
     };
-    let mut out = (Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()));
+    let mut sorted_marks: Vec<f64> = marks.iter().copied().filter(|d| d.is_finite()).collect();
+    sorted_marks.sort_by(f64::total_cmp);
+    let mut mark_ix = 0usize;
+    let mut out =
+        (Vec::with_capacity(n + sorted_marks.len()), Vec::with_capacity(n + sorted_marks.len()), Vec::with_capacity(n + sorted_marks.len()));
     let mut acc = 0.0;
     for i in 0..seg_count {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
@@ -551,15 +555,23 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
         out.0.push(a);
         out.1.push(corner[i]);
         out.2.push(dir_at(i));
-        let mut inner: Vec<f64> = marks.iter().copied().filter(|d| *d > acc + 1e-9 && *d < acc + len - 1e-9).collect();
-        inner.sort_by(f64::total_cmp);
-        inner.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-        for d in inner {
+        let lo = acc + 1e-9;
+        let hi = acc + len - 1e-9;
+        mark_ix += sorted_marks[mark_ix..].partition_point(|&d| d <= lo);
+        let mut prev_d: Option<f64> = None;
+        for &d in &sorted_marks[mark_ix..] {
+            if d >= hi {
+                break;
+            }
+            if prev_d.is_some_and(|p| (d - p).abs() <= 1e-9) {
+                continue;
+            }
+            prev_d = Some(d);
             let p = a.lerp(b, (d - acc) / len);
             out.0.push(p);
             out.1.push(false);
-            let d = source_near(p, i);
-            out.2.push((d, d));
+            let dir = source_near(p, i);
+            out.2.push((dir, dir));
         }
         acc += len;
     }

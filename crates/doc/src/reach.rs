@@ -113,8 +113,17 @@ fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
 }
 
 fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
-    let s = shifted_profile_u(start, closed, u);
-    if closed && start != 0.0 && s == 0.0 { seam_join_width(profile) } else { profile.at(s) }
+    if closed && start != 0.0 {
+        let raw = u - start;
+        let signed = raw - raw.round();
+        if signed.abs() <= 1e-12 {
+            return seam_join_width(profile);
+        }
+        let s = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
+        profile.at(s)
+    } else {
+        profile.at(u)
+    }
 }
 
 /// Width at a corner join: takes the maximum of incoming and outgoing limits so step discontinuities
@@ -1377,7 +1386,7 @@ fn for_each_profile_step(
     (f_lo, f_hi): (f64, f64),
     mut visit: impl FnMut(f64, (f64, f64), (f64, f64)) -> bool,
 ) -> bool {
-    if closed && ps > 0.0 && ps >= f_lo - 1e-9 && ps <= f_hi + 1e-9 {
+    if closed && ps > 0.0 && ps >= f_lo - 1e-12 && ps <= f_hi + 1e-12 {
         let (bl, br) = pr.around(1.0).0;
         let (al, ar) = pr.around(0.0).1;
         if ((bl - al).abs() > 1e-12 || (br - ar).abs() > 1e-12) && visit(ps, (bl, br), (al, ar)) {
@@ -1408,7 +1417,7 @@ fn for_each_profile_step(
                     let p = (t_step + ps).rem_euclid(1.0);
                     if p >= 1.0 - 1e-12 { 0.0 } else { p }
                 };
-                if pf >= f_lo - 1e-9 && pf <= f_hi + 1e-9 && visit(pf, (pts[k].1, pts[k].2), (pts[end_k].1, pts[end_k].2)) {
+                if pf >= f_lo - 1e-12 && pf <= f_hi + 1e-12 && visit(pf, (pts[k].1, pts[k].2), (pts[end_k].1, pts[end_k].2)) {
                     return true;
                 }
             }
@@ -2226,5 +2235,10 @@ mod tests {
         });
         assert!(seam_face.hits(&sq, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "0.2 pt past shifted seam step face hits with tol 0.5");
         assert!(!seam_face.hits(&sq, FillRule::NonZero, Point::new(50.6, -4.0), 0.5), "0.6 pt past shifted seam step face misses with tol 0.5");
+        assert!(!seam_face.hits(&sq, FillRule::NonZero, Point::new(50.0000002, -1.0), 0.0), "2e-7 pt past shifted seam stays narrow at zero tol");
+        assert!(
+            !seam_face.hits_segment(&sq, FillRule::NonZero, Point::new(50.0000002, -1.0), Point::new(51.0, -1.0)),
+            "segment starting 2e-7 pt past shifted seam stays narrow"
+        );
     }
 }

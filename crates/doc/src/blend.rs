@@ -1195,24 +1195,28 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     }
 }
 
-/// Samples of width profile `p` reoriented along `o`. When `o.seam() > 0.0`, every non-step
-/// span is sampled so baking a cut never distorts adjacent spans through altered knot tangents.
+/// Samples of width profile `p` reoriented along `o`. When `o.seam() > 0.0`, the span cut by
+/// `seam` gets `CUT_SAMPLES` interior samples (independent of total knot count) so cutting a span
+/// keeps its curve shape, while extra samples on remaining spans stay within a small total budget.
 fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
+    const CUT_SAMPLES: usize = 32;
     let seam = o.seam();
-    let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { p.points.len() * 32 } else { 0 });
-    let samples = if seam <= 0.0 {
-        1
-    } else if p.points.len() <= 64 {
-        32
+    let other_spans = if seam > 0.0 {
+        p.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-9 && w[1].0 > seam + 1e-9)).count()
     } else {
-        (512 / p.points.len().max(1)).clamp(1, 8)
+        0
     };
+    let other_budget = 256_usize.saturating_sub(p.points.len());
+    let other_samples = 1 + other_budget.checked_div(other_spans).unwrap_or(0).min(7);
+    let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { CUT_SAMPLES + other_budget } else { 0 });
     for (idx, &(t, l, r)) in p.points.iter().enumerate() {
         pts.push((t, (l, r)));
         if seam > 0.0
             && let Some(&(next_t, _, _)) = p.points.get(idx + 1)
             && next_t - t > 1e-9
         {
+            let is_cut = t < seam - 1e-9 && next_t > seam + 1e-9;
+            let samples = if is_cut { CUT_SAMPLES } else { other_samples };
             for k in 1..samples {
                 let f = t + (next_t - t) * k as f64 / samples as f64;
                 pts.push((f, p.at(f)));
@@ -7017,5 +7021,29 @@ mod tests {
         let half_alt = Lerp::new(&n_alt, &n_uni2, (None, None)).at(0.5);
         let alt_prof = half_alt.appearance.stroke().unwrap().profile.as_ref().unwrap();
         assert!((alt_prof.at(1.0 / 512.0).0 - 0.625).abs() < 1e-6, "ordinary blend retains knot 1 at 0.625");
+
+        // Turned 512-knot closed squares still sample the cut span accurately (0.890625 at original 0.375 -> 0.125).
+        let mut dense_cut = vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (0.75, 1.0, 1.0)];
+        for k in 1..=508 {
+            dense_cut.push((0.75 + 0.25 * (k as f64 / 509.0), 1.0, 1.0));
+        }
+        dense_cut.push((1.0, 1.0, 1.0));
+        let mut ap_dc = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        ap_dc.stroke_mut().unwrap().profile = Some(WidthProfile { points: dense_cut });
+        let dc_a = Arc::new(Node::path(NodeId(14), sq.clone(), ap_dc));
+        let dc_b = Arc::new(dc_a.as_ref().clone());
+        let turned_dc = Lerp::new(&dc_a, &dc_b, (Some(1), Some(1))).at(0.5);
+        let turned_dc_prof = turned_dc.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        assert!((turned_dc_prof.at(0.125).0 - 0.890625).abs() < 1e-6, "cut span retains sample accuracy: {:?}", turned_dc_prof.at(0.125));
+
+        // Turned 64-knot closed squares bound non-cut span sampling.
+        let pts_64: Vec<(f64, f64, f64)> = (0..64).map(|k| (k as f64 / 63.0, (k % 2) as f64, (k % 2) as f64)).collect();
+        let mut ap_64 = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        ap_64.stroke_mut().unwrap().profile = Some(WidthProfile { points: pts_64 });
+        let sq64_a = Arc::new(Node::path(NodeId(15), sq.clone(), ap_64));
+        let sq64_b = Arc::new(sq64_a.as_ref().clone());
+        let step64 = Lerp::new(&sq64_a, &sq64_b, (Some(1), Some(1))).at(0.5);
+        let p64_len = step64.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!(p64_len < 400, "turned 64-knot blend stays bounded: {p64_len}");
     }
 }

@@ -577,4 +577,38 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     let ndsl = slices(&sq, &near_dot);
     let nd_slice = ndsl.iter().rev().find(|s| s.shape.contains(Point::new(50.0, 0.0))).expect("narrow dot slice at seam");
     assert!(nd_slice.from.distance(nd_slice.to) < 1.0, "dot 2e-7 pt past seam stays narrow: {:?}", nd_slice);
+
+    // Leading trimmed open subpath leaving a <= 1e-7 pt sliver stays aligned with dash subpath indices on later closed contours.
+    let mut ref_line = BezPath::new();
+    ref_line.move_to((0.0, 0.0));
+    ref_line.line_to((200.0, 0.0));
+    let mut arrow_st = stroke(10.0, StrokeGradientMode::Across);
+    arrow_st.cap = LineCap::Round;
+    arrow_st.profile = Some(WidthProfile::taper_start());
+    arrow_st.profile_start = 0.125;
+    arrow_st.start_arrow = Some(Arrowhead::Triangle);
+    arrow_st.arrow_scale = (150.0, 100.0);
+    arrow_st.arrow_align = ArrowAlign::Tip;
+    arrow_st.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
+    let inset = super::stroke_pieces(&ref_line, &arrow_st).heads[0].inset;
+    let mut sliver_and_sq = BezPath::new();
+    sliver_and_sq.move_to((-200.0, 0.0));
+    sliver_and_sq.line_to((-200.0 + inset + 5e-8, 0.0));
+    sliver_and_sq.move_to((0.0, 0.0));
+    sliver_and_sq.line_to((100.0, 0.0));
+    sliver_and_sq.line_to((100.0, 100.0));
+    sliver_and_sq.line_to((0.0, 100.0));
+    sliver_and_sq.close_path();
+    let ssl = slices(&sliver_and_sq, &arrow_st);
+    let sq_dot_slice = ssl.iter().rev().find(|s| s.shape.contains(Point::new(50.0, 2.5))).expect("dot cap zone on closed contour after sliver");
+    assert!(sq_dot_slice.from.distance(sq_dot_slice.to) >= 9.9, "closed subpath keeps its 10 pt dot zone after leading sliver: {:?}", sq_dot_slice);
+
+    // Wide overlapping dot zones on a long dashed stroke stay blocked across dash bodies and complete linearly without blowing up zones.
+    let long_line = poly(&[(0.0, 0.0), (10_000.0, 0.0)], false);
+    let mut wide_dots = stroke(20_000.0, StrokeGradientMode::Across);
+    wide_dots.cap = LineCap::Round;
+    wide_dots.dash = Some(Dash { pattern: vec![0.0, 2.0, 2.0, 6.0], offset: 0.0, ..Default::default() });
+    wide_dots.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0001, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let wsl = slices(&long_line, &wide_dots);
+    assert!(!wsl.is_empty() && wsl.len() < 10_000, "overlapping wide dot zones remain bounded: {}", wsl.len());
 }

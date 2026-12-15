@@ -13,17 +13,18 @@
 //! fill them ([`gradient_slices`]); Outline Stroke turns the strip into a gradient mesh
 //! ([`gradient_meshes`]).
 
-use std::collections::VecDeque;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, VecDeque};
 
 use craft_geom::FillRule;
-use kurbo::{BezPath, ParamCurveArclen, Point, Shape, Vec2};
+use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_doc::color::{Gradient, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
 use vectorcraft_doc::{GradientMesh, LineCap, LineJoin, MeshPoint, StrokeAlign, StrokeGradientMode, StrokeLayer};
 
 use super::dash::{Dashed, dash};
 use super::width::{flatten, left, length, split_at};
-use super::{ARCLEN_ACCURACY, aligned_width, arrow, cap_extent, is_closed, segments, stroke_pieces, subpaths, unit};
+use super::{aligned_width, arrow, cap_extent, is_closed, segments, stroke_pieces, subpaths, unit};
 
 /// Largest stretch of a rib on a turn's bisector (1 / cos of half the turn, about 74°) before the
 /// corner gets a fan of ribs round its outside.
@@ -309,26 +310,31 @@ fn push_wrapped_range(out: &mut Vec<(f64, f64)>, total: f64, closed: bool, lo: f
     }
 }
 
-fn subtract_blockers(zones: &mut Vec<CapZone>, lo: f64, hi: f64, band: (f64, f64), blockers: &[(f64, f64)]) {
-    let mut cur = lo;
-    let start = blockers.partition_point(|b| b.1 <= cur);
-    for &(ba, bb) in &blockers[start..] {
-        if ba >= hi {
-            break;
-        }
-        if ba - cur > 1e-5 {
-            zones.push(CapZone { lo: cur, hi: ba, band });
-        }
-        cur = cur.max(bb);
-        if cur >= hi {
-            return;
-        }
-    }
-    if hi - cur > 1e-5 {
-        zones.push(CapZone { lo: cur, hi, band });
+#[derive(Clone, Copy, Debug)]
+struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
     }
 }
 
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Sweep dot intervals across unblocked gaps between `merged` dash/cap blockers in `O((D + B) log D)`,
+/// keeping earliest-started gap chunks (`(chunk_lo, hi, dot_idx)`) without duplicate gap allocations.
 fn append_dot_zones(
     zones: &mut Vec<CapZone>,
     spans: &[(f64, f64)],
@@ -342,6 +348,30 @@ fn append_dot_zones(
         return;
     }
     let s_of = |t: f64| span0 + t * span_len;
+    let mut dot_ranges = Vec::new();
+    let mut dot_bands: Vec<(f64, f64)> = Vec::with_capacity(dots.len());
+    let mut dot_wins: Vec<(f64, f64, usize)> = Vec::with_capacity(dots.len());
+    for dot in dots {
+        let (l, r) = lay.st.profile_width_at(pr, dot.t, dot.closed);
+        let band = lay.clip_band((l, r), side);
+        let rad = cap_extent(lay.st.cap, band.0 + band.1) + lay.margin;
+        if rad > 1e-5 && (band.0 > 1e-12 || band.1 > 1e-12) {
+            let idx = dot_bands.len();
+            dot_bands.push(band);
+            dot_ranges.clear();
+            let s = s_of(dot.t);
+            push_wrapped_range(&mut dot_ranges, total, closed, s - rad, s + rad);
+            for &(da, db) in &dot_ranges {
+                if db - da > 1e-5 {
+                    dot_wins.push((da, db, idx));
+                }
+            }
+        }
+    }
+    if dot_wins.is_empty() {
+        return;
+    }
+    dot_wins.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
     // Dots must never replace active dash bodies or dash-cap zones.
     let mut blockers: Vec<(f64, f64)> = zones.iter().map(|z| (z.lo, z.hi)).collect();
     for &(a0, a1) in spans {
@@ -358,19 +388,89 @@ fn append_dot_zones(
             merged.push((a, b));
         }
     }
-    let mut dot_ranges = Vec::new();
-    for dot in dots {
-        let (l, r) = lay.st.profile_width_at(pr, dot.t, dot.closed);
-        let band = lay.clip_band((l, r), side);
-        let rad = cap_extent(lay.st.cap, band.0 + band.1) + lay.margin;
-        if rad > 1e-5 && (band.0 > 1e-12 || band.1 > 1e-12) {
-            dot_ranges.clear();
-            let s = s_of(dot.t);
-            push_wrapped_range(&mut dot_ranges, total, closed, s - rad, s + rad);
-            for &(da, db) in &dot_ranges {
-                subtract_blockers(zones, da, db, band, &merged);
+    let mut cursor = 0usize;
+    let mut late_heap: BinaryHeap<Reverse<(OrdF64, OrdF64, usize)>> = BinaryHeap::new();
+    let mut clamped_heap: BinaryHeap<Reverse<(OrdF64, usize)>> = BinaryHeap::new();
+    let mut emit_gap = |gap_lo: f64, gap_hi: f64, zones: &mut Vec<CapZone>| {
+        while let Some(Reverse((_, db, idx))) = late_heap.pop() {
+            if db.0 > gap_lo + 1e-5 {
+                clamped_heap.push(Reverse((db, idx)));
             }
         }
+        while cursor < dot_wins.len() && dot_wins[cursor].0 <= gap_lo {
+            let (_, db, idx) = dot_wins[cursor];
+            cursor += 1;
+            if db > gap_lo + 1e-5 {
+                clamped_heap.push(Reverse((OrdF64(db), idx)));
+            }
+        }
+        let mut x = gap_lo;
+        while x < gap_hi - 1e-5 {
+            while let Some(&Reverse((db, _))) = clamped_heap.peek() {
+                if db.0 <= x + 1e-5 {
+                    clamped_heap.pop();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&Reverse((db, idx))) = clamped_heap.peek() {
+                let end = db.0.min(gap_hi);
+                if end - x > 1e-5 {
+                    zones.push(CapZone { lo: x, hi: end, band: dot_bands[idx] });
+                }
+                x = end;
+                continue;
+            }
+            while let Some(&Reverse((_, db, _))) = late_heap.peek() {
+                if db.0 <= x + 1e-5 {
+                    late_heap.pop();
+                } else {
+                    break;
+                }
+            }
+            while cursor < dot_wins.len() && dot_wins[cursor].0 <= x {
+                let (da, db, idx) = dot_wins[cursor];
+                cursor += 1;
+                if db > x + 1e-5 {
+                    late_heap.push(Reverse((OrdF64(da), OrdF64(db), idx)));
+                }
+            }
+            if late_heap.is_empty() {
+                while cursor < dot_wins.len() && dot_wins[cursor].1 <= dot_wins[cursor].0 + 1e-5 {
+                    cursor += 1;
+                }
+                if cursor >= dot_wins.len() || dot_wins[cursor].0 >= gap_hi - 1e-5 {
+                    break;
+                }
+                x = x.max(dot_wins[cursor].0);
+                while cursor < dot_wins.len() && dot_wins[cursor].0 <= x {
+                    let (da, db, idx) = dot_wins[cursor];
+                    cursor += 1;
+                    if db > x + 1e-5 {
+                        late_heap.push(Reverse((OrdF64(da), OrdF64(db), idx)));
+                    }
+                }
+            }
+            if let Some(&Reverse((_, db, idx))) = late_heap.peek() {
+                let end = db.0.min(gap_hi);
+                if end - x > 1e-5 {
+                    zones.push(CapZone { lo: x, hi: end, band: dot_bands[idx] });
+                }
+                x = end;
+            } else {
+                break;
+            }
+        }
+    };
+    let mut prev = 0.0;
+    for (ba, bb) in merged {
+        if ba - prev > 1e-5 {
+            emit_gap(prev, ba.min(total), zones);
+        }
+        prev = prev.max(bb);
+    }
+    if total - prev > 1e-5 {
+        emit_gap(prev, total, zones);
     }
 }
 
@@ -537,12 +637,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
         // Arrowheads sit on the start of the first subpath and the end of the last one.
         let heads = (if k == 0 { heads.0 } else { 0.0 }, if k + 1 == count { heads.1 } else { 0.0 });
         let trims_k = (if k == 0 { trims.0 } else { 0.0 }, if k + 1 == count { trims.1 } else { 0.0 });
-        let kept_in_dash_line = if closed || (trims_k.0 == 0.0 && trims_k.1 == 0.0) {
-            true
-        } else {
-            let seg_len: f64 = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).sum();
-            seg_len > trims_k.0 + trims_k.1 + 1e-7
-        };
+        let kept_in_dash_line = closed || arrow::trim_retains(&segs, trims_k.0, trims_k.1);
         let cur_dash_sub = if kept_in_dash_line {
             let idx = dash_sub;
             dash_sub += 1;
