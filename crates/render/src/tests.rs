@@ -76,7 +76,10 @@ fn raster_size_limits() {
     assert_eq!(raster_size(r, 0.001), Ok((1, 1)));
     assert_eq!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64, 1.0), 1.0), Ok((MAX_RASTER_SIDE, 1)));
     assert!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64 + 1.0, 1.0), 1.0).is_err());
-    assert!(raster_size(Rect::new(0.0, 0.0, 20_000.0, 20_000.0), 1.0).is_err(), "400 megapixels");
+    let side = f64::from(MAX_RASTER_SIDE);
+    assert!(raster_size(Rect::new(0.0, 0.0, side, side), 1.0).is_err(), "each side fits, the total does not");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(raster_size(Rect::new(0.0, 0.0, 25_106.0, 18_000.0), 1.0), Ok((25_106, 18_000)), "a 60 inch print at 300 ppi");
     assert!(raster_size(r, f64::NAN).is_err());
     assert!(raster_size(r, f64::INFINITY).is_err());
     assert!(raster_size(r, 0.0).is_err());

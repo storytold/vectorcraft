@@ -12,8 +12,10 @@ pub const MAX_RASTER_SIDE: u32 = 32_768;
 /// contexts stay within the side raster exports are limited to.
 pub(crate) const MAX_CONTEXT_SIDE: u32 = MAX_RASTER_SIDE;
 
-/// Largest raster an export may ask for in total (16384², 1 GiB of RGBA pixels).
-pub const MAX_RASTER_PIXELS: u64 = 1 << 28;
+/// Largest raster an export may ask for in total, a guard on memory: 24576 × 32768 (3 GiB of RGBA
+/// pixels, within the 4 GiB that TIFF and BMP address), or 16384² (1 GiB) where the address space
+/// is 32-bit, as on the web.
+pub const MAX_RASTER_PIXELS: u64 = if cfg!(target_pointer_width = "64") { 3 << 28 } else { 1 << 28 };
 
 /// Pixel size of `region` rendered at `scale` (as [`Renderer::render_region`] rounds it), or an error
 /// when it exceeds [`MAX_RASTER_SIDE`] / [`MAX_RASTER_PIXELS`]. Raster exports check this first,
