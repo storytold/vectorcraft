@@ -493,6 +493,7 @@ fn load_into(
         }
         // Linked images show their files, found from its folder.
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        vectorcraft_doc::cancel::check()?;
         if matches!(format.id, "dxf" | "dwg") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
@@ -620,11 +621,15 @@ pub(crate) fn pdf_art(
     // Reuse the same PDF for the page and the native editing attachment check.
     let parsed = opened.is_none().then(|| vectorcraft_pdf::open_pdf(bytes, o.password.as_deref()).ok()).flatten();
     let opened = opened.or(parsed.as_ref());
-    let page_document = |i: usize| match opened {
-        Some(opened) => fileio::opened_page_document(bytes, opened, i, &o),
-        None => fileio::page_document(bytes, i, &o),
+    let page_document = |i: usize| {
+        vectorcraft_doc::cancel::quiet(|| match opened {
+            Some(opened) => fileio::opened_page_document(bytes, opened, i, &o),
+            None => fileio::page_document(bytes, i, &o),
+        })
     };
     let mut read = page_document(index);
+    // A read Cancel cut short tries no other reading of the file.
+    vectorcraft_doc::cancel::check()?;
     // Such a file can have more artboards than placeholder pages.
     if page > 1
         && read.is_err()
@@ -633,14 +638,18 @@ pub(crate) fn pdf_art(
     {
         read = Err(e);
     }
-    let (mut doc, warnings, alone) = fileio::page_or_editing_data(src, bytes, opened.filter(|_| check_attachment), &o, index, read)
-        .map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+    vectorcraft_doc::cancel::check()?;
+    let read = vectorcraft_doc::cancel::quiet(|| fileio::page_or_editing_data(src, bytes, opened.filter(|_| check_attachment), &o, index, read));
+    vectorcraft_doc::cancel::check()?;
+    let (mut doc, warnings, alone) = read.map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(cmd, format!("{name}: {e}")) })?;
     // Linked images show their files, found from its folder. Its placed documents can place this
     // file again: one already being read further up, or past the most nested reads, keeps its links
     // as stored, as a VectorCraft document's do.
     if alone && let Some(_reading) = document::Reading::enter(bytes) {
         super::links::resolve(&mut doc, super::links::LinkBase::file(path), false, false);
     }
+    // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
+    vectorcraft_doc::cancel::check()?;
     doc.drop_edit_modes();
     // Restored artwork keeps its fill in artboard metadata; only this page's fill is placed.
     if alone && let Some(filled) = doc.with_artboard_fills([index]) {

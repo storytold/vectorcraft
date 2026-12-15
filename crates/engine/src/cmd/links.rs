@@ -2017,6 +2017,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
     let mut image_reads = ImageReads::new();
     for g in groups(d, None) {
+        // Stop probing on cancellation because the caller discards the result.
+        if vectorcraft_doc::cancel::is_cancelled() {
+            break;
+        }
         let row = rows(std::iter::once(&g), base.doc);
         let shows_preview = match g.document {
             None => previewing(d, &g.key),
@@ -2439,6 +2443,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
+        vectorcraft_doc::cancel::check()?;
         match probe(&g, LinkBase::of(st)) {
             (Status::Missing, _) | (_, None) => missing.extend(ids_json(&g.ids)),
             // Unchanged and showing the file: nothing to read unless asked for.
@@ -2449,6 +2454,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
                     Ok(read) => reads.push((g, read)),
                     Err(e) => warnings.push(e.to_string()),
                 },
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(_) => missing.extend(ids_json(&g.ids)),
             },
         }
@@ -2456,6 +2462,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
         s.edit("Update Links", |d, _| {
             editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))

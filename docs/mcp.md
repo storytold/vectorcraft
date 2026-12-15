@@ -786,6 +786,7 @@ while an export runs (#2165, #2171, #2172):
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
   same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
   the app cannot be told to stop what it started.
+  A canceled PDF import stops between pages and opens nothing.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
@@ -796,6 +797,10 @@ while an export runs (#2165, #2171, #2172):
   export reports each artboard, `document.exportForScreens` and `assets.export` report each file
   ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage reports a message without a total. `progress` only grows, updates come at most every 200 ms (the last page always),
   and none follows the reply. A client that does not read fast enough misses updates, never the reply.
+  In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
+  art or linked pages report `"pdf page"` with `progress` of 0 before reading the first page, the
+  number read before each remaining page, and the number picked after the last page, with `total`
+  always equal to the number picked, while a one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:

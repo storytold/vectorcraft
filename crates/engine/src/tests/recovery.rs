@@ -323,6 +323,29 @@ fn a_crash_leaves_copies_that_restore_modified_and_titled() {
     assert!(s.execute("file.recovery.restore", &json!({"file": format!("{mine}/Poster-1")})).is_err(), "an open document's copy");
 }
 
+#[test]
+fn canceled_restore_leaves_the_copy_available_for_retry() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    let (mut s, store) = session();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    let params = json!({"file": file});
+    let token = CancelToken::new();
+    token.cancel();
+    let result = scope(&token, None, || s.execute("file.recovery.restore", &params));
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert!(s.documents().is_empty());
+    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+    assert_eq!(listed["copies"][0]["file"], file);
+
+    assert_eq!(restored(s.execute("file.recovery.restore", &params).unwrap()), 1);
+    assert_eq!(s.documents().len(), 1);
+}
+
 /// A threaded frame whose first paragraph continues from the frame before is restored without
 /// that paragraph's first-line indent.
 #[test]

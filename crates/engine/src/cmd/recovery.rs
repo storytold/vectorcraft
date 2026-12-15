@@ -1552,6 +1552,11 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
             Err(e) => warnings.push(format!("the image “{key}” of the recovered document couldn't be read: {e}")),
         }
     }
+    // Linked files are looked for from the document's own folder, else from the file it was read from.
+    let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
+    let base = super::links::LinkBase::file(links_from.as_deref());
+    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
     let area = claim(s, store)?;
     let mut taken: Vec<String> = copies_in(&store.list().map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
@@ -1576,10 +1581,6 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     if doc.title.is_empty() {
         doc.title = if meta.title.is_empty() { stem.to_string() } else { meta.title.clone() };
     }
-    // Linked files are looked for from the document's own folder, else from the file it was read from.
-    let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
-    let base = super::links::LinkBase::file(links_from.as_deref());
-    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds(&mut doc));
     let index = s.add_document(doc, meta.path.clone());

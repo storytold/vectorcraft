@@ -4096,6 +4096,17 @@ fn included_bytes_that_arent_an_eps_file_leave_the_placed_file_unread() {
 }
 
 #[test]
+fn a_cancelled_included_eps_read_aborts_the_editing_read() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let data = placed_eps_file(&red_eps(80, 50, "\n"));
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(&data));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
+#[test]
 fn hidden_placed_file_ended_by_comment_stays_hidden() {
     let mut data = hide_placed(&placed(true, "[5 0 0 -5 0 200]", "/pics/photo.png", None, ""));
     let end = data.windows(4).position(|w| w == b"%_~\r").unwrap();
@@ -6913,6 +6924,62 @@ fn ascii85_comment_lines(bytes: &[u8]) -> String {
     lines
 }
 
+#[test]
+fn an_embedded_pdf_reports_no_pages_and_aborts_the_editing_read_when_cancelled() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    use crate::import::native::layers::PDF_PART_RECOVERIES;
+
+    let page = PdfPage::new(10.0, 10.0, "0 0 1 rg 1 2 4 3 re f");
+    let pdf = pdf(&[page.clone(), page], None);
+    let foreign = format!(
+        "/ForeignObject :\n1 /Version ,\n2 0 0 2 100 50  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{};\n",
+        ascii85_comment_lines(&pdf)
+    );
+    let data = stream(&layer(&foreign));
+    let token = CancelToken::new();
+    let reports = Rc::new(Cell::new(0));
+    let sink: ProgressSink = {
+        let reports = reports.clone();
+        Rc::new(move |_, _, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                reports.set(reports.get() + 1);
+            }
+        })
+    };
+    let structure = cancel::scope(&token, Some(sink), || read(data.as_bytes())).unwrap();
+    assert!(art(&structure.doc).iter().any(|n| n.name.as_deref() == Some(read::NON_NATIVE_ART)));
+    assert_eq!(reports.get(), 0);
+
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+
+    let layers = crate::AiLayers::decoded(Ok(data.into_bytes()));
+    let recoveries = PDF_PART_RECOVERIES.with(Cell::get);
+    let cancelled = cancel::scope(&token, None, || {
+        crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
+    });
+    assert_eq!(PDF_PART_RECOVERIES.with(Cell::get), recoveries);
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
+#[test]
+fn cancelled_editing_data_without_layers_returns_an_error() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let layers = crate::AiLayers::decoded(Ok(stream("").into_bytes()));
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || {
+        crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
+    });
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
 /// The PDF of non-native art is drawn by the PDF importer, its art fitted to the object's box:
 /// `/Bounds` in a space measured from `/Origin` with y down, then `/RTransform`. Two squares at
 /// 1..5 × 2..8 of a 10-point page, blue below red: bounds (1, 2)–(5, 8) → from the origin
@@ -8319,7 +8386,7 @@ fn a_style_library_whose_list_yields_no_style_is_reported() {
         assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
         assert_eq!(library.warning, None, "{case}");
         let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
-        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default());
+        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default()).unwrap();
         assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
     }
 }

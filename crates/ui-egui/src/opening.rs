@@ -2,15 +2,19 @@
 //! Recent, the Home screen, files handed to the app) is decoded on a thread of its own, which also
 //! reads its linked files and lays out its type, while the status bar shows it, and opens in a new tab
 //! once it is ready, as it would at once: the same notes, recent files and errors. A file that takes
-//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar that moves while it is
-//! read (the reader counts no steps), Cancel (also Esc, `file.cancelOpen`: the file doesn't open)
+//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF of several
+//! pages, the pages read and "Page n of N"; else a bar that moves while it is read), Cancel (also Esc, `file.cancelOpen`:
+//! the file doesn't open, and a PDF's import stops before its next page)
 //! and Continue in Background (`file.openInBackground`: it goes on, shown in the status bar). On
 //! wasm (no threads) and in unit tests it opens at once ([`available`]).
 
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cancel::{self, CancelToken};
+use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
 use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -35,6 +39,35 @@ pub struct Pending {
     pub(crate) started: f64,
     /// Runs once the file has been read and opens ([`start_then`]); dropped when opening fails or is canceled.
     then: Option<Then>,
+    /// The pages of a PDF the thread has read so far, which the progress window counts.
+    pages: Arc<PageCount>,
+}
+
+/// How far the thread reading a file has got through a PDF's pages: the counts its import
+/// reports as [`vectorcraft_pdf::PAGE_STEP`] steps. The other steps a read reports are not counted.
+#[derive(Debug, Default)]
+pub(crate) struct PageCount {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl PageCount {
+    /// `(pages read, pages in all)`; `None` until an import of more than one page reports.
+    pub(crate) fn counts(&self) -> Option<(u64, u64)> {
+        let total = self.total.load(Ordering::Relaxed);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    }
+
+    /// The sink that counts the page steps reported on the reading thread into `count`.
+    fn sink(count: &Arc<Self>) -> ProgressSink {
+        let count = Arc::clone(count);
+        Rc::new(move |done, total, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                count.total.store(total, Ordering::Relaxed);
+                count.done.store(done, Ordering::Relaxed);
+            }
+        })
+    }
 }
 
 /// What [`start_then`] runs once the file opens.
@@ -231,13 +264,15 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     let opener = scope.clone();
     let token = CancelToken::new();
     let raised = token.clone();
+    let pages = Arc::new(PageCount::default());
+    let counted = Arc::clone(&pages);
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
             let r = scope
                 .run(|| {
                     vectorcraft_engine::guard::catch_panic(|| {
-                        cancel::scope(&raised, None, || {
+                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || {
                             // A profile question Edit › Color Settings asks waits for the UI thread.
                             fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
                                 .map_err(|e| e.to_string())
@@ -251,7 +286,7 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, opener, token, hidden, then)
+    track(app, path, done, opener, (token, pages), hidden, then)
 }
 
 /// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
@@ -274,19 +309,27 @@ pub(crate) fn start_then(
 pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, hidden: bool, then: Option<Then>) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
+    let token = CancelToken::new();
+    let raised = token.clone();
+    let pages = Arc::new(PageCount::default());
+    let counted = Arc::clone(&pages);
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
             let mut file = file;
             let r = run
-                .run(|| vectorcraft_engine::guard::catch_panic(|| file.finish_read().map_err(|e| e.to_string())))
+                .run(|| {
+                    vectorcraft_engine::guard::catch_panic(|| {
+                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || file.finish_read().map_err(|e| e.to_string()))
+                    })
+                })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             let r = r.map(|()| file);
             // The app may have quit meanwhile: nothing to hand it to.
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, scope, CancelToken::new(), hidden, then)
+    track(app, path, done, scope, (token, pages), hidden, then)
 }
 
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
@@ -334,19 +377,20 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
     app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
-/// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
+/// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
+/// counts, and tells the status bar → `{background: true, status}`.
 fn track(
     app: &mut VectorcraftApp,
     path: &str,
     done: Receiver<Result<ReadFile, String>>,
     scope: ScopeHandle,
-    token: CancelToken,
+    (token, pages): (CancelToken, Arc<PageCount>),
     hidden: bool,
     then: Option<Then>,
 ) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
     let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden, started, then });
+    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden, started, then, pages });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -511,17 +555,26 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
         return None;
     }
-    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
-    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
-    let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();
-    let &(label, started) = waiting.first()?;
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));
+    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
+    let waiting: Vec<_> = pending.chain(converting).collect();
+    let &(label, started, pages) = waiting.first()?;
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
+    // A PDF of several pages counts them; any other file shows a moving bar.
+    let (fraction, counts) = match pages {
+        Some((done, total)) => {
+            let n = (done + 1).min(total).to_string();
+            let counts = crate::i18n::fmt(tl!("Page {n} of {total}"), &[("n", &n), ("total", &total.to_string())]);
+            (Some(done as f32 / total as f32), Some(counts.to_string()))
+        }
+        None => (None, None),
+    };
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: tl!("Reading the file…").to_string(),
-        fraction: None,
-        counts: None,
+        fraction,
+        counts,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
         started,
         cancel: "file.cancelOpen",

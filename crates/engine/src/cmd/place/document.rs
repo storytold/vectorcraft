@@ -182,6 +182,7 @@ fn opened_document_art(
     if let Some(_reading) = Reading::enter(bytes) {
         super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
     }
+    vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
     // Measure and crop in this source's composite fonts, not those of the front document.
     // The existing thread-local loan restores its caller's context on every return or unwind.
@@ -384,6 +385,7 @@ fn read_source(
         if let Some(b) = shared {
             s.blob.bytes = b.clone();
         }
+        vectorcraft_doc::cancel::check()?;
         return Ok(s);
     }
     let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), path, page, bounding, page_box, cmd)?;
@@ -405,10 +407,12 @@ fn read_source(
     blob.proxy = preview(&a.doc, &art, a.frame).map(Arc::new);
     let (color_mode, editing_data) = (a.doc.color_mode, a.editing_data);
     // Drawing it needn't read it again.
+    vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (a.doc, art, a.frame));
     let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
     if !confined {
         let mut m = lock_memo();
+        vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }

@@ -226,7 +226,9 @@ fn restore_or_import(
             None => fallback = Some(if intact { EDITING_DAMAGED } else { EDITING_STALE }),
         }
     }
-    let (doc, mut warnings) = import()?;
+    let read = import();
+    vectorcraft_doc::cancel::check()?;
+    let (doc, mut warnings) = read?;
     if let Some(why) = fallback {
         warnings.insert(0, why.to_string());
     }
@@ -260,15 +262,16 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> (Document, Vec<String>, bool) {
-    let Some(layers) = layers else { return (doc, warnings, false) };
+) -> Result<(Document, Vec<String>, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
     let (doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names);
+        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+            .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return (doc, warnings, false);
+        return Ok((doc, warnings, false));
     }
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
@@ -279,7 +282,7 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    (doc, warnings, true)
+    Ok((doc, warnings, true))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -342,8 +345,9 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
 /// editing data are off, or the file has no editing data, and followed by why when the file has
 /// editing data that can't be read. Its type is outlines when `opts` asks.
-fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
-    if opts.pages.is_some() || !opts.layers || !opts.editing_data {
+pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
     let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
@@ -352,6 +356,7 @@ fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<
     .and_then(|private| {
         private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
     });
+    vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
             let notes =
@@ -458,6 +463,7 @@ pub(crate) fn page_or_editing_data(
     page_index: usize,
     read: Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
+    vectorcraft_doc::cancel::check()?;
     match read {
         Ok((doc, notes)) => {
             if let Some(editing) = opened.and_then(editing_only_attachment) {
@@ -477,6 +483,7 @@ pub(crate) fn page_or_editing_data(
                 Ok((doc, notes, false))
             }
         }
+        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
             Ok((l.doc, l.warnings, true))
@@ -555,7 +562,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
+            vectorcraft_doc::cancel::check()?;
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
+            vectorcraft_doc::cancel::check()?;
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
             let recovery_opts = opts;
             // Without `textAs`, `textAsDefault` decides the text of a PDF that carries neither an
@@ -590,7 +599,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
                     let pages = o.trim_pages();
-                    match vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths()) {
+                    vectorcraft_doc::cancel::check()?;
+                    let read = vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths());
+                    vectorcraft_doc::cancel::check()?;
+                    match read {
                         Ok((mut doc, warnings)) => {
                             doc.setup.bleed = pages.bleed;
                             editing_data = true;
@@ -601,6 +613,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 }
                 match imported() {
                     Ok(r) => {
+                        vectorcraft_doc::cancel::check()?;
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -623,6 +636,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .flatten()
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
+                        vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
@@ -632,7 +646,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                         let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
                                         layers.with_bounding_source(r.bounding_source).with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                     });
-                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
+                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
                         editing_data = read;
@@ -640,13 +654,16 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
                     // name every page read it as the whole file).
-                    Err(e) if is_placeholder(&e) => opened
-                        .as_ref()
-                        .ok()
-                        .and_then(|o| from_editing_data_alone(o, opts))
-                        .unwrap_or(Err(e))
-                        .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
-                        .inspect(|_| editing_data = true),
+                    Err(e) if is_placeholder(&e) => {
+                        vectorcraft_doc::cancel::check()?;
+                        opened
+                            .as_ref()
+                            .ok()
+                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .unwrap_or(Err(e))
+                            .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
+                            .inspect(|_| editing_data = true)
+                    }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
                     Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
@@ -1036,6 +1053,7 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
@@ -1044,7 +1062,10 @@ impl ReadFile {
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
-        self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        self.links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps));
+        if vectorcraft_doc::cancel::is_cancelled() {
+            return;
+        }
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1169,6 +1190,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 

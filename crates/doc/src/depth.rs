@@ -51,12 +51,20 @@ pub fn symbols_note() -> String {
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
-/// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller.
+/// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
+/// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
+/// the sink in effect here ([`crate::cancel::scope`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let carried = crate::cancel::carried();
         let threaded = std::thread::scope(|s| {
-            let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, &f).ok()?;
+            let (relay, handover) = crate::cancel::relay();
+            let f = &f;
+            let thread =
+                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
+            // Returns once the thread has ended.
+            handover.pass_on();
             Some(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         });
         if let Some(done) = threaded {

@@ -606,3 +606,104 @@ fn text_as_default_applies_to_embedded_pdfs_without_an_editors_copy() {
     let e = s.execute("file.place", &json!({"name": "text.pdf", "dataBase64": b64(&plain), "textAsDefault": "glyphs"})).unwrap_err().to_string();
     assert!(e.contains("textAsDefault must be one of text, outlines"), "{e}");
 }
+
+#[test]
+fn a_canceled_pdf_compatible_ai_opens_nothing() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::ai;
+
+    let bytes = ai::ai(&ai::sample_data(), ai::page_pdf());
+    let mut s = Session::new();
+    let token = CancelToken::new();
+    token.cancel();
+    let read = cancel::scope(&token, None, || open(&mut s, &bytes, json!({"name": "art.ai"})));
+    assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+    assert!(s.documents().is_empty());
+}
+
+/// A `.ai` whose PDF part can't be read opens from its editing data, unless the open was
+/// cancelled: then nothing is read from the editing data.
+#[test]
+fn a_cancelled_open_does_not_recover_from_editing_data() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::ai;
+    let bytes = ai::ai(&ai::sample_data(), "0 0 1 rg 10 10 20 20 re f (unfinished");
+    let pdf_error = vectorcraft_pdf::import(&bytes).unwrap_err();
+    assert!(matches!(pdf_error, vectorcraft_pdf::PdfError::Parse(_)), "{pdf_error:?}");
+    let opts = LoadOptions::default();
+    assert!(super::load::without_pdf_part(&bytes, &opts, super::err(&pdf_error)).is_ok());
+    let token = CancelToken::new();
+    token.cancel();
+    let read = cancel::scope(&token, None, || super::load::without_pdf_part(&bytes, &opts, super::err(&pdf_error)));
+    assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+}
+
+#[test]
+fn a_canceled_page_read_does_not_retry_the_file() {
+    use crate::EngineError;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let bytes = three_pages();
+    let opts = LoadOptions::default();
+    let recover = |error| {
+        let mark = vectorcraft_pdf::read_mark();
+        let read = page_or_editing_data("pages.pdf", &bytes, None, &opts, 0, Err(error));
+        assert_eq!(vectorcraft_pdf::reads_of_since(&bytes, mark), 0);
+        assert!(matches!(read, Err(EngineError::Cancelled)), "{read:?}");
+    };
+    recover(EngineError::Cancelled);
+
+    let token = CancelToken::new();
+    token.cancel();
+    cancel::scope(&token, None, || recover(super::err(vectorcraft_pdf::PdfError::PlaceholderOnly)));
+}
+
+/// Opening a PDF's pages as art or links reports before each page and after the last page.
+/// Cancel at any report returns [`crate::EngineError::Cancelled`] and opens nothing.
+#[test]
+fn opening_many_pages_counts_them_and_stops_between_them_once_cancelled() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    let dir = vectorcraft_testkit::TempDir::new("pdf-open-cancel");
+    let path = dir.join("pages.pdf").to_string_lossy().into_owned();
+    let pages: Vec<PdfPage> = (0..5).map(|n| PdfPage::new(120.0, 90.0, &format!("0 0 1 rg {} 10 30 30 re f", 10 * n))).collect();
+    std::fs::write(&path, pdf(&pages, None)).unwrap();
+    // `document.open` of `params`, cancelled once `stop_at` pages are read → the result and the
+    // page reports.
+    let run = |params: Value, stop_at: Option<u64>| {
+        let mut s = Session::new();
+        let token = CancelToken::new();
+        let seen = Rc::new(RefCell::new(vec![]));
+        let sink: ProgressSink = {
+            let (seen, token) = (seen.clone(), token.clone());
+            Rc::new(move |done, total, what| {
+                if what == vectorcraft_pdf::PAGE_STEP {
+                    seen.borrow_mut().push((done, total));
+                    if Some(done) == stop_at {
+                        token.cancel();
+                    }
+                }
+            })
+        };
+        let r = cancel::scope(&token, Some(sink), || s.execute("document.open", &params).map(|_| s.active().map(|d| d.doc.artboards.len())));
+        let seen = seen.borrow().clone();
+        (r, seen, s.documents().len())
+    };
+    let every: Vec<(u64, u64)> = (0..=5).map(|i| (i, 5)).collect();
+    for link in [false, true] {
+        let params = json!({"path": path, "linkPages": link});
+        let (r, seen, _) = run(params.clone(), None);
+        assert_eq!(r.unwrap(), Some(5), "linkPages {link}");
+        assert_eq!(seen, every, "linkPages {link}");
+        let (r, seen, _) = run(json!({"path": path, "linkPages": link, "pages": "1"}), None);
+        assert_eq!(r.unwrap(), Some(1), "linkPages {link}");
+        assert!(seen.is_empty(), "linkPages {link}, one page");
+        for stop_at in [1, 5] {
+            let (r, seen, open) = run(params.clone(), Some(stop_at));
+            assert!(matches!(r, Err(crate::EngineError::Cancelled)), "linkPages {link}, stop at {stop_at}: {r:?}");
+            assert_eq!(seen, every[..=stop_at as usize], "linkPages {link}, stop at {stop_at}");
+            assert_eq!(open, 0, "linkPages {link}, stop at {stop_at}");
+        }
+    }
+}
