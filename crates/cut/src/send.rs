@@ -257,7 +257,8 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
             Status::Moving | Status::Unknown(_) => port.pause(),
         }
     }
-    Err(SendError::NotReady)
+    // The final pause has no next poll to observe cancellation.
+    if control.canceled() { Err(SendError::Canceled) } else { Err(SendError::NotReady) }
 }
 
 /// Reads one reply into `buf` after the `len` bytes of it already read: until its ETX, until `buf`

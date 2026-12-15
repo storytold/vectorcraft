@@ -689,16 +689,16 @@ fn dmpl_export_measures_y_up_from_the_bottom_edge_hpgl_uses() {
     let plan = plan(&[&corner], &Options::default()).unwrap();
     // Absolute coordinates in 0.001 in steps, y up from the cut's bottom edge.
     assert_eq!(encoded(&plan, Language::Dmpl).0, b";:\nEC1\nA\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
-    // With the media's length, y is measured up from the media's bottom edge, as in HP-GL, so the
-    // layout's distance from the top is kept: 100 - 10 = 90 mm and 100 - 35.4 = 64.6 mm.
+    // With the media's length, the cut starts at the nearer lower endpoint. The y coordinates
+    // measure up from the same bottom edge HP-GL uses, keeping the layout's distance from the top.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let layout = Layout { position_mm: (0.0, y), ..Layout::default() };
         let options = Options { layout, limits, language: Language::Dmpl, ..Options::default() };
         String::from_utf8(encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0).unwrap()
     };
-    assert_eq!(placed(10.0), ";:\nEC1\nA\nU0,3543\nD1000,3543,1000,2543\nU0,0\n@\n");
-    assert_eq!(placed(20.0), ";:\nEC1\nA\nU0,3150\nD1000,3150,1000,2150\nU0,0\n@\n");
+    assert_eq!(placed(10.0), ";:\nEC1\nA\nU1000,2543\nD1000,3543,0,3543\nU0,0\n@\n");
+    assert_eq!(placed(20.0), ";:\nEC1\nA\nU1000,2150\nD1000,3150,0,3150\nU0,0\n@\n");
 }
 
 #[test]
@@ -721,6 +721,29 @@ fn dmpl_travel_starts_and_ends_at_the_bottom_left_origin() {
     assert!(closing > 0.0);
     assert!((plan.travel_length_in(Language::Dmpl) - plan.travel_length_in(Language::Hpgl) - closing).abs() < 1e-9);
     assert!((plan.estimated_seconds(10.0, Language::Dmpl) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn dmpl_orders_paths_from_the_origin_shown_in_the_preview() {
+    // Three one-millimeter cuts, with the upper two separated across the roll.
+    let [upper, lower, far] = [(10.0, 10.0), (10.0, 90.0), (90.0, 30.0)].map(|(x, y)| {
+        let (x, y) = (x - 10.0, y - 10.0);
+        [(x / MM_PER_PT, y / MM_PER_PT), ((x + 1.0) / MM_PER_PT, y / MM_PER_PT)]
+    });
+    let paths = [poly(1, &upper, false), poly(2, &lower, false), poly(3, &far, false)];
+    let nodes = paths.each_ref();
+    let machine = machine("generic-dmpl").unwrap();
+    let layout = Layout { position_mm: (10.0, 10.0), ..Layout::default() };
+    for media_length_mm in [Some(100.0), None] {
+        let limits = Limits { media_width_mm: Some(100.0), media_length_mm, ..Limits::default() };
+        let options = Options { machine: Some(machine), language: Language::Dmpl, layout, limits, ..Options::default() };
+        let plan = plan(&nodes, &options).unwrap();
+        let [origin, first] = plan.opening_move(Language::Dmpl).unwrap();
+        let upper_first = [(origin, (10.0, 10.0)), ((11.0, 10.0), (11.0, 90.0)), ((10.0, 90.0), (90.0, 30.0)), ((91.0, 30.0), origin)];
+        let upper_first_travel = upper_first.iter().map(|&(a, b)| dist(a, b)).sum::<f64>();
+        assert!(near(first, (10.0, 90.0)), "the opening move reaches the nearest cut: {origin:?} to {first:?}");
+        assert!(plan.travel_length_in(Language::Dmpl) < upper_first_travel, "starting at the opening point shortens the full trip");
+    }
 }
 
 #[test]

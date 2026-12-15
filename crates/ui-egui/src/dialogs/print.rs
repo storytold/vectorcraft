@@ -54,6 +54,8 @@ use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
+mod marked_preview;
+
 pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
 
 /// The default print settings as JSON: what a field an agent left out reads as.
@@ -122,6 +124,10 @@ struct Open {
     editing: String,
     /// The picture of the art, with what it was made for.
     art: Option<(ArtKey, egui::TextureHandle)>,
+    marked: Option<marked_preview::Picture>,
+    /// The live top-left of the artwork in paper points, independent of the picture cache.
+    drag_position: Option<egui::Pos2>,
+    marks_warning: bool,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -147,12 +153,12 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, document (uid, revision), and external PPD state a cached preview belongs to.
-type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
+/// The settings, output format, document (uid, revision), and external PPD state of a cached preview.
+type Stamp = (String, bool, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
-/// the output and color settings, as JSON, plus the sheet's pixel orientation and copy grid.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, PixelOrder, Option<CopyGrid>);
+/// the output and color settings, as JSON, plus composite overprint simulation, the sheet's pixel orientation and copy grid.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder, Option<CopyGrid>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PixelOrder {
@@ -223,6 +229,19 @@ impl CopyGrid {
     }
 
     /// Paint the same picture in every copy box, at a resolution bounded by the whole grid.
+    /// The opaque copy areas of the grid raster, in sheet points.
+    fn covered_paper(&self, image: egui::Rect) -> Vec<egui::Rect> {
+        let points_per_pixel = image.size() / egui::vec2(self.size[0] as f32, self.size[1] as f32);
+        let size = egui::vec2(self.copy_size[0] as f32, self.copy_size[1] as f32) * points_per_pixel;
+        self.offsets
+            .iter()
+            .map(|&(x, y)| {
+                let min = image.min + egui::vec2(x as f32, y as f32) * points_per_pixel;
+                egui::Rect::from_min_size(min, size)
+            })
+            .collect()
+    }
+
     fn paint(&self, art: &egui::ColorImage) -> egui::ColorImage {
         let [w, h] = self.size;
         let mut grid = image::RgbaImage::new(w, h);
@@ -559,6 +578,9 @@ fn start(
         preset,
         editing,
         art: None,
+        marked: None,
+        drag_position: None,
+        marks_warning: false,
         preview: None,
         preview_failed: None,
         driver,
@@ -802,6 +824,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let _ = dialogs.with(|h| h.take_by_id::<HostedPrint>(open.id));
         return false;
     };
+    marked_preview::prepare_frame(ctx, open, &d.moves);
     for event in std::mem::take(&mut d.events) {
         apply_preset_event(app, dialogs, open, &mut d.settings, event);
     }
@@ -919,6 +942,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
     }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
+        open.drag_position = None;
+        open.marks_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
@@ -966,7 +991,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         app.status(e);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
-    let changed = load_preview(app, open, &d.settings, doc, crate::print::PpdInstant::now());
+    let changed = load_preview(app, open, &d.settings, d.printer == POSTSCRIPT_FILE, doc, crate::print::PpdInstant::now());
     let Some(pv) = open.preview.as_ref().map(|(_, p)| p.clone()) else { return true };
     let pv: &Result<Value, String> = &pv;
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
@@ -979,6 +1004,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let has_doc = app.session.active().is_some();
     let sheet = pv.as_ref().ok().and_then(|v| print_sheet(app, open, v, d.sheet, &d.settings));
+    if sheet.is_none() {
+        open.drag_position = None;
+    }
+    announce_marks_warning(ctx, open, sheet.is_some());
     let message = match pv {
         _ if sheet.is_some() => None,
         _ if !has_doc => Some(tl!("Open a document to preview its pages")),
@@ -1023,6 +1052,21 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     true
 }
 
+fn marks_warning() -> &'static str {
+    tl!("Printer marks are temporarily unavailable in the preview.")
+}
+
+fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: bool) {
+    let visible = shows_sheet && marked_preview::failed(open);
+    if visible != std::mem::replace(&mut open.marks_warning, visible) {
+        // The pump runs after the sheet has painted.
+        ctx.request_repaint();
+        if visible {
+            announce(ctx, marks_warning(), Politeness::Polite);
+        }
+    }
+}
+
 /// Resolve the Size and language level from the PPD for both live fields and held answers.
 fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>) {
     local_ppd(fields, !cfg!(target_arch = "wasm32"));
@@ -1040,13 +1084,21 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
     }
 }
 
-/// Cache successful previews; retry failed PPD previews independently of metadata reads.
-fn load_preview(app: &mut VectorcraftApp, open: &mut Open, settings: &Value, doc: (u64, u64), now: crate::print::PpdInstant) -> bool {
-    let stamp = (settings.to_string(), doc, open.ppd_stamp.clone());
+/// Cache the preview for the selected output and retry failed PPD reads independently of metadata.
+fn load_preview(
+    app: &mut VectorcraftApp,
+    open: &mut Open,
+    settings: &Value,
+    postscript: bool,
+    doc: (u64, u64),
+    now: crate::print::PpdInstant,
+) -> bool {
+    let stamp = (settings.to_string(), postscript, doc, open.ppd_stamp.clone());
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
     if changed {
-        let result = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string());
+        let format = if postscript { "postscript" } else { "pdf" };
+        let result = app.session.execute("print.preview", &json!({ "settings": settings, "format": format })).map_err(|e| e.to_string());
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -1257,7 +1309,8 @@ fn sheet_art(sheet: &Value, area: DRect) -> Option<(egui::Rect, PixelOrder, Opti
 /// The sheet the preview shows: sheet `index` (clamped to the pages there are) of the `print.preview` reply `pv`.
 fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usize, settings: &Value) -> Option<PrintSheet> {
     let sheets = pv["sheets"].as_array()?;
-    let sheet = sheets.get(index.min(sheets.len().checked_sub(1)?))?;
+    let index = index.min(sheets.len().checked_sub(1)?);
+    let sheet = sheets.get(index)?;
     let paper = egui::vec2(sheet["width"].as_f64().unwrap_or(0.0) as f32, sheet["height"].as_f64().unwrap_or(0.0) as f32);
     if !(paper.x.is_finite() && paper.y.is_finite() && paper.x > 0.0 && paper.y > 0.0) {
         return None;
@@ -1270,6 +1323,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
+    let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1285,7 +1339,13 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if let Some(ink) = sheet["ink"].as_str() {
         what.push(ink.to_string());
     }
-    let texture = art_texture(app, open, layers, area, plate, (order, grid))?;
+    let key = art_key(app.session.active()?, layers, area, plate.as_ref(), simulate, (order, grid.clone()))?;
+    let (image, texture) =
+        marked_preview::picture(app, open, &pv["layout"], (index, paper), (image, grid.as_ref(), Some(&key)), crate::print::PpdInstant::now, |doc| {
+            order.apply(art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate))
+        })
+        .map(|marked| marked.sheet_image())
+        .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
     let unit = app.session.general_unit();
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
@@ -1294,7 +1354,11 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         _ => String::new(),
     };
     let size = format!("{} × {}", unit.number(f64::from(paper.x)), unit.format(f64::from(paper.y)));
-    let readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    let mut readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    if marked_preview::failed(open) {
+        readout.push('\n');
+        readout.push_str(marks_warning());
+    }
     let mut out = PrintSheet::new(paper, image, egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), readout.into())
         .count(sheets.len())
         .outlines(outlines);
@@ -1339,29 +1403,34 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until the document, layers, area, plate or copy grid changes.
-fn art_texture(
-    app: &mut VectorcraftApp,
-    open: &mut Open,
+/// Pixel inputs shared by the marked preview and its plain artwork fallback.
+fn art_key(
+    st: &vectorcraft_engine::DocState,
     layers: PrintLayers,
     area: DRect,
-    plate: Option<(PrintSettings, &str)>,
+    plate: Option<&(PrintSettings, &str)>,
+    simulate: bool,
     (order, copies): (PixelOrder, Option<CopyGrid>),
-) -> Option<egui::TextureHandle> {
-    let st = app.session.active()?;
+) -> Option<ArtKey> {
     // A plate also changes with the output and color settings it is separated with.
     let separated = match &plate {
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order, copies);
+    Some((st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order, copies))
+}
+
+/// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
+fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
+    let st = app.session.active()?;
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let mut image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
-    if let Some(copies) = &key.7 {
+    let (_, _, layers, _, _, _, simulate, order, copies) = &key;
+    let mut image = order.apply(art_image(&st.doc, *layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), *simulate));
+    if let Some(copies) = copies {
         image = copies.paint(&image);
     }
     let ctx = app.ui_ctx.clone()?;
@@ -1372,12 +1441,13 @@ fn art_texture(
 
 /// The picture of `area` of `doc` as a sheet prints it: the layers that print, with the artboards' background colors
 /// behind them. With `plate` (the job's settings and an ink), the picture is that ink's plate, in the gray of its
-/// coverage.
+/// coverage. With `simulate`, composite art uses the print writer's overprint simulation.
 pub(super) fn art_image(
     doc: &vectorcraft_doc::Document,
     layers: PrintLayers,
     area: DRect,
     plate: Option<(&PrintSettings, &str)>,
+    simulate: bool,
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
@@ -1385,6 +1455,12 @@ pub(super) fn art_image(
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
         doc = vectorcraft_pdf::plate_document(&doc, set, ink);
+    } else if simulate {
+        // Use the document prepared by the writer so the same overprinting art darkens the composite preview.
+        let mut set = PrintSettings { print_layers: layers, ..Default::default() };
+        set.advanced.overprints = PrintOverprints::Simulate;
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_pdf::printed_document(&doc, &set).into_owned();
     }
     graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
 }
@@ -1907,6 +1983,80 @@ mod plate_cache_tests {
     use vectorcraft_engine::Session;
 
     #[test]
+    fn composite_print_preview_shows_simulated_overprints() {
+        check_composite_preview(false, false);
+    }
+
+    #[test]
+    fn composite_print_preview_simulates_overprints_in_every_copy() {
+        check_composite_preview(true, false);
+        check_composite_preview(true, true);
+    }
+
+    fn check_composite_preview(copies_per_sheet: bool, trim_marks: bool) {
+        use craft::print::ui::SheetContent;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+        for (x, color) in [(10, "#00ffff"), (40, "#ffff00")] {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
+            if x == 40 {
+                app.run("object.setOverprint", json!({"ids": [id], "fill": true})).unwrap();
+            }
+        }
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let mut pictures = std::collections::HashMap::new();
+        let mut pixels = |overprints| {
+            // Leave room for two artboards, their trim marks on all sides, and the gutter.
+            let settings = json!({
+                "media": "custom", "width": 530, "height": 165, "autoRotate": false,
+                "copiesPerSheet": copies_per_sheet, "gutter": 10, "advanced": {"overprints": overprints},
+                "marks": {"trim": trim_marks},
+            });
+            let preview = app.session.execute("print.preview", &json!({"settings": settings})).unwrap();
+            let sheet = print_sheet(&mut app, &mut open, &preview, 0, &settings).expect("a sheet preview");
+            assert!(!marked_preview::failed(&open), "the marked preview must render with simulated artwork");
+            let SheetContent::Image { image: bounds, picture, .. } = sheet.content else { panic!("the preview shows the art") };
+            let mut delta = app.ui_ctx.as_ref().unwrap().tex_manager().write().take_delta();
+            if let Some(last) = delta.set.get(&picture.id).and_then(|deltas| deltas.last()) {
+                pictures.insert(picture.id, last.image.clone());
+            }
+            delta.clear();
+            let egui::ImageData::Color(image) = &pictures[&picture.id];
+            let [width, height] = image.size;
+            let copies = match preview["sheets"][0]["copies"].as_array() {
+                Some(copies) => copies.iter().map(|copy| egui_rect(&rect_of(copy).unwrap())).collect::<Vec<_>>(),
+                None => vec![bounds],
+            };
+            assert_eq!(copies.len(), if copies_per_sheet { 2 } else { 1 }, "trim marks enabled: {trim_marks}");
+            let samples = copies
+                .iter()
+                .map(|copy| {
+                    let overlap = copy.min + egui::vec2(copy.width() * 55.0 / 200.0, copy.height() * 30.0 / 100.0);
+                    assert!(bounds.contains(overlap), "the texture covers the overlap in every copy");
+                    let x = ((overlap.x - bounds.min.x) / bounds.width() * width as f32) as usize;
+                    let y = ((overlap.y - bounds.min.y) / bounds.height() * height as f32) as usize;
+                    image.pixels[y * width + x]
+                })
+                .collect::<Vec<_>>();
+            (picture.id, samples)
+        };
+        let (discard, yellow) = pixels("discard");
+        let (simulate, green) = pixels("simulate");
+        for (&yellow, &green) in yellow.iter().zip(&green) {
+            assert!(yellow.r() > 192 && yellow.g() > 192 && yellow.b() < 64, "Discard shows the yellow foreground: {yellow:?}");
+            let other_channels = green.r().max(green.b());
+            assert!(green.g() > 128 && green.g().saturating_sub(other_channels) >= 80, "Simulate shows the green ink overlap: {green:?}");
+        }
+        assert_ne!(discard, simulate, "changing the overprint mode redraws the composite");
+        assert_eq!(pixels("simulate").0, simulate, "an unchanged overprint mode reuses its texture");
+        assert_eq!(pixels("discard").1, yellow, "switching back to Discard restores the yellow foreground");
+    }
+
+    #[test]
     fn fractional_copy_grid_reuses_texture_after_placement_changes() {
         use craft::print::ui::SheetContent;
 
@@ -2064,32 +2214,30 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
+        let texture = |app: &VectorcraftApp, open: &mut Open, set: &PrintSettings, ink: Option<&str>, simulate: bool| {
+            let plate = ink.map(|ink| (set.clone(), ink));
+            let key = art_key(app.session.active()?, set.print_layers, area, plate.as_ref(), simulate, (PixelOrder::default(), None))?;
+            art_texture(app, open, area, plate, key).map(|texture| texture.id())
+        };
+        let cyan = texture(&app, &mut open, &set, Some("Cyan"), false).unwrap();
+        let same = texture(&app, &mut open, &set, Some("Cyan"), false).unwrap();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let magenta = texture(&app, &mut open, &set, Some("Magenta"), false).unwrap();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let color = texture(&app, &mut open, &set, Some("Magenta"), false).unwrap();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let output = texture(&app, &mut open, &set, Some("Magenta"), false).unwrap();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).unwrap().id();
+        let composite = texture(&app, &mut open, &set, None, false).unwrap();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).is_none(),
-            "no context cannot upload a new plate"
-        );
+        assert!(texture(&app, &mut open, &set, None, true).is_none(), "a different composite mode requires a rebuilt texture");
+        assert_eq!(texture(&app, &mut open, &set, None, false), Some(composite), "a failed upload preserves the cached composite");
+        assert!(texture(&app, &mut open, &set, Some("Cyan"), false).is_none(), "no context cannot upload a new plate");
         app.session = Session::new();
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).is_none(),
-            "no document cannot reuse stale art"
-        );
+        assert!(texture(&app, &mut open, &set, None, false).is_none(), "no document cannot reuse stale art");
     }
 }
 
@@ -2118,7 +2266,7 @@ mod ppd_refresh_tests {
         let now = crate::print::PpdInstant::now();
         // Metadata describes the original file, but the preview reads an intervening edit.
         std::fs::write(&path, ppd(900)).unwrap();
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert_eq!(open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
         std::fs::write(&path, ppd(600)).unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
@@ -2127,15 +2275,15 @@ mod ppd_refresh_tests {
         assert_eq!(open.ppd.1, info, "restored metadata compares equal");
         assert_eq!(settings, original_settings);
         assert_ne!(open.ppd_stamp, stamp);
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         let restored = open.preview.as_ref().unwrap().1.clone();
         assert_eq!(restored.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(Arc::ptr_eq(&restored, &open.preview.as_ref().unwrap().1));
         // A missing file also changes the stamp and must replace a successful preview.
         std::fs::remove_file(&path).unwrap();
         load_ppd(&mut app, &dialogs, &mut open, &mut settings);
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
     }
 
@@ -2156,32 +2304,37 @@ mod ppd_refresh_tests {
         let now = crate::print::PpdInstant::now();
         // The file becomes invalid after the metadata read, before the preview reads it again.
         std::fs::write(&path, "invalid").unwrap();
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert!(open.ppd_failed.is_none());
         let failed = open.preview.as_ref().unwrap().1.clone();
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, now));
+        assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, now), "a format change refreshes a failed preview immediately");
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        let failed = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, now));
         assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
         let retry = now + crate::print::PPD_RETRY;
-        assert!(load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert_eq!(open.preview_failed, Some(retry));
         std::fs::write(&path, contents).unwrap();
         let info = ppd_of(&mut app, path.to_str().unwrap());
         assert_eq!(info, open.ppd.1, "restored metadata is unchanged");
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry));
-        assert!(load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY));
         assert!(open.preview.as_ref().unwrap().1.is_ok());
         assert!(open.preview_failed.is_none());
         let successful = open.preview.as_ref().unwrap().1.clone();
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY * 2));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY * 2));
         assert!(Arc::ptr_eq(&successful, &open.preview.as_ref().unwrap().1));
         // Settings without a PPD do not repeatedly retry a persistent settings error.
         let invalid = json!({"copies": 0, "ppd": {"path": ""}});
-        assert!(load_preview(&mut app, &mut open, &invalid, doc, now));
+        assert!(load_preview(&mut app, &mut open, &invalid, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert!(open.preview_failed.is_none());
-        assert!(!load_preview(&mut app, &mut open, &invalid, doc, retry));
+        assert!(!load_preview(&mut app, &mut open, &invalid, false, doc, retry));
         std::fs::remove_file(path).unwrap();
     }
 
