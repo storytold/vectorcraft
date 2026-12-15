@@ -151,6 +151,31 @@ fn an_arc_tool_drag_follows_the_preference() {
     }
 }
 
+/// With Real-time Drawing and Editing off, the outline an Arc tool drag shows follows a change of
+/// the preference made while the drag is held, and the release draws the arc it showed last.
+#[test]
+fn a_deferred_arc_outline_follows_a_preference_change_during_the_drag() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    s.select_tool("arc", ViewInfo::default()).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let outline = |s: &mut Session| -> Vec<String> {
+        s.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. })).map(|o| format!("{o:?}")).collect()
+    };
+    for (k, x, y) in [(Down, 100.0, 100.0), (Drag, 103.0, 200.0), (Drag, 105.0, 290.0)] {
+        s.pointer(&PointerEvent::new(k, x, y), view).unwrap();
+    }
+    let plain = outline(&mut s);
+    assert!(!plain.is_empty(), "the drag shows an outline");
+    ease(&mut s, true);
+    let eased = outline(&mut s);
+    assert!(!eased.is_empty(), "the drag still shows an outline");
+    assert_ne!(eased, plain, "the outline is measured again under the new preference");
+    s.pointer(&PointerEvent::new(Up, 105.0, 290.0), view).unwrap();
+    let id = *s.doc().unwrap().selection.objects.first().unwrap();
+    assert!(sharpest(&subpath(&s, id)) > 12.0, "the release draws the eased arc");
+}
+
 /// An arc drawn on an active perspective plane, by an Arc tool drag or by `perspective.draw` named
 /// directly, is journaled as `perspective.draw` with the arc's `easeEnds`, taken from the
 /// preference, in its params, so replaying the step draws the arc that was drawn.

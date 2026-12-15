@@ -798,6 +798,10 @@ impl Session {
             self.trace_preset_changes.replaced();
         }
         self.prefs = p;
+        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
+        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
+        // measured again.
+        self.clear_deferred_overlay_cache();
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.
         if lock_guides_changed {

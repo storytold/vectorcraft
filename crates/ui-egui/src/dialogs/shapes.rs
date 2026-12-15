@@ -7,7 +7,7 @@
 // PLAN: `mod tool_options;` in dialogs.rs and the `shapes::open` arms of `open_tool_dialog` in dialogs/tools.rs
 // belong to object-dialogs-w5.
 use craft::behavior::Mixed;
-use craft::ui::contract::{Bind, Show as _, SideLabel};
+use craft::ui::contract::{Bind, Politeness, Show as _, SideLabel, announce};
 use craft::ui::dialog::dialog_id;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::{ThumbAspect, ThumbSize};
@@ -105,7 +105,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         values.insert(CLICK_ALT.into(), json!(click.alt));
     }
     let ink = (kind == "arc" && click.is_none()).then(|| {
-        ArcPreviewPrefs::sync(&ctx, &app.session);
+        ArcPreviewPrefs::sync(&ctx, &app.session, None);
         ArcInk::of(&app.session)
     });
     let params = shape_params(kind, &values, lengths, ink);
@@ -363,6 +363,19 @@ struct ArcPreview {
     reference: egui::Pos2,
 }
 
+impl ArcPreview {
+    /// Does `other` paint the same picture: the same reference mark and the same outline, in either
+    /// direction (a straight arc turned half a turn), within a hundredth of a point?
+    fn looks_like(&self, other: &ArcPreview) -> bool {
+        let near = |a: &egui::Pos2, b: &egui::Pos2| a.distance(*b) < 0.01;
+        let same = |points: &mut dyn Iterator<Item = &egui::Pos2>| points.zip(&other.outline).all(|(a, b)| near(a, b));
+        self.closed == other.closed
+            && near(&self.reference, &other.reference)
+            && self.outline.len() == other.outline.len()
+            && (same(&mut self.outline.iter()) || same(&mut self.outline.iter().rev()))
+    }
+}
+
 /// The arc of [`arc_preview_path`] fitted into `rect` with [`ARC_PREVIEW_MARGIN`] around it,
 /// keeping its proportions. `None` when the fields describe no arc or the fitted points are not
 /// finite.
@@ -432,15 +445,28 @@ impl ArcPreviewPrefs {
         egui::Id::unique("arc.toolOptions.previewPrefs")
     }
 
-    fn sync(ctx: &egui::Context, session: &vectorcraft_engine::Session) {
+    /// Stores the session's values for the picture. When `shown` supplies the open dialog's fields,
+    /// a visible change to the preview is announced politely, since it happens away from the dialog's focus.
+    fn sync(ctx: &egui::Context, session: &vectorcraft_engine::Session, shown: Option<&DialogFields>) {
         let prefs = Self { constrain: session.prefs.constrain_angle, ease_ends: session.prefs.ease_arc_ends };
-        let changed = ctx.data_mut(|data| {
-            let stored = data.get_temp_mut_or_default::<Self>(Self::id());
-            std::mem::replace(stored, prefs) != prefs
-        });
-        if changed {
-            ctx.request_repaint();
+        let old = ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<Self>(Self::id()), prefs));
+        if old == prefs {
+            return;
         }
+        let redrawn = |fields: &&DialogFields| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160.0, 120.0));
+            let (before, after) =
+                (arc_preview_shape(fields, old.constrain, old.ease_ends, rect), arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect));
+            match (before, after) {
+                (Some(a), Some(b)) => !a.looks_like(&b),
+                (None, None) => false,
+                _ => true,
+            }
+        };
+        if shown.filter(redrawn).is_some() {
+            announce(ctx, tl!("The arc preview now follows the changed General preferences."), Politeness::Polite);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -653,13 +679,15 @@ fn rounded_radius(app: &VectorcraftApp, fields: &DialogFields) -> Result<f64, St
 /// also when the dialog is canceled.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let (arc_open, link) = dialogs.with(|host| {
-        let arc_open = host.get_by_id::<HostedParamDialog>(dialog_id("arc")).is_some();
+    let (arc_picture_fields, link) = dialogs.with(|host| {
+        // A click dialog (its fields carry the click's placement) has no picture.
+        let arc_picture_fields =
+            host.get_by_id::<HostedParamDialog>(dialog_id("arc")).map(|d| d.fields().clone()).filter(|f| f.text(CLICK_REVERTS).is_none());
         let link = SIZE_KINDS.iter().find_map(|kind| host.get_by_id::<HostedParamDialog>(dialog_id(*kind))?.fields().bool("constrain"));
-        (arc_open, link)
+        (arc_picture_fields, link)
     });
-    if arc_open {
-        ArcPreviewPrefs::sync(ctx, &app.session);
+    if let Some(fields) = &arc_picture_fields {
+        ArcPreviewPrefs::sync(ctx, &app.session, Some(fields));
     }
     if let Some(link) = link {
         app.object_dialogs.shape_link = link;
@@ -1019,15 +1047,41 @@ mod tests {
             (chord, start.dot(chord))
         };
 
+        let message = tl!("The arc preview now follows the changed General preferences.");
+        let announces = |fx: &Fixture| {
+            let tree = fx.tree();
+            tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message))
+        };
+
         let (_, plain) = directions(&mut app, &mut fx);
+        assert!(!announces(&fx), "opening the dialog announces nothing");
         app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
         let (chord, eased) = directions(&mut app, &mut fx);
         assert!(eased > plain, "the arc now leaves closer to the chord");
+        assert!(announces(&fx), "the changed picture is announced");
 
         app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
         let (turned, _) = directions(&mut app, &mut fx);
         assert!(turned.dot(chord).abs() < 1e-3, "the chord turned a quarter turn");
         assert!(is_open(&app, "arc"));
+
+        // A closed arc is not eased, so turning the preference off leaves its picture as it was.
+        set(&app, &fx, "arc", "arcType", json!("closed")).unwrap();
+        fx.advance(0.5);
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "the earlier announcement has ended");
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": false})).unwrap();
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "an unchanged picture is not announced");
+
+        // A straight arc turned half a turn about its center paints the same line.
+        set(&app, &fx, "arc", "arcType", json!("open")).unwrap();
+        set(&app, &fx, "arc", "slope", json!(0.0)).unwrap();
+        set(&app, &fx, "arc", "reference", json!(4)).unwrap();
+        settle(&mut app, &mut fx);
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": 270})).unwrap();
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "the same line is not announced");
     }
 
     /// The Rounded Rectangle click dialog opens on General › Corner Radius, and OK makes the radius
