@@ -164,9 +164,9 @@ saved sequence, use `artboard.rename` to name each glyph artboard for its
 corresponding character, then save an empty sequence with
 `document.setFontSettings`. The command returns the new artboard's zero-based
 `index` and reports an error if no placement fits or the document already
-maps 65,000 glyphs. The limit counts mapped glyphs only. The search checks around
-the existing layout before sweeping the full canvas, avoids artboard overlap,
-and keeps existing artwork from being assigned to the new glyph.
+maps 65,000 glyphs. The limit counts mapped glyphs only. Both Create Font and the
+command look around the existing layout before sweeping the full canvas. The new
+artboard stays clear of other artboards and the bounds of visible artwork.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment

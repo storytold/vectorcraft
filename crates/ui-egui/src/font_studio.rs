@@ -12,8 +12,8 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::table::Table;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_spaced, export,
-    glyph_artboard_parameters, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_png_sample,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, Features, KEY, Letters, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, collect_spaced, export, glyph_artboards,
+    glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_png_sample,
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -910,14 +910,13 @@ fn add_glyph_artboard(app: &mut VectorcraftApp, ch: char) -> Result<usize, Strin
     let uid = app.session.active().ok_or("Open a document first.")?.uid;
     let document_changed = "The active document changed. Add the glyph artboard again.";
     // Finish tool work and keep typing before reading the artwork bounds.
-    app.wait_for_tool_edit("artboard.new");
+    app.wait_for_tool_edit("document.addGlyphArtboard");
     if app.session.active().is_none_or(|state| state.uid != uid) {
         return Err(document_changed.into());
     }
     app.keep_typing()?;
-    let state = app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
-    let params = glyph_artboard_parameters(&state.doc, ch)?;
-    let value = app.run("artboard.new", params)?;
+    app.session.active().filter(|state| state.uid == uid).ok_or(document_changed)?;
+    let value = app.run("document.addGlyphArtboard", serde_json::json!({"character": ch}))?;
     value["index"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| "Missing glyph artboard index.".into())
 }
 
@@ -977,7 +976,7 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
 mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
-    use vectorcraft_doc::{Appearance, Document, Node};
+    use vectorcraft_doc::{Appearance, Artboard, Document, Node};
     use vectorcraft_engine::font_export::collect;
     fn app_with_artboards(rects: &[Rect]) -> VectorcraftApp {
         let mut doc = Document::new(275., 275.);
@@ -1333,6 +1332,13 @@ mod tests {
         }
     }
 
+    fn place_glyph_in_copy(doc: &Document) -> Result<Artboard, String> {
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc.clone(), None);
+        session.execute("document.addGlyphArtboard", &serde_json::json!({"character": "B"})).map_err(|error| error.to_string())?;
+        Ok(session.doc().map_err(|error| error.to_string())?.doc.artboards[doc.artboards.len()].clone())
+    }
+
     #[test]
     fn missing_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
         let mut doc = Document::new(100., 100.);
@@ -1341,11 +1347,9 @@ mod tests {
         let artwork = Rect::new(150., 30., 190., 70.);
         let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
-        let params = glyph_artboard_parameters(&doc, 'B')?;
-        let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
-        let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
-        let placed = Rect::new(x, y, x + 100., y + 100.);
-        assert_eq!(params["name"], "U+0042");
+        let board = place_glyph_in_copy(&doc)?;
+        assert_eq!(board.name, "U+0042");
+        let placed = board.rect;
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
     }
@@ -1354,16 +1358,15 @@ mod tests {
     fn the_first_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
         let mut doc = Document::new(100., 100.);
         doc.artboards.clear();
-        let no_artwork = glyph_artboard_parameters(&doc, 'B')?;
-        assert_eq!(no_artwork, serde_json::json!({"name": "U+0042", "x": 632., "y": 0., "width": 612., "height": 792.}));
+        let no_artwork = place_glyph_in_copy(&doc)?;
+        assert_eq!(no_artwork.name, "U+0042");
+        assert_eq!(no_artwork.rect, Rect::new(632., 0., 1244., 792.));
         let artwork = Rect::new(700., 50., 730., 80.);
         let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
         doc.insert(Some(doc.layers[0].id), 0, node).map_err(|error| error.to_string())?;
-        let params = glyph_artboard_parameters(&doc, 'B')?;
-        let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
-        let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
-        let placed = Rect::new(x, y, x + 612., y + 792.);
-        assert_eq!(params["name"], "U+0042");
+        let board = place_glyph_in_copy(&doc)?;
+        assert_eq!(board.name, "U+0042");
+        let placed = board.rect;
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
     }
@@ -1397,10 +1400,7 @@ mod tests {
         }
         assert!(!app.session.input_applied(before_drag, app.session.input_count()), "the drag is still held");
         let initial = app.session.active().unwrap();
-        let old = glyph_artboard_parameters(&initial.doc, 'B').unwrap();
-        let x = old["x"].as_f64().unwrap();
-        let y = old["y"].as_f64().unwrap();
-        let old_placement = Rect::new(x, y, x + 800., y + 200.);
+        let old_placement = place_glyph_in_copy(&initial.doc).unwrap().rect;
 
         add_glyph_artboard(&mut app, 'B').unwrap();
         let state = app.session.active().unwrap();
@@ -1423,8 +1423,8 @@ mod tests {
                 doc.artboards[0].name = "A".into();
             }
             let board_count = doc.artboards.len();
-            let empty_placement = glyph_artboard_parameters(&doc, 'B').unwrap();
-            let text_x = empty_placement["x"].as_f64().unwrap() - 40.;
+            let empty_placement = place_glyph_in_copy(&doc).unwrap().rect;
+            let text_x = empty_placement.x0 - 40.;
             let mut session = vectorcraft_engine::Session::new();
             session.add_document(doc, None);
             let mut app = VectorcraftApp::new(session, Default::default());
@@ -1441,9 +1441,7 @@ mod tests {
 
             let artwork = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
             let short = artwork(&app);
-            let params = glyph_artboard_parameters(&app.session.active().unwrap().doc, 'B').unwrap();
-            let [x, y, width, height] = ["x", "y", "width", "height"].map(|key| params[key].as_f64().unwrap());
-            let old_placement = Rect::new(x, y, x + width, y + height);
+            let old_placement = place_glyph_in_copy(&app.session.active().unwrap().doc).unwrap().rect;
             crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("W".repeat(48))]);
             assert_eq!(app.session.tool_options()["typing"], json!(true));
             assert_eq!(artwork(&app), short, "the text preview is still unapplied");

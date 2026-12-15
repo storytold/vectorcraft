@@ -152,18 +152,13 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     let mut chars = p.get("character").and_then(Value::as_str).unwrap_or_default().chars();
     let ch =
         chars.next().filter(|&ch| supported_glyph(ch) && chars.next().is_none()).ok_or_else(|| bad(CMD, "Enter one supported glyph character."))?;
-    let params = plan_glyph_artboard(&session.doc()?.doc, ch, &[])?;
+    let params = plan_glyph_artboard(&session.doc()?.doc, ch)?;
     crate::cmd::layer::artboard_new(session, &params)
 }
 
-/// Plan placement for the font editor, where the new board must also clear visible artwork bounds.
-pub fn glyph_artboard_parameters(doc: &Document, ch: char) -> Result<Value, String> {
-    let doc = doc.without_edit_modes();
-    plan_glyph_artboard(&doc, ch, &glyph_artwork_bounds(&doc)).map_err(|error| error.to_string())
-}
-
-fn plan_glyph_artboard(doc: &Document, ch: char, artwork_bounds: &[Rect]) -> crate::Result<Value> {
+fn plan_glyph_artboard(doc: &Document, ch: char) -> crate::Result<Value> {
     const CMD: &str = "document.addGlyphArtboard";
+    let doc = &*doc.without_edit_modes();
     require_saved_artboard_name_mapping(doc).map_err(|error| bad(CMD, error))?;
     let mapped = glyph_artboards(doc, "").map_err(|error| bad(CMD, error))?;
     if mapped.binary_search_by_key(&ch, |&(glyph, _)| glyph).is_ok() {
@@ -174,8 +169,9 @@ fn plan_glyph_artboard(doc: &Document, ch: char, artwork_bounds: &[Rect]) -> cra
     }
     let index = mapped.first().map_or(0, |&(_, index)| index);
     let source = doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect);
-    let rect = glyph_artboard_room(doc, source, artwork_bounds)?;
-    let width = glyph_copy_width(doc, source, rect, artwork_bounds);
+    let artwork_bounds = glyph_artwork_bounds(doc);
+    let rect = glyph_artboard_room(doc, source, &artwork_bounds)?;
+    let width = glyph_copy_width(doc, source, rect, &artwork_bounds);
     let name = format!("U+{:04X}", u32::from(ch));
     Ok(json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
 }
@@ -197,8 +193,7 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
     }
     if adjusted.x1 > rect.x1
         && (doc.artboards.iter().any(|board| adjusted.intersect(board.rect).size().min_side() > 0.)
-            || artwork_bounds.iter().any(|&bounds| adjusted.intersect(bounds).size().min_side() > 0.)
-            || outline_sources(&doc.without_edit_modes()).any(|source| adjusted.contains(source.center)))
+            || artwork_bounds.iter().any(|&bounds| adjusted.intersect(bounds).size().min_side() > 0.))
     {
         return source_width;
     }
@@ -207,6 +202,7 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
 
 fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
+    let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
     let symbols = doc.symbol_boxes();
     let mut nodes: Vec<_> = doc.layers.iter().collect();
     while let Some(node) = nodes.pop() {
@@ -216,9 +212,14 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
         if matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             nodes.extend(node.drawn_children());
         } else if let Some(bounds) = node.geometric_bounds_with(&symbols).filter(Rect::is_finite) {
+            let center = bounds.center();
             // A line can have a zero-area geometric box and still supply artwork to the glyph.
             let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
             obstacles.push(bounds);
+            // Export uses half-open bounds and a center can round to the right or bottom edge.
+            if !bounds.contains(center) && canvas.contains(center) {
+                obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
+            }
         }
     }
     obstacles
@@ -229,17 +230,10 @@ fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) ->
     if !side_in_range(width) || !side_in_range(height) {
         return Err(side_error("artboard.new", doc.units));
     }
-    let doc = doc.without_edit_modes();
     let at = |x, y| Rect::new(x, y, x + width, y + height);
     let mut obstacles: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
-    // Export assigns artwork by its bounds center. Represent each center by the smallest
-    // half-open rectangle containing it, so the same scan can avoid artboards and artwork.
-    // An artboard already blocks any center inside it, so checking containment here is redundant.
     let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
     obstacles.extend_from_slice(artwork_bounds);
-    obstacles.extend(
-        outline_sources(&doc).map(|source| source.center).filter(|&p| canvas.contains(p)).map(|p| Rect::new(p.x, p.y, p.x.next_up(), p.y.next_up())),
-    );
     let usable = |r: Rect| {
         r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1 && side_in_range(r.width()) && side_in_range(r.height())
     };
@@ -1225,9 +1219,9 @@ mod tests {
         assert!(glyph_artboard_room(&doc, too_wide, &[]).is_err());
         doc.artboards[4].name = "A".into();
         let expected = serde_json::json!({"name": "U+0042", "x": placed.x0, "y": placed.y0, "width": 275., "height": 275.});
-        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap(), expected);
+        assert_eq!(plan_glyph_artboard(&doc, 'B').unwrap(), expected);
         doc.artboards[4].rect = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
-        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap_err(), "There is no room on the canvas for the glyph artboard.");
+        assert_eq!(plan_glyph_artboard(&doc, 'B').unwrap_err().to_string(), "There is no room on the canvas for the glyph artboard.");
     }
 
     #[test]
@@ -1274,7 +1268,7 @@ mod tests {
             .collect();
         *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = artwork;
 
-        let rect = glyph_artboard_room(&doc, source.rect, &[]).unwrap();
+        let rect = glyph_artboard_room(&doc, source.rect, &glyph_artwork_bounds(&doc)).unwrap();
         assert_eq!(rect.x1, right);
         assert_eq!(rect.y0, size + gap);
     }
@@ -1298,9 +1292,9 @@ mod tests {
 
         OUTLINE_PATH_BUILDS.set(0);
         let board = doc.artboards[0].rect;
-        let rect = glyph_artboard_room(&doc, board, &[]).unwrap();
+        let rect = glyph_artboard_room(&doc, board, &glyph_artwork_bounds(&doc)).unwrap();
         assert!(!rect.contains(Point::new(135., 20.)));
-        assert_eq!(OUTLINE_PATH_BUILDS.get(), 0, "placement only needs bounds centers");
+        assert_eq!(OUTLINE_PATH_BUILDS.get(), 0, "placement only needs bounds");
         let letters = collect(&doc, "", 800).unwrap();
         assert!(!letters.glyphs[&'A'].0.is_empty());
         assert_eq!(OUTLINE_PATH_BUILDS.get(), 1, "export only needs the assigned outline");
@@ -1452,7 +1446,7 @@ mod tests {
             doc.insert(Some(layer), 0, node).unwrap();
         }
 
-        let rect = glyph_artboard_room(&doc, source, &[]).unwrap();
+        let rect = glyph_artboard_room(&doc, source, &glyph_artwork_bounds(&doc)).unwrap();
         assert!((rect.center() - source.center()).hypot() < offset * 2., "{rect:?}");
         assert!(rect.intersect(source).area() <= 0.);
         assert!(centers.iter().all(|&center| !rect.contains(center)));
@@ -1483,7 +1477,7 @@ mod tests {
             .collect();
         *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = artwork;
 
-        let rect = glyph_artboard_room(&doc, source.rect, &[]).unwrap();
+        let rect = glyph_artboard_room(&doc, source.rect, &glyph_artwork_bounds(&doc)).unwrap();
         assert_eq!(rect.x0 - doc.artboards.last().unwrap().rect.x1, ARTBOARD_GAP);
         assert_eq!(rect.y0, source.rect.y0);
     }
@@ -1517,7 +1511,30 @@ mod tests {
     }
 
     #[test]
-    fn glyph_artboard_copy_keeps_artwork_on_the_right_edge_outside() {
+    fn add_glyph_artboard_avoids_artwork_reaching_into_the_preferred_slot() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let preferred_x = doc.artboards[0].rect.x1 + ARTBOARD_GAP;
+        let preferred = Rect::new(preferred_x, 0., preferred_x + 100., 100.);
+        let artwork = Rect::new(preferred.x1 - 10., 20., preferred.x1 + 30., 80.);
+        assert!(preferred.intersect(artwork).area() > 0.);
+        assert!(!preferred.contains(artwork.center()));
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+        let index = result["index"].as_u64().unwrap() as usize;
+        let placed = session.doc().unwrap().doc.artboards[index].rect;
+        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
+    }
+
+    #[test]
+    fn glyph_artboard_copy_does_not_widen_into_artwork() {
         use craft_geom::shapes;
         use vectorcraft_doc::Appearance;
 
@@ -1533,8 +1550,8 @@ mod tests {
 
         // At this position the copied width rounds down across an advance boundary.
         let edge = copy_x + doc.artboards[0].rect.width();
-        let artwork = shapes::rectangle(Rect::new(edge - 1., 20., edge + 1., 80.));
-        let node = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+        let artwork = Rect::new(edge, 20., edge + 2., 80.);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
         doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
         let mut session = crate::Session::new();
         session.add_document(doc, None);
@@ -1542,7 +1559,8 @@ mod tests {
         session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
         let doc = &session.doc().unwrap().doc;
         assert_eq!(doc.artboards[2].rect.origin(), Point::new(copy_x, 0.));
-        assert!(collect(doc, "", 0).unwrap().glyphs[&'B'].0.is_empty(), "The copy captured artwork centered on its right edge");
+        assert!(doc.artboards[2].rect.intersect(artwork).area() <= 0., "The copy widened into artwork at its right edge");
+        assert!(collect(doc, "", 0).unwrap().glyphs[&'B'].0.is_empty());
     }
 
     fn check_added_glyph_advance(width: f64, reference_rect: Rect, copy_origin: Point, expected: u16) -> Result<(), String> {
