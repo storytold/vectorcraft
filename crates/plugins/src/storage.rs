@@ -53,7 +53,7 @@ pub struct Meter {
     /// Past `free` bytes in all, a read or write happens only before the deadline `until` and
     /// Cancel ([`vectorcraft_doc::cancel`]); `stopped` records which refused one.
     free: u64,
-    until: Option<web_time::Instant>,
+    until: Option<crate::clock::Instant>,
     stopped: Option<Gate>,
 }
 
@@ -73,9 +73,9 @@ impl Meter {
     }
 
     /// A meter that lets a call read and write `left` bytes, those past the first `free` only
-    /// before `until` and Cancel.
-    pub(crate) fn gated(left: u64, free: u64, until: web_time::Instant) -> Self {
-        Meter { free, until: Some(until), ..Meter::new(left) }
+    /// before `until` (none where there is no clock, [`crate::clock`]) and Cancel.
+    pub(crate) fn gated(left: u64, free: u64, until: Option<crate::clock::Instant>) -> Self {
+        Meter { free, until, ..Meter::new(left) }
     }
 
     /// A meter with no limit, for callers that don't count.
@@ -93,7 +93,7 @@ impl Meter {
         }
         if self.used.saturating_add(bytes) > self.free {
             // The deadline first, as the host checks it between two slices.
-            let closed = if self.until.is_some_and(|at| web_time::Instant::now() >= at) {
+            let closed = if self.until.is_some_and(|at| crate::clock::now().is_some_and(|now| now >= at)) {
                 Some(Gate::Deadline)
             } else {
                 vectorcraft_doc::cancel::is_cancelled().then_some(Gate::Cancel)

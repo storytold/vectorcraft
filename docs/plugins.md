@@ -403,8 +403,12 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 ## The sandbox
 
 The host is [`wasmi`](https://github.com/wasmi-labs/wasmi), a pure-Rust WebAssembly interpreter (MIT OR Apache-2.0). It
-builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. Limits (`vectorcraft_plugins::Limits`,
-defaults):
+builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. The web UI and the separately
+built plug-in worker enable the `vectorcraft-plugins` feature `web-clock` to enforce deadlines with
+`performance.now()`. Other browser embedders must enable it too. Standalone Wasm without that feature
+has no wall-clock deadline. Instruction, memory and output limits still apply.
+
+Limits (`vectorcraft_plugins::Limits`, defaults):
 
 | Limit | Default | On violation |
 |---|---|---|

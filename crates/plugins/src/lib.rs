@@ -46,6 +46,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod clock;
 pub mod deferred;
 pub mod dialog;
 pub mod effect;

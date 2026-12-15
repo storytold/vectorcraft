@@ -59,7 +59,7 @@ vectorcraft-engine = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }
-vectorcraft-plugins = { workspace = true }
+vectorcraft-plugins = { workspace = true, features = ["web-clock"] }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-eps = { workspace = true }
