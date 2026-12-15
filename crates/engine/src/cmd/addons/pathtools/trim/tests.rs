@@ -1747,3 +1747,19 @@ fn a_smooth_end_joined_to_a_handle_off_its_line_becomes_a_corner() {
     assert!(j.has_in() && j.has_out(), "both handles kept: {j:?}");
     assert_eq!(j.kind, craft_geom::path::AnchorKind::Corner, "handles off one line: {j:?}");
 }
+
+/// Review #11545: an end just within reach of a cut place, across a cell edge from it, is found:
+/// the cut at (-1e-20, 0) and the old end at (0.001, 0) are 0.001 pt apart once rounded.
+#[test]
+fn an_end_at_the_edge_of_reach_across_a_cell_edge_joins() {
+    let mut s = session();
+    let cut = line(&mut s, &[(-100.0, 0.0), (-1e-20, 0.0)], false);
+    let old = line(&mut s, &[(0.001, 0.0), (100.0, 0.0)], false);
+    let mut d: vectorcraft_doc::Document = (*s.doc().unwrap().doc).clone();
+    let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
+    let at = [craft_geom::Point::new(-1e-20, 0.0)];
+    let new: std::collections::HashSet<super::join::End> = [(cut, 0, false)].into_iter().collect();
+    let w = super::join::weld(&mut d, None, &at, new, Default::default(), rule, super::join::Limits::TRIM).unwrap();
+    assert_eq!(w.count, 1, "{w:?}");
+    assert!(d.node(old).is_some() != d.node(cut).is_some(), "one path is left");
+}

@@ -1,5 +1,5 @@
 //! `joinEnds` of Trim at Crossings: weld the new ends a trim leaves to other open ends lying on
-//! them. The open ends are gathered once per trim into a grid of cells [`JOIN_REACH`] wide, so
+//! them. The open ends are gathered once per trim into a grid of cells [`CELL`] wide, so
 //! finding the ends at a place reads nine cells, not the document; the grid is brought up to date
 //! for the paths each join changes. The work is bounded: at most [`MAX_PLACES`] places,
 //! [`MAX_JOINS`] joins, [`MAX_PAIRS`] pairs of ends compared and [`MAX_REINDEXED`] ends put back
@@ -76,8 +76,12 @@ pub(super) fn join_rule(p: &Value) -> Result<Option<JoinRule>> {
 pub(super) type End = (NodeId, usize, bool);
 type Cell = (i64, i64);
 
+/// How wide a cell of the grid is (pt): twice [`JOIN_REACH`], so two ends within reach of each other,
+/// however their distance rounds, are in the same cell or neighboring ones.
+const CELL: f64 = 2.0 * JOIN_REACH;
+
 fn cell(p: Point) -> Cell {
-    ((p.x / JOIN_REACH).floor() as i64, (p.y / JOIN_REACH).floor() as i64)
+    ((p.x / CELL).floor() as i64, (p.y / CELL).floor() as i64)
 }
 
 /// A point as a key: the same key only for the very same point.
