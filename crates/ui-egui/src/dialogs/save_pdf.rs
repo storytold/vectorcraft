@@ -48,6 +48,8 @@ pub(crate) struct SavePdfJob {
     pub(crate) path: Option<String>,
     /// The save command (`file.saveAs`, `file.saveCopy`) this PDF finishes; none: a plain PDF copy.
     pub(crate) save_mode: Option<String>,
+    /// The name Save counted up from, when this dialog continues a suggested web save.
+    pub(crate) suggested_from: Option<String>,
     /// The Custom… flattener options over the settings' flattener preset.
     pub(crate) flattener: Option<FlattenOptions>,
     /// Opened from Export Selection: the page is the selection's crop.
@@ -128,15 +130,16 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
     };
     let preset = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
     let dialog = base_dialog(app, settings).preset(preset).artboards(artboards);
-    let job = SavePdfJob { document, path: s("path").map(str::to_string), save_mode: None, flattener, selection };
+    let job = SavePdfJob { document, path: s("path").map(str::to_string), save_mode: None, suggested_from: None, flattener, selection };
     open_dialog(app, dialog, Some(job), String::new())
 }
 
 /// A save as PDF (`mode`) asks with the Save PDF dialog; its OK finishes the save ([`io::save_pdf`]).
-pub(crate) fn open_for_save(app: &mut VectorcraftApp, params: &Value, mode: SaveMode) -> Result<Value, String> {
+pub(crate) fn open_for_save(app: &mut VectorcraftApp, params: &Value, mode: SaveMode, suggested_from: Option<String>) -> Result<Value, String> {
     open_with(app, params, false)?;
     if let Some(job) = app.save_pdf.as_mut().and_then(|o| o.job.as_mut()) {
         job.save_mode = Some(mode.command().to_string());
+        job.suggested_from = suggested_from;
     }
     Ok(json!({ "pending": PENDING }))
 }
@@ -786,7 +789,7 @@ fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -
     let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
     let p = Value::Object(p);
     match job.save_mode.as_deref().and_then(SaveMode::of) {
-        Some(mode) => io::save_pdf(app, mode, p),
+        Some(mode) => io::save_pdf_with(app, mode, p, job.suggested_from.as_deref()),
         None if art_bounds => export_art(app, p, job.selection),
         None => io::export_pdf(app, p),
     }

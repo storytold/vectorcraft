@@ -654,6 +654,7 @@ mod tests {
             document,
             path: None,
             save_mode: None,
+            suggested_from: None,
             flattener: Some(FlattenOptions { line_art_ppi: 611.0, ..FlattenOptions::default() }),
             selection: false,
         };

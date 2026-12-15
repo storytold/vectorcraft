@@ -132,6 +132,29 @@ fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
     });
 }
 
+/// On the web with `hostSaveInPlace` on, a PDF the page sent that waits for its pages, while a file
+/// of the same name opens and takes that name, opens untitled once confirmed.
+#[test]
+fn a_page_pdf_confirmed_after_its_name_was_taken_opens_untitled() {
+    let mut app = app();
+    let page = crate::services::Inbox::default();
+    app.services.page_inbox = Some(page.clone());
+    app.services.download = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+    app.run("prefs.set", json!({"key": "hostSaveInPlace", "value": true})).unwrap();
+    let documents = app.session.documents().len();
+    page.lock().unwrap().push(("one/three.pdf".into(), three_pages()));
+    app.drain_inbox();
+    assert_eq!(field(&app, "path"), "three.pdf", "the waiting import has the name");
+    page.lock().unwrap().push(("two/three.pdf".into(), pdf(&[PdfPage::new(80.0, 40.0, "")], None)));
+    app.drain_inbox();
+    assert_eq!(app.session.documents().len(), documents + 1);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("three.pdf"), "the one-page file opens at once");
+    confirm(&mut app).unwrap();
+    assert_eq!(app.session.documents().len(), documents + 2);
+    assert_eq!(app.session.active().unwrap().path, None, "the confirmed import opens untitled");
+    assert_eq!(app.session.documents().iter().filter(|st| st.path.as_deref() == Some("three.pdf")).count(), 1);
+}
+
 #[test]
 fn files_picked_together_keep_background_visibility_through_pdf_confirmation() {
     crate::opening::tests::with_threads(|| {
@@ -258,6 +281,17 @@ fn picking_all_or_a_range_sets_the_links_default() {
     // A file given without its path can't link its pages: the box stays clear.
     io::open_bytes(&mut app, "three.pdf", &three_pages(), None).unwrap();
     assert!(!on(&app));
+}
+
+/// On the web a PDF's pages don't open linked even with a file name, since the browser can't read
+/// the file again: All Pages leaves Import PDF Pages as Links clear.
+#[test]
+fn a_pdf_opened_on_the_web_does_not_link_its_pages() {
+    let services = crate::Services { download: Some(Box::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("three.pdf".into())).unwrap();
+    assert!(is_open(&app));
+    assert_eq!((field(&app, "__linkable"), field(&app, "linksOn")), (json!(false), json!(false)));
 }
 
 #[test]
