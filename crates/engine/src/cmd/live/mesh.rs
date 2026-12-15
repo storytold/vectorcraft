@@ -257,11 +257,15 @@ fn has_multiple_drawable_subpaths(n: &Node, path: &PathData) -> std::result::Res
     if count == 2 {
         return Ok(true);
     }
-    let mut look = None;
-    for sp in &path.subpaths {
-        let (true, 1, Some(anchor)) = (sp.closed, sp.anchors.len(), sp.anchors.first()) else { continue };
-        let look = look.get_or_insert_with(|| DotLook::new(path, rule));
-        for (i, st) in n.appearance.painted_strokes().enumerate() {
+    let mut dots = path.subpaths.iter().filter(|sp| sp.closed && sp.anchors.len() == 1).filter_map(|sp| sp.anchors.first());
+    let Some(first) = dots.next() else { return Ok(false) };
+    let strokes: Vec<_> = n.appearance.painted_strokes().filter(|st| stroke_can_paint_dot(st)).collect();
+    if strokes.is_empty() {
+        return Ok(false);
+    }
+    let mut look = DotLook::new(path, rule);
+    for anchor in std::iter::once(first).chain(dots) {
+        for (i, st) in strokes.iter().enumerate() {
             if look.shows_dot(i, st, anchor.p, path)? {
                 count += 1;
                 if count == 2 {
@@ -272,6 +276,16 @@ fn has_multiple_drawable_subpaths(n: &Node, path: &PathData) -> std::result::Res
         }
     }
     Ok(false)
+}
+
+fn stroke_can_paint_dot(st: &StrokeLayer) -> bool {
+    // Missing gradient stops can fall back to an opaque color. Only rule out stored transparent paint.
+    st.width > 0.0
+        && st.opacity > 0.0
+        && matches!(st.cap, LineCap::Round | LineCap::Square)
+        && !matches!(&st.paint, Paint::Gradient(g)
+            if (!g.gradient.stops.is_empty() || g.has_freeform_points())
+                && !crate::cmd::paint::gradient_has_positive_opacity(g))
 }
 
 /// Stroke and fill geometry shared by all closed one-anchor subpaths of a path.
@@ -300,9 +314,6 @@ impl DotLook {
     /// Check whether a round or projecting cap paints at this closed one-anchor subpath.
     /// Invalid or too-fine dash patterns draw solid. A solid stroke with a width profile draws no dot.
     fn shows_dot(&mut self, i: usize, st: &StrokeLayer, at: Point, path: &PathData) -> std::result::Result<bool, DotCheckError> {
-        if !(st.width > 0.0 && st.opacity > 0.0 && matches!(st.cap, LineCap::Round | LineCap::Square)) {
-            return Ok(false);
-        }
         let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0 };
         let pattern = if st.dash.is_some() {
             self.patterns.resize_with(self.patterns.len().max(i + 1), || None);

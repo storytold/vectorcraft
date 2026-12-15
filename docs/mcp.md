@@ -6424,7 +6424,8 @@ matches are left as they are. A fill or stroke added or removed is added or remo
 strokes lay in the same order; the others, and any other change to the list, take the whole list. In groups, an edit
 made to an object inside one of them (selected on its own) is given by the same rules to the object at its place in
 each of the others, whose hidden or locked objects are left as they are. When the group gains or loses objects, each
-other group takes its objects at that level, keeping its own ids in order. The notes for `object.mesh.create`
+other group takes its objects at that level, keeping its own ids in order, except that groups containing live meshes
+keep their own children and share deletions only when the current slots correspond. The notes for `object.mesh.create`
 describe how expanded meshes affect this behavior. Whenever the document is put back (Undo,
 Redo, a cancelled drag or scrub), the matches it no longer has leave the Global Edit, which ends when fewer than two
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
