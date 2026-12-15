@@ -1,5 +1,5 @@
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Features, GlyphMetrics, KEY};
+use crate::font_export::{Features, GlyphMetrics, KEY, artboard_to_font};
 use craft_geom::{Affine, BezPath, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use skrifa::{
@@ -175,13 +175,21 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         if !(0. ..=16000.).contains(&advance) || !(-16000. ..=16000.).contains(&left) || width > 16000. {
             return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
         }
-        let mut normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
-        if normalized.area() == 0. {
-            let outline = PathData::from_bezpath(&normalized);
-            normalized = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
-                .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
-                .to_bezpath();
+        if index % 16 == 0 && index > 0 {
+            x = 0.;
+            y += row_height;
         }
+        board.id = (index + 1) as u32;
+        board.name = format!("U+{:04X}", u32::from(ch));
+        board.rect = Rect::new(x, y, x + width, y + 1000.);
+        path.apply_affine(Affine::new([scale, 0., 0., -scale, x + 20. - bounds.x0 * scale, y + f64::from(baseline)]));
+        let extent = board.rect.union(path.control_box());
+        if [extent.x0, extent.x1, extent.y0, extent.y1].into_iter().any(|edge| !edge.is_finite() || edge.abs() > vectorcraft_doc::MAX_COORD) {
+            return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
+        }
+        let path = PathData::from_bezpath(&path);
+        // Custom metrics retain the source contours, even when their signed areas cancel.
+        let normalized = artboard_to_font(board.rect, baseline, 1000. / board.rect.height()) * path.to_bezpath();
         let bearing = left as i16;
         let positioned = if true_type_bearings {
             crate::font_design::outline(&normalized).and_then(|glyph| {
@@ -195,22 +203,10 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             })
         };
         positioned.map_err(|error| format!("The imported glyph cannot be exported with its original metrics.\n{ch} {error}"))?;
-        if index % 16 == 0 && index > 0 {
-            x = 0.;
-            y += row_height;
-        }
-        board.id = (index + 1) as u32;
-        board.name = format!("U+{:04X}", u32::from(ch));
-        board.rect = Rect::new(x, y, x + width, y + 1000.);
-        path.apply_affine(Affine::new([scale, 0., 0., -scale, x + 20. - bounds.x0 * scale, y + f64::from(baseline)]));
-        let extent = board.rect.union(path.control_box());
-        if [extent.x0, extent.x1, extent.y0, extent.y1].into_iter().any(|edge| !edge.is_finite() || edge.abs() > vectorcraft_doc::MAX_COORD) {
-            return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
-        }
         doc.artboards.push(board.clone());
         let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         let appearance = Appearance::basic(fill, vectorcraft_color::Paint::None, 0.);
-        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), appearance);
+        let node = Node::path(doc.alloc_id(), path, appearance);
         doc.insert(Some(layer), index, node).map_err(|e| e.to_string())?;
         features.glyph_metrics.insert(ch, GlyphMetrics { advance: advance as u16, left_bearing: left as i16 });
         x += width + 40.;
@@ -274,6 +270,40 @@ mod tests {
         assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["advance"], 530);
         assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 30);
         assert!(import(&bytes[..32], "A").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn import_preflights_the_retained_contours_at_the_saved_bearing() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 100., 200.).to_path(0.1);
+        path.extend(Rect::new(150., 0., 250., 200.).to_path(0.1).reverse_subpaths());
+        let canceled = Rect::new(700., 0., 800., 200.).to_path(0.1);
+        path.extend(canceled.iter());
+        path.extend(canceled.reverse_subpaths());
+        assert_eq!(path.area(), 0.);
+        let source = Letters::from([('A', (path, 520))]);
+        for format in ["ttf", "otf"] {
+            let mut bytes = export(&source, "Retained Contours", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing source glyph")?;
+            let hmtx = face.raw_face().table_records.into_iter().find(|table| table.tag.to_bytes() == *b"hmtx").ok_or("Missing hmtx")?;
+            let offset = hmtx.offset as usize + 4 * usize::from(id.0) + 2;
+            bytes[offset..offset + 2].copy_from_slice(&15200_i16.to_be_bytes());
+            let doc = import(&bytes, "A")?;
+            let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+            let mut letters = crate::font_export::collect_with_metrics(&doc, "", 800, false, 50, &features, format)?;
+            assert_eq!(letters[&'A'].0.subpaths().count(), 4);
+            features.apply(&mut letters)?;
+            let exported = export(&letters, "Retained Contours", "", format)?;
+            let face = ttf_parser::Face::parse(&exported, 0).map_err(|error| error.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing exported glyph")?;
+            let bounds = face.glyph_bounding_box(id).ok_or("Missing exported bounds")?;
+            assert_eq!((bounds.x_min, bounds.x_max), (15200, 16000), "{format}");
+
+            bytes[offset..offset + 2].copy_from_slice(&15600_i16.to_be_bytes());
+            let error = import(&bytes, "A").expect_err("The retained right edge exceeds the coordinate limit");
+            assert!(error.contains("Keep outlines within 16,000 units"), "{format}: {error}");
+        }
         Ok(())
     }
 

@@ -115,11 +115,14 @@ to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
 and `trueTypeBearings` into the override to keep imported advances and the
 bearing convention. With CFF bearings, suggestions measure both outlines
-after rounding to CFF coordinates. You can save spacing settings while
-glyphs are blank or paths are open. Saving rechecks the current artboard
-mapping even when the settings match the saved values. Suggestions check
-the advances of sampled glyphs
-and stop at 10,920 total pairs. The result sets `atCapacity` to true at
+after rounding to CFF coordinates. With TrueType bearings and custom metrics
+on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
+CFF suggestions with custom metrics use complete weight rules in draft settings
+and enforce the 4,096-byte limit per weight field.
+You can save spacing settings while glyphs are blank or paths are open.
+Saving rechecks the current artboard mapping even when the settings match
+the saved values. Suggestions check the advances of sampled glyphs and stop
+at 10,920 total pairs. The result sets `atCapacity` to true at
 that limit. Export checks every mapped glyph. Fully
 transparent gradients contribute no ink. TrueType outlines must retain a
 filled area after rounding to font units.
@@ -140,10 +143,12 @@ filled area after rounding to font units.
    side bearings, or select **Fit margins to visible outlines** and adjust
    **Margin on each side**. A saved custom or imported left bearing sets
    the exported position. Edit the left bearing in **Glyph metrics** to
-   move the outline and keep its advance. Reset restores the artboard
-   width and position, or the fitted margins.
-   TrueType metrics include curve control points, so the reported side
-   bearings can differ from the visible margins in TTF, WOFF and WOFF2.
+   move the outline and keep its advance. Reset removes both custom values.
+   The glyph then uses the artboard width and artwork position, or the fitted
+   advance and margins when Auto Space is on.
+   The saved bearing convention determines the reference for all export
+   formats. TrueType bearings include curve control points and can differ
+   from the visible margins.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
    and click **Preview** to see the compiled outlines and pair adjustments.
    **Suggest Kerning** estimates adjustments for adjacent glyphs in the first
@@ -189,6 +194,7 @@ font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
 If import discards a degenerate TrueType contour that set the left edge,
 it adjusts the saved bearing to keep the remaining outline in place.
+Import checks that all retained contours fit at the saved bearing.
 Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
@@ -209,11 +215,13 @@ An entry contains an integer `advance` from 0 to 16,000 and an integer
 `leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
 override fitted margins for those glyphs. Set `autoSpace` to `true` to use
 fitted margins after removing a glyph's metrics entry. With Auto Space off,
-removing the entry restores artboard placement.
+removing the entry restores the artboard width as the advance and uses the
+artwork's position.
 An import stores `features.trueTypeBearings` so the other export formats
-can preserve the same horizontal placement. TrueType measures from the stored
-points of the glyph. CFF measures from the left bound of the rounded outline,
-rounded outward to a whole font unit.
+can preserve the same horizontal placement. If the flag is true or omitted,
+the bearing is measured from the stored TrueType points. If the flag is false,
+it is measured from the left bound of the rounded CFF outline, rounded outward
+to a whole font unit.
 
 ### Family styles and named weights
 
