@@ -956,14 +956,16 @@ fn bitmap_simulation_checks_white_after_an_inline_symbol_override() {
         let bitmap = crate::cmd::printadvanced::prepare("file.print", doc, &set, &[], false).unwrap().unwrap();
         let image = pixels(&bitmap, RenderOptions::default());
         let rgba = image.as_chunks::<4>().0;
-        let white = rgba.iter().filter(|pixel| **pixel == [255; 4]).count();
-        let green = rgba.iter().filter(|pixel| pixel[1].saturating_sub(pixel[0].max(pixel[2])) >= 64).count();
-        (white, green)
+        // The 72-ppi bitmap can gain red over cyan at an antialiased glyph without producing a fully white pixel.
+        let rows = rgba.chunks_exact(400);
+        let white_knockout = rows.clone().flat_map(|row| &row[..200]).filter(|p| p[0] > 0 && p[1] >= 250 && p[2] >= 250).count();
+        let green = rows.flat_map(|row| &row[200..]).filter(|p| p[1].saturating_sub(p[0].max(p[2])) >= 64).count();
+        (white_knockout, green)
     };
     doc.setup.discard_white_overprint = false;
     let (overprinted, _) = painted_pixels(&doc);
     doc.setup.discard_white_overprint = true;
     let (knocked_out, green) = painted_pixels(&doc);
-    assert!(knocked_out > overprinted + 10, "the white glyph knocks out cyan: {knocked_out} white pixels vs {overprinted}");
+    assert!(knocked_out > overprinted + 10, "the white glyph knocks out cyan: {knocked_out} affected pixels vs {overprinted}");
     assert!(green > 10, "the glyph recolored to yellow overprints cyan: {green} green pixels");
 }
