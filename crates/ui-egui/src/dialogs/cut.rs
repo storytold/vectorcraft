@@ -1022,13 +1022,17 @@ fn show_sending(app: &mut VectorcraftApp) {
     let file = sending.file.take();
     // The bytes known to have gone out before a send failed: the write that failed may have taken more.
     let (done, total) = sending.control.progress();
+    let program_write_attempted = sending.control.program_write_attempted();
     if let Some(open) = app.cut_dialog.as_mut() {
         open.sending = None;
     }
     set_field(app, SENDING, None);
     let mut sent = match result {
         Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
-        Err(message) => json!({"ok": false, "message": message, "stage": stage, "sent": done, "total": total, "warnings": warnings}),
+        Err(message) => json!({
+            "ok": false, "message": message, "stage": stage, "sent": done, "total": total,
+            "programWriteAttempted": program_write_attempted, "warnings": warnings,
+        }),
     };
     if let Some(file) = file {
         sent["file"] = json!(file);
@@ -1579,7 +1583,7 @@ fn sent_text(s: &Value) -> String {
 fn partial_text(s: &Value) -> Option<String> {
     let sent = s["sent"].as_u64().unwrap_or(0);
     if sent == 0 {
-        return matches!(s["stage"].as_str(), Some("sending" | "closing" | "waiting" | "findingMarks"))
+        return (s["programWriteAttempted"].as_bool() == Some(true))
             .then(|| tl!("The cutter may have received part of the job before the send failed and may still cut what it received.").to_string());
     }
     let sent = sent.to_string();

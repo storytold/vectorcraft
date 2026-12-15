@@ -101,6 +101,7 @@ impl Stage {
 pub struct Control {
     cancel: AtomicBool,
     stage: AtomicU8,
+    program_write_attempted: AtomicBool,
     sent: AtomicUsize,
     total: AtomicUsize,
 }
@@ -119,6 +120,12 @@ impl Control {
     /// What the send is doing.
     pub fn stage(&self) -> Stage {
         Stage::ALL.get(usize::from(self.stage.load(Ordering::SeqCst))).copied().unwrap_or_default()
+    }
+
+    /// Whether a program write was attempted. A failed write may have delivered bytes even when
+    /// progress is zero. The initialization and status commands do not count as program writes.
+    pub fn program_write_attempted(&self) -> bool {
+        self.program_write_attempted.load(Ordering::SeqCst)
     }
 
     /// The program bytes written so far, and the program's length. After a write fails, the count
@@ -159,6 +166,7 @@ pub enum SendError {
 /// Opens a port with `open` and sends `program`, written in `language`, through it, then closes
 /// it. The program bytes sent when it succeeds.
 pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, language: Language, program: &Program, control: &Control) -> Result<usize, SendError> {
+    control.program_write_attempted.store(false, Ordering::SeqCst);
     if program.commands.is_empty() {
         return Err(SendError::Empty);
     }
@@ -209,6 +217,7 @@ fn write<P: Port>(port: &mut P, bytes: &[u8], before: usize, control: &Control) 
         if control.canceled() {
             return Err(SendError::Canceled);
         }
+        control.program_write_attempted.store(true, Ordering::SeqCst);
         port.write_all(chunk).map_err(SendError::Write)?;
         control.sent.store(before + i * CHUNK_BYTES + chunk.len(), Ordering::SeqCst);
     }
