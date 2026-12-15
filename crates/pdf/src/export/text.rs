@@ -36,10 +36,10 @@ impl Exporter<'_> {
         let fill_stroke = plain
             .as_ref()
             .and_then(|_| fill_stroke_text(n, t, &layout))
-            .filter(|_| layout.glyphs.iter().all(|g| g.gid != 0 && !is_svg_glyph(g) && self.font(g.font_id).is_some()));
-        // Underline and strikethrough bars, and the outlines of glyphs real text leaves, are
-        // painted with that style as paths: filled under the text and stroked over it, so the
-        // stroke stays above every fill.
+            .filter(|_| layout.glyphs.iter().enumerate().all(|(gi, g)| self.writes_as_text(&layout, gi, g)));
+        // Underline and strikethrough bars are painted with that style as paths: filled under the
+        // text and stroked over it, so the stroke stays above every fill. So are the outlines of a
+        // line real text leaves out (beyond the coordinate limit), filled after the text.
         let mut fill_stroke_rest = BezPath::new();
         let mut fill_stroke_bars = BezPath::new();
         if let Some((fl, ..)) = fill_stroke {
@@ -474,6 +474,18 @@ impl Exporter<'_> {
         true
     }
 
+    /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
+    /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
+    /// stands for characters (a kashida stands for none), as a list marker's or a line-break
+    /// hyphen's glyphs do. Glyphs that draw nothing count.
+    fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
+        g.outline.elements().is_empty()
+            || (g.gid != 0
+                && !is_svg_glyph(g)
+                && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+                && self.font(g.font_id).is_some())
+    }
+
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
     /// licence doesn't allow embedding it as a subset, or it can't be read.
     fn font(&mut self, id: u32) -> Option<(krilla::text::Font, f64)> {
@@ -567,9 +579,9 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke (center-aligned, undashed, no brush, arrowheads or width profile), opaque, normal,
 /// without effects or overprint, and its characters have no fill, stroke or inline graphic of
 /// their own and stand upright and unbent, each at an even scale (as does the type), so the
-/// stroke keeps its width and shape as text. Each run is written on its own, so the glyphs of
-/// different runs must stay apart, stroke included: else one run's fill would cover another's
-/// stroke, which the style paints over every fill. → the fill, the stroke and its width in text space.
+/// stroke keeps its width and shape as text. Each run and line is written on its own, so their
+/// glyphs must stay apart, stroke included: else one's fill would cover another's stroke, which
+/// the style paints over every fill. → the fill, the stroke and its width in text space.
 fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
@@ -597,15 +609,32 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     (eligible && !runs_overlap(layout, width / 2.0)).then_some((fl, st, width))
 }
 
-/// Whether glyphs of different runs of `layout`, their bounds grown by `reach`, overlap.
+/// Whether glyphs of `layout` written apart (of different runs or lines), their bounds grown by
+/// `reach`, overlap. Past [`OVERLAP_CHECKS`] comparisons it says they do.
 fn runs_overlap(layout: &TextLayout, reach: f64) -> bool {
-    if layout.glyphs.iter().all(|g| layout.glyphs.first().is_none_or(|f| f.run == g.run)) {
+    let part = |g: &vectorcraft_text::PositionedGlyph| (g.run, g.line);
+    if layout.glyphs.iter().all(|g| layout.glyphs.first().is_none_or(|f| part(f) == part(g))) {
         return false;
     }
-    let mut boxes: Vec<(usize, Rect)> =
-        layout.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| (g.run, g.outline.bounding_box().inflate(reach, reach))).collect();
+    let mut boxes: Vec<((usize, usize), Rect)> = layout
+        .glyphs
+        .iter()
+        .filter(|g| !g.outline.elements().is_empty())
+        .map(|g| (part(g), g.outline.bounding_box().inflate(reach, reach)))
+        .collect();
     boxes.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
-    boxes.iter().enumerate().any(|(i, (run, r))| {
-        boxes.get(i + 1..).unwrap_or_default().iter().take_while(|(_, o)| o.x0 <= r.x1).any(|(other, o)| other != run && o.y0 <= r.y1 && r.y0 <= o.y1)
-    })
+    let mut checks = 0usize;
+    for (i, (p, r)) in boxes.iter().enumerate() {
+        for (q, o) in boxes.get(i + 1..).unwrap_or_default().iter().take_while(|(_, o)| o.x0 <= r.x1) {
+            checks += 1;
+            if checks > OVERLAP_CHECKS || (q != p && o.y0 <= r.y1 && r.y0 <= o.y1) {
+                return true;
+            }
+        }
+    }
+    false
 }
+
+/// The most glyph pairs [`runs_overlap`] compares before it gives up (and the type goes out as
+/// outlines): a few milliseconds.
+const OVERLAP_CHECKS: usize = 1_000_000;

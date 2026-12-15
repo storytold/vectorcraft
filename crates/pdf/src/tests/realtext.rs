@@ -1302,6 +1302,11 @@ fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     let touching = fill_under_stroke(vec![unpainted("A", 48.0), unpainted("V", 48.0)], 48.0, 1.0, 12.0);
     let written = ops(&touching);
     assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping runs stay outlines with invisible text");
+    // So do the lines of one run set on 1 pt leading: the second line's stems reach the first's.
+    let tight = TextRun { style: CharStyle { leading: Some(1.0), ..unpainted("H", 48.0).style }, ..unpainted("H\nH", 48.0) };
+    let tight = fill_under_stroke(vec![tight], 48.0, 1.0, 1.0);
+    let written = ops(&tight);
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping lines stay outlines with invisible text");
 }
 
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
