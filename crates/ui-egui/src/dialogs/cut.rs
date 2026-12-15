@@ -955,6 +955,10 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         vectorcraft_engine::file_access::check_write(file)?;
     }
     let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let (before_registration_wait, _) = program.split_at_registration();
+    if file.is_some() && !before_registration_wait.is_empty() {
+        return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());
+    }
     let written_to = file.clone();
     remember(app, &catalog, &fields);
     let control = Arc::new(vectorcraft_cut::send::Control::default());

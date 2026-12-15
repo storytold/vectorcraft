@@ -1039,6 +1039,40 @@ fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_f
 }
 
 #[test]
+fn a_send_that_needs_registration_replies_leaves_file_destinations_alone() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    app.run("shape.rectangle", json!({"x": 140, "y": 170, "width": 28, "height": 28})).unwrap();
+    app.run("cut.marks", json!({"system": "silhouette"})).unwrap();
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("file"));
+
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-marks-file");
+    let existing = dir.join("previous-cut.gpgl");
+    let missing = dir.join("new-cut.gpgl");
+    let previous = b"the previous cut file";
+    std::fs::write(&existing, previous).unwrap();
+    for path in [&existing, &missing] {
+        set(&mut app, "devicePath", json!(path.to_string_lossy()));
+        send_pressed(&mut app);
+        wait_for_send(&mut app);
+        frame(&mut app);
+        let sent = reply(&app, SENT);
+        assert_eq!(sent["ok"], false, "{sent}");
+        assert_eq!(sent["message"], vectorcraft_cut::send::SendError::NoReplies.to_string(), "{sent}");
+    }
+    assert_eq!(std::fs::read(&existing).unwrap(), previous);
+    assert!(!missing.exists(), "a refused Send created an empty cut file");
+
+    let export = dir.join("export.gpgl");
+    set(&mut app, PATH, json!(export.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!std::fs::read(&export).unwrap().is_empty(), "Export Cut File still writes the marked program");
+}
+
+#[test]
 fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     use std::io::Read as _;
 
