@@ -443,10 +443,15 @@ impl History {
         mark
     }
 
-    /// Removes the redo steps, as a new step does. While held ([`History::mark`]) the first call
-    /// keeps them for [`History::put_back`].
-    pub(crate) fn clear_redo(&mut self) {
-        if self.held && self.set_aside.is_none() {
+    /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
+    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`].
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+        if let Some(group_redo) = group_redo {
+            *group_redo = std::mem::take(&mut self.redo);
+            if self.held && self.set_aside.is_none() {
+                self.set_aside = Some(group_redo.clone());
+            }
+        } else if self.held && self.set_aside.is_none() {
             self.set_aside = Some(std::mem::take(&mut self.redo));
         } else {
             self.redo.clear();

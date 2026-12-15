@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return",
             always,
             undo_group_end
         ),

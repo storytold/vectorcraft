@@ -232,6 +232,8 @@ pub struct UndoGroup {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The document before the group's first edit, as the undo step that edit recorded keeps it.
     pub(crate) first: Option<Arc<Document>>,
+    /// The redo steps from before the group's first edit, kept until that edit is accepted or rolled back.
+    pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.

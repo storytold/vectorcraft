@@ -1681,6 +1681,36 @@ fn an_undo_scope_in_an_open_group_takes_back_only_its_own_edits() {
     assert_eq!(objects(&s), 0, "one undo takes back the group's edits");
 }
 
+#[test]
+fn canceling_an_undo_scope_preserves_redo_steps() {
+    for joined in [false, true] {
+        let mut s = Session::new();
+        let rect = json!({"x": 10, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        let previous_future = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.end_undo_scope(scope, true);
+        if joined {
+            s.end_undo_group(false);
+        }
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before), "the canceled edits were rolled back");
+        s.execute("edit.redo", &json!({})).expect("the first redo survives cancellation");
+        s.execute("edit.redo", &json!({})).expect("the second redo survives cancellation");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &previous_future), "redo restores the original future");
+    }
+}
+
 /// A canceled undo scope that joined an open group forgets the journal entries it cut: when a command
 /// in another document takes the same entry number, a later cancel of the group keeps that entry, and
 /// the journal replays to the same documents.

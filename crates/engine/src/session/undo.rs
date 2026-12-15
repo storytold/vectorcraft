@@ -22,8 +22,17 @@ impl Session {
         {
             let isolation = st.isolation;
             let isolation_changes = st.isolation_changes;
-            st.undo_group =
-                Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation, isolation_changes });
+            st.undo_group = Some(UndoGroup {
+                first: None,
+                redo: vec![],
+                journal: vec![],
+                steps: vec![],
+                label,
+                paint,
+                gradient_marks,
+                isolation,
+                isolation_changes,
+            });
         }
     }
 
@@ -42,6 +51,7 @@ impl Session {
                 let isolation_changes = st.isolation_changes;
                 st.undo_group = Some(UndoGroup {
                     first: None,
+                    redo: vec![],
                     journal: vec![],
                     steps: vec![],
                     label: label.clone(),
@@ -139,6 +149,7 @@ impl Session {
                 && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
                 && let Some(e) = st.history.undo.pop()
             {
+                st.history.redo = g.redo;
                 if active == Some(st.uid)
                     && e.appearance_item_changed
                     && let Some(item) = e.appearance_item
@@ -449,6 +460,7 @@ impl Session {
             // The scope's first edit recorded the group's step.
             None => {
                 st.history.undo.pop();
+                st.history.redo = std::mem::take(&mut g.redo);
                 g.first = None;
             }
             Some(f) if g.first.as_ref().is_some_and(|now| Arc::ptr_eq(now, f)) => {

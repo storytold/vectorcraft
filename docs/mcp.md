@@ -690,6 +690,10 @@ and the reply) total at most 8 MiB — past that the batch stops with the reason
 undo group as usual. Replies from a connected app are refused past 256 MiB and the connection
 dropped; the call reports uncertainty like any reply that never arrived whole.
 
+Closing an undo group with `edit.undoGroup.end {cancel: true}` restores the document and the Redo
+steps available before its edits. An internal edit scope that rolls back after a command fails
+also restores those steps. Accepting a group with edits replaces the previous Redo history.
+
 `initialize` advertises:
 
 | Capability | What it covers |

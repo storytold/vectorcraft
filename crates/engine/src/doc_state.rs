@@ -944,7 +944,7 @@ impl DocState {
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
         self.history.undo.push(e);
-        self.history.clear_redo();
+        self.history.clear_redo(self.undo_group.as_mut().map(|group| &mut group.redo));
         self.history.trim();
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
