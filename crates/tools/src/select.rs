@@ -1584,6 +1584,7 @@ impl SelectionTool {
         let editable = cx.doc.editable();
         let mut budget = ANCHOR_BUDGET;
         let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
+        let cover = vectorcraft_doc::hit::HitOptions { hide_templates: cx.hide_templates, ..opt };
         for &(id, _) in nearby {
             if budget == 0 {
                 break;
@@ -1591,7 +1592,7 @@ impl SelectionTool {
             let Some(node) = cx.doc.node(id).filter(|_| editable(id)) else { continue };
             let anchor = anchor_near_where(node, p, reach, &mut budget, None, |owner, anchor| {
                 visibility.shows(owner, anchor)
-                    && vectorcraft_doc::hit::hit_test_fill(cx.doc, anchor, vectorcraft_doc::hit::HitOptions { path_only: false, ..opt })
+                    && vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
                         .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
             });
             if let Some(anchor) = anchor {

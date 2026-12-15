@@ -1938,6 +1938,8 @@ const SELECTING: HitOptions = HitOptions {
     outline: false,
     path_only: false,
     fill_only: false,
+    image_frames: false,
+    hide_templates: false,
     type_path_only: false,
     skip_guides: false,
     clip_outlines: true,
@@ -2159,6 +2161,47 @@ fn path_only_picks_paths_through_images() {
     assert_eq!(hit(path_edge, path_only), Some(path), "path only: the path through the image");
     assert_eq!(hit(inside, path_only), None, "path only: not inside the image");
     assert_eq!(hit(image_edge, path_only), Some(image), "path only: the image's frame");
+}
+
+#[test]
+fn hit_covering_art_uses_the_affine_image_frame_without_tolerance() {
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    // Shear a 40 pt square so its left edge runs from (20, 20) to (60, 60).
+    let xf = craft_geom::Affine::new([1.0, 0.0, 1.0, 1.0, 20.0, 20.0]);
+    let im = crate::ImageObject { key: "sheared".into(), width: 40, height: 40, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let opt = HitOptions::default();
+    let cover = |p| hit_test_covering_art(&d, p, opt).map(|h| h.leaf);
+    let corner = Point::new(25.0, 55.0);
+    let near_edge = Point::new(39.0, 40.0);
+    assert_eq!(cover(Point::new(60.0, 40.0)), Some(id), "inside the sheared frame");
+    assert_eq!([cover(corner), cover(near_edge)], [None, None], "empty corner and just outside the edge");
+    assert_eq!(hit_test(&d, corner, opt).map(|h| h.leaf), Some(id), "ordinary clicks still use the bounds");
+}
+
+#[test]
+fn hit_covering_art_finds_image_effect_fills_beyond_the_frame() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "FillAndStrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let opt = HitOptions::default();
+    let fill = Point::new(110.0, 50.0);
+    let stroke = Point::new(140.0, 50.0);
+    assert_eq!(hit_test_covering_art(&d, fill, opt).map(|h| (h.leaf, h.kind)), Some((id, HitKind::Fill)));
+    assert!(hit_test_covering_art(&d, stroke, opt).is_none(), "the stroke alone does not cover the point");
 }
 
 /// #6437: in outline mode an image is drawn as its frame and a gradient mesh as its mesh lines,

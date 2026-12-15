@@ -48,6 +48,8 @@ pub struct ViewInfo {
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
+    /// View → Hide Template.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// View → Pixel Preview: while it is on, the tools use no Smart Guides.
     pub pixel_preview: bool,
@@ -85,6 +87,7 @@ impl Default for ViewInfo {
             outline: false,
             smart_guides: true,
             guides: true,
+            hide_templates: false,
             snap_to_grid: false,
             pixel_preview: false,
             show_bbox: true,
@@ -679,6 +682,7 @@ impl Session {
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            hide_templates: view.hide_templates,
             snap_to_grid: view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid

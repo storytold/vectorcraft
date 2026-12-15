@@ -644,6 +644,61 @@ fn selection_canvas_labels_nearby_anchors_according_to_paint_order() {
     }
 }
 
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art_in_path_only_mode() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    app.session.prefs.object_selection_by_path_only = true;
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "the locked rectangle covers the anchor even in path-only mode");
+}
+
+fn selection_canvas_with_locked_anchor_cover() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("object.lock", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app
+}
+
+#[test]
+fn selection_canvas_anchor_label_respects_template_visibility() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let layer = app.run("layer.new", json!({})).unwrap()["id"].clone();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("layer.template", json!({"ids": [layer], "on": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "the visible template covers the anchor");
+    app.run("view.template", json!({})).unwrap();
+    assert!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "Hide Template exposes the anchor");
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_only_under_image_frame() {
+    let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 120, 40, 255]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    for (left, expected) in [(130, true), (99, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+        app.run("file.place", json!({"name": "cover.png", "dataBase64": data, "link": false, "rect": [left, 80, 40, 40]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], expected, "image frame starts at {left}");
+    }
+}
+
 fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f32) -> [bool; 3] {
     app.select_tool("selection");
     app.ui.task_bar = false;

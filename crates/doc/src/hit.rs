@@ -66,6 +66,11 @@ pub struct HitOptions {
     pub path_only: bool,
     /// Find painted fills, passing over strokes, outlines and object bounds.
     pub fill_only: bool,
+    /// With [`Self::fill_only`], also hit inside image frames, without selection tolerance.
+    /// Image pixels are never inspected.
+    pub image_frames: bool,
+    /// Omit template layers from the point hit walk when the view hides them.
+    pub hide_templates: bool,
     /// "Type Object Selection by Path Only" preference: type is picked on its type path only
     /// (point type's baseline, area type's frame, type on a path's path), not anywhere in its
     /// bounds.
@@ -99,6 +104,8 @@ impl Default for HitOptions {
             outline: false,
             path_only: false,
             fill_only: false,
+            image_frames: false,
+            hide_templates: false,
             type_path_only: false,
             skip_guides: false,
             clip_outlines: false,
@@ -810,6 +817,17 @@ pub fn hit_test_visible(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit
     hit_test_skipping(doc, p, opt, &|_| false, false)
 }
 
+/// Topmost visible painted fill or image frame at `p`, for checking whether artwork covers a point.
+/// Locked artwork participates regardless of the Object Selection by Path Only preference.
+/// Image frames and their painted fills both count as coverage.
+pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
+    if opt.outline {
+        return None;
+    }
+    let opt = HitOptions { path_only: false, fill_only: true, image_frames: true, clip_outlines: false, unfilled_interiors: false, ..opt };
+    hit_test_visible(doc, p, opt)
+}
+
 /// [`hit_test_visible`] passing over the nodes `skip` names (and their contents): what lies below
 /// them at `p`. A skipped clipping path still clips.
 pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
@@ -1345,7 +1363,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
     }
     let mut chain = Vec::new();
     for layer in doc.layers.iter().rev() {
-        if !layer.visible || editable_only && (layer.locked || layer.is_template()) {
+        if !layer.visible || editable_only && layer.locked || (editable_only || opt.hide_templates) && layer.is_template() {
             continue;
         }
         // Pattern editing mode: only the tile art is editable.
@@ -1743,8 +1761,7 @@ fn may_reach(parent: &Node, i: usize, c: &Node, opt: HitOptions, editable_only: 
     if shaper_hides(parent, i, opt.scope) {
         return false;
     }
-    // Read-only samples can read locked/template art; hidden art never participates.
-    if !c.visible || editable_only && (c.locked || c.is_template()) {
+    if !c.visible || editable_only && c.locked || (editable_only || opt.hide_templates) && c.is_template() {
         return false;
     }
     // A ruler guide is picked by the guide commands, never by an object hit test.
@@ -2279,6 +2296,9 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // own fills and strokes paint ([`image_paint`]) except in outline mode.
         NodeKind::Image(_) => {
             if opt.fill_only {
+                if opt.image_frames && n.image_frame().is_some_and(|frame| fill_contains(&frame, FillRule::NonZero, p)) {
+                    return Some(HitKind::Fill);
+                }
                 return hit_painted(n, p, opt, symbols);
             }
             // The frame joins the image's corners ([`Node::image_frame`]); a plain image is picked
@@ -2510,7 +2530,7 @@ fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Opti
 /// nothing more is tested once the limit is used up.
 fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     // Hidden art does not hit.
-    if !n.visible || ArtWalk::charged() && !ArtWalk::take(1) {
+    if !n.visible || opt.hide_templates && n.is_template() || ArtWalk::charged() && !ArtWalk::take(1) {
         return None;
     }
     // Nor art whose reach does not hold `p`, as in [`may_hit`]: a blend's steps far from `p` are
@@ -2745,7 +2765,12 @@ impl FindPart<'_> {
     /// What a click at `p` hits on object `n` of the art, with `path` the child indices that lead
     /// to what it hits. `outline`: the view is in Outline, or a layer around `n` has Preview off.
     fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool) -> Option<HitKind> {
-        if !n.visible || !self.whole_instance && (n.locked || n.is_template()) || self.skips_guide(n) || ArtWalk::used_up() {
+        if !n.visible
+            || !self.whole_instance && n.locked
+            || (!self.whole_instance || self.opt.hide_templates) && n.is_template()
+            || self.skips_guide(n)
+            || ArtWalk::used_up()
+        {
             return None;
         }
         let outline = outline || !self.opt.ignore_layer_preview && previews_off(n);
