@@ -1096,11 +1096,12 @@ pub struct Similar {
     out: Arc<Highlights>,
 }
 
-/// Drop the outlines [`similar`] kept for a document and what they were found from, with the
-/// document and the layers those hold: Highlight Similar Objects was turned off.
-pub(crate) fn forget_similar(st: &mut crate::DocState) {
-    st.similar_outlines.take();
-    st.global_edit_forms = FormCache::default();
+/// Drop the outlines [`similar`] kept for a document, if any, and the forms they were found from,
+/// with the document and the layers those hold: Highlight Similar Objects is off.
+pub(crate) fn forget_similar(st: &crate::DocState) {
+    if st.similar_outlines.take().is_some() {
+        st.global_edit_forms.0.take();
+    }
 }
 
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
@@ -1112,10 +1113,13 @@ pub(crate) fn forget_similar(st: &mut crate::DocState) {
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
 pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     if !s.prefs.highlight_similar_objects {
+        // A document put back after a failed batch or script can bring outlines kept before the
+        // preference was turned off.
+        forget_similar(st);
         return NO_HIGHLIGHTS.clone();
     }
-    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
         return NO_HIGHLIGHTS.clone();

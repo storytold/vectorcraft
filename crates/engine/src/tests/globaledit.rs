@@ -430,6 +430,23 @@ fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
     assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
 }
 
+/// A document put back as it was before Highlight Similar Objects was turned off, as a failed batch does, drops the
+/// outlines it had kept when the canvas is drawn.
+#[test]
+fn highlight_similar_objects_off_drops_the_outlines_of_a_document_put_back() {
+    let mut s = session();
+    let [a, ..] = squares(&mut s);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    sel(&mut s, &[a]);
+    s.overlays(ViewInfo::default());
+    let before = s.docs[0].clone();
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
+    s.docs[0] = before;
+    assert!(s.docs[0].similar_outlines.borrow().is_some(), "the document put back has its outlines");
+    s.overlays(ViewInfo::default());
+    assert!(s.docs[0].similar_outlines.borrow().is_none(), "off: the next frame drops them");
+}
+
 /// With Highlight Similar Objects off before anything was looked up, a selection does not walk the document for the
 /// outlines; turned on, the same selection walks it and outlines the matches.
 #[test]
