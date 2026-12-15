@@ -1717,6 +1717,19 @@ mod tests {
         assert_eq!(b.cmyk().map(|i| i.data), Some(vec![255, 0, 0, 0, 0, 0, 0, 255]));
     }
 
+    #[test]
+    fn recoloring_a_stored_cmyk_tiff_keeps_its_alpha_even_when_alpha_is_not_the_first_extra_sample() {
+        let data: Vec<u8> = inks_alpha_and_extra(false, true).into_iter().map(|v| u8::try_from(v).unwrap()).collect();
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 1], &data));
+        assert!(b.is_cmyk(), "the source can be read as CMYK");
+        assert!(b.map_colors(false, |c| c).is_none(), "identity keeps the stored source");
+        let recolored = b.map_colors(false, |_| vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0)).unwrap();
+        let img = image::load_from_memory(&recolored.bytes).unwrap().into_rgba8();
+        let [[r0, g0, b0, a0], [r1, g1, b1, a1]] = img.as_raw().as_chunks::<4>().0 else { panic!("two recolored pixels") };
+        assert_eq!([a0, a1], [&128, &255], "the original alpha survives recoloring");
+        assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
+    }
+
     /// A CMYK TIFF of six samples a pixel whose ExtraSamples has only one value: the sample after
     /// the inks is alpha only when that value says so, and the sample after it is never alpha. Files
     /// with more samples than the decoder gives a color type read the same way, opaque when no

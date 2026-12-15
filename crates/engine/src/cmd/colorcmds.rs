@@ -288,8 +288,8 @@ pub(crate) struct Recolor<'a> {
     gray_images: bool,
     /// Makes each embedded image's new copy in place of `f` (`None`: it stays as it is).
     remake: Option<&'a Remake<'a>>,
-    /// Image key → the key of its recoloured copy (`None`: unchanged).
-    images: HashMap<String, Option<String>>,
+    /// Image key and embedded-profile policy → the key of its recolored copy (`None`: unchanged).
+    images: HashMap<(String, bool), Option<String>>,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -423,8 +423,10 @@ impl<'a> Recolor<'a> {
     }
 
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes.
-    fn image(&mut self, d: &Document, key: &str) -> Option<String> {
-        if let Some(done) = self.images.get(key) {
+    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool) -> Option<String> {
+        let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
+        let cache_key = (key.to_owned(), use_embedded_profile);
+        if let Some(done) = self.images.get(&cache_key) {
             return done.clone();
         }
         let f = self.f;
@@ -434,14 +436,14 @@ impl<'a> Recolor<'a> {
         } else if self.gray_images {
             blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
         } else {
-            blob.map_colors(f)
+            blob.map_colors(use_embedded_profile, f)
         };
         let new = new.map(|blob| {
             let k = blob.content_key();
             self.new_images.push((k.clone(), blob));
             k
         });
-        self.images.insert(key.to_string(), new.clone());
+        self.images.insert(cache_key, new.clone());
         new
     }
 
@@ -513,8 +515,8 @@ impl ColorVisitor for Visit<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         (self.pass.f)(c)
     }
-    fn image(&mut self, key: &str) -> Option<String> {
-        self.pass.image(self.d, key)
+    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String> {
+        self.pass.image(self.d, key, embedded_profile)
     }
     fn enters(&mut self, n: &Node) -> bool {
         !self.pass.skip.contains(&n.id)
