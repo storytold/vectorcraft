@@ -556,6 +556,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // for artboards while Align to Artboard is chosen.
     let spacing = app.ui.align_spacing;
     let sent = spacing_sent(app).is_some() || app.ui.align_optical;
+    let optical_spacing_enabled = !app.ui.align_optical || shown_align_to(app) != AlignTo::Artboard;
     // PLAN: assumed `crate::canvas::general_lengths(app) -> LengthUnits` (cv.B5b, canvas-w15).
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);
@@ -567,15 +568,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut groups = |ui: &mut Ui, ruled: bool| {
         crate::panels::subheading(tl!("Distribute Spacing:")).sizing(Sizing::Content).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
-                command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
+                ui.add_enabled_ui(optical_spacing_enabled, |ui| {
+                    command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
+                    command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
+                });
                 // The value is UI state, not a document edit: a landed value is assigned.
                 let field = NumberField::length(tl!("Distribute Spacing"), Bind::given(Some(spacing)), lengths)
                     .step(1.0)
                     .range(min_spacing..=f64::INFINITY)
-                    .enabled(sent);
+                    .enabled(sent && optical_spacing_enabled);
                 edited = field.show(ui).edit.events.landed().cloned().flatten();
             });
+            if !optical_spacing_enabled {
+                ui.label(tl!("Optical spacing is unavailable with Align To Artboard."));
+            }
         });
         if ruled {
             Divider::vertical().show(ui);

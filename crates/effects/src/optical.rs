@@ -11,6 +11,68 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 
 const FLATNESS: f64 = 0.001;
 const MAX_EDGES: usize = 2000;
+const MAX_SELECTION_INPUT_SEGMENTS: usize = 8192;
+const MAX_SELECTION_FLATTENED_EDGES: usize = 8192;
+const MAX_SELECTION_FLATTEN_WORK: usize = 8_388_608;
+const MAX_OPTICAL_GEOMETRY_WORK: usize = 4_000_000;
+pub const MAX_OPTICAL_ITEMS: usize = 256;
+
+/// One selection-wide accounting record for optical extraction, measurement and placement.
+///
+/// Flatten work is precharged by the pinned flattener's per-curve ceiling before it is called.
+/// Geometry work is shared by contour validation and spacing, so a selection cannot spend a full
+/// quadratic budget at each stage independently.
+#[derive(Default)]
+pub struct WorkBudget {
+    input_segments: usize,
+    flattened_edges: usize,
+    flatten_work: usize,
+    geometry_work: usize,
+}
+
+impl WorkBudget {
+    fn charge_input_segments(&mut self, segments: usize) -> Result<(), Unsupported> {
+        if segments > MAX_EDGES {
+            return Err(Unsupported::TooComplex);
+        }
+        self.input_segments = self.input_segments.checked_add(segments).ok_or(Unsupported::TooComplex)?;
+        if self.input_segments > MAX_SELECTION_INPUT_SEGMENTS {
+            return Err(Unsupported::TooComplex);
+        }
+        Ok(())
+    }
+
+    fn charge_flatten_work(&mut self, segments: usize) -> Result<(), Unsupported> {
+        let bound = segments.checked_mul(craft_geom::MAX_FLATTEN_PER_CURVE as usize).ok_or(Unsupported::TooComplex)?;
+        self.flatten_work = self.flatten_work.checked_add(bound).ok_or(Unsupported::TooComplex)?;
+        if self.flatten_work > MAX_SELECTION_FLATTEN_WORK {
+            return Err(Unsupported::TooComplex);
+        }
+        Ok(())
+    }
+
+    fn charge_flattened_edge(&mut self) -> bool {
+        let Some(next) = self.flattened_edges.checked_add(1) else { return false };
+        if next > MAX_SELECTION_FLATTENED_EDGES {
+            return false;
+        }
+        self.flattened_edges = next;
+        true
+    }
+
+    fn charge_geometry_work(&mut self, work: usize) -> Result<(), Unsupported> {
+        self.geometry_work = self.geometry_work.checked_add(work).ok_or(Unsupported::TooComplex)?;
+        if self.geometry_work > MAX_OPTICAL_GEOMETRY_WORK {
+            return Err(Unsupported::TooComplex);
+        }
+        Ok(())
+    }
+
+    /// Charge the same bounded contour-comparison work used by silhouette measurement.
+    pub fn charge_placement_work(&mut self, work: usize) -> Option<()> {
+        self.charge_geometry_work(work).ok()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Silhouette {
@@ -38,6 +100,11 @@ pub enum Unsupported {
 /// compound, and glyph outlines are read after their document transforms have been applied by the
 /// document model. No bounds fallback is provided.
 pub fn silhouette(doc: &Document, n: &Node) -> Result<Silhouette, Unsupported> {
+    silhouette_with_budget(doc, n, &mut WorkBudget::default())
+}
+
+/// Measure one selected root while charging its work to the shared selection budget.
+pub fn silhouette_with_budget(doc: &Document, n: &Node, budget: &mut WorkBudget) -> Result<Silhouette, Unsupported> {
     if !matches!(&n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
         return Err(Unsupported::NodeKind);
     }
@@ -82,58 +149,129 @@ pub fn silhouette(doc: &Document, n: &Node) -> Result<Silhouette, Unsupported> {
         return Err(Unsupported::Appearance);
     }
 
+    budget.charge_input_segments(input_segments(n))?;
     let shapes = vectorcraft_effects_shapes(doc, n);
     if shapes.is_empty() {
         return Err(Unsupported::Empty);
     }
+    let source_segments = shapes
+        .iter()
+        .try_fold(0usize, |total, (path, _)| {
+            let segments = path.subpaths.iter().map(|subpath| subpath.segment_count()).fold(0usize, usize::saturating_add);
+            total.checked_add(segments)
+        })
+        .ok_or(Unsupported::TooComplex)?;
+    budget.charge_flatten_work(source_segments)?;
     let (mut contours, mut rule) = (Vec::new(), None);
+    let mut root_edges = 0usize;
+    let mut too_complex = false;
     for (path, fill_rule) in shapes {
         if rule.is_some_and(|old| old != fill_rule) {
             return Err(Unsupported::Appearance);
         }
         rule = Some(fill_rule);
-        let path = path.to_bezpath();
+        let bezpath = path.to_bezpath();
         let (mut current, mut malformed) = (Vec::new(), false);
-        craft_geom::flatten(path.elements().iter().copied(), FLATNESS, |el| match el {
+        craft_geom::flatten(bezpath.elements().iter().copied(), FLATNESS, |el| match el {
             PathEl::MoveTo(p) => {
+                if too_complex {
+                    return;
+                }
                 if !current.is_empty() {
                     malformed = true;
                 }
                 current = vec![Point::new(p.x, p.y)];
             }
-            PathEl::LineTo(p) => current.push(Point::new(p.x, p.y)),
+            PathEl::LineTo(p) => {
+                if too_complex {
+                    return;
+                }
+                if root_edges >= MAX_EDGES || !budget.charge_flattened_edge() {
+                    too_complex = true;
+                } else {
+                    root_edges += 1;
+                    current.push(Point::new(p.x, p.y));
+                }
+            }
             PathEl::ClosePath => {
+                if too_complex {
+                    return;
+                }
                 if current.first().is_some_and(|first| current.last().is_some_and(|last| first.distance(*last) > 1e-12))
                     && let Some(first) = current.first().copied()
                 {
+                    if root_edges >= MAX_EDGES || !budget.charge_flattened_edge() {
+                        too_complex = true;
+                        return;
+                    }
+                    root_edges += 1;
                     current.push(first);
                 }
                 if current.len() >= 3 {
+                    if contours.len() >= 64 {
+                        too_complex = true;
+                        return;
+                    }
                     contours.push(std::mem::take(&mut current));
                 }
             }
-            PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => current.push(Point::new(p.x, p.y)),
+            PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                if !too_complex {
+                    malformed = true;
+                    current.push(Point::new(p.x, p.y));
+                }
+            }
         });
+        if too_complex {
+            return Err(Unsupported::TooComplex);
+        }
         if malformed || !current.is_empty() {
             return Err(Unsupported::OpenContour);
         }
-        if contours.len() > 64 || contours.iter().map(|c| c.len().saturating_sub(1)).sum::<usize>() > MAX_EDGES {
+        if contours.iter().map(|c| c.len().saturating_sub(1)).sum::<usize>() > MAX_EDGES {
             return Err(Unsupported::TooComplex);
         }
     }
     if contours.is_empty() {
         return Err(Unsupported::Empty);
     }
+    let edges = contours.iter().map(|c| c.len().saturating_sub(1)).sum::<usize>();
+    budget.charge_geometry_work(edges.checked_mul(edges).ok_or(Unsupported::TooComplex)?)?;
     if contours.iter().any(|c| self_intersects(c)) {
         return Err(Unsupported::IntersectingContours);
     }
     measure_contours(contours, rule.unwrap_or(FillRule::NonZero))
 }
 
-// `member_shapes` is the app's existing glyph-outline and compound-fill-rule seam. Its geometry
-// contract intentionally omits unsupported image/symbol/group cases above.
-fn vectorcraft_effects_shapes(doc: &Document, n: &Node) -> Vec<(PathData, FillRule)> {
-    crate::member_shapes(Some(doc), n)
+fn input_segments(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Path { guide: false, path, .. } => path.subpaths.iter().map(|subpath| subpath.segment_count()).fold(0usize, usize::saturating_add),
+        NodeKind::Compound { children, .. } => children
+            .iter()
+            .filter_map(|child| child.path_data())
+            .flat_map(|path| path.subpaths.iter())
+            .map(|subpath| subpath.segment_count())
+            .fold(0usize, usize::saturating_add),
+        NodeKind::Text(text) => text.runs.iter().map(|run| run.text.len()).fold(0usize, usize::saturating_add),
+        _ => 0,
+    }
+}
+
+// Root paths retain their root fill rule, compounds use their compound rule, and text uses the
+// document's transformed glyph outlines. Container and effect cases remain explicitly unsupported.
+fn vectorcraft_effects_shapes(_doc: &Document, n: &Node) -> Vec<(PathData, FillRule)> {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => crate::reshape::leaf_geometry(n).into_iter().collect(),
+        NodeKind::Text(text) => {
+            let (_, outlines) = crate::reshape::glyph_outlines(text);
+            if outlines.elements().is_empty() {
+                Vec::new()
+            } else {
+                vec![(PathData::from_bezpath(&outlines).transformed(text.xf), FillRule::NonZero)]
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn measure_contours(contours: Vec<Vec<Point>>, rule: FillRule) -> Result<Silhouette, Unsupported> {
@@ -148,11 +286,14 @@ fn measure_contours(contours: Vec<Vec<Point>>, rule: FillRule) -> Result<Silhoue
         let mut twice = 0.0;
         let mut sx = 0.0;
         let mut sy = 0.0;
+        let origin = points[0];
         for edge in points.windows(2) {
-            let cross = edge[0].x * edge[1].y - edge[1].x * edge[0].y;
+            let a = Point::new(edge[0].x - origin.x, edge[0].y - origin.y);
+            let b = Point::new(edge[1].x - origin.x, edge[1].y - origin.y);
+            let cross = a.x * b.y - b.x * a.y;
             twice += cross;
-            sx += (edge[0].x + edge[1].x) * cross;
-            sy += (edge[0].y + edge[1].y) * cross;
+            sx += (a.x + b.x) * cross;
+            sy += (a.y + b.y) * cross;
         }
         if !twice.is_finite() || twice.abs() <= 1e-12 {
             return Err(Unsupported::Degenerate);
@@ -163,7 +304,7 @@ fn measure_contours(contours: Vec<Vec<Point>>, rule: FillRule) -> Result<Silhoue
                 Some(r.map_or(Rect::new(p.x, p.y, p.x, p.y), |r| Rect::new(r.x0.min(p.x), r.y0.min(p.y), r.x1.max(p.x), r.y1.max(p.y))))
             })
             .ok_or(Unsupported::Degenerate)?;
-        stats.push((twice * 0.5, Point::new(sx / (3.0 * twice), sy / (3.0 * twice)), bounds));
+        stats.push((twice * 0.5, Point::new(origin.x + sx / (3.0 * twice), origin.y + sy / (3.0 * twice)), bounds));
     }
     for i in 0..contours.len() {
         for j in i + 1..contours.len() {
@@ -370,6 +511,10 @@ fn point_segment_distance(p: Point, a: Point, b: Point) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Affine, Vec2};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, CharStyle, NodeId, TextObject};
 
     fn contour(points: &[(f64, f64)]) -> Vec<Point> {
         let mut out: Vec<_> = points.iter().map(|&(x, y)| Point::new(x, y)).collect();
@@ -413,9 +558,82 @@ mod tests {
     }
 
     #[test]
+    fn optical_centroid_uses_local_coordinates_for_small_distant_contours() {
+        let origin = 2_000_000.0;
+        let side = 1.0 / 1024.0;
+        let shape = measure_contours(
+            vec![contour(&[(origin, origin), (origin + side, origin), (origin + side, origin + side), (origin, origin + side)])],
+            FillRule::NonZero,
+        )
+        .unwrap();
+        assert!((shape.area - side * side).abs() < 1e-14);
+        assert!((shape.centroid.x - (origin + side / 2.0)).abs() < 1e-9);
+        assert!((shape.centroid.y - (origin + side / 2.0)).abs() < 1e-9);
+    }
+
+    #[test]
     fn intersecting_or_zero_area_contours_are_refused() {
         let crossing = vec![contour(&[(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0)]), contour(&[(2.0, 1.0), (4.0, 1.0), (4.0, 2.0), (2.0, 2.0)])];
         assert_eq!(measure_contours(crossing, FillRule::NonZero).unwrap_err(), Unsupported::IntersectingContours);
         assert_eq!(measure_contours(vec![contour(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])], FillRule::NonZero).unwrap_err(), Unsupported::Degenerate);
+    }
+
+    #[test]
+    fn silhouette_reads_standalone_path_and_transformed_text_roots() {
+        let doc = Document::new(100.0, 100.0);
+        let path = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::default_art());
+        let shape = silhouette(&doc, &path).unwrap();
+        assert!((shape.area - 16.0).abs() < 1e-10);
+        assert_eq!(shape.centroid, Point::new(2.0, 2.0));
+
+        if vectorcraft_text::CRAFT_FONTS.is_empty() {
+            return;
+        }
+        let style = CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let local = TextObject::point(Point::ZERO, "A", style);
+        let local_node = Node::new(NodeId(2), NodeKind::Text(Box::new(local.clone())));
+        let local_shape = silhouette(&doc, &local_node).unwrap();
+        let mut transformed = local;
+        transformed.xf = Affine::translate(Vec2::new(13.0, 17.0));
+        let transformed_node = Node::new(NodeId(3), NodeKind::Text(Box::new(transformed)));
+        let transformed_shape = silhouette(&doc, &transformed_node).unwrap();
+        assert!((transformed_shape.centroid.x - local_shape.centroid.x - 13.0).abs() < 1e-8);
+        assert!((transformed_shape.centroid.y - local_shape.centroid.y - 17.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn silhouette_applies_compound_even_odd_rule_to_all_child_contours() {
+        let doc = Document::new(100.0, 100.0);
+        let mut geometry = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+        geometry.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(0.5, 0.5, 1.5, 1.5)).subpaths);
+        let children = geometry
+            .subpaths
+            .into_iter()
+            .enumerate()
+            .map(|(index, subpath)| Arc::new(Node::path(NodeId(10 + index as u64), PathData::single(subpath), Appearance::default_art())))
+            .collect();
+        let mut compound = Node::path(NodeId(1), PathData::default(), Appearance::default_art());
+        compound.kind = NodeKind::Compound { children, rule: FillRule::EvenOdd };
+        let shape = silhouette(&doc, &compound).unwrap();
+        assert!((shape.area - 15.0).abs() < 1e-10);
+        assert!((shape.centroid.x - 31.0 / 15.0).abs() < 1e-10);
+        assert!((shape.centroid.y - 31.0 / 15.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn optical_work_budget_caps_root_selection_flattening_and_pair_checks() {
+        let mut budget = WorkBudget::default();
+        assert_eq!(budget.charge_input_segments(MAX_EDGES + 1), Err(Unsupported::TooComplex));
+
+        let mut budget = WorkBudget::default();
+        for _ in 0..4 {
+            budget.charge_input_segments(MAX_EDGES).unwrap();
+        }
+        assert_eq!(budget.charge_input_segments(193), Err(Unsupported::TooComplex));
+
+        let mut budget = WorkBudget::default();
+        budget.charge_flatten_work(MAX_SELECTION_FLATTEN_WORK / craft_geom::MAX_FLATTEN_PER_CURVE as usize).unwrap();
+        assert_eq!(budget.charge_flatten_work(1), Err(Unsupported::TooComplex));
+        assert_eq!(budget.charge_geometry_work(MAX_OPTICAL_GEOMETRY_WORK + 1), Err(Unsupported::TooComplex));
     }
 }
