@@ -14,6 +14,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes
 use vectorcraft_render::effects;
 
 mod contour;
+pub(super) use contour::segment_pair_outward;
 
 const CMD: &str = "object.stepAndRepeat";
 const MAX_CELLS: usize = 10_000;

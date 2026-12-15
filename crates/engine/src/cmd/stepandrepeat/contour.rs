@@ -91,6 +91,24 @@ impl Contour {
     }
 }
 
+/// The rightmost axis translation where these two flattened segments remain within `gap`.
+/// The segment difference is a parallelogram, and `outward` finds its farthest reach after
+/// growing it by a disk of `gap` radius and intersecting the across-axis origin.
+pub(in crate::cmd) fn segment_pair_outward(a0: Point, a1: Point, b0: Point, b1: Point, horizontal: bool, reverse: bool, gap: f64) -> Option<f64> {
+    if !gap.is_finite() || gap < 0.0 {
+        return None;
+    }
+    let axis = |point: Point| {
+        let along = if horizontal { point.x } else { point.y };
+        let across = if horizontal { point.y } else { point.x };
+        Vec2::new(if reverse { -along } else { along }, across)
+    };
+    let (a0, a1, b0, b1) = (axis(a0), axis(a1), axis(b0), axis(b1));
+    let corners = [a0 - b0, a1 - b0, a1 - b1, a0 - b1, a0 - b0];
+    let endpoint = corners.windows(2).map(|edge| outward(edge[0], edge[1], gap)).fold(f64::NEG_INFINITY, f64::max);
+    endpoint.is_finite().then_some(endpoint).or_else(|| (endpoint == f64::NEG_INFINITY).then_some(endpoint))
+}
+
 fn has_bend(curve: CubicBez) -> bool {
     let chord = curve.p3 - curve.p0;
     let a = curve.p1 - curve.p0;
