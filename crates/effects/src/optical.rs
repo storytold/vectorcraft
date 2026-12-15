@@ -59,7 +59,6 @@ pub fn silhouette(doc: &Document, n: &Node) -> Result<Silhouette, Unsupported> {
         || n.opacity != 1.0
         || n.blend != Default::default()
         || !n.appearance.effects.is_empty()
-        || n.appearance.blend != Default::default()
         || n.extras().mask.is_some()
         || n.extras().perspective.is_some()
     {
