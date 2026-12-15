@@ -1432,6 +1432,83 @@ fn every_category_renders_fields() {
     }
 }
 
+/// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
+/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
+/// anything is scrolled.
+#[test]
+fn another_page_opens_scrolled_to_the_top() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 600.0));
+    panel.frame();
+    panel.frame();
+    let scroll_down = |panel: &mut crate::tests::panel_harness::Panel, first: &str| {
+        let row = panel.rect(first);
+        let over = egui::pos2(row.left() + 4.0, row.center().y);
+        for _ in 0..40 {
+            panel.scroll_at(over, -400.0);
+            if !panel.in_view(first) {
+                break;
+            }
+        }
+        assert!(!panel.in_view(first), "the wheel scrolls the page away from {first}");
+    };
+
+    // Typing alone, without the Enter that `Panel::type_into` adds.
+    let search = |panel: &mut crate::tests::panel_harness::Panel, text: &str| {
+        panel.click("Search settings");
+        panel.type_text(text);
+        panel.frame();
+    };
+
+    // Where each page's reference row sits before anything is scrolled.
+    let at_top = |panel: &crate::tests::panel_harness::Panel, row: &str, unscrolled: f32| (panel.rect(row).top() - unscrolled).abs() < 0.5;
+    assert!(panel.in_view("Keyboard Increment"), "General opens unscrolled");
+    let increment_top = panel.rect("Keyboard Increment").top();
+    panel.click("Selection & Anchor Display");
+    let tolerance_top = panel.rect("Tolerance").top();
+    search(&mut panel, "grid");
+    let snap_top = panel.rect("Snap to Grid").top();
+    set_field(&mut panel.app(), "__search", json!("")).unwrap();
+    panel.frame();
+    panel.click("General");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown again before any scroll");
+
+    let increment = field(&panel.app(), "keyboardIncrement");
+    scroll_down(&mut panel, "Keyboard Increment");
+    assert_eq!(field(&panel.app(), "keyboardIncrement"), increment, "the wheel scrolled the page, not a field");
+    panel.click("Selection & Anchor Display");
+    assert_eq!(page(&panel.app()), Some("Selection & Anchor Display"));
+    assert!(panel.in_view("Tolerance"), "the picked page opens unscrolled");
+    assert!(at_top(&panel, "Tolerance", tolerance_top), "the picked page opens with no scroll");
+
+    // `ui.dialog.set` of the page, as a script or agent changes it.
+    scroll_down(&mut panel, "Tolerance");
+    let r = crate::testing::control_reply(&mut panel.app(), "ui.dialog.set", json!({"field": "__category", "value": "General"}));
+    assert_eq!(r["ok"], true, "{r}");
+    panel.frame();
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.in_view("Keyboard Increment"), "General shown again opens unscrolled");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown again opens with no scroll");
+
+    // A search that matches the title of Guides & Grid shows that page unscrolled.
+    scroll_down(&mut panel, "Keyboard Increment");
+    search(&mut panel, "grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("grid"));
+    assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
+    assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
+
+    // Clearing the search after that page was scrolled shows General unscrolled.
+    scroll_down(&mut panel, "Snap to Grid");
+    set_field(&mut panel.app(), "__search", json!("")).unwrap();
+    panel.frame();
+    assert_eq!(page(&panel.app()), Some("General"), "the search keeps the selected page");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
+}
+
 /// A new, empty folder of its own for test `name`.
 fn temp_folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vc-ui-prefs-{name}-{}", std::process::id()));
