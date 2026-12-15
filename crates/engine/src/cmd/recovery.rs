@@ -1570,6 +1570,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     };
     {
         let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        vectorcraft_doc::cancel::check()?;
         for (blob, data) in &blobs {
             store.write(&format!("{area}/{blob}"), data).map_err(EngineError::Other)?;
         }

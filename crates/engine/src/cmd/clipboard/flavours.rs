@@ -660,7 +660,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
-        match fileio::load_with("Clipboard.ai", &bytes, &opts) {
+        match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
             Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
