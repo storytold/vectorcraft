@@ -178,6 +178,14 @@ fn the_question_marks_match_a_walk_of_the_document() {
         s.execute("select.all", &json!({})).unwrap();
         agree(s.active().unwrap(), &points, &format!("{what}: Select All"));
     };
+    // The child and group have different Fill colors at the same index. The group's active row
+    // belongs to the only effective Appearance target when both are selected.
+    s.execute("appearance.addFill", &json!({"id": g.0})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": g.0, "index": 0, "color": "#0000ff"})).unwrap();
+    let st = s.active_mut().unwrap();
+    st.selection.objects = vec![e, g];
+    assert!(!st.proxy_mixed_with(Some(0), &[]).0, "the covered child's color does not make the group's active Fill mixed");
+
     check(&mut s, "unique ids");
 
     // A second node with a's id and another fill, at the end of the tree.
