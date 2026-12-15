@@ -548,7 +548,7 @@ fn opened(app: &mut VectorcraftApp) {
     app.ui.pending_fonts.clear();
 }
 
-/// The Text choice starts from the PDF Text preference (Editable by default), Outlines opens the
+/// The Text choice starts from the Import PDF Text As preference (Editable by default), Outlines opens the
 /// pages' text as outlines, and OK keeps the choice for the next PDF. Outlines clears and dims
 /// Import PDF pages as links (`linkPages` refuses it).
 #[test]
@@ -578,7 +578,7 @@ fn the_text_choice_opens_text_as_outlines_and_is_kept() {
 }
 
 /// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
-/// reported, and the PDF Text preference stays as it was.
+/// reported, and the Import PDF Text As preference stays as it was.
 #[test]
 fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
     crate::opening::tests::with_threads(|| {
@@ -731,7 +731,7 @@ fn pdf_profile_completion(background: bool, queued: bool, outcome: &str) {
     }
 }
 
-/// A PDF that opens without the dialog (one page) takes the PDF Text preference, unless the open
+/// A PDF that opens without the dialog (one page) takes the Import PDF Text As preference, unless the open
 /// gives `textAs`; a `.ai` file opens as it says.
 #[test]
 fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
@@ -811,7 +811,7 @@ fn the_text_choice_applies_to_embedded_places_only() {
     assert_eq!(type_objects(&app), before, "placed as outlines");
 }
 
-/// `file.place` run as a command (MCP, scripts) without the dialog takes the PDF Text preference for
+/// `file.place` run as a command (MCP, scripts) without the dialog takes the Import PDF Text As preference for
 /// an embedded PDF with no `textAs`, as a place by the user does; a `textAs` given and a linked
 /// place keep their own text.
 #[test]
@@ -852,7 +852,7 @@ fn file_place_without_the_dialog_takes_the_pdf_text_preference() {
 }
 
 /// PDF bytes placed without a `name`, or under another extension, are a PDF by their content, as
-/// `file.place` reads them, and take the PDF Text preference; under a `.ai` name they are placed as
+/// `file.place` reads them, and take the Import PDF Text As preference; under a `.ai` name they are placed as
 /// the file says.
 #[test]
 fn pdf_bytes_without_a_pdf_name_take_the_pdf_text_preference() {
@@ -887,7 +887,7 @@ fn an_empty_password_asks_for_the_password_of_an_encrypted_pdf() {
 }
 
 /// `file.place` reads an empty or omitted `password` as none: a place from a path with Link on stays
-/// linked with the PDF Text preference at Outlines, and only a password that is given embeds it.
+/// linked with the Import PDF Text As preference at Outlines, and only a password that is given embeds it.
 #[test]
 fn an_empty_password_keeps_a_place_linked() {
     let mut app = app();
@@ -915,7 +915,7 @@ fn an_empty_password_keeps_a_place_linked() {
 }
 
 /// A PDF saved with an editor's copy of its art opens and is placed as its params say, as a `.ai`
-/// file is: the PDF Text preference would open it from its PDF content instead. The Import PDF
+/// file is: the Import PDF Text As preference would open it from its PDF content instead. The Import PDF
 /// dialog starts it from Editable, also once an encrypted one is unlocked, and keeps no choice for
 /// it in the preference.
 #[test]
@@ -958,7 +958,7 @@ fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference()
     assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!("outlines")));
 }
 
-/// A `textAsDefault` the params give is sent as it is: the PDF Text preference does not replace
+/// A `textAsDefault` the params give is sent as it is: the Import PDF Text As preference does not replace
 /// it, and one that isn't a choice reaches the command, which refuses it.
 #[test]
 fn a_text_as_default_given_is_not_replaced_by_the_preference() {

@@ -7,7 +7,7 @@ use write_fonts::tables::glyf::Bbox;
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         match format {
-            "otf" if !self.plan.masters.is_empty() => Err("Choose TTF, WOFF or WOFF2 for variable weights.".into()),
+            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -164,7 +164,13 @@ fn rounded_cubic(path: &BezPath) -> Result<BezPath, String> {
 }
 
 pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
-    measured_cubic_bounds(&rounded_cubic(path)?)
+    cubic_outline_and_bounds(path).map(|(_, bounds)| bounds)
+}
+
+pub(crate) fn cubic_outline_and_bounds(path: &BezPath) -> Result<(BezPath, Bbox), String> {
+    let outline = rounded_cubic(path)?;
+    let bounds = measured_cubic_bounds(&outline)?;
+    Ok((outline, bounds))
 }
 
 fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
@@ -191,7 +197,7 @@ pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox
     Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
 }
 
-pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
+pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];
@@ -205,9 +211,12 @@ pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4
     let strings = index(&names)?;
     let chars = index(&programs)?;
     let mut cff = vec![1, 0, 4, 4];
-    cff.extend(index(&[format!("{}-Regular", family.replace(' ', "")).into_bytes()])?);
+    cff.extend(index(&[format!("{}-{}", family.replace(' ', ""), letters.plan.style.label().replace(' ', "")).into_bytes()])?);
     let top = |offset: i32| {
         let mut dict = Vec::new();
+        if letters.plan.italic_angle != 0 {
+            dict.extend([(i16::from(letters.plan.italic_angle) + 139) as u8, 12, 2]);
+        }
         for n in bbox {
             dict.push(28);
             dict.extend(n.to_be_bytes());
@@ -267,10 +276,17 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
         kern.entry(a).or_default().push((b, n));
     }
     let slug = family.replace(' ', "");
+    let style = letters.plan.style.label();
+    let angle = letters.plan.italic_angle;
+    let weight = if letters.plan.style.bold() { 700 } else { 400 };
+    let style_map = style.to_ascii_lowercase();
     if format == "svg" {
         let descent = 1000 - ascent;
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
+            style.replace(' ', ""),
+            if letters.plan.style.bold() { "bold" } else { "normal" },
+            if letters.plan.style.italic() { "italic" } else { "normal" },
         );
         for (&ch, (path, width)) in letters.iter() {
             let path = position_outline(path, letters.plan.bearing_offset(ch))?;
@@ -293,7 +309,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     put(
         "fontinfo.plist",
         plist(&format!(
-            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>Regular</string><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
         )),
     );
     put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());

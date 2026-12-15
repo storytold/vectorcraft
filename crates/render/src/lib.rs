@@ -210,6 +210,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
+    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
@@ -425,6 +427,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{default_threads, set_default_threads, set_usable_cores};
+pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
 #[cfg(test)]
 mod tests;

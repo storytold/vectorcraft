@@ -56,6 +56,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
     (
+        "easeArcEnds",
+        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
@@ -166,6 +170,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "ctrlClickSelectsBehind",
         "With the Selection tool, Cmd/Ctrl-click selects the object under the selected one at the pointer; each further click goes one object deeper.",
+    ),
+    (
+        "keepDrawingToolDuringSelectionHold",
+        "While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.",
     ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
     (
@@ -310,6 +318,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("largeTabs", "Makes the document tabs taller and their names larger."),
     (
+        "regularWidthTabTitles",
+        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
+    ),
+    (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
     ),
@@ -348,7 +360,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "renderThreads",
-        "How many worker threads draw the artwork; -1 uses one fewer than the cores VectorCraft may use, at most 8, and 0 uses none. The web version always uses none.",
+        "How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one fewer than the cores VectorCraft may use, at most 8, and with 0, none. The web version always uses none.",
     ),
     (
         "linuxDisplayServer",
