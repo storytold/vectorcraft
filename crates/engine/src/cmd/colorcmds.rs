@@ -1948,21 +1948,27 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 }
 
 /// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows: `n` itself when it holds such an item, else every painted object inside it, or
-/// the compound a selected member is in ([`Session::proxy_source`] shows the first).
+/// item each shows. With an `active` row (the first object's stack and the row's index in it), the
+/// object that draws `n` shows its equal row, else its topmost one of the kind. Without an active row,
+/// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
+/// a selected member is in ([`Session::proxy_source`] shows the first).
 fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
     use super::appearance::{aligned_row, selected_appearance_owner};
 
     if let Some((first, index)) = active {
         let owner = selected_appearance_owner(st, n);
-        let row = aligned_row(first, &owner.appearance, index);
-        return vec![(owner, owner.appearance.item_of_kind(Some(row), !stroke))];
+        // A group or layer without a row of the kind draws only its contents' paints.
+        if owner.appearance.items.iter().any(|it| it.is_fill() != stroke) {
+            let row = aligned_row(first, &owner.appearance, index);
+            return vec![(owner, owner.appearance.item_of_kind(Some(row), !stroke))];
+        }
     }
     let mut nodes = vec![];
     super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
     nodes.into_iter().map(|c| (c, None)).collect()
 }
 
+/// The active Appearance row when it is a stroke (`stroke`) or a fill: the stack the panel lists and the row's index in it.
 fn active_paint_row(s: &Session, stroke: bool) -> Option<(&Appearance, usize)> {
     let first = s.first_appearance_subject()?;
     let index = first.appearance.item_of_kind(s.appearance_item(), !stroke)?;

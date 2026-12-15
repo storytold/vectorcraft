@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Item",
             [],
             None,
-            "{index | indices: [..] (paint-order item indices), ids?|id?, target?, aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} remove those fills/strokes from each target object's own stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
+            "{index | indices: [..] (paint-order item indices), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} remove those fills/strokes from each target object's own stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
             has_doc,
             remove_item
         ),
@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Item",
             ["Window", "Appearance"],
             None,
-            "{index | indices: [..] (paint-order item indices), to?: paint-order index of the copy (with several, of the lowest copy: they land together in their order; default: each right above its item; not with aligned rows of a mixed selection), contents?: count (with `to`: how many items paint below the Contents (Characters) row afterwards; default: it stays between the same items), ids?|id?, target?, aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} copy fills/strokes with their effects, as Alt-dragging rows places them. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
+            "{index | indices: [..] (paint-order item indices), to?: paint-order index of the copy (with several, of the lowest copy: they land together in their order; default: each right above its item; not with aligned rows of a mixed selection), contents?: count (with `to`: how many items paint below the Contents (Characters) row afterwards; default: it stays between the same items), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} copy fills/strokes with their effects, as Alt-dragging rows places them. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
             has_doc,
             duplicate_item
         ),
@@ -199,12 +199,12 @@ impl Session {
     pub fn appearance_effect_target(&self, params: &Value) -> Option<(Value, &[vectorcraft_doc::Effect])> {
         let mut ids = drop_design_art(&self.active()?.doc, appearance_targets(self, params).ok()?);
         let item = item_target(self, params, "effect.apply").ok()?;
-        let anchor = item.anchor(self, &ids);
+        let anchor = item.effect_anchor(self, params, &ids);
         // Aligned effects given with a graph design's art first are effects of the art's stack, which stays first; the
         // Appearance panel's active row is a row of the first selected object's.
         let of = match item {
             ItemTarget::Item { explicit: false, .. } => None,
-            _ => design_reference(self, params, "effect.apply").ok()?,
+            _ => design_reference(self, params, &ids, "effect.apply").ok()?,
         };
         let own = *ids.get(anchor)?;
         let node = self.active()?.doc.node(of.unwrap_or(own))?;
@@ -330,10 +330,12 @@ pub(crate) enum ItemTarget {
     Top,
     /// Item `index`. `explicit`: named by the `item` param, so it must exist and be of the edited
     /// kind; otherwise it is the panel's active item, which applies only where it fits. `aligned`:
-    /// `index` is a row of the first target's stack, and each other target edits the item equal to
-    /// it there ([`ItemTarget::per_target`]): the active item always is (it is a row of the first
-    /// selected object's stack), an explicit one with `aligned: true`.
-    Item { index: usize, explicit: bool, aligned: bool },
+    /// `index` is a row of one target's stack ([`ItemTarget::anchor`]), and each other target edits
+    /// the item equal to it there ([`ItemTarget::per_target`]): the active item always is, an
+    /// explicit one with `aligned: true`. `listed`: that target is the first selected object, whose
+    /// rows the Appearance panel lists, as for the active item and an aligned one without `ids` or
+    /// `id`; otherwise it is the first target.
+    Item { index: usize, explicit: bool, aligned: bool, listed: bool },
 }
 
 /// Parse the `item` param of `cmd` (see the module docs).
@@ -350,7 +352,7 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
         Some(Value::Null) => Ok(ItemTarget::Top),
         Some(v) => v
             .as_u64()
-            .map(|i| ItemTarget::Item { index: index(i), explicit: true, aligned })
+            .map(|i| ItemTarget::Item { index: index(i), explicit: true, aligned, listed: aligned && !names_objects(p) })
             .ok_or_else(|| bad(cmd, format!("`{key}` must be an appearance item index (paint order) or null"))),
         // The active item is a row of the first selected object's own stack.
         None if p.get("ids").is_some() || p.get("id").is_some() || contents => Ok(ItemTarget::Top),
@@ -358,11 +360,63 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
         None if s.active().and_then(|st| st.selection.subjects().first().map(|id| super::graph::is_design_art(&st.doc, *id))) == Some(true) => {
             Ok(ItemTarget::Top)
         }
-        None => Ok(s.appearance_item().map_or(ItemTarget::Top, |index| ItemTarget::Item { index, explicit: false, aligned: true })),
+        None => Ok(s.appearance_item().map_or(ItemTarget::Top, ItemTarget::active)),
     }
 }
 
+/// Do a command's params `p` name its objects (a non-null `ids` or `id`) instead of taking the selection?
+fn names_objects(p: &Value) -> bool {
+    ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Are the rows and effects of `p` `aligned` ones of the first selected object, as `p` names no objects?
+fn uses_listed_anchor(p: &Value) -> bool {
+    p.get("aligned").and_then(Value::as_bool) == Some(true) && !names_objects(p)
+}
+
+/// Where among `ids`, the targets of an edit with params `p`, the object whose stack the edit's `aligned` rows and
+/// effects are in is: the first selected object's without `ids` or `id` ([`listed_at`]), else the first target.
+pub(crate) fn aligned_anchor(s: &Session, p: &Value, ids: &[NodeId]) -> usize {
+    if uses_listed_anchor(p) { listed_at(s, ids).unwrap_or(0) } else { 0 }
+}
+
+/// Where among `ids` the object whose rows the Appearance panel lists is (the first selected object, or the compound
+/// that draws it), which need not paint first. When `ids` hold the objects inside it instead, as with
+/// `target: "contents"`, the backmost of those in paint order counts.
+pub(crate) fn listed_at(s: &Session, ids: &[NodeId]) -> Option<usize> {
+    let (st, first) = (s.active()?, s.first_appearance_subject()?);
+    if let Some(at) = ids.iter().position(|id| *id == first.id) {
+        return Some(at);
+    }
+    ids.iter()
+        .enumerate()
+        .filter_map(|(at, id)| {
+            let path = st.doc.index_path(*id)?;
+            st.doc.ancestry_at(&path)?.contains(&first.id).then_some((path, at))
+        })
+        .min()
+        .map(|(_, at)| at)
+}
+
+/// Require a target of the first selected object when an aligned index is read from its stack.
+pub(crate) fn check_listed_anchor(s: &Session, ids: &[NodeId], required: bool) -> Result<()> {
+    if required && listed_at(s, ids).is_none() && !s.doc()?.selection.subjects().is_empty() {
+        return Err(EngineError::Other("the first selected appearance object must be a target or contain a target for an aligned edit".into()));
+    }
+    Ok(())
+}
+
 impl ItemTarget {
+    /// The Appearance panel's active item: row `index` of the first selected object's stack.
+    pub(crate) fn active(index: usize) -> Self {
+        ItemTarget::Item { index, explicit: false, aligned: true, listed: true }
+    }
+
+    /// Whether an explicit item is a row of the first selected object's stack.
+    pub(crate) fn explicit_listed(self) -> bool {
+        matches!(self, ItemTarget::Item { explicit: true, listed: true, .. })
+    }
+
     /// Returns the objects a fill or stroke edit changes: their own stacks when an item is
     /// targeted, else the painted leaves ([`paint_targets`]). With `target: "contents"`, plain
     /// groups and layers expand without promotion to their appearance owners.
@@ -397,6 +451,7 @@ impl ItemTarget {
         };
         let before = ids.len();
         ids.retain(|id| !skipped.contains(id));
+        check_listed_anchor(s, &ids, self.explicit_listed())?;
         // A contents edit already leaves hidden source paths out of `ids`, so `skipped` is checked on its own too.
         let skipped_any = ids.len() != before || !skipped.is_empty();
         Ok((ids, skipped_any))
@@ -432,11 +487,11 @@ impl ItemTarget {
             _ => None,
         };
         ids.iter().enumerate().map(move |(j, id)| {
-            let (ItemTarget::Item { index, explicit, .. }, Some((d, k, first))) = (self, anchor) else { return Some(self) };
+            let (ItemTarget::Item { index, explicit, listed, .. }, Some((d, k, first))) = (self, anchor) else { return Some(self) };
             match d.node(*id) {
                 Some(n) if j != k => {
                     let at = shared_stack(&first.appearance, &n.appearance).item_in(index, 1);
-                    Some(at.map_or(self, |index| ItemTarget::Item { index, explicit, aligned: true }))
+                    Some(at.map_or(self, |index| ItemTarget::Item { index, explicit, aligned: true, listed }))
                 }
                 _ => Some(self),
             }
@@ -453,26 +508,32 @@ impl ItemTarget {
     /// [`ItemTarget::per_target_of`], one target at a time (see [`ItemTarget::each_target`]).
     pub(crate) fn each_target_of<'a>(self, s: &'a Session, of: Option<NodeId>, ids: &'a [NodeId]) -> impl Iterator<Item = Option<ItemTarget>> + 'a {
         let reference = match self {
-            ItemTarget::Item { index, explicit: true, aligned: true } => s.active().map(|st| &st.doc).and_then(|d| Some((d, d.node(of?)?, index))),
+            ItemTarget::Item { index, explicit: true, aligned: true, listed } => {
+                s.active().map(|st| &st.doc).and_then(|d| Some((d, d.node(of?)?, index, listed)))
+            }
             _ => None,
         };
         let own = reference.is_none().then(|| self.each_target(s, ids));
-        let shared = reference.map(|(d, r, index)| {
+        let shared = reference.map(|(d, r, index, listed)| {
             ids.iter().map(move |id| {
                 let index = shared_stack(&r.appearance, &d.node(*id)?.appearance).item_in(index, 1)?;
-                Some(ItemTarget::Item { index, explicit: true, aligned: true })
+                Some(ItemTarget::Item { index, explicit: true, aligned: true, listed })
             })
         });
         own.into_iter().flatten().chain(shared.into_iter().flatten())
     }
 
     /// Where among `ids` (the targets, in paint order) the object whose stack this item is a row of
-    /// is: the first selected object (or the compound path holding it) for the active item, which
-    /// need not paint first; the first target otherwise, or when that object is not among them.
+    /// is: the first selected object (or the compound holding it) for a `listed` item, which need
+    /// not paint first ([`listed_at`]); the first target otherwise.
     pub(crate) fn anchor(self, s: &Session, ids: &[NodeId]) -> usize {
-        let ItemTarget::Item { explicit: false, .. } = self else { return 0 };
-        let Some(first) = s.first_appearance_subject() else { return 0 };
-        ids.iter().position(|id| *id == first.id).unwrap_or(0)
+        if matches!(self, ItemTarget::Item { listed: true, .. }) { listed_at(s, ids).unwrap_or(0) } else { 0 }
+    }
+
+    /// Where among `ids` the object whose effect list an effect command with params `p` indexes is: the one whose row
+    /// this item is, or for the objects' own effects the one `aligned` effects are in ([`aligned_anchor`]).
+    pub(crate) fn effect_anchor(self, s: &Session, p: &Value, ids: &[NodeId]) -> usize {
+        if self == ItemTarget::Top { aligned_anchor(s, p, ids) } else { self.anchor(s, ids) }
     }
 
     /// The item of `ap` a fill (`fill`) or stroke edit changes; `None` = the topmost one.
@@ -523,8 +584,8 @@ pub(crate) fn stacks_matched() -> u64 {
     STACKS_MATCHED.get()
 }
 
-/// Does `p` say its item and effect indices are rows of the first target's stack (`aligned`),
-/// which each other target edits where it has them (see [`ItemTarget::per_target`])?
+/// Does `p` say its item and effect indices are rows of one target's stack (`aligned`, see
+/// [`aligned_anchor`]), which each other target edits where it has them (see [`ItemTarget::per_target`])?
 pub(crate) fn aligned(p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "aligned", false, cmd)
 }
@@ -536,19 +597,19 @@ pub(crate) fn appearances_differ(d: &vectorcraft_doc::Document, ids: &[NodeId]) 
     aps.any(|a| a != first)
 }
 
-/// Indices `idx` of the first target's items (aligned with `aligned`) in each of `ids`: the first
-/// target's own, and in each other one the items equal to them there (see [`SharedStack`]), each
-/// index and each target on its own: an index a target doesn't share with the first is left out
-/// of that target (never taken as the same index there), whatever the other targets have. Not
-/// aligned, or one target: the same indices in each.
-pub(crate) fn items_per_target(d: &vectorcraft_doc::Document, ids: &[NodeId], idx: &[usize], aligned: bool) -> Vec<Vec<usize>> {
+/// Indices `idx` of the items of target `anchor` (a position in `ids`) in each of `ids`, with
+/// `aligned`: that target's own, and in each other one the items equal to them there (see
+/// [`SharedStack`]), each index and each target on its own: an index a target doesn't share with
+/// it is left out of that target (never taken as the same index there), whatever the other
+/// targets have. Not aligned, or one target: the same indices in each.
+pub(crate) fn items_per_target(d: &vectorcraft_doc::Document, ids: &[NodeId], idx: &[usize], aligned: bool, anchor: usize) -> Vec<Vec<usize>> {
     let aps: Option<Vec<&Appearance>> = ids.iter().map(|id| d.node(*id).map(|n| &*n.appearance)).collect();
     match aps.filter(|aps| aligned && aps.len() >= 2) {
         Some(aps) => aps
             .iter()
             .enumerate()
-            .map(|(k, ap)| match aps.first() {
-                Some(first) if k > 0 => {
+            .map(|(k, ap)| match aps.get(anchor) {
+                Some(first) if k != anchor => {
                     let sh = SharedStack::of(&[*first, *ap]);
                     idx.iter().filter_map(|i| sh.item_in(*i, 1)).collect()
                 }
@@ -560,24 +621,27 @@ pub(crate) fn items_per_target(d: &vectorcraft_doc::Document, ids: &[NodeId], id
 }
 
 /// The art of a graph design in a graph series whose stack the aligned rows of `p` (`aligned: true`) are rows of: the
-/// first of the [`appearance_targets`] when it is such art, which the edit leaves out ([`without_design_art`]). A
-/// command reads it after its own target checks.
-pub(crate) fn design_reference(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+/// first of the [`appearance_targets`], or the listed one ([`listed_at`]) for a selection edit, when it is such art.
+/// The edit leaves that art out ([`without_design_art`]). Without a design reference, the anchor must be among `ids`.
+pub(crate) fn design_reference(s: &Session, p: &Value, ids: &[NodeId], cmd: &str) -> Result<Option<NodeId>> {
     if !aligned(p, cmd)? {
         return Ok(None);
     }
-    let ids = appearance_targets(s, p)?;
+    let all = appearance_targets(s, p)?;
+    let listed = uses_listed_anchor(p);
     let d = &s.doc()?.doc;
-    Ok(ids.first().copied().filter(|id| super::graph::is_design_art(d, *id)))
+    let at = if listed { listed_at(s, &all) } else { Some(0) };
+    let of = at.and_then(|at| all.get(at)).copied().filter(|id| super::graph::is_design_art(d, *id));
+    check_listed_anchor(s, ids, listed && of.is_none())?;
+    Ok(of)
 }
 
-/// The [`design_reference`] of an edit aimed at `item`: none for the Appearance panel's active row, which is a row of the
-/// first selected object's stack.
-pub(crate) fn reference_of(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
-    if matches!(item, ItemTarget::Item { explicit: false, .. }) {
-        return Ok(None);
+/// The [`design_reference`] of an edit aimed at an explicit `item`.
+pub(crate) fn reference_of(s: &Session, p: &Value, ids: &[NodeId], item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
+    match item {
+        ItemTarget::Item { explicit: true, .. } => design_reference(s, p, ids, cmd),
+        _ => Ok(None),
     }
-    design_reference(s, p, cmd)
 }
 
 /// `ids` after `of` (see [`design_reference`]), when there is one.
@@ -586,11 +650,11 @@ pub(crate) fn with_reference(of: Option<NodeId>, ids: &[NodeId]) -> Vec<NodeId> 
 }
 
 /// [`items_per_target`] of `ids`, with the aligned rows `idx` taken from the stack of `of` (see [`design_reference`])
-/// when there is one: a row a target has no equal of is left out of that target.
-pub(crate) fn rows_per_target(d: &Document, of: Option<NodeId>, ids: &[NodeId], idx: &[usize], aligned: bool) -> Vec<Vec<usize>> {
+/// when there is one, else from that of target `anchor`: a row a target has no equal of is left out of that target.
+pub(crate) fn rows_per_target(d: &Document, of: Option<NodeId>, ids: &[NodeId], idx: &[usize], aligned: bool, anchor: usize) -> Vec<Vec<usize>> {
     match of {
-        Some(of) => items_per_target(d, &with_reference(Some(of), ids), idx, true).into_iter().skip(1).collect(),
-        None => items_per_target(d, ids, idx, aligned),
+        Some(of) => items_per_target(d, &with_reference(Some(of), ids), idx, true, 0).into_iter().skip(1).collect(),
+        None => items_per_target(d, ids, idx, aligned, anchor),
     }
 }
 
@@ -636,10 +700,11 @@ fn targets_from_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Ve
     Ok(ids)
 }
 
-/// The objects [`appearance_targets`] starts from: non-null `ids`/`id`, else the [`subject_roots`].
+/// The objects [`appearance_targets`] starts from: non-null `ids`/`id` in the order given, else the [`subject_roots`]
+/// in paint order.
 /// Implicit targets are refused while only type paths are selected.
 fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
-    if !["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if !names_objects(p) {
         // A selected type path takes a fill and a stroke (the paint and stroke commands), and its
         // type's own appearance stack is not what is selected.
         if s.doc()?.selection.is_type_paths() {
@@ -837,6 +902,7 @@ fn require_whole_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId
 fn require_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let ids = row_targets(s, p, cmd)?;
     if ids.is_empty() {
+        check_listed_anchor(s, &ids, uses_listed_anchor(p))?;
         return Err(bad(cmd, "select objects or give ids"));
     }
     Ok(ids)
@@ -965,10 +1031,11 @@ fn edit_items_writing_then(
     mut f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
     mut after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
 ) -> Result<Vec<NodeId>> {
+    check_listed_anchor(s, ids, item.explicit_listed() && of.is_none())?;
     let art = of.and_then(|of| s.doc().ok()?.doc.node(of).map(|n| n.appearance.clone()));
     let per = match (item, art) {
         // Checked even when the art is the only object given, which leaves `ids` empty.
-        (ItemTarget::Item { index, explicit: true, aligned: true }, Some(art)) => {
+        (ItemTarget::Item { index, explicit: true, aligned: true, .. }, Some(art)) => {
             item.resolve(&art, fill, cmd)?;
             let per = item.per_target_of(s, of, ids);
             if per.iter().all(Option::is_none) {
@@ -1050,13 +1117,14 @@ pub(crate) fn edits_stroke(s: &Session, p: &Value, item: ItemTarget, default: bo
     }
     let ItemTarget::Item { index, .. } = item else { return Ok(default) };
     let d = &s.doc()?.doc;
-    let holder = match reference_of(s, p, item, cmd)? {
+    let all = appearance_targets(s, p)?;
+    let holder = match reference_of(s, p, &all, item, cmd)? {
         Some(of) => Some(of),
         None => {
-            let all = appearance_targets(s, p)?;
             // The art of a graph design is left out, unless it is all there is: the item is then a row of that art.
             let kept = drop_design_art(d, all.clone());
             let ids = if kept.is_empty() { all } else { kept };
+            check_listed_anchor(s, &ids, item.explicit_listed())?;
             ids.get(item.anchor(s, &ids)).copied()
         }
     };
@@ -1139,18 +1207,13 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     let anchor = active.and_then(|a| ids.iter().position(|id| *id == a));
     let selected = match (s.appearance_item(), anchor) {
         (Some(index), Some(_)) if fill && p.get("ids").is_none() && p.get("id").is_none() && !targets_contents(p)? => {
-            ItemTarget::Item { index, explicit: false, aligned: true }.of_kind(s, true)
+            ItemTarget::active(index).of_kind(s, true)
         }
         _ => ItemTarget::Top,
     };
     let per: Vec<Option<usize>> = match (selected, anchor) {
         (ItemTarget::Item { index, .. }, Some(k)) => {
-            let mut order = ids.clone();
-            order.swap(0, k);
-            let mut per: Vec<Option<usize>> =
-                items_per_target(&s.doc()?.doc, &order, &[index], true).into_iter().map(|v| v.first().copied()).collect();
-            per.swap(0, k);
-            per
+            items_per_target(&s.doc()?.doc, &ids, &[index], true, k).into_iter().map(|v| v.first().copied()).collect()
         }
         _ => vec![None; ids.len()],
     };
@@ -1502,11 +1565,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
     let first = s.first_appearance_subject().and_then(|owner| ids.iter().position(|id| *id == owner.id));
     let active = match (s.appearance_item(), first) {
         (Some(index), Some(k)) if p.get("ids").is_none() && p.get("id").is_none() && !targets_contents(p)? => {
-            let mut from = ids.clone();
-            from.swap(0, k);
-            let mut rows = items_per_target(&before, &from, &[index], true);
-            rows.swap(0, k);
-            rows
+            items_per_target(&before, &ids, &[index], true, k)
         }
         _ => vec![Vec::new(); ids.len()],
     };
@@ -1585,16 +1644,11 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
-    let ids = row_targets(s, p, "appearance.setItem")?;
-    if ids.is_empty() {
-        return Err(bad("appearance.setItem", "select objects or give ids"));
-    }
+    let ids = require_targets(s, p, "appearance.setItem")?;
     check_part_rows(s, p, aligned(p, "appearance.setItem")?, "appearance.setItem")?;
-    // When every object comes out as it was (for example, when none has item `index`), the document
-    // and its undo history stay as they are.
+    // When every object comes out as it was, the document and its undo history stay as they are.
+    let per = edit_row_indices(s, p, &ids, &[idx], "appearance.setItem")?;
     let before = s.doc()?.doc.clone();
-    let of = design_reference(s, p, "appearance.setItem")?;
-    let per = rows_per_target(&before, of, &ids, &[idx], aligned(p, "appearance.setItem")?);
     super::overprint::edit_counted(s, "Appearance", |d| {
         let mut edited = Vec::new();
         // The targets that have the row: an aligned row leaves out the members of a graph's Axes or Legend group that
@@ -1697,16 +1751,29 @@ pub(super) fn item_indices(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     Ok(v)
 }
 
+/// Resolve the rows to edit, checking that an aligned index names a row in the anchor's stack.
+fn edit_row_indices(s: &Session, p: &Value, ids: &[NodeId], indices: &[usize], cmd: &str) -> Result<Vec<Vec<usize>>> {
+    let d = &s.doc()?.doc;
+    let of = design_reference(s, p, ids, cmd)?;
+    let aligned = aligned(p, cmd)?;
+    let anchor = aligned_anchor(s, p, ids);
+    if aligned && of.is_none() {
+        let node = ids.get(anchor).and_then(|id| d.node(*id));
+        if let Some(index) = indices.iter().find(|&&index| node.is_none_or(|n| index >= n.appearance.items.len())) {
+            return Err(bad(cmd, format!("no appearance item {index}")));
+        }
+    }
+    Ok(rows_per_target(d, of, ids, indices, aligned, anchor))
+}
+
 /// `appearance.removeItem`: removes fill/stroke `index`, or every one of `indices`, from the selected objects in one undo step.
 fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = item_indices(p, "appearance.removeItem")?;
     let ids = require_targets(s, p, "appearance.removeItem")?;
     check_part_rows(s, p, aligned(p, "appearance.removeItem")?, "appearance.removeItem")?;
-    // When no object has an item at any of the indices, the document and its undo history stay as
-    // they are.
+    // A literal index that no object has leaves the document and its undo history as they are.
+    let per = edit_row_indices(s, p, &ids, &idx, "appearance.removeItem")?;
     let before = s.doc()?.doc.clone();
-    let of = design_reference(s, p, "appearance.removeItem")?;
-    let per = rows_per_target(&before, of, &ids, &idx, aligned(p, "appearance.removeItem")?);
     super::overprint::edit_counted(s, "Remove Item", |d| {
         // The targets that had a row to remove, as in `set_item`.
         let mut reached = Vec::new();
@@ -1755,14 +1822,18 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
     let mut active_at = None;
     // Aligned rows of a mixed selection are copied right above themselves in each object. Aligned rows of objects whose
     // stacks are the same, and rows of a graph design's art, which is left out, go to `to` as in one stack.
-    let of = design_reference(s, p, C)?;
-    if aligned(p, C)? && to.is_some() && appearances_differ(&s.doc()?.doc, &with_reference(of, &ids)) {
-        return Err(bad(C, "`to` takes the rows of one object's stack, not aligned rows"));
-    }
-    let before = s.doc()?.doc.clone();
     // With `to`, aligned rows are rows of stacks that are all the same (the art's too), so each target takes the same
     // indices, each of which must exist.
-    let per = if to.is_some() { vec![idx.clone(); ids.len()] } else { rows_per_target(&before, of, &ids, &idx, aligned(p, C)?) };
+    let per = if to.is_some() {
+        let of = design_reference(s, p, &ids, C)?;
+        if aligned(p, C)? && appearances_differ(&s.doc()?.doc, &with_reference(of, &ids)) {
+            return Err(bad(C, "`to` takes the rows of one object's stack, not aligned rows"));
+        }
+        vec![idx.clone(); ids.len()]
+    } else {
+        edit_row_indices(s, p, &ids, &idx, C)?
+    };
+    let before = s.doc()?.doc.clone();
     s.edit("Duplicate Item", |d, _| {
         let mut any = false;
         // Copies that became the topmost visible row of their kind: the series stores their paint even when the object
@@ -1881,7 +1952,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "select objects or give ids"));
         }
         // The Contents row's place counts the rows below it, which isn't one place in several different stacks either.
-        if aligned && appearances_differ(&s.doc()?.doc, &with_reference(design_reference(s, p, C)?, &ids)) {
+        if aligned && appearances_differ(&s.doc()?.doc, &with_reference(design_reference(s, p, &ids, C)?, &ids)) {
             return Err(bad(C, "rows of objects whose appearances differ can't be reordered together"));
         }
         return move_contents(s, &ids, to);
@@ -1889,7 +1960,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = require_targets(s, p, C)?;
     check_part_rows(s, p, aligned, C)?;
     // Where an aligned row would go in each of several different stacks isn't one place.
-    if aligned && appearances_differ(&s.doc()?.doc, &with_reference(design_reference(s, p, C)?, &ids)) {
+    if aligned && appearances_differ(&s.doc()?.doc, &with_reference(design_reference(s, p, &ids, C)?, &ids)) {
         return Err(bad(C, "rows of objects whose appearances differ can't be reordered together"));
     }
     if p.get("indices").is_some() {

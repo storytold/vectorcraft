@@ -286,6 +286,24 @@ fn contrast_uses_a_groups_top_fill_when_the_active_compound_row_is_missing() {
     assert_eq!(measured["ratio"], expected["ratio"]);
 }
 
+/// With a fill row active, a selected group without fills of its own counts with its contents' colors: beside an active
+/// row of no paint they differ from it.
+#[test]
+fn contrast_reads_the_contents_of_a_group_without_rows_beside_an_active_row() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let (first, a, b) = (rect(&mut s, 10.0), rect(&mut s, 120.0), rect(&mut s, 145.0));
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [first.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [a.0, b.0]}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [first.0, group]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    s.fill_active = true;
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+}
+
 /// With a selected path of a compound, "below" is the art under the whole compound, not the compound's
 /// own fill.
 #[test]

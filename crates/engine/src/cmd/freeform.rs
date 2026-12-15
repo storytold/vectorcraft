@@ -298,7 +298,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         }
         return Ok(result);
     }
-    let of = super::appearance::reference_of(s, p, item, cmd)?;
+    let of = super::appearance::reference_of(s, p, &ids, item, cmd)?;
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
     edit_items(s, &ids, item, of, cmd, "Gradient", !stroke, |n, index| {
         if index.is_none()

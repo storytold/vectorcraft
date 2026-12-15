@@ -1532,8 +1532,11 @@ design art is selected or given), `threeD.mapGraphic`,
 `paint.setGradientGeom` and `object.setOverprint` leave the art out without an error. When all their objects are design art,
 `paint.editGradient`, `paint.swap`, `paint.default`, `paint.invert`, `paint.complement` and `stroke.set` also leave
 the paint and stroke weight for new art and the remembered colors as they are. When the first selected object is design art, the commands
-do not use the Appearance panel's active row. When the first object given is design art, rows and effects given with
-`aligned: true` are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
+do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
+`ids`, or without `ids` of the first selected object (for a member of a compound path or compound shape, the compound),
+which the Appearance panel lists, wherever that object paints. Without `ids` or `id`, an aligned edit is an error if
+the listed object neither is nor contains a target. An aligned effect index absent from the reference list is an error.
+When that object is design art, they are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
 `transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
 move or remove an effect, `paint.setFill`, `paint.setStroke`, `paint.invert`, `paint.complement`, `paint.lastColor` and
 `paint.lastGradient` with an `item`, `stroke.set`, `stroke.setAdvanced`, `paint.editGradient`, `paint.setGradientGeom` and the `paint.freeform.*` commands

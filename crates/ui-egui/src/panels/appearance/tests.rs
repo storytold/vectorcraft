@@ -1032,6 +1032,63 @@ fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
     }
 }
 
+/// The fills of `id` as hex colors, bottom first.
+fn fill_colors(app: &VectorcraftApp, id: u64) -> Vec<String> {
+    let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+    n.appearance.items.iter().filter(|it| it.is_fill()).filter_map(|it| it.paint().color().map(|c| c.to_hex())).collect()
+}
+
+/// Two objects, the upper one selected first: the panel lists its rows, and a row's eye, Duplicate and Delete change that
+/// row and the equal one of the object below, plain objects and compound members alike.
+#[test]
+fn row_edits_follow_the_listed_object_when_it_paints_above_the_others() {
+    for compound in [false, true] {
+        let mut app = app_with_a_selected_rectangle();
+        let mut objects = Vec::new();
+        for (x, fills) in [(0, &["#ff0000", "#0000ff"][..]), (50, &["#0000ff"][..])] {
+            let mut rect = |x: i32| app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+            let (member, other) = (rect(x), rect(x + 15));
+            let owner = if compound {
+                app.run("select.set", json!({"ids": [member, other]})).unwrap();
+                app.run("object.compoundShape.make", json!({})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                member
+            };
+            app.run("appearance.clear", json!({"ids": [owner]})).unwrap();
+            app.run("appearance.removeItem", json!({"ids": [owner], "indices": [0, 1]})).unwrap();
+            for (index, color) in fills.iter().enumerate() {
+                app.run("appearance.addFill", json!({"ids": [owner]})).unwrap();
+                app.run("appearance.setItem", json!({"ids": [owner], "index": index, "color": color})).unwrap();
+            }
+            objects.push((member, owner));
+        }
+        let [(below, below_owner), (above, above_owner)] = objects[..] else { panic!("two objects") };
+        app.run("select.set", json!({"ids": [above, below]})).unwrap();
+        assert_eq!(node(&app).id.0, above_owner, "the panel lists the object selected first");
+        let visible = |app: &VectorcraftApp, id: u64| {
+            let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+            n.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::visible).collect::<Vec<_>>()
+        };
+
+        toggle_eye(&mut app, RowKey::Item(0), false);
+        assert_eq!((visible(&app, below_owner), visible(&app, above_owner)), (vec![true, false], vec![false]), "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        duplicate_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000", "#0000ff", "#0000ff"], "compound: {compound}");
+        assert_eq!(fill_colors(&app, above_owner), ["#0000ff", "#0000ff"], "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        delete_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000"], "compound: {compound}");
+        assert!(fill_colors(&app, above_owner).is_empty(), "compound: {compound}");
+    }
+}
+
 /// The effects of the selected objects, by object.
 fn effects_of_selection(app: &VectorcraftApp) -> Vec<Vec<Effect>> {
     let st = app.session.active().unwrap();

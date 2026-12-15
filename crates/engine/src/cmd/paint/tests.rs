@@ -337,7 +337,7 @@ fn an_active_row_matches_only_the_targets_read() {
     assert!((s.proxy_opacity(false).unwrap() - 0.4).abs() < 1e-6, "the first object's fill opacity");
     assert!(stacks_matched() - before <= 1, "proxy_opacity matched {} stacks for {} targets", stacks_matched() - before, ids.len());
 
-    let row = ItemTarget::Item { index: fill, explicit: false, aligned: true };
+    let row = ItemTarget::active(fill);
     let before = stacks_matched();
     assert_eq!(first_edited(&s, row, None, &ids), Some((ids[0], row)));
     assert!(stacks_matched() - before <= 1, "first_edited matched {} stacks for {} targets", stacks_matched() - before, ids.len());
