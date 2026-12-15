@@ -256,7 +256,7 @@ impl Studio {
         let style = self.features.style.label().replace(' ', "");
         let request = PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext]);
         if app.files_host().files().browser_saves() {
-            let bytes = export(&letters, &self.family, &self.pairs, ext)?;
+            let bytes = vectorcraft_engine::font_export::export_for_session(&app.session, &letters, &self.family, &self.pairs, ext)?;
             file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});

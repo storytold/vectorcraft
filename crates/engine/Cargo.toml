@@ -31,7 +31,6 @@ harfrust = { workspace = true }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }
