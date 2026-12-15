@@ -697,6 +697,14 @@ impl DrawRequest {
         let command =
             str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
         let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+        // The shape command's own params are checked as running it checks them (unknown keys, its
+        // schema and `select`), so a malformed one is refused before pending typing is kept.
+        let spec = crate::cmd::find_command(&command).ok_or_else(|| crate::cmd::params::unknown_command(&command))?;
+        if !s.replaying() {
+            s.check_params(&command, &params)?;
+        }
+        crate::schemas::check(spec, &params, s.replaying())?;
+        switch_or(&params, "select", true, &command)?;
         let g = grid_of(&s.doc()?.doc);
         let plane = plane_param(&g, p, C)?;
         let snap = switch_or(p, "snap", g.snap, C)?;
