@@ -642,8 +642,9 @@ impl CanvasTool for SessionTool<'_> {
                 !presenting && (self.send_key(EngineKey::Enter, held) || self.enter(held))
             }
             ToolKey::Cancel => {
-                // In Presentation Mode Escape leaves the mode: the tool takes none.
-                if self.app().ui.screen_mode == 3 {
+                // In Presentation Mode Escape leaves the mode, and an open popup whose field gave up the focus closes: the
+                // tool takes none.
+                if self.app().ui.screen_mode == 3 || self.app().dialog_has_keys() {
                     return false;
                 }
                 // Escape drops Rearrange waiting for its click.
@@ -749,7 +750,7 @@ impl CanvasTool for SessionTool<'_> {
 
 /// Whether the canvas `canvas` has the keys: nothing has the focus or the canvas itself has it (after a click on it),
 /// and the menu bar is neither focused nor open.
-fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
+pub(crate) fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
     app.ui_ctx.as_ref().is_some_and(|ctx| {
         ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
     })
