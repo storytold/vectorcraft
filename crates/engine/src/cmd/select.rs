@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Attribute",
             ["Select", "Same"],
             None,
-            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke `item` (default: the Appearance panel's active item), else its first effect, else its topmost fill (compound paths as select.same.fillColor, but inside an isolated one the panel's active item is compared with the compound path that draws each member)",
+            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke at the chosen item, else its first effect, else its topmost fill. In isolation within a compound path, the active item matches the appearance that draws each member, and an explicit `item` matches the member's own stack. In isolation within a compound shape, both kinds of item match the appearance that draws each member. Outside isolation, compound paths match as in select.same.fillColor",
             has_selection,
             same_attribute
         ),
@@ -1521,11 +1521,15 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let item = explicit.or(s.appearance_item());
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
-    // A row, given or active, is one of the stack the Appearance panel lists, but inside an isolated compound path a
-    // given one is the member's own.
-    let listed = if item.is_some() && (!members || explicit.is_none()) { super::appearance::selected_appearance_owner(st, refn) } else { refn };
-    let row = item.and_then(|i| listed.appearance.items.get(i));
-    let match_owner = members && row.is_some() && listed.id != refn.id;
+    // A row, given or active, comes from the stack the Appearance panel lists, including a selected type path's own stack.
+    // Inside an isolated compound path, a given row is the member's own.
+    let listed = if item.is_some() && (!members || explicit.is_none()) { s.appearance_subject(refn.id).unwrap_or(refn) } else { refn };
+    let row = item.and_then(|i| match &listed.kind {
+        NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
+        _ => listed.appearance.items.get(i),
+    });
+    let match_owner =
+        row.is_some() && listed.id != refn.id && st.isolation.and_then(|id| st.doc.ancestry(id)).is_some_and(|a| a.contains(&listed.id));
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),

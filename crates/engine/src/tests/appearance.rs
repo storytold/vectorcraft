@@ -202,6 +202,53 @@ fn isolated_compound_select_same_uses_the_displayed_active_fill() {
 }
 
 #[test]
+fn isolated_compound_shape_select_same_uses_the_displayed_fill() {
+    const C: &str = "select.same.appearanceAttribute";
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    for id in [a, b] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": "#0000ff"}));
+    }
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.setItem", json!({"ids": [compound], "index": 0, "color": "#ff0000"}));
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    assert_eq!(*fill_paint(&node(&s, NodeId(compound)), 0), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+    for id in [a, b] {
+        assert_eq!(*fill_paint(&node(&s, id), 0), Paint::solid(Color::from_hex("#0000ff").unwrap()));
+    }
+    for (active, params) in [(json!(0), json!({})), (json!(null), json!({"item": 0}))] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, C, params);
+        assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+    }
+}
+
+#[test]
+fn isolated_compound_shape_select_same_uses_the_type_paths_fill() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 160, "height": 120}}));
+    let text = text["id"].as_u64().unwrap();
+    let (red, blue) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [text, red.0, blue.0]}));
+    let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.setItem", json!({"ids": [compound], "index": 0, "color": "#0000ff"}));
+    run(&mut s, "object.isolate", json!({"id": compound}));
+    run(&mut s, "select.typePath", json!({"ids": [text]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    for (active, params) in [(json!(0), json!({})), (json!(null), json!({"item": 0}))] {
+        run(&mut s, "select.typePath", json!({"ids": [text]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, "select.same.appearanceAttribute", params);
+        assert_eq!(s.doc().unwrap().selection.objects, [red]);
+    }
+}
+
+#[test]
 fn compound_appearance_can_reorder_effects_for_selected_members() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
