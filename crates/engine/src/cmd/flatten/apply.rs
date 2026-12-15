@@ -107,9 +107,9 @@ struct Raster {
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
-/// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined,
-/// or when an image can't be encoded.
-pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
+/// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined and
+/// the object reaches an output region (or `regions` is `None`), or when an image can't be encoded.
+pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Geometry effects first: what is left on the art are raster effects.
@@ -126,7 +126,8 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         .iter()
         .map(|n| {
             let plain = sc.plain(n);
-            (plain, sc.outline_error.take())
+            let error = sc.outline_error.take().filter(|_| !outside_output(&sc.doc, &plain, regions));
+            (plain, error)
         })
         .unzip();
     sc.prepare_patterns();
@@ -242,8 +243,13 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             });
         }
     }
-    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
+    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, regions)).collect();
     Ok(out)
+}
+
+/// Whether the object's painted bounds miss every output region.
+fn outside_output(doc: &Document, n: &Node, regions: Option<&[Rect]>) -> bool {
+    regions.is_some_and(|rs| vectorcraft_render::painted_bounds(doc, n).is_none_or(|b| rs.iter().all(|r| b.intersect(*r).area() == 0.0)))
 }
 
 /// What the outline and overprint options do to one object without transparency, found in one
@@ -252,6 +258,8 @@ pub(super) struct Kept {
     pub(super) id: NodeId,
     /// Whether the options change it.
     pub(super) changes: bool,
+    /// A failed stroke outline can be left in this object because it is outside the output.
+    off_page: bool,
     /// The type the text option outlines and the stroked paths the stroke option outlines, those
     /// that show and are not pieces of a compound path: what the Flattener Preview highlights.
     pub(super) shown_text: Vec<NodeId>,
@@ -286,10 +294,11 @@ struct At {
 
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
-    fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
-        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![] };
+    fn of(d: &Document, root: NodeId, o: &FlattenOptions, regions: Option<&[Rect]>) -> Kept {
+        let mut k = Kept { id: root, changes: false, off_page: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![] };
         if let Some(n) = d.node(root) {
             k.visit(n, o, At { shown: true, leaf: true, holder: None });
+            k.off_page = o.strokes_to_outlines && !k.steps.is_empty() && outside_output(d, n, regions);
         }
         k
     }
@@ -1157,7 +1166,7 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Whole-document flattening with the gradient warning restricted to output pages.
+/// Whole-document flattening with outline failures and the gradient warning restricted to output pages.
 pub(crate) fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
     let (flat, gradients) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
@@ -1198,7 +1207,7 @@ pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat, gradients))
 }
 
-/// Like whole-document flattening, but report only gradient rasters intersecting an output page.
+/// Whole-document flattening with outline failures and gradient raster reporting limited to output pages.
 pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
     let mut gradients = false;
     let flat = flatten_expanded_with(doc, o, &mut gradients, Some(regions))?;
@@ -1222,7 +1231,7 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
-    let plan = plan(&d, &roots, o, true)?;
+    let plan = plan(&d, &roots, o, true, regions)?;
     *gradients = plan.flat.iter().filter_map(|f| f.area.as_ref()).flat_map(|a| &a.gradients).any(|path| {
         regions.is_none_or(|rs| {
             rs.iter().any(|r| {
@@ -1656,8 +1665,8 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
                 match try_outline_strokes_with_retry(d, brushes, l) {
                     Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
-                    Err(error) if d.is_visible(l.id) => return Err(error),
-                    // A hidden shape that cannot be outlined keeps its strokes.
+                    Err(error) if d.is_visible(l.id) && !k.off_page => return Err(error),
+                    // A shape hidden or outside the output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
                 }
             }
@@ -2319,7 +2328,7 @@ mod tests {
                 preserve_overprints: bits & 4 != 0,
                 ..FlattenOptions::default()
             };
-            let p = plan(&doc, &roots, &o, true).unwrap();
+            let p = plan(&doc, &roots, &o, true, None).unwrap();
             assert!(p.flat.is_empty(), "{o:?}");
             // In the order the plan's groups come in.
             let kept = p.kept.clone();
@@ -2377,21 +2386,21 @@ mod tests {
         s.execute("transparency.set", &json!({"ids": [t.0], "opacity": 50})).unwrap();
         let o = FlattenOptions { no_transparency: Some(Default::default()), clip_complex_regions: true, ..FlattenOptions::default() };
         let doc = &s.doc().unwrap().doc;
-        let long = plan(doc, &[d, a, t], &o, false).unwrap();
+        let long = plan(doc, &[d, a, t], &o, false, None).unwrap();
         assert!(long.kept.is_empty(), "{:?}", long.kept);
         assert_eq!(long.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![d, a, t]]);
         // Short, the image has 300 ppi pixels: D stays.
         let short = rect(&mut s, 95.0, 40.0);
         s.execute("transparency.set", &json!({"ids": [short.0], "opacity": 50})).unwrap();
         let doc = &s.doc().unwrap().doc;
-        assert_eq!(plan(doc, &[d, a, short], &o, false).unwrap().kept, vec![d]);
+        assert_eq!(plan(doc, &[d, a, short], &o, false, None).unwrap().kept, vec![d]);
         // 100,000 pt long, its pixels are over 3 pt wide: art 3 pt away, whose reach doesn't touch
         // A's, joins too.
         let far = rect(&mut s, 40.0, 17.0);
         let longer = rect(&mut s, 95.0, 100_000.0);
         s.execute("transparency.set", &json!({"ids": [longer.0], "opacity": 50})).unwrap();
         let doc = &s.doc().unwrap().doc;
-        let p = plan(doc, &[far, a, longer], &o, false).unwrap();
+        let p = plan(doc, &[far, a, longer], &o, false, None).unwrap();
         assert!(p.kept.is_empty(), "{:?}", p.kept);
         assert_eq!(p.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![far, a, longer]]);
     }

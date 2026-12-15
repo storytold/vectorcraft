@@ -103,9 +103,10 @@ impl Written {
 /// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, as on the
 /// canvas: the line (width profile, dashes, caps, joins) united with the arrowheads, and kept
 /// inside or outside a closed path for inside or outside alignment. Brushes are not drawn.
-/// If cleaning the body or an arrowhead fails, unite the parts that could be cleaned; if uniting
-/// the body with the arrowheads fails, return the body alone. A failed alignment leaves an empty
-/// outline. [`try_outline_region`] reports these failures instead.
+/// Clean the body and each arrowhead as separate parts, then unite the parts that could be cleaned.
+/// If a piece of the body cannot be cleaned in the fallback, drop the entire body. If uniting the
+/// body with the arrowheads fails, return the body alone. A failed alignment leaves an empty outline.
+/// [`try_outline_region`] reports these failures instead.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
     outline(path, rule, st, true).unwrap_or_default()
 }

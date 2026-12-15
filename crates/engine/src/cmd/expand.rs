@@ -84,7 +84,7 @@ pub fn has_appearance(s: &Session) -> bool {
     roots.iter().filter_map(|r| st.doc.node(*r)).any(|n| super::effectcmd::expandable_except(n, &kept))
 }
 
-/// What `object.expand` fails with when it changes nothing.
+/// The error when `object.expand` changes nothing and no stroke was too complex to outline.
 pub const NOTHING_TO_EXPAND: &str = "Expand: nothing to expand";
 
 /// Why `object.expand` refuses the selection whatever its art holds: an object of a dynamic symbol instance's art is
@@ -1399,7 +1399,9 @@ fn prepared(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node) ->
     Some(t)
 }
 
-/// The opacity masks of `n` and of everything in it [`prepared`].
+/// Prepare the opacity masks of `n` and of everything in it ([`prepared`]).
+/// Returns `None` when a stroke in a mask cannot be outlined. Earlier masks are already
+/// prepared, and the caller drops the copy.
 fn prepare_masks(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Option<()> {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         m.art = Arc::new(prepared(d, brushes, &m.art)?);

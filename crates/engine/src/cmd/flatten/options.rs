@@ -191,7 +191,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
-    let plan = plan(&src, &roots, &o, true)?;
+    let plan = plan(&src, &roots, &o, true, None)?;
     let warning = crate::cmd::rasterfx::undecoded_warning(failed);
     let options = serde_json::to_value(&o).unwrap_or_default();
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {

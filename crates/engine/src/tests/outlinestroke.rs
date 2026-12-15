@@ -519,6 +519,25 @@ fn translucent_rectangle(s: &mut Session) -> u64 {
     id
 }
 
+#[test]
+fn flatten_transparency_reports_a_complex_stroke_only_on_its_output_page() {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    let (mut s, id) = filled_path_with_complex_stroke();
+    translucent_rectangle(&mut s);
+    let rectangle_page = Rect::new(90.0, 90.0, 150.0, 150.0);
+    let complex_page = Rect::new(-20.0, -20.0, 20.0, 20.0);
+    for (opacity, strokes_to_outlines) in [(50, false), (100, true)] {
+        s.execute("transparency.set", &json!({"ids": [id.0], "opacity": opacity})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+
+        assert!(flatten_expanded_noting_in(doc, &options, &[rectangle_page]).unwrap().0.is_some());
+        let error = flatten_expanded_noting_in(doc, &options, &[complex_page]).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+}
+
 /// Flatten Transparency replaces the translucent rectangle and keeps the disjoint opaque path
 /// with its too-complex stroke intact.
 #[test]
