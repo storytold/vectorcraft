@@ -91,6 +91,16 @@ impl Session {
 
     /// Execute a command by id. This is THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        self.execute_with_preview(id, params, None)
+    }
+
+    /// Execute `file.print` with the artwork and layout from a confirmed Print dialog preview.
+    /// The params still describe the job in the command journal and control its output format and delivery.
+    pub fn execute_print_preview(&mut self, params: &Value, preview: &cmd::print::PreviewArtwork) -> Result<Value> {
+        self.execute_with_preview("file.print", params, Some(preview))
+    }
+
+    fn execute_with_preview(&mut self, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
         // installed before a plug-in command, its own commands included, and before a command that
         // may edit, as they would have been before the window showed; a step of a batch waits for
@@ -109,7 +119,7 @@ impl Session {
         // anything else that gives null where a value is optional is refused.
         let r = self.revealing(|s| {
             let saved = s.replaying;
-            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params))
+            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, preview))
         });
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
@@ -141,7 +151,7 @@ impl Session {
         }
     }
 
-    fn execute_unwatched(&mut self, id: &str, params: &Value) -> Result<Value> {
+    fn execute_unwatched(&mut self, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
         if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
@@ -173,12 +183,11 @@ impl Session {
         let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
+        let execute = |s: &mut Session| s.execute_spec(spec, id, params, preview);
         let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| {
-                if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            })
+            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
         } else {
-            self.execute_spec(spec, id, params)
+            execute(self)
         };
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
@@ -195,7 +204,7 @@ impl Session {
         r
     }
 
-    fn execute_spec(&mut self, spec: &'static CommandSpec, id: &str, params: &Value) -> Result<Value> {
+    fn execute_spec(&mut self, spec: &'static CommandSpec, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
@@ -298,7 +307,7 @@ impl Session {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
-            let r = cmd::run_spec(s, spec, run_params);
+            let r = if preview.is_some() { cmd::print::print_with_art(s, run_params, preview) } else { cmd::run_spec(s, spec, run_params) };
             if r.is_err()
                 && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)

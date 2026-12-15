@@ -2169,14 +2169,25 @@ PDF/X-4, where an image in the output intent's profile is DeviceCMYK): a CMYK JP
 resampled and compressed again (CMYK JPEG or ZIP). `output.conversion` converts them like CMYK colours: `destination`
 to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
+The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
+visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
+desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another
+drawing or pressing OK cancels the check. The dialog waits for the canceled check to end before starting another. The web checks the
+document in line without a background job and shows the result on the next frame.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
-mark, LF line endings), and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
-downloads the file under that name. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or
-PDF preset editor to `path` and returns `{path, bytes}`. It uses the Summary the section last drew for the same fields,
-document, saved PDF and flattener presets, loaded color profiles and available fonts, and computes the settings only
-when there is none. No such dialog open, a `path` that is missing, empty
-or not a string, a path outside the automation write roots and settings that
-`document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does not change.
+mark, LF line endings) once that check ends, and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
+downloads the file under that name. The button writes nothing when a frame or an automation request leaves an option
+changed before the check ends (even when a later one restores it), when a command changes a saved PDF or flattener
+preset or activates another drawing before then, when the document then has other content than at the press, or when the
+check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or PDF preset editor to `path`
+and returns `{path, bytes}`. It reuses the last finished check when the fields, document, saved PDF and flattener presets,
+loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
+matching check that is still running, and computes the settings and runs its own check if there is no match. It checks
+again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. A check canceled
+while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two
+checks never run at once. No such dialog open, a `path` that is missing, empty or not a string, a path outside the automation write roots and
+settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
+not change.
 `thumbnails: true` embeds each page drawn small (106 px on its long side, without the layers the page leaves out) as
 its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
@@ -3448,7 +3459,7 @@ end a table cell or make a link, an image or HTML. A reference larger than 1 MiB
 ## Checking scripts written for the reference app
 
 `script.check {path? | data? | dataBase64?, name?, includes?}` reads a script written for the reference app
-(`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. For `path`, `data`, `dataBase64`,
+(`.js`, `.mjs`, `.jsx`, `.jsxinc`, or a compiled `.jsxbin`) and reports what it uses. For `path`, `data`, `dataBase64`,
 `name` and `includes`, omit unused keys. A supplied `path`, `data`, `dataBase64` or `name`
 must be a string, and a supplied `includes` must be true or false. Explicit null values are rejected. A value of the wrong type (such as
 `"includes": "true"` or `"includes": 1`) is an error that names the key, given before any file is read.
@@ -3528,7 +3539,7 @@ paths for them, keeps 1,000 entries in each list, follows at most 1,000 variable
 that hold File objects (`truncated` is true when an entry or a variable was left out), and cuts the text it echoes
 from the script to 120 characters.
 
-File › Scripts › Check Script… picks a `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report, and File › Open and
+File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
 the control channel, `ui.checkScript {path? | data? | dataBase64?, name?}` does the same, and with a path it checks
 the included files too.
@@ -6596,6 +6607,9 @@ the window's edge.
 
 `window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
 Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+When `toolbar.addTool`, `toolbar.removeTool` or `toolbar.reset` changes the Tools panel's toolbar, it closes each open
+strip whose first tool no longer starts a group. A command that leaves the toolbar as it was keeps every strip open.
+The status bar reports when the command closes a tool strip.
 
 ## Tool icons
 
@@ -7133,7 +7147,9 @@ already walks Image Trace. Short agent entry points:
   `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
   `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
   reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
-  the instance's id it reports the instance. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
+  the instance's id it reports the instance. The Transparency panel shows and edits that object's opacity and blend
+  mode, and the Control bar's Opacity field shows and edits its opacity, both through `transparency.set`, leaving the
+  instance's own values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
   `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
