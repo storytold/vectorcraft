@@ -37,7 +37,7 @@ use super::first_selected;
 use crate::VectorcraftApp;
 use crate::caches::PixelAligned;
 use crate::canvas::rulers::{general_lengths, general_rulers};
-use crate::edits::{EditPath, apply_edits, apply_event, end_preview};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
 use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
@@ -540,11 +540,9 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     use craft::ui::runtime::focus::{self, FocusTarget};
     let focused = focus && focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id));
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    let mut apply = |app: &mut VectorcraftApp, v: &Option<f64>, live| {
+    let mut apply = |app: &mut VectorcraftApp, a: f64, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
-        if let Some(a) = *v
-            && (a != angle || app.session.in_interaction())
-        {
+        if a != angle || app.session.in_interaction() {
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
             if let Some(st) = app.session.active()
@@ -565,7 +563,22 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
         {
             continue;
         }
-        apply_event(app, event, &EditPath::Preview, &mut apply);
+        let cleared_own = matches!(event, EditEvent::Update { id, value: None, .. }
+            if app.edit_previews.get(id).is_some_and(|preview| crate::edits::is_open(preview, app)));
+        apply_number_event(app, event, &mut apply);
+        if cleared_own
+            && let Some(st) = app.session.active()
+            && let Some(target) = app.ui.transform_panel.rotate_edit_target.as_mut()
+            && target.field == out.edit.response.id
+        {
+            // Keep this draft across its own rollback, while outside edits still change its target.
+            target.revision = (st.uid, st.revision);
+            target.interaction_id = None;
+            app.ui.transform_panel.rotate_preview_left = None;
+        }
+    }
+    if !app.session.in_interaction() {
+        app.ui.transform_panel.rotate_preview_left = None;
     }
     focused
 }
@@ -582,15 +595,13 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
         ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
     };
     let shown = app.selection_box().map(|_| 0.0);
-    let Some(out) = angle_field(ui, label, icon, shown, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, None) else { return };
+    let Some(mut out) = angle_field(ui, label, icon, shown, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, None) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
-        if let Some(a) = *v
-            && a != 0.0
-        {
-            let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
-        }
+    // Zero clears the field's own preview just as a blank value does. Other gestures keep their previews.
+    out.edit.events = out.edit.events.map(|value| value.filter(|angle| *angle != 0.0));
+    apply_number(app, &out.edit, |app, a, live| {
+        let origin = gesture_origin(app);
+        live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
     });
 }
 
