@@ -692,6 +692,13 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
     Ok(())
 }
 
+pub(crate) fn normalized_weight(weight: u16) -> F2Dot14 {
+    let axis_range = 500;
+    let offset = i32::from(weight) - 400;
+    let fixed = (offset * 65536 + axis_range / 2) / axis_range;
+    F2Dot14::from_bits(((fixed + 2) >> 2) as i16)
+}
+
 fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
     let plan = &letters.plan;
     if cff {
@@ -772,29 +779,26 @@ fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters
             } else {
                 Vec::new()
             };
+            let heavy_peak = normalized_weight(900);
+            let mut heavy_bounds = None;
             if let Some(middle) = plan.intermediate_masters.get(ch) {
-                let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
-                let normalized = |weight: u16| f32::from(weight - 400) / 500.;
-                for ((range, (&weight, &master)), outline) in weights.windows(3).zip(middle.iter()).zip(compiled.iter().skip(1)) {
-                    let (start, end) = (normalized(range[0]), normalized(range[2]));
-                    let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
-                    let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
-                    let mut correction = Vec::with_capacity(delta.len());
-                    for (heavy, middle) in delta.iter().zip(&middle_delta) {
-                        let limit = "The intermediate weight change exceeds the font coordinate limit.";
-                        let x = i32::from(middle.x) - (f32::from(heavy.x) * peak + 0.5).floor() as i32;
-                        let y = i32::from(middle.y) - (f32::from(heavy.y) * peak + 0.5).floor() as i32;
-                        correction.push(GlyphDelta::required(i16::try_from(x).map_err(|_| limit)?, i16::try_from(y).map_err(|_| limit)?));
-                    }
-                    let mut region = tents(0, peak);
-                    region[0] = Tent::new(F2Dot14::from_f32(peak), Some((F2Dot14::from_f32(start), F2Dot14::from_f32(end))));
-                    tuples.extend(combined_axes(&region, &base, &middle_delta, Some((&delta, peak)), plan));
-                    tuples.push(GlyphDeltas::new(region, correction));
+                let mut start = normalized_weight(400);
+                let end_weights = middle.keys().copied().skip(1).chain([900]);
+                for (((&weight, &master), end_weight), outline) in middle.iter().zip(end_weights).zip(compiled.iter().skip(1)) {
+                    let peak = normalized_weight(weight);
+                    let mut region = tents(0, 0.);
+                    region[0] = Tent::new(peak, Some((start, normalized_weight(end_weight))));
+                    let master_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
+                    tuples.extend(combined_axes(&region, &base, &master_delta, plan));
+                    tuples.push(GlyphDeltas::new(region, master_delta));
+                    start = peak;
                 }
+                heavy_bounds = Some((start, heavy_peak));
             }
-            let region = tents(0, 1.);
-            tuples.extend(combined_axes(&region, &base, &delta, None, plan));
-            tuples.push(GlyphDeltas::new(region, delta));
+            let mut heavy_region = tents(0, 0.);
+            heavy_region[0] = Tent::new(heavy_peak, heavy_bounds);
+            tuples.extend(combined_axes(&heavy_region, &base, &delta, plan));
+            tuples.push(GlyphDeltas::new(heavy_region, delta));
         }
         if plan.width_axis || plan.slant_axis {
             let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
@@ -824,37 +828,31 @@ fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<Gl
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }
 
-fn combined_axes(region: &[Tent], base: &[GlyphDelta], master: &[GlyphDelta], heavy: Option<(&[GlyphDelta], f32)>, plan: &Plan) -> Vec<GlyphDeltas> {
+const WIDTH: f64 = -0.25;
+
+fn shear() -> f64 {
+    12_f64.to_radians().tan()
+}
+
+fn cross(coordinate: fn(&GlyphDelta) -> i16, factor: f64, point: &GlyphDelta, delta: &GlyphDelta) -> f64 {
+    let base = f64::from(coordinate(point));
+    ((base + f64::from(coordinate(delta))) * factor).round() - (base * factor).round()
+}
+
+fn combined_axes(region: &[Tent], base: &[GlyphDelta], master: &[GlyphDelta], plan: &Plan) -> Vec<GlyphDeltas> {
     let cross_deltas = |coordinate: fn(&GlyphDelta) -> i16, factor: f64| {
-        let cross = |point: &GlyphDelta, delta: &GlyphDelta| {
-            let base = f64::from(coordinate(point));
-            ((base + f64::from(coordinate(delta))) * factor).round() - (base * factor).round()
-        };
-        base.iter()
-            .zip(master)
-            .enumerate()
-            .map(|(i, (point, delta))| {
-                let mut x = cross(point, delta);
-                if let Some((heavy, peak)) = heavy {
-                    let heavy = &heavy[i];
-                    let weight = f32::from(heavy.x);
-                    let combined = weight + cross(point, heavy) as f32;
-                    x -= f64::from((combined * peak + 0.5).floor() - (weight * peak + 0.5).floor());
-                }
-                GlyphDelta::required(x as i16, 0)
-            })
-            .collect()
+        base.iter().zip(master).map(|(point, delta)| GlyphDelta::required(cross(coordinate, factor, point, delta) as i16, 0)).collect()
     };
     let mut result = Vec::new();
     if plan.width_axis {
         let mut support = region.to_vec();
         support[1] = Tent::new(F2Dot14::from_f32(-1.), None);
-        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.x, -0.25)));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.x, WIDTH)));
     }
     if plan.slant_axis {
         let mut support = region.to_vec();
         support[1 + usize::from(plan.width_axis)] = Tent::new(F2Dot14::from_f32(-1.), None);
-        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.y, 12_f64.to_radians().tan())));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.y, shear())));
     }
     result
 }
@@ -909,6 +907,53 @@ mod tests {
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
     }
 
+    #[derive(Default)]
+    struct OutlinePoints(Vec<(f32, f32)>);
+
+    impl ttf_parser::OutlineBuilder for OutlinePoints {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push((x, y));
+        }
+
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push((x, y));
+        }
+
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.0.extend([(x1, y1), (x, y)]);
+        }
+
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.0.extend([(x1, y1), (x2, y2), (x, y)]);
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn outline_points(face: &ttf_parser::Face<'_>, id: ttf_parser::GlyphId) -> Result<Vec<(f32, f32)>, String> {
+        let mut points = OutlinePoints::default();
+        face.outline_glyph(id, &mut points).ok_or("Missing glyph outline")?;
+        Ok(points.0)
+    }
+
+    #[test]
+    fn intermediate_master_reaches_its_fixed_point_weight_peak() -> Result<(), String> {
+        let mut glyphs = sample();
+        Features { weight_masters: "A=B".into(), intermediate_masters: BTreeMap::from([(407, "A=C".into())]), ..Default::default() }
+            .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let master = face.glyph_index('C').ok_or("Missing C")?;
+        // Weight 407 rounds to 918 in 16.16 and converts to 230 in 2.14.
+        let coordinate = 230_i16;
+        let weight = 400. + (f32::from(coordinate) + 0.25) * 500. / 16384.;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+        assert_eq!(face.variation_coordinates(), &[ttf_parser::NormalizedCoordinate::from(coordinate)]);
+        assert_eq!(outline_points(&face, id)?, outline_points(&face, master)?);
+        Ok(())
+    }
+
     #[test]
     fn combined_axes_preserve_rounded_weight_master_values() -> Result<(), String> {
         let rect = |w, h, advance| (Rect::new(20., 0., w, h).to_path(0.1), advance);
@@ -933,6 +978,62 @@ mod tests {
         face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 100.).ok_or("Missing width axis")?;
         face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
         assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(443));
+        Ok(())
+    }
+
+    #[test]
+    fn width_and_slant_together_reach_the_intermediate_weight_master() -> Result<(), String> {
+        let rect = |w, h, advance| (Rect::new(20., 0., w, h).to_path(0.1), advance);
+        for heavy_right in [304., 303.] {
+            let mut glyphs = Letters::from([('A', rect(300., 650., 600)), ('B', rect(heavy_right, 654., 604)), ('C', rect(302., 652., 602))]);
+            Features {
+                width_axis: true,
+                slant_axis: true,
+                weight_masters: "A=B".into(),
+                intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+                ..Default::default()
+            }
+            .apply(&mut glyphs)?;
+            let bytes = export(&glyphs, "Sample", "", "ttf")?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 650.).ok_or("Missing weight axis")?;
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+            face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+            // Width and slant move C's top-right corner at (302, 652) to 302 - 76 + 139.
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(365), "B right edge {heavy_right}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eight_intermediate_masters_with_width_and_slant_keep_their_outlines() -> Result<(), String> {
+        // A glyph with eight intermediate weights and both axes stays readable, and its masters keep exact bounds.
+        let boxes = |w, h, w2, h2| {
+            let mut path = Rect::new(20., 0., w, h).to_path(0.1);
+            path.extend(Rect::new(400., 0., w2, h2).path_elements(0.1));
+            (path, 700)
+        };
+        let mut glyphs =
+            Letters::from([('A', boxes(300., 650., 600., 640.)), ('B', boxes(304., 654., 603., 652.)), ('C', boxes(302., 652., 601., 646.))]);
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: (1..=8).map(|step| (400 + step * 50, "A=C".into())).collect(),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let rightmost_x = |face: &ttf_parser::Face<'_>| outline_points(face, id).map(|points| points.into_iter().map(|(x, _)| x).reduce(f32::max));
+        assert_eq!(rightmost_x(&face)?, Some(600.0));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 650.).ok_or("Missing weight axis")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        // Width and slant move the second box's top-right corner at (601, 646) to 601 - 150 + 137.
+        assert_eq!(rightmost_x(&face)?, Some(588.0));
         Ok(())
     }
 
