@@ -12345,11 +12345,15 @@ the active artboard.
 
 ## Align by Optical Center
 
-Enable `alignOpticalCenters` in General preferences or the Align panel menu to align or distribute object centers
-by area. Filled shapes and closed stroke-only shapes use the centroid of their enclosed area, with
+Enable `alignOpticalCenters` in General preferences or the Align panel menu to use area centroids for center
+alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
 compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
 is selected. Text uses the outlines of painted glyphs. Objects without a usable outline use the center of
-their alignment bounds. The preference is off by default.
+their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
+objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
+point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback
+uses the original glyph ink bounds, including the character stroke outset in preview mode.
+Align by Optical Center is off by default.
 
 When aligning to the selection, if at least one object has a usable outline, the target is the average of the
 object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
@@ -12370,7 +12374,8 @@ type by the ink of its glyphs instead: lowercase "ace" aligned to the top of a r
 letters, not the space above them that the em box keeps for capitals and ascenders. `alignGlyphBoundsArea` (Area Text)
 does the same for area type. The two are independent and off by default; type on a path, type that draws nothing and
 type inside a selected group are measured as before. With Use Preview Bounds on, the glyphs' ink takes in the
-characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
+characters' strokes. When these glyph bounds apply, they take precedence over the text's effect-adjusted
+preview bounds. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"alignGlyphBoundsPoint":true,"alignGlyphBoundsArea":true}}}}

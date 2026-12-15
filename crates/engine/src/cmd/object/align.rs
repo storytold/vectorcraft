@@ -3,6 +3,7 @@ use super::{
     effects, has_multi, ok, selected_roots, str_param,
 };
 use super::{optical_center, transform::transform_patterns};
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -44,9 +45,9 @@ impl Measure {
         }
         ids.iter().filter_map(|id| self.of(d, *id)).reduce(|a, b| a.union(b))
     }
-    /// The bounds of `id`: with Align to Glyph Bounds on for its kind of type, its glyphs' ink
-    /// (with the characters' strokes when measuring visual bounds). Type on a path, and type that
-    /// draws nothing, is measured as before.
+    /// The bounds of `id`. Align to Glyph Bounds takes precedence for point or area type with
+    /// ink when enabled for its kind. It measures the original glyph ink, including the
+    /// characters' stroke outset in preview mode. Otherwise use preview or geometric bounds.
     fn of(self, d: &Document, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
@@ -271,7 +272,8 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (moves, center) = {
         let st = s.doc()?;
         let items = items_bounds(&st.doc, &ids, m);
-        let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview));
+        let brushes = BrushLookup::default();
+        let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview, &brushes));
         let measured = optical.then(|| items.iter().map(|&(id, _)| if Some(id) == key { None } else { optical_at(id) }).collect::<Vec<_>>());
         let center = match (&measured, to) {
             (Some(_), Some("key")) if key_guide(s, p).is_none() => st.selection.key.and_then(optical_at).map(|(center, _)| center),
@@ -687,13 +689,15 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
     let doc = &s.doc()?.doc;
+    let brushes = BrushLookup::default();
     let mut items: Vec<_> = spaced_items(s, &ids, m, horiz)?
         .into_iter()
         .map(|(item, bounds)| {
             let pos = match item {
-                Spaced::Object(id) if optical => {
-                    doc.node(id).and_then(|n| optical_center::of(doc, n, m.preview)).map(|(center, _)| if horiz { center.x } else { center.y })
-                }
+                Spaced::Object(id) if optical => doc
+                    .node(id)
+                    .and_then(|n| optical_center::of(doc, n, m.preview, &brushes))
+                    .map(|(center, _)| if horiz { center.x } else { center.y }),
                 _ => None,
             };
             (item, bounds, pos.unwrap_or_else(|| key(&bounds, horiz)))

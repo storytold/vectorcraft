@@ -75,7 +75,7 @@ fn optical_center_aligns_the_enclosed_triangle_area_only_when_enabled() {
 }
 
 #[test]
-fn optical_center_skips_unpainted_paths_and_uses_bounds_when_all_objects_fall_back() {
+fn optical_center_skips_unpainted_paths() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 600, "height": 600}));
     run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
@@ -87,16 +87,7 @@ fn optical_center_skips_unpainted_paths_and_uses_bounds_when_all_objects_fall_ba
     assert!(close(center.x, 300.0) && close(center.y, 300.0), "{center:?}");
 
     let rectangle = id(run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})));
-    run(&mut s, "paint.setFill", json!({"color": "#000000", "opacity": 0}));
-    run(&mut s, "paint.setStroke", json!({"color": "#000000", "opacity": 0}));
-    let collective = em(&s, triangle).union(em(&s, rectangle)).center();
-    run(&mut s, "select.set", json!({"ids": [triangle.0, rectangle.0]}));
-    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "selection"}));
-    for object in [triangle, rectangle] {
-        assert!(em(&s, object).center().distance(collective) < 1e-6);
-    }
-
-    run(&mut s, "paint.setFill", json!({"ids": [rectangle.0], "color": "#000000", "opacity": 100}));
+    run(&mut s, "paint.setFill", json!({"color": "#000000", "opacity": 100}));
     let guide = id(run(&mut s, "path.create", json!({"d": "M0 0 H60 V90 Z"})));
     run(&mut s, "paint.setFill", json!({"color": "#000000", "opacity": 100}));
     run(&mut s, "select.set", json!({"ids": [triangle.0, rectangle.0, guide.0]}));
@@ -108,6 +99,34 @@ fn optical_center_skips_unpainted_paths_and_uses_bounds_when_all_objects_fall_ba
     let center = em(&s, rectangle).center();
     assert!(close(center.x, 300.0) && close(center.y, 300.0), "{center:?}");
     assert!(em(&s, group).center().distance(center) > 1.0);
+}
+
+#[test]
+fn optical_center_uses_collective_bounds_when_all_objects_fall_back() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let large = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 90})));
+    let small = id(run(&mut s, "shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})));
+    run(&mut s, "select.set", json!({"ids": [large.0, small.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#000000", "opacity": 0}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000", "opacity": 0}));
+    let (large_bounds, small_bounds) = (em(&s, large), em(&s, small));
+    let collective = large_bounds.union(small_bounds).center();
+    let align = json!({"horizontal": "center", "to": "selection"});
+    run(&mut s, "object.align", align.clone());
+    for object in [large, small] {
+        assert!(close(em(&s, object).center().x, collective.x));
+    }
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "paint.setFill", json!({"ids": [small.0], "color": "#000000", "opacity": 100}));
+    let weighted =
+        (large_bounds.center().x * large_bounds.area() + small_bounds.center().x * small_bounds.area()) / (large_bounds.area() + small_bounds.area());
+    run(&mut s, "object.align", align);
+    for object in [large, small] {
+        assert!(close(em(&s, object).center().x, weighted));
+    }
 }
 
 #[test]
@@ -227,7 +246,7 @@ fn optical_center_ignores_transparent_gradient_paint() {
 }
 
 #[test]
-fn optical_center_counts_brush_art_independent_of_stroke_paint() {
+fn optical_center_counts_resolved_brush_art() {
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
 
     let mut s = Session::new();
@@ -244,17 +263,55 @@ fn optical_center_counts_brush_art_independent_of_stroke_paint() {
     run(&mut s, "select.set", json!({"ids": [member.0]}));
     let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
     for painted in [member, group] {
-        let appearance = &mut node_mut(&mut s, painted).appearance;
-        appearance.set_stroke(paint.clone());
-        let stroke = appearance.stroke_mut().unwrap();
-        stroke.width = 1.0;
-        stroke.brush = Some("Tapered Stroke".into());
-        run(&mut s, "object.align", align.clone());
-        let b = em(&s, member);
-        let center = craft_geom::Point::new(b.x0 + b.width() / 3.0, b.y0 + b.height() / 3.0);
-        assert!(center.distance(craft_geom::Point::new(300.0, 300.0)) < 1e-6, "{painted:?}: {b:?}");
+        node_mut(&mut s, painted).appearance.set_stroke(paint.clone());
+        for (brush, draws) in [(None, false), (Some("Tapered Stroke"), true), (Some("Missing brush"), false)] {
+            let stroke = node_mut(&mut s, painted).appearance.stroke_mut().unwrap();
+            stroke.width = 1.0;
+            stroke.brush = brush.map(Into::into);
+            run(&mut s, "object.align", align.clone());
+            let b = em(&s, member);
+            let center = if draws { craft_geom::Point::new(b.x0 + b.width() / 3.0, b.y0 + b.height() / 3.0) } else { b.center() };
+            assert!(center.distance(craft_geom::Point::new(300.0, 300.0)) < 1e-6, "{painted:?}, {brush:?}: {b:?}");
+        }
         node_mut(&mut s, painted).appearance.set_stroke(Paint::None);
     }
+}
+
+#[test]
+fn optical_center_alignment_uses_the_edited_brush_library() {
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 H60 L0 90 Z"})));
+    let mut gradient = Gradient::default();
+    for stop in &mut gradient.stops {
+        stop.opacity = 0.0;
+    }
+    let shape = node_mut(&mut s, triangle);
+    shape.appearance.set_fill(Paint::None);
+    shape.appearance.set_stroke(Paint::Gradient(Box::new(GradientPaint::new(gradient))));
+    let name = "Tapered Stroke";
+    shape.appearance.stroke_mut().unwrap().brush = Some(name.into());
+    let align = json!({"horizontal": "center", "to": "artboard"});
+    run(&mut s, "object.align", align.clone());
+    let bounds = em(&s, triangle);
+    assert!(close(bounds.x0 + bounds.width() / 3.0, 300.0), "the resolved brush enables the centroid: {bounds:?}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let library = vectorcraft_brush::library(doc);
+    let mut edited = library.clone();
+    edited.iter_mut().find(|brush| brush.name == name).unwrap().name = "Renamed Brush".into();
+    vectorcraft_brush::store(doc, &edited);
+    run(&mut s, "object.align", align.clone());
+    let bounds = em(&s, triangle);
+    assert!(close(bounds.center().x, 300.0), "the unresolved brush falls back to bounds: {bounds:?}");
+
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &library);
+    run(&mut s, "object.align", align);
+    let bounds = em(&s, triangle);
+    assert!(close(bounds.x0 + bounds.width() / 3.0, 300.0), "the restored brush enables the centroid again: {bounds:?}");
 }
 
 #[test]
@@ -423,6 +480,36 @@ fn optical_center_aligns_text_by_the_shape_of_its_ink() {
 }
 
 #[test]
+fn optical_center_fallback_respects_glyph_bounds_for_reshaped_text() {
+    for (point, area) in [(true, false), (false, true)] {
+        let (mut s, first, point_text, area_text) = doc(point, area);
+        let text = if point { point_text } else { area_text };
+        run(&mut s, "prefs.set", json!({"values": {"alignOpticalCenters": true, "usePreviewBounds": true}}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 100}, "ids": [text.0], "item": null}));
+        let preview_center = |s: &Session| s.transform_bounds(&[text]).unwrap().center().x;
+        assert!((ink(&s, text).center().x - preview_center(&s)).abs() > 10.0);
+        run(&mut s, "select.set", json!({"ids": [text.0]}));
+        let align = json!({"horizontal": "center", "to": "artboard"});
+        run(&mut s, "object.align", align.clone());
+        assert!(close(ink(&s, text).center().x, 300.0), "align with glyph bounds for point text={point}");
+
+        let last = id(run(&mut s, "shape.rectangle", json!({"x": 520, "y": 10, "width": 50, "height": 50})));
+        run(&mut s, "select.set", json!({"ids": [first.0, text.0, last.0]}));
+        let middle = (em(&s, first).center().x + em(&s, last).center().x) / 2.0;
+        let distribute = json!({"horizontal": "center"});
+        run(&mut s, "object.distribute", distribute.clone());
+        assert!(close(ink(&s, text).center().x, middle), "distribute with glyph bounds for point text={point}");
+
+        run(&mut s, "prefs.set", json!({"values": {"alignGlyphBoundsPoint": false, "alignGlyphBoundsArea": false}}));
+        run(&mut s, "object.distribute", distribute);
+        assert!(close(preview_center(&s), middle), "distribute with preview bounds for point text={point}");
+        run(&mut s, "select.set", json!({"ids": [text.0]}));
+        run(&mut s, "object.align", align);
+        assert!(close(preview_center(&s), 300.0), "align with preview bounds for point text={point}");
+    }
+}
+
+#[test]
 fn optical_center_subtracts_a_hole_from_the_surrounding_area() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 600, "height": 600}));
@@ -432,6 +519,35 @@ fn optical_center_subtracts_a_hole_from_the_surrounding_area() {
     run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
     let bounds = em(&s, shape);
     assert!(close(bounds.x0 + 42.5, 300.0) && close(bounds.y0 + 46.25, 300.0), "{bounds:?}");
+}
+
+#[test]
+fn optical_center_aligns_to_key_objects_and_guides() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let key = id(run(&mut s, "path.create", json!({"d": "M0 0 H60 L0 90 Z"})));
+    let other = id(run(&mut s, "shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 40})));
+    run(&mut s, "select.set", json!({"ids": [key.0, other.0]}));
+    let align = json!({"horizontal": "center", "vertical": "center", "to": "key"});
+    assert!(s.execute("object.align", &align).is_err());
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 500}));
+    run(&mut s, "guide.select", json!({"indexes": [0], "toggle": true}));
+    run(&mut s, "select.key", json!({"id": key.0}));
+    let before = em(&s, key);
+    run(&mut s, "object.align", align.clone());
+    assert_eq!(em(&s, key), before);
+    let center = craft_geom::Point::new(before.x0 + before.width() / 3.0, before.y0 + before.height() / 3.0);
+    assert!(em(&s, other).center().distance(center) < 1e-6);
+    assert!(close(s.doc().unwrap().doc.ruler_guides()[0].pos, center.x));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.key", json!({"guide": 0}));
+    let y = em(&s, other).center().y;
+    run(&mut s, "object.align", align);
+    assert!(close(em(&s, key).x0 + before.width() / 3.0, 500.0));
+    assert!(close(em(&s, other).center().x, 500.0));
+    assert!(close(em(&s, other).center().y, y));
 }
 
 #[test]

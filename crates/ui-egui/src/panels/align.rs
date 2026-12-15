@@ -616,8 +616,8 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 }
 
 /// The state of the panel menu's rows: Hide Options reads Show Options while the options are
-/// hidden, Use Preview Bounds and the two glyph-bounds rows are checked while their preference is
-/// on, and Cancel Key Object is on while there is a key.
+/// hidden. The measurement rows reflect their preferences, and Cancel Key Object is available
+/// while there is a key.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let hidden = part_hidden(app, HIDE_OPTIONS);
     let prefs = &app.session.prefs;
@@ -636,8 +636,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     );
 }
 
-/// Runs the Align panel menu command `id`; `None` when `id` is not one of them. The glyph-bounds
-/// rows make Align and Distribute measure point or area text by the ink of its glyphs.
+/// Runs the Align panel menu command `id`. Returns `None` for commands outside that menu.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
     let prefs = &app.session.prefs;
     let pref = match id {
