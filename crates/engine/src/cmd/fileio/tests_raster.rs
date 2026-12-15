@@ -260,6 +260,95 @@ fn rasterize_transparent_bitmap_tests_alpha_on_fully_covered_pixels() {
 }
 
 #[test]
+fn rasterize_after_a_copying_transform_uses_its_own_bitmap_options() {
+    for (copies, move_h) in [(0, 0), (1, 44)] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let shadow_offset = 22.0;
+        let shadow = json!({"x": shadow_offset, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": move_h, "copies": copies}})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, true);
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("expanded to an image") };
+        // The shadow can extend the image beyond the original artwork.
+        let world_to_pixel = im.xf.inverse();
+        let at = |x| {
+            let p = world_to_pixel * craft_geom::Point::new(x, 5.0);
+            assert!(p.x >= 0.0 && p.y >= 0.0, "the image covers the sampled artwork");
+            bitmap.get_pixel(p.x.floor() as u32, p.y.floor() as u32).0
+        };
+        if copies == 0 {
+            assert_eq!(at(5.0)[3], 255, "the combined stack uses the document's white background");
+        } else {
+            for x in [5.0, 49.0] {
+                let source_x = x + 10.0;
+                assert_eq!(at(x)[3], 0, "Rasterize clears the 40%-opaque art at x={x}");
+                assert_eq!(at(source_x), [0, 0, 0, 255], "Rasterize makes the 60%-opaque art black at x={source_x}");
+                assert_eq!(at(source_x + shadow_offset), [0, 0, 0, 255], "Rasterize keeps the shadow cast by the 60%-opaque art at x={source_x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
+    for fill_geometry in [false, true] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        if fill_geometry {
+            // A fill geometry effect keeps the object-level shadow on the parent during baking.
+            s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": 0, "params": {"offset": 1}})).unwrap();
+        }
+        let shadow = json!({"x": 22, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 44, "copies": 1}})).unwrap();
+        let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": bitmap})).unwrap();
+
+        let files = ["pdf", "svg"].map(|format| {
+            let exported = s.execute("document.export", &json!({"format": format, "preserveEditing": false})).unwrap();
+            (format, b64(&exported))
+        });
+        let render =
+            |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "Expand Appearance uses the document background in the gap");
+
+        for (format, bytes) in files {
+            let data = vectorcraft_format::base64_encode(&bytes);
+            s.execute("document.open", &json!({"name": format!("copies.{format}"), "dataBase64": data})).unwrap();
+            let shown = render(&mut s);
+            for x in [5, 27, 49, 71] {
+                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{format} preserves art and shadows at x={x}");
+            }
+            let gap = shown.get_pixel(16, 5).0;
+            if fill_geometry {
+                assert_eq!(gap, [255; 4], "{format} uses the document background when the shadow stays on the parent");
+            } else {
+                assert_eq!(gap[3], 0, "{format} uses the Rasterize effect's transparent background when the shadow moves");
+            }
+        }
+    }
+}
+
+#[test]
 fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() {
     for expand in [false, true] {
         let mut s = session(10.0, 10.0, 1);

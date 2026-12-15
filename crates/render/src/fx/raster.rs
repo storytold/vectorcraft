@@ -74,9 +74,9 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
 }
 
-/// The ink plane or black coverage `ink` when `chain` holds a transparent Bitmap Rasterize:
-/// the cutoff reads the content in both planes, the effects run in screen colors, and the
-/// result is separated into `ink`.
+/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
+/// The effects run in screen colors using a source that may be blended in both ink planes.
+/// The finished raster is converted into the destination plane.
 pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
     let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
     ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
