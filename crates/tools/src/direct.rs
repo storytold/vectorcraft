@@ -626,7 +626,7 @@ fn edits_anchors_of(n: &Node) -> bool {
 }
 
 /// The editable objects `f` accepts, topmost first.
-fn anchor_owners(cx: &ToolContext, f: fn(&Node) -> bool) -> Vec<NodeId> {
+fn anchor_owners(cx: &ToolContext, f: impl Fn(&Node) -> bool) -> Vec<NodeId> {
     let mut v = vec![];
     walk_pickable(cx.doc, cx.isolation, |n| {
         if f(n) {
@@ -696,34 +696,58 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
         }
     }
 
-    // 2. For unselected objects: in normal viewmode, an opaque fill in front occludes
-    // unselected objects behind it (#3405).
+    // 2. A fill can hide an unselected anchor below it. A nearby lone anchor in front of the
+    // fill opens the foreground to anchors on paths without a painted hit, as in hover.
     let unselected = &owners[unselected_idx..];
     if unselected.is_empty() {
         return None;
     }
-
-    let filter: Option<Box<dyn Fn(NodeId) -> bool>> = if !cx.outline
-        && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
-        && matches!(h.kind, HitKind::Fill)
-    {
-        let leaf = h.leaf;
-        let ancestry = h.ancestry.clone();
-        let part = cx.doc.node(leaf).and_then(|n| compound_part_at(n, p, tol));
-        Some(Box::new(move |id| id == leaf || ancestry.contains(&id) || part == Some(id)))
+    let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
+    let fill = hit.as_ref().filter(|h| anchor_occluding_fill(cx, h));
+    // A guide is pickable without painting a fill. A stroke can also be in front of a fill
+    // that covers a lone anchor.
+    let guide_hit = hit.as_ref().is_some_and(|h| cx.doc.node(h.leaf).is_some_and(|node| node.is_guide()));
+    let covered = if fill.is_none() && hit.is_some() && (guide_hit || lone_anchor_near(cx, p, tol, None)) {
+        vectorcraft_doc::hit::hit_test_fill(cx.doc, p, cx.selection_hit_options())
     } else {
         None
     };
-
-    unselected.iter().copied().find_map(|id| {
-        if let Some(f) = &filter
-            && !f(id)
-        {
-            return None;
-        }
+    let check_foreground = covered.is_some() || fill.is_some_and(|h| lone_anchor_near(cx, p, tol, Some(h)));
+    let fill = fill.or(covered.as_ref());
+    let mut candidates = unselected.iter().copied().filter_map(|id| {
         let pd = cx.doc.node(id).and_then(editable_path)?;
-        nearest_anchor(&pd, p, tol, None).map(|(si, ai, a)| (id, si, ai, a))
-    })
+        let (si, ai, a) = nearest_anchor(&pd, p, tol, None)?;
+        fill.is_none_or(|h| (check_foreground && above(cx, p, id, h.leaf)) || anchor_in_fill(cx, id, p, tol, h)).then_some((id, si, ai, a))
+    });
+    let first = candidates.next()?;
+    // Only an Intertwine ancestor can lift a later candidate above the first hit.
+    let intertwines = cx
+        .doc
+        .ancestry(first.0)
+        .is_some_and(|ancestors| ancestors.into_iter().any(|id| cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Intertwine { .. }))));
+    if !intertwines {
+        return Some(first);
+    }
+    Some(candidates.fold(first, |front, part| if above(cx, p, part.0, front.0) { part } else { front }))
+}
+
+/// Compare the two branches at their first different child. Intertwine can lift a branch only
+/// inside a tier's area, so its paint order depends on the pointer position.
+fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bool {
+    let Some((a, b)) = cx.doc.index_path(id).zip(cx.doc.index_path(other)) else { return false };
+    let Some(at) = a.iter().zip(&b).position(|(a, b)| a != b) else { return false };
+    if at > 0
+        && let Some(parent) = cx.doc.node_at(&a[..at])
+        && let NodeKind::Intertwine { children } = &parent.kind
+    {
+        let order = |i: usize| (vectorcraft_doc::intertwine::tier_at(&children[i], p), i);
+        return order(a[at]) > order(b[at]);
+    }
+    a[at] > b[at]
+}
+
+fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) -> bool {
+    id == fill.leaf || fill.ancestry.contains(&id) || cx.doc.node(fill.leaf).and_then(|n| compound_part_at(n, p, tol)) == Some(id)
 }
 
 /// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
@@ -920,7 +944,7 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
 /// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
 /// frames and type on a path within isolation mode's scope.
 fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
-    anchor_owners(cx, edits_anchors_of)
+    anchor_owners(cx, |n| edits_anchors_of(n) && (cx.guides || !n.is_guide()))
 }
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
@@ -1702,8 +1726,7 @@ impl DirectSelectionTool {
         if self.takes_point(cx, p) {
             return None;
         }
-        // A selected path's anchors or the anchors of the path under the pointer, as Highlight
-        // anchors on mouse over finds them: walking every path on each hover is too slow.
+        // Use the same anchor cue as Highlight anchors on mouse over.
         let hit = hit_test(cx.doc, p, cx.selection_hit_options());
         if let Some((id, _)) = hovered_anchor_with_hit(cx, p, hit.as_ref()) {
             return Some(if in_selection(cx, id) { Cursor::DirectAnchorSelected } else { Cursor::DirectAnchor });
@@ -1724,8 +1747,8 @@ impl DirectSelectionTool {
     }
 }
 
-/// The anchor within a press's reach of `p` ([`ToolContext::point_tol`]), of a selected path or the
-/// path under `p`: what Highlight anchors on mouse over marks (a press there picks it).
+/// The anchor within a press's reach of `p` ([`ToolContext::point_tol`]): what Highlight anchors
+/// on mouse over marks.
 fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
     let hit = hit_test(cx.doc, p, cx.selection_hit_options());
     hovered_anchor_with_hit(cx, p, hit.as_ref())
@@ -1733,14 +1756,54 @@ fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
 
 fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Option<(NodeId, Point)> {
     let tol = cx.point_tol();
-    let under = hit.map(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).unwrap_or(h.leaf));
-    // The paths inside a selected group come before an object above them, as a press takes them
-    // ([`hit_anchor`]).
-    let selected = if cx.selection.objects.is_empty() { None } else { Some(selected_part_boxes(cx)) };
-    let near = selected.iter().flat_map(|boxes| boxes.iter()).filter(|(_, b)| b.inflate(tol, tol).contains(p)).map(|&(id, _)| id);
-    near.filter(|id| in_scope(cx.doc, cx.isolation, *id)).chain(under).find_map(|id| {
-        let path = cx.doc.node(id).and_then(editable_path)?;
-        nearest_anchor(&path, p, tol, None).map(|(.., a)| (id, a))
+    let at = |id| {
+        let path = cx.doc.node(id).filter(|node| cx.guides || !node.is_guide()).and_then(editable_path)?;
+        nearest_anchor(&path, p, tol, cx.selection.partial(id)).map(|(.., a)| (id, a))
+    };
+    // The paths inside a selected group come before an object above them, as a press takes them.
+    if !cx.selection.objects.is_empty()
+        && let Some(anchor) = selected_part_boxes(cx)
+            .iter()
+            .filter(|(id, b)| b.inflate(tol, tol).contains(p) && in_scope(cx.doc, cx.isolation, *id))
+            .find_map(|&(id, _)| at(id))
+    {
+        return Some(anchor);
+    }
+    // A normal path can have an anchor in front of the lone anchor even without a painted hit.
+    // Use the press picker for the same target when their tolerances overlap.
+    if lone_anchor_near(cx, p, tol, hit) {
+        return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
+    }
+    hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
+}
+
+fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {
+    hit.kind == HitKind::Fill && cx.doc.node(hit.leaf).is_none_or(|node| !node.is_guide())
+}
+
+/// A lone anchor has no segment for the painted hit test to pick. Cache positions and check
+/// visibility only for the anchors within the pointer's reach.
+fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
+    let lone = crate::select::lone_anchors(cx, || {
+        let mut points = vec![];
+        let editable = cx.doc.editable();
+        walk_pickable(cx.doc, cx.isolation, |node| {
+            if editable(node.id)
+                && let Some(path) = node.path_data()
+            {
+                points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
+            }
+        });
+        points.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        points.into()
+    });
+    let first = lone.partition_point(|(_, a)| a.x.total_cmp(&(p.x - tol)).is_lt());
+    let last = lone.partition_point(|(_, a)| !a.x.total_cmp(&(p.x + tol)).is_gt());
+    let fill = hit.filter(|h| !cx.outline && anchor_occluding_fill(cx, h));
+    lone[first..last].iter().any(|&(id, a)| {
+        a.distance(p) <= tol
+            && (cx.guides || cx.doc.node(id).is_some_and(|n| !n.is_guide()))
+            && fill.is_none_or(|h| above(cx, p, id, h.leaf) || anchor_in_fill(cx, id, p, tol, h))
     })
 }
 

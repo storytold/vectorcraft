@@ -44,8 +44,10 @@ use crate::toolbar::Owner;
 
 /// The panel that holds the document area. It never moves, floats, closes or takes tabs.
 pub(crate) const CANVAS: &str = "canvas";
-/// The narrowest a panel other than the canvas is drawn, docked or floating.
+/// The common minimum width of a docked or floating panel.
 pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
+/// Appearance needs room for the row label beside its swatch and stroke weight, including the spaces between them.
+pub(crate) const APPEARANCE_MIN_WIDTH: f32 = 232.0;
 /// The panels that show rows of a list above a footer of buttons.
 pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
@@ -1305,12 +1307,13 @@ impl PanelSpecs<String> for Specs {
         if panel == CANVAS {
             return spec.canvas();
         }
-        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide, and a
+        // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
         let height = if LIST_PANELS.contains(&panel.as_str()) { LIST_PANEL_MIN_HEIGHT } else { 0.0 };
+        let width = if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
-            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, height))),
+            None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
         };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let icon = crate::state::rail_panel(panel)
@@ -1469,9 +1472,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
         raise(app, &ctx, &panel);
     }
     refresh_specs(app, ui);
-    // The area shares the workspace's `Arc`, so panel bodies that read the layout in the pass
+    // The area is given the workspace's `Arc`, so panel bodies that read the layout in the pass
     // (`visible`, `showing`) see it; their changes go through `apply`.
-    let mut workspace = Arc::clone(&app.ui.dock_workspace);
+    let workspace = Arc::clone(&app.ui.dock_workspace);
     let revision = workspace.revision();
     let flyout_before = app.ui.open_panel.clone();
     let presenting = app.ui.screen_mode >= 3;
@@ -1495,7 +1498,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
         let mut panels = Panels { app: &mut *app };
         let mut area = DockArea::new(
             "Dock",
-            Bind::bound(&mut workspace),
+            Bind::given(workspace),
             &specs,
             &mut panels,
             DockConfig::default()
@@ -1517,9 +1520,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&c
     app.dock_rt.rails = rails;
     app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
-    // pass's edits were to the one it replaced.
+    // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
+    // native placement reports, so a pass whose edits are dropped leaves its reports for the next
+    // pass to apply instead of moving the windows back.
     if app.ui.dock_workspace.revision() == revision {
-        app.ui.dock_workspace = workspace;
+        output.install_edit(&mut app.ui.dock_workspace);
     }
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
