@@ -1006,8 +1006,9 @@ fn transform_review_page_size_includes_the_rebuilt_repeat_gap() {
     rect(&mut s, 0.0, 10.0, 0.0);
     let id = NodeId(run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 5}))["id"].as_u64().unwrap());
     preview(&mut s, false);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
     assert!((s.transform_bounds(&[id]).unwrap().width() - 25.0).abs() < 1e-9);
-    run(&mut s, "object.setBounds", json!({"basis": "page", "width": 100, "proportional": false, "ids": [id.0]}));
+    run(&mut s, "object.setBounds", json!({"basis": "page", "width": 100, "proportional": false}));
     let result = s.transform_bounds(&[id]).unwrap();
     assert!((result.width() - 100.0).abs() < 1e-6 && (result.height() - 50.0).abs() < 1e-6, "{result:?}");
 }
