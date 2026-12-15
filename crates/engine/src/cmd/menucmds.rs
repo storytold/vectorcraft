@@ -900,7 +900,9 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
+    let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
+        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
+    });
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);

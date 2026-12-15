@@ -36,7 +36,7 @@ mod scene;
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
@@ -487,13 +487,13 @@ fn export_drawings_with(
     if drawings.is_empty() {
         return Ok(vec![]);
     }
-    let (baked, bake_fallback) = with_lobe_fallback(|| bake(doc));
+    let baked = with_baked_lobe_fallbacks(|| bake(doc));
     let doc = baked.as_ref().unwrap_or(doc);
     Ok(drawings
         .iter()
         .map(|&(region, crop)| {
             let (mut out, fallback) = with_lobe_fallback(|| write(doc, &DxfOptions { region, crop, ..opts.clone() }));
-            if bake_fallback || fallback {
+            if fallback {
                 out.warnings.push(STROKE_OUTLINE_LOBES.into());
             }
             out

@@ -42,7 +42,7 @@ mod scene;
 
 use craft_geom::Rect;
 use vectorcraft_doc::Document;
-use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
 /// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
@@ -142,14 +142,14 @@ fn export_regions_with(
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let (baked, bake_fallback) = with_lobe_fallback(|| bake(doc));
+    let baked = with_baked_lobe_fallbacks(|| bake(doc));
     let doc = baked.as_ref().unwrap_or(doc);
     regions
         .iter()
         .map(|r| {
             let (out, fallback) = with_lobe_fallback(|| write(doc, r.abs(), kind));
             let mut out = out?;
-            if bake_fallback || fallback {
+            if fallback {
                 out.warnings.push(STROKE_OUTLINE_LOBES.into());
             }
             Ok(out)

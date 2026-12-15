@@ -418,7 +418,7 @@ impl Renderer {
             }
             return region.clone();
         }
-        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline(a).map(Arc::new));
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(a).map(Arc::new));
         let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         self.clips.insert(key, (a.clone(), region.clone(), fallback), bytes, self.stamp);
         region
@@ -517,6 +517,7 @@ impl Renderer {
             && let Some(region) = self.clip_of(&m.art)
             && shape_masked_image(a, im, &region.0)
         {
+            effects::stroke::note_baked_lobe_fallback(a);
             self.draw_image_in(
                 ctx,
                 f,
@@ -628,6 +629,7 @@ impl Renderer {
 
     /// Everything [`Self::draw_arc`] does after culling.
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        effects::stroke::note_baked_lobe_fallback(a);
         // A layer with effects of its own draws them in the mode its Layer Options give it, as
         // `draw_node` draws any other layer.
         if let Some(mode) = self.layer_mode(f).inside(a) {
@@ -796,6 +798,7 @@ impl Renderer {
 
     /// [`Self::draw_layer_node`] past isolation mode's dimming.
     fn draw_layer_node_now(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        effects::stroke::note_baked_lobe_fallback(n);
         if fx::has_object_fx(n) {
             return self.draw_object_fx(ctx, f, &Arc::new(n.clone()), false);
         }
@@ -955,6 +958,7 @@ impl Renderer {
                 // (`path_of`): a compound path of thousands of members is not assembled again in
                 // every frame.
                 if let Some(bp) = self.owner_path(f, n).or_else(|| n.stroke_path().map(Arc::new)) {
+                    effects::stroke::note_baked_compound_lobe_fallback(n);
                     self.draw_shape(ctx, f, n, &bp, *rule);
                 }
             }

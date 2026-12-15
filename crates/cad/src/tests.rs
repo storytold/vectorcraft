@@ -1803,42 +1803,41 @@ fn drawings_doc() -> Document {
     d
 }
 
-/// Baking reports reach every drawing once, while writing reports reach only that drawing.
+/// Each drawing reports only the fallbacks its writer encounters.
 #[test]
 fn drawings_report_lobe_fallbacks_per_file() {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
 
-    let d = drawings_doc();
+    let d = shapes_doc();
     let o = opts(&d);
-    let drawings = [(o.region, false), (o.region, true), (o.region, false)];
-    for bake_fallback in [false, true] {
-        let outputs = with_trim_inner_lobes(true, || {
-            crate::export_drawings_with(
-                &d,
-                &o,
-                &drawings,
-                |doc| {
-                    if bake_fallback {
-                        note_lobe_fallback();
-                        note_lobe_fallback();
-                    }
-                    crate::bake_for_drawings(doc)
-                },
-                |doc, opts| {
-                    if opts.crop {
-                        note_lobe_fallback();
-                        note_lobe_fallback();
-                    }
-                    crate::write_drawing(doc, opts)
-                },
-            )
-        })
-        .unwrap();
-        assert_eq!(outputs.len(), drawings.len());
-        for (i, out) in outputs.iter().enumerate() {
-            let count = out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count();
-            assert_eq!(count, usize::from(bake_fallback || i == 1), "drawing {i}, baking fallback {bake_fallback}");
-        }
+    let left = Rect::new(0.0, 0.0, 115.0, 100.0);
+    let right = Rect::new(115.0, 0.0, 200.0, 100.0);
+    let off = Rect::new(250.0, 0.0, 300.0, 100.0);
+    let drawings = [(left, true), (right, true), (right, false), (off, true)];
+    let outputs = with_trim_inner_lobes(true, || {
+        crate::export_drawings_with(
+            &d,
+            &o,
+            &drawings,
+            |doc| {
+                note_lobe_fallback(); // A report from discarded preparation.
+                let mut baked = doc.clone();
+                let children = Arc::make_mut(&mut baked.layers[0]).children_mut().unwrap();
+                Arc::make_mut(&mut children[0]).extras_mut().baked_stroke_lobes = true;
+                Some(baked)
+            },
+            |doc, opts| {
+                if opts.region == left || opts.region == off {
+                    note_lobe_fallback();
+                }
+                crate::write_drawing(doc, opts)
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(outputs.len(), drawings.len());
+    for (out, expected) in outputs.iter().zip([1, 0, 1, 1]) {
+        assert_eq!(out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count(), expected);
     }
 }
 

@@ -205,6 +205,13 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Encoded, String> {
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
+
+    let encode = || encode_flattening(doc, p, compressed, crate::cmd::rasterfx::flatten_pixel_effects_for);
+    if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
+}
+
+fn encode_flattening(doc: &Document, p: &Value, compressed: bool, flatten: impl Fn(&Document, bool) -> Option<Document>) -> Result<Encoded, String> {
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
@@ -218,15 +225,20 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Enco
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
-    // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
-    let (flat, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| {
-        crate::cmd::rasterfx::flatten_pixel_effects_for(doc, opts.profile != vectorcraft_svg::Profile::Tiny12)
-    });
-    let doc = flat.as_ref().unwrap_or(doc);
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback, without_lobe_fallback};
+
+    let flatten = |source: &Document| flatten(source, opts.profile != vectorcraft_svg::Profile::Tiny12);
+    // Preparation attaches fallbacks to the artwork or image pixels it produced.
+    // Check any remaining preparation warning against the selected source art.
+    let (flat, fallback) = without_lobe_fallback(|| with_lobe_fallback(|| flatten(doc)));
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if fallback {
-        enc.warnings.push(vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES.into());
+        let artwork = without_lobe_fallback(|| warning_art(doc, regions.as_deref().unwrap_or_default(), &opts));
+        if with_lobe_fallback(|| flatten(&artwork)).1 {
+            enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+        }
     }
+    let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
     for artboard in boards {
@@ -256,4 +268,196 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Enco
     }
     enc.warnings.extend(overflow);
     Ok(enc)
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_reports_fallbacks_in_rasterized_child_masks() {
+    use craft_geom::{Affine, Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect, ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, record_raster_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let mut doc = Document::new(100.0, 100.0);
+    doc.raster_effects_ppi = 72.0;
+    let mut second = doc.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    doc.artboards.push(second);
+    // Stand in for pixels from an earlier raster stage that had to keep a stroke's lobes.
+    let mask_pixels =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4]).unwrap();
+    let png = craft_image_codecs::encode(&mask_pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let blob = ImageBlob::png(png);
+    doc.images.insert("mask".into(), blob.clone());
+    let mask = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "mask".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::translate((720.0, 20.0)) * Affine::scale(30.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let mut child = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(720.0, 20.0, 750.0, 50.0)), Appearance::default_art());
+    let root = doc.alloc_id();
+    let mask = OpacityMask::new(mask, true);
+    for (enabled, rasterized, board) in [(true, true, 1), (true, true, 0), (false, true, 1), (true, false, 1)] {
+        child.extras_mut().mask = Some(Box::new(OpacityMask { disabled: !enabled, ..mask.clone() }));
+        let mut group = Node::group(root, vec![Arc::new(child.clone())]);
+        if rasterized {
+            group.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 10}), visible: true });
+        }
+        let mut art = doc.clone();
+        art.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let out = with_raster_lobe_fallbacks(|| {
+            record_raster_lobe_fallback(&blob.bytes);
+            encode_flattening(&art, &json!({"profile": "tiny12", "artboard": board}), false, crate::cmd::rasterfx::flatten_pixel_effects_for).unwrap()
+        });
+        let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+        assert_eq!(svg.contains("<image"), rasterized && board == 1, "{enabled}, {rasterized}, {board}");
+        assert_eq!(out.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(enabled && rasterized && board == 1));
+    }
+}
+
+#[test]
+fn svg_and_emf_report_baked_fallback_only_when_its_raster_padding_is_written() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, Effect, Node, setup::Background};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_trim_inner_lobes};
+
+    for (x, baked_fallback, writes_image) in [(110.0, true, true), (110.0, false, true), (700.0, true, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        doc.raster_effects.background = Background::White;
+        doc.raster_effects.clipping_mask = false;
+        doc.raster_effects.add_around = 20.0;
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 30.0, x + 12.0, 42.0)), Appearance::default_art());
+        // Stand in for geometry already baked by Outline Stroke before the raster effect runs.
+        art.extras_mut().baked_stroke_lobes = baked_fallback;
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        let emf = with_trim_inner_lobes(true, || super::metafile::encode(&doc, &json!({}), None, vectorcraft_metafile::Kind::Emf)).unwrap();
+        assert_eq!(emf.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(baked_fallback && writes_image), "EMF, x={x}");
+        for profile in ["svg11", "tiny12"] {
+            let out = with_trim_inner_lobes(true, || encode(&doc, &json!({"artboard": 0, "profile": profile}), false)).unwrap();
+            let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+            assert_eq!(svg.contains("<image"), writes_image, "{profile}, source x={x}");
+            assert_eq!(
+                out.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(),
+                usize::from(baked_fallback && writes_image),
+                "{profile}, source x={x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
+    use craft_geom::{FillRule, Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect, Node, NodeKind};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_trim_inner_lobes};
+
+    for (as_clip, empty) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let rect = shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+        let affected_path = if empty { Default::default() } else { rect.clone() };
+        let mut affected = Node::path(doc.alloc_id(), affected_path, Appearance::default());
+        affected.extras_mut().baked_stroke_lobes = true;
+        let control = Node::path(doc.alloc_id(), rect.clone(), Appearance::default());
+        let mut compound =
+            Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(affected), Arc::new(control)], rule: FillRule::NonZero });
+        let mut art = if as_clip {
+            let content = Node::path(doc.alloc_id(), rect, Appearance::default_art());
+            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(compound), Arc::new(content)], clip: true })
+        } else {
+            compound.appearance = Appearance::default_art().into();
+            Node::group(doc.alloc_id(), vec![Arc::new(compound)])
+        };
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        with_trim_inner_lobes(true, || {
+            let svg = encode(&doc, &json!({"artboard": 0}), false).unwrap();
+            let emf = super::metafile::encode(&doc, &json!({}), None, vectorcraft_metafile::Kind::Emf).unwrap();
+            assert!(std::str::from_utf8(&svg.files[0].1).unwrap().contains("<image"));
+            for warnings in [svg.warnings, emf.warnings] {
+                assert_eq!(warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(!empty), "clip={as_clip}, empty={empty}");
+            }
+        });
+    }
+}
+
+/// Match the SVG writer's artwork and resource reach when checking a preparation warning.
+fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
+    use std::sync::Arc;
+
+    let over = super::export::trim_export_source(doc, regions);
+    let mut artwork = over.with_placed_art().into_owned();
+    let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
+    let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
+    artwork.layers = written.nodes.into_iter().map(Arc::new).collect();
+    artwork.symbols = written.symbols;
+    artwork.patterns = written.patterns;
+    artwork.graph_designs = written.graph_designs;
+    artwork
+}
+
+/// A raster preparation fallback belongs only to an export whose art includes the affected node.
+#[cfg(test)]
+#[test]
+fn selected_artboards_report_only_their_raster_outline_fallbacks() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, with_trim_inner_lobes};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut second = doc.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    second.name = "Second".into();
+    doc.artboards.push(second);
+    let bad = doc.alloc_id();
+    let art = Node::path(bad, shapes::rectangle(Rect::new(720.0, 20.0, 750.0, 50.0)), Appearance::default_art());
+    doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+
+    let flatten = |d: &Document| {
+        if d.node(bad).is_some() {
+            note_lobe_fallback();
+        }
+        None
+    };
+    with_trim_inner_lobes(true, || {
+        for (p, expected) in [(json!({"artboard": 0}), false), (json!({"artboard": 1}), true), (json!({"artboards": [0, 1]}), true)] {
+            let (svg, propagated) = with_lobe_fallback(|| encode_flattening(&doc, &p, false, |d, _| flatten(d)).unwrap());
+            assert_eq!(propagated, expected, "{p}");
+            assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(expected), "{p}");
+        }
+        assert!(encode_flattening(&doc, &json!({"artboard": 2}), false, |_, _| panic!("validation precedes flattening")).is_err());
+
+        let mut shape = doc.node(bad).unwrap().clone();
+        shape.id = doc.alloc_id();
+        doc.symbols.push(Symbol { name: "Heavy Arc".into(), art: Arc::new(shape), dynamic: false });
+        let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Heavy Arc".into(), xf: craft_geom::Affine::IDENTITY });
+        doc.insert(Some(doc.layers[0].id), 0, placed).unwrap();
+        let flatten_symbol = |d: &Document, _| {
+            if d.symbols.iter().any(|s| s.name == "Heavy Arc") {
+                note_lobe_fallback();
+            }
+            None
+        };
+        for (board, included) in [(0, false), (1, true)] {
+            let svg = encode_flattening(&doc, &json!({"artboard": board}), false, flatten_symbol).unwrap();
+            assert_eq!(svg.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), included);
+        }
+    });
 }

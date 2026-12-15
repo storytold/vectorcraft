@@ -102,7 +102,9 @@ fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, enqueue: &mut impl FnM
 
     if let Some(is_inline) = is_inline {
         let has_stroke = if is_inline { &mut found.inline } else { &mut found.ordinary };
+        // A placed file can contain strokes that are only visible after expanding its art.
         *has_stroke = *has_stroke
+            || matches!(n.kind, NodeKind::PlacedDocument(_))
             || node_appearances(n)
                 .flat_map(|ap| &ap.items)
                 .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0));
@@ -1066,6 +1068,7 @@ impl Writer<'_> {
         if !(n.visible || self.opts.hidden_layers) {
             return;
         }
+        stroke::note_baked_lobe_fallback(n);
         if has_raster(&n.appearance.effects) {
             return self.filtered(n);
         }
@@ -1095,7 +1098,7 @@ impl Writer<'_> {
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.
-                if let Some((bp, rule)) = vectorcraft_effects::clip_outline(clip) {
+                if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
                     let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
                     let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                     self.def(2, &format!("<path d=\"{d}\"{r}/>"));
@@ -1169,7 +1172,15 @@ impl Writer<'_> {
                 self.shape_with_path_data(n, path_data, basic, &[path], *rule, export_shape_bounds(n));
             }
             NodeKind::Compound { children, rule } => {
-                let paths: Vec<&PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).filter(|p| !p.is_empty()).collect();
+                let paths: Vec<&PathData> = children
+                    .iter()
+                    .filter(|c| c.visible)
+                    .filter_map(|c| {
+                        let path = c.path_data().filter(|p| !p.is_empty())?;
+                        stroke::note_baked_lobe_fallback(c);
+                        Some(path)
+                    })
+                    .collect();
                 if paths.is_empty() {
                     return;
                 }
@@ -1465,10 +1476,134 @@ mod path_format_tests {
     }
 }
 
-/// Tests for scanning referenced symbol art.
+/// Tests for stroke placement and fallback reporting.
 #[cfg(test)]
-mod nested_stroke_tests {
+mod stroke_placement_tests {
     use super::*;
+
+    #[test]
+    fn svg_reports_baked_fallbacks_in_emitted_compound_geometry() {
+        check_compound_warnings(false, &[(true, false, true), (false, false, false), (true, true, false)]);
+    }
+
+    #[test]
+    fn svg_reports_baked_fallbacks_in_compound_clips() {
+        // A compound used as a clip takes every member's geometry, including hidden members.
+        check_compound_warnings(true, &[(true, false, true), (false, false, true), (true, true, false)]);
+    }
+
+    fn check_compound_warnings(as_clip: bool, cases: &[(bool, bool, bool)]) {
+        use std::sync::Arc;
+
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+
+        for &(visible, empty, warns) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let rect = shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+            let mut affected = Node::path(doc.alloc_id(), if empty { PathData::default() } else { rect.clone() }, Appearance::default());
+            affected.visible = visible;
+            affected.extras_mut().baked_stroke_lobes = true;
+            let control = Node::path(doc.alloc_id(), rect.clone(), Appearance::default());
+            let mut compound =
+                Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(affected), Arc::new(control)], rule: FillRule::NonZero });
+            let art = if as_clip {
+                let content = Node::path(doc.alloc_id(), rect, Appearance::default_art());
+                Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(compound), Arc::new(content)], clip: true })
+            } else {
+                compound.appearance = Appearance::default_art().into();
+                compound
+            };
+            doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+            let (svg, warnings) = crate::export_with_report(&doc, &crate::ExportOptions::default());
+            assert!(svg.contains("<path "), "compound geometry is written");
+            assert_eq!(
+                warnings.iter().filter(|w| *w == stroke::STROKE_OUTLINE_LOBES).count(),
+                usize::from(warns),
+                "clip={as_clip}, visible={visible}, empty={empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearly_flat_symbol_placement_keeps_the_native_stroke() {
+        use std::sync::Arc;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, Symbol};
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let mut doc = Document::new(400.0, 400.0);
+        let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+        let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+        doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+        let shift = Affine::translate((200.0, 200.0));
+        let flat = shift * Affine::scale_non_uniform(1e-13, 1.0);
+        let opts = crate::ExportOptions::default();
+        for (xf, trim, native, fallback) in [(flat, true, true, true), (flat, false, true, false), (shift, true, false, false)] {
+            let mut doc = doc.clone();
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Arc".into(), xf });
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+            let out = with_trim_inner_lobes(trim, || crate::export_full(&doc, &opts, None));
+            assert_eq!(out.svg.contains("stroke-width=\"150\""), native);
+            assert_eq!(out.warnings.iter().any(|w| w.contains("nearly flat")), fallback, "{:?}", out.warnings);
+        }
+    }
+
+    #[test]
+    fn stretched_inline_placed_documents_are_written_in_place() {
+        use craft_geom::Point;
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, InlineArt, LinkInfo, PlacedDocument, Symbol, TextObject, TextRun};
+
+        fn load(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+            let mut doc = Document::new(300.0, 300.0);
+            let arc = BezPath::from_svg(std::str::from_utf8(bytes).ok()?).ok()?;
+            let ap = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 150.0);
+            let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+            Some((doc, art, Rect::new(0.0, 0.0, 300.0, 300.0)))
+        }
+        vectorcraft_doc::placed_document::set_loader(load);
+        let mut doc = Document::new(600.0, 400.0);
+        let key = "inline-placed-arc";
+        doc.images.insert(
+            key.into(),
+            ImageBlob::new("application/json", b"M270 150 C270 216 216 270 150 270 C84 270 30 216 30 150 C30 84 84 30 150 30".to_vec()),
+        );
+        let placed = PlacedDocument {
+            link: LinkInfo::new("synthetic.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 300.0,
+            height: 300.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let art = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        doc.symbols.push(Symbol { dynamic: false, name: "File".into(), art: Arc::new(art) });
+        let style = CharStyle { size: 300.0, ..Default::default() };
+        let mut t = TextObject::point(Point::ZERO, "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new("File"), style)];
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(text) });
+
+        let svg_at = |xf, trim| {
+            let mut doc = doc.clone();
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Label".into(), xf });
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+            let opts = crate::ExportOptions { outline_text: true, ..Default::default() };
+            stroke::with_trim_inner_lobes(trim, || crate::export(&doc, &opts))
+        };
+        let shift = Affine::translate((180.0, 220.0));
+        let stretch = shift * Affine::scale_non_uniform(1.0, 0.125);
+        let off = svg_at(stretch, false);
+        assert!(off.contains("xlink:href=\"#Label\"") && off.contains("stroke-width="), "{off}");
+        let on = svg_at(stretch, true);
+        assert!(!on.contains("xlink:href=\"#Label\"") && !on.contains("stroke-width="), "{on}");
+        assert!(on.contains("<path "), "{on}");
+        assert!(svg_at(shift, true).contains("xlink:href=\"#Label\""));
+    }
 
     /// Repeated inline references visit each symbol's art once per placement mode.
     #[test]

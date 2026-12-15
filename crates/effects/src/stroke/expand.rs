@@ -14,6 +14,8 @@
 
 use std::f64::consts::PI;
 
+use super::OUTLINE_TOL;
+
 use kurbo::common::solve_cubic;
 use kurbo::offset::offset_cubic;
 use kurbo::{Affine, Arc, BezPath, Cap, CubicBez, Join, Line, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, Point, QuadBez, Stroke, Vec2};
@@ -202,7 +204,10 @@ impl Expander<'_> {
         if c.p1 == c.p0 && c.p2 == c.p0 && c.p3 == c.p0 {
             return;
         }
-        let turns = folds(&c, self.tol);
+        let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        // Use the finer fitting tolerance for straightening and keep coarse fits
+        // from simplifying curves before they reach the lobe test.
+        let turns = folds(&c, self.tol.min(cutoff));
         // A curve too small to have directions goes straight between its turns, if any.
         if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= SHORT2) {
             let mut join = self.style.join;
@@ -222,7 +227,7 @@ impl Expander<'_> {
             }
             self.join(Join::Round, t1, 0.0);
         } else {
-            let parts = tight_parts(&c, self.half, self.tol);
+            let parts = tight_parts(&c, self.half, cutoff, self.tol);
             if parts.is_empty() {
                 self.parallel(&c);
             }
@@ -401,8 +406,8 @@ pub(super) fn may_turn_tightly(c: &CubicBez, d1: &QuadBez, half: f64) -> bool {
 }
 
 /// The parts of `c` that turn tighter than `half`, in order, leaving out those whose inner parallel
-/// curve runs backward by no more than `tol`.
-fn tight_parts(c: &CubicBez, half: f64, tol: f64) -> Vec<Tight> {
+/// curve runs backward by no more than `cutoff`. The retained inner edge is fitted at `tol`.
+fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, tol: f64) -> Vec<Tight> {
     let d1 = c.deriv();
     if !may_turn_tightly(c, &d1, half) {
         return vec![];
@@ -444,13 +449,12 @@ fn tight_parts(c: &CubicBez, half: f64, tol: f64) -> Vec<Tight> {
     }
     at.extend(flips.iter().copied());
     at.sort_by(f64::total_cmp);
-    let turn = (2.0 * (1.0 - (tol / half).min(1.0)).acos()).max(MIN_TURN);
     let mut out = Vec::new();
     let mut open: Option<(f64, f64)> = None;
     let mut close = |open: &mut Option<(f64, f64)>, t1: f64| {
         if let Some((t0, side)) = open.take() {
             let (t0, t1) = (if t0 <= EDGE { 0.0 } else { t0 }, if t1 >= 1.0 - EDGE { 1.0 } else { t1 });
-            out.extend(centers(c, t0, t1, side, half, tol, turn).map(|centers| Tight { t0, t1, side, centers }));
+            out.extend(centers(c, [t0, t1], side, half, cutoff, tol).map(|centers| Tight { t0, t1, side, centers }));
         }
     };
     for w in at.windows(2) {
@@ -520,11 +524,8 @@ fn edge(tight: &impl Fn(f64) -> bool, mut on: f64, mut off: f64) -> f64 {
     on
 }
 
-/// The centers ([`Tight::centers`]) curve `c` turns around between `t0` and `t1`, toward `side`, in
-/// steps that turn by at most `turn`, each with an offset of up to `tol` toward the curve for the
-/// far contour. `None` when the parallel curve at `half` on that side runs backward by no more
-/// than `tol`.
-fn centers(c: &CubicBez, t0: f64, t1: f64, side: f64, half: f64, tol: f64, turn: f64) -> Option<Vec<(Point, Vec2)>> {
+/// Sample a tight part in steps that turn by at most `turn`.
+fn turn_steps(c: &CubicBez, [t0, t1]: [f64; 2], side: f64, turn: f64) -> Option<Vec<(Point, Vec2)>> {
     let d1 = c.deriv();
     let (first, last) = ends(&c.subsegment(t0..t1));
     let dir = |t: f64| {
@@ -563,10 +564,26 @@ fn centers(c: &CubicBez, t0: f64, t1: f64, side: f64, half: f64, tol: f64, turn:
         from = t;
         todo.pop();
     }
+    Some(steps)
+}
+
+/// The centers ([`Tight::centers`]) curve `c` turns around, each with an offset of up to `tol`
+/// toward the curve for the far contour. The lobe qualifies at `cutoff` before the centers are
+/// fitted at the requested tolerance.
+fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol: f64) -> Option<Vec<(Point, Vec2)>> {
+    let turn_at = |distance: f64| (2.0 * (1.0 - (distance / half).min(1.0)).acos()).max(MIN_TURN);
+    let detect_turn = turn_at(cutoff);
+    let mut steps = turn_steps(c, range, side, detect_turn)?;
     let offset = |(p, d): (Point, Vec2)| p + normal(d) * (side * half);
     let back: f64 = steps.windows(2).map(|w| offset(w[0]).distance(offset(w[1]))).sum();
-    if back <= tol {
+    if back <= cutoff {
         return None;
+    }
+    let fit_turn = turn_at(tol);
+    if fit_turn < detect_turn
+        && let Some(refined) = turn_steps(c, range, side, fit_turn)
+    {
+        steps = refined;
     }
     let cross = |w: &[(Point, Vec2)]| {
         let ((p, d), (q, e)) = (w[0], w[1]);
@@ -604,6 +621,20 @@ pub(super) fn corners_of(pts: &[Point], tol: f64) -> Vec<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tight_turn_refines_its_centers_at_fine_tolerances() {
+        // The parabola (t/4, t²/4) curves toward (0, 1/8) at its start, then
+        // flattens. Its radius stays less than the stroke's half-width of 4.
+        let c = CubicBez::new((0.0, 0.0), (1.0 / 12.0, 0.0), (1.0 / 6.0, 1.0 / 12.0), (0.25, 0.25));
+        let cutoff = OUTLINE_TOL;
+        let coarse = tight_parts(&c, 4.0, cutoff, cutoff);
+        let fine = tight_parts(&c, 4.0, cutoff, cutoff / 1000.0);
+        assert_eq!((coarse.len(), fine.len()), (1, 1), "the same lobe qualifies at both tolerances");
+        let exact = Point::new(0.0, 0.125);
+        let error = |part: &Tight| part.centers[0].0.distance(exact);
+        assert!(error(&fine[0]) < error(&coarse[0]) / 4.0, "coarse error {}, fine error {}", error(&coarse[0]), error(&fine[0]));
+    }
+
     /// A turn tighter than the stroke is found where the curve turns most, even when no grid
     /// or speed probe lies near it.
     #[test]
@@ -612,8 +643,8 @@ mod tests {
         // curvature peaks near 0.155 at t = 0.443 and stays below 0.114 at every grid and speed
         // probe, so a half width of 8.8 turns tighter than the peak and than no probe.
         let c = CubicBez::new((0.0, 0.0), (100.0 / 3.0, 0.0), (-25.0 / 3.0, -64.0 / 3.0), (87.0, 43.0 / 3.0));
-        let parts = tight_parts(&c, 8.8, 0.01);
+        let parts = tight_parts(&c, 8.8, 0.01, 0.01);
         assert!(parts.iter().any(|p| p.t0 < 0.443 && 0.443 < p.t1), "{:?}", parts.iter().map(|p| (p.t0, p.t1)).collect::<Vec<_>>());
-        assert!(tight_parts(&c, 5.0, 0.01).is_empty(), "a half width below the tightest turn has room");
+        assert!(tight_parts(&c, 5.0, 0.01, 0.01).is_empty(), "a half width below the tightest turn has room");
     }
 }

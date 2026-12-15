@@ -401,7 +401,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
     let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
-    let drawn = flat.as_ref().unwrap_or(source);
+    // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
+    let drawn =
+        super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
@@ -443,7 +445,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
             editing: editable,
             ..set.eps.clone()
         };
-        let out = vectorcraft_eps::export(drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
+        let out = vectorcraft_eps::export(&drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
         enc.files.push((board, out.bytes));
         for w in out.warnings {
             if !enc.warnings.contains(&w) {

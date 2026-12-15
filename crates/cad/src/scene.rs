@@ -685,6 +685,7 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
+        stroke::note_baked_lobe_fallback(n);
         self.note_losses(n);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
@@ -706,8 +707,11 @@ impl<'a> Scene<'a> {
             }
             NodeKind::Compound { children, rule } => {
                 let mut bp = BezPath::new();
-                for p in children.iter().filter_map(|c| c.path_data()) {
-                    bp.extend(p.to_bezpath());
+                for child in children {
+                    if let Some(path) = child.path_data() {
+                        stroke::note_baked_lobe_fallback(child);
+                        bp.extend(path.to_bezpath());
+                    }
                 }
                 self.shape(n, &bp, *rule);
             }

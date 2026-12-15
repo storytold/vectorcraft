@@ -1855,8 +1855,13 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     // The writer draws placed documents' art with the pixels their files hold.
     let placed = d.with_placed_art();
     let d = &*placed;
+    names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted.
+pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art).to_document();
+    let mut out = super::clipboard::Clipboard::gather(d, art);
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
@@ -1870,7 +1875,7 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    names_hidden_image(&out, base, link)
+    out
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a

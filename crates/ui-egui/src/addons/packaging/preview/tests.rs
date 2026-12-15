@@ -537,7 +537,10 @@ fn a_print_of_another_blank_or_setting_is_not_drawn_while_the_new_one_renders() 
     let print = vectorcraft_three_d::fold::raster::Print::new(region, 1, 1, vec![255; 4]).expect("a print");
     let view = View { print: Some((key, Arc::new(print))), ..Default::default() };
     assert!(view.print_for(&PrintKey { revision: 6, ..key }).is_some(), "a newer revision of the same blank keeps the last print");
-    for other in [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }] {
+    assert!(view.print_for(&PrintKey { trim: 2, ..key }).is_some(), "the same effective trim setting keeps the last print");
+    for other in
+        [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { trim: 1, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }]
+    {
         assert!(view.print_for(&other).is_none(), "{other:?}");
     }
 }

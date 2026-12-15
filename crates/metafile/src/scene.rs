@@ -239,6 +239,7 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
+        stroke::note_baked_lobe_fallback(n);
         self.note_losses(n);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
@@ -251,8 +252,11 @@ impl<'a> Scene<'a> {
             }
             NodeKind::Compound { children, rule } => {
                 let mut bp = BezPath::new();
-                for p in children.iter().filter_map(|c| c.path_data()) {
-                    bp.extend(p.to_bezpath());
+                for child in children {
+                    if let Some(path) = child.path_data() {
+                        stroke::note_baked_lobe_fallback(child);
+                        bp.extend(path.to_bezpath());
+                    }
                 }
                 self.shape(n, &bp, *rule);
             }
@@ -323,7 +327,7 @@ impl<'a> Scene<'a> {
         }
         let outline = if self.clips {
             // Nothing to clip by hides the clipped art (as on the canvas).
-            let Some((path, rule)) = vectorcraft_effects::clip_outline(first) else { return };
+            let Some((path, rule)) = vectorcraft_effects::clip_outline_for_output(first) else { return };
             Some((path, rule))
         } else {
             self.warn(CLIPPING);
@@ -588,6 +592,7 @@ impl<'a> Scene<'a> {
             },
             None => (img, xf),
         };
+        stroke::note_raster_lobe_fallback(|| self.doc.image_blob(im).map(|blob| &blob.bytes));
         self.ops.push(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 

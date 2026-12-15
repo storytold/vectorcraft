@@ -47,14 +47,16 @@ pub(super) fn encode_flattening(
         .map(|&b| doc.artboards.get(b).map(|a| a.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))))
         .collect::<Result<Vec<_>>>()?;
     vectorcraft_metafile::check_regions_for(&rects, kind).map_err(|e| bad(C, e))?;
-    // Raster effects (shadows, glows, blurs) as images, as PDF export does.
-    let (flat, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| flatten(doc));
-    let src = flat.as_ref().unwrap_or(doc);
-    let outs = vectorcraft_metafile::export_regions(src, &rects, kind).map_err(|e| bad(C, e))?;
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
+
+    // Keep the writer's own region and clipping rules, and carry any raster fallback with
+    // the pixels it produced.
+    let write = || {
+        let flat = flatten(doc);
+        vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
+    };
+    let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
-    if fallback {
-        enc.warnings.push(vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES.into());
-    }
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
         for w in out.warnings {

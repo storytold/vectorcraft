@@ -261,7 +261,7 @@ impl Bitmaps {
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
-    fn nearest(&self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
+    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
         let candidates = self
@@ -271,17 +271,28 @@ impl Bitmaps {
         if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
             return None;
         }
-        candidates
+        let selected = candidates
             .min_by(|((_, _, _, _, ta), a), ((_, _, _, _, tb), b)| {
                 (ta != trim).cmp(&(tb != trim)).then_with(|| (a.step / step).log2().abs().total_cmp(&(b.step / step).log2().abs()))
             })
-            .map(|(_, b)| (b.pm.clone(), b.step))
+            .map(|(k, _)| k.clone())?;
+        let b = self.map.get_mut(&selected)?;
+        self.clock += 1;
+        b.used = self.clock;
+        Some((b.pm.clone(), b.step))
     }
 
-    /// The exact bitmap and whether it is stale, with a render across trimming settings as a fallback for unread files.
+    /// The bitmap to display and whether to read its file again. Keep the exact read result
+    /// current in the cache even when an older render supplies the pixels.
     fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool)> {
-        let (pm, inputs) = self.get(key)?;
-        let pm = if inputs.unread { self.nearest(key, true).map_or(pm, |(rendered, _)| rendered) } else { pm };
+        let (exact, inputs) = self.get(key)?;
+        let pm = if inputs.unread
+            && let Some((rendered, _)) = self.nearest(key, true)
+        {
+            rendered
+        } else {
+            exact
+        };
         Some((pm, !inputs.current()))
     }
 
@@ -1016,13 +1027,44 @@ mod tests {
         let other = ("a".into(), 4f64.to_bits(), (false, true), 1, false);
         assert!(b.insert(other.clone(), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
         let own = b.get(&other).unwrap().0;
-        let nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false), false);
+        let mut nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false), false);
         assert_eq!(nearest("a", (false, true), 0).map(|n| n.1), Some(1.0));
         assert_eq!(nearest("a", (true, true), 0).map(|n| n.1), Some(4.0));
         assert!(nearest("b", (false, true), 0).is_none());
         assert!(nearest("a", (false, false), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
         assert!(Arc::ptr_eq(&own, &nearest("a", (false, true), 1).unwrap().0), "the matching context supplies the stand-in");
         assert!(nearest("a", (false, true), 2).is_none(), "another color context cannot supply a stand-in");
+    }
+
+    #[test]
+    fn displayed_stand_ins_survive_insertions_in_the_same_frame() {
+        for exact_preview in [false, true] {
+            let mut b = Bitmaps::default();
+            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, true), 0, trim);
+            let current = key("linked", 1.0, true);
+            let other = key("linked", 2.0, !exact_preview);
+            let inputs = Inputs { trim: Some(trim_key()), ..Inputs::default() };
+            let limits = (800, 1600);
+            assert!(b.insert(other.clone(), (Pixmap::new(10, 10), inputs), 2.0, 0, limits));
+            if exact_preview {
+                let unread = Inputs { unread: true, ..Inputs::default() };
+                assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
+            } else {
+                assert!(b.for_display(&current).is_none());
+                assert!(b.insert(key("unused", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, 0, limits));
+            }
+            let frame = b.clock;
+            let render = b.map[&other].pm.clone();
+            let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _)| (pm, false)) };
+            assert!(Arc::ptr_eq(&displayed.unwrap().0, &render));
+            assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
+            assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
+            if exact_preview {
+                assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
+                let (shown, stale) = b.for_display(&current).unwrap();
+                assert!(!stale && Arc::ptr_eq(&shown, &render), "the next frame can use the same render without another read");
+            }
+        }
     }
 
     /// An unread file shows a render with matching trimming first, then any render, then its preview.

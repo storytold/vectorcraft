@@ -12367,8 +12367,9 @@ flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W an
 `object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
 (see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
 that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
-groups or symbol instances. Two kinds of stroke keep their untrimmed measure: the strokes of type's own characters
-and those in a scaled symbol with nine-slice guides. The preference is read each time a command measures, as Use
+groups or symbol instances. Preview Bounds uses the full stroke when the trimmed outline is empty. Character
+strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
+read each time a command measures, as Use
 Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
 in force when it plays.
 With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
@@ -12605,9 +12606,10 @@ When a trimmed stroke outline is too complex to unite, it falls back to a simple
 These commands report the fallback in `warning` alongside any existing warning.
 A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
 stroke as a stroke, and opening a file reads the outlines it defines
-(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. Strokes written on SVG text remain strokes.
-Inside- and outside-aligned character strokes are written as outlines. Off, a stroke paints every point within
-half its width of the curve, measured along the curve's normals. `blackOnScreen`
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. When SVG export keeps type as text,
+it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
+Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
+stroke paints up to half its width along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›

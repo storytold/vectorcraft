@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
 
@@ -219,34 +219,77 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
 /// its own art, not a whole document of artboards. `renderer` measures the 3D art, and keeps it for
 /// the next artboard of the same document.
 pub(super) fn art_over(doc: &Document, rect: craft_geom::Rect, renderer: &mut vectorcraft_render::Renderer) -> Document {
-    fn kept(n: &Arc<Node>, symbols: &SymbolBoxes, rect: craft_geom::Rect, renderer: &mut vectorcraft_render::Renderer) -> Option<Arc<Node>> {
-        if matches!(n.kind, NodeKind::Layer { clip: false, .. }) {
-            let mut layer = Node::clone(n);
-            let children = layer.children_mut()?;
-            *children = children.iter().filter_map(|c| kept(c, symbols, rect, renderer)).collect();
-            return Some(Arc::new(layer));
+    art_over_regions(doc, &[rect], renderer, ArtboardCrop::Artwork)
+}
+
+/// The source for a cropped export's preparation. When trimming can report a fallback, avoid
+/// preparing objects outside its output regions. An empty region list means the whole document.
+pub(super) fn trim_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    trim_source(doc, regions, false)
+}
+
+/// PDF generates raster-effect images after this crop. Keep any source whose
+/// prepared image can reach a selected page, including the image's extra padding.
+pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    trim_source(doc, regions, true)
+}
+
+#[derive(Clone, Copy)]
+enum ArtboardCrop {
+    Artwork,
+    BeforeRasterEffects { raster_symbols: bool },
+}
+
+fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_raster_effects: bool) -> Cow<'a, Document> {
+    if regions.is_empty() || !trims_inner_lobes() {
+        return Cow::Borrowed(doc);
+    }
+    let crop = if prepare_raster_effects {
+        ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) }
+    } else {
+        ArtboardCrop::Artwork
+    };
+    Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
+}
+
+/// Keep artwork that reaches any requested export region.
+fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
+    fn kept(
+        n: &Arc<Node>,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> Option<Arc<Node>> {
+        // Preserve the members that feed a container's own paint or effects, even if a member
+        // alone would miss the artboard. A layer without its own paint keeps its name when empty.
+        let plain_layer = matches!(n.kind, NodeKind::Layer { clip: false, .. });
+        let plain_group = matches!(n.kind, NodeKind::Group { clip: false, .. });
+        if (plain_layer || plain_group) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
+            let mut container = Node::clone(n);
+            let children = container.children_mut()?;
+            *children = children.iter().filter_map(|c| kept(c, symbols, regions, renderer, crop)).collect();
+            return (plain_layer || !children.is_empty()).then(|| Arc::new(container));
         }
-        // A group that doesn't clip keeps only its members over the artboard, so art gathered in one
-        // group across several artboards splits by artboard. Not with effects of its own: a shadow
-        // can reach in from a member outside.
-        if matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.appearance.effects.is_empty() {
-            let mut group = Node::clone(n);
-            let children = group.children_mut()?;
-            *children = children.iter().filter_map(|c| kept(c, symbols, rect, renderer)).collect();
-            return (!children.is_empty()).then(|| Arc::new(group));
-        }
-        let over = |b: craft_geom::Rect| b.x0 <= rect.x1 && rect.x0 <= b.x1 && b.y0 <= rect.y1 && rect.y0 <= b.y1;
+        let over = |b: craft_geom::Rect| regions.iter().any(|r| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1);
         let mut holds_instance = false;
         n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
         // Measured in boxes of its own, which find symbols through the same index.
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
         let reach = vectorcraft_brush::reach_within(n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
-        (n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted()).then(|| n.clone())
+        let prepared = || match crop {
+            ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
+                crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
+            }
+            ArtboardCrop::Artwork => false,
+        };
+        (n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared())
+            .then(|| n.clone())
     }
     let symbols = doc.symbol_boxes().with_brush_art();
     let mut d = doc.clone();
-    d.layers = doc.layers.iter().filter_map(|l| kept(l, &symbols, rect, renderer)).collect();
+    d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop)).collect());
     d
 }
 

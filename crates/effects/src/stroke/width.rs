@@ -15,7 +15,7 @@ use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
 
 use super::expand::corners_of;
-use super::{kink, segments, subpaths, tangent, unit};
+use super::{OUTLINE_TOL, kink, segments, subpaths, tangent, unit};
 
 /// [`super::width_outline`] with inner lobes left out if `trim` is set, and whether any were found.
 pub(super) fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64, trim: bool) -> (BezPath, bool) {
@@ -548,8 +548,8 @@ impl Side {
     /// lies past the crossing is wound against the rest of the stroke. The side then turns at the
     /// crossing, and the part past it becomes a contour wound like the rest. Its crossings move
     /// up to `tol` toward the path along their outline lines, overlapping within the side's painted
-    /// area. Parts where the outline runs backward by no more than `tol` are left as they are.
-    fn finish(self, closed: bool, sign: f64, tol: f64, far: &mut Vec<Vec<(Point, bool)>>) -> Vec<(Point, bool)> {
+    /// area. Parts where the outline runs backward by no more than `cutoff` are left as they are.
+    fn finish(self, closed: bool, sign: f64, cutoff: f64, tol: f64, far: &mut Vec<Vec<(Point, bool)>>) -> Vec<(Point, bool)> {
         let n = self.starts.len();
         let of = |i: usize| {
             let (p, from) = self.starts[i % n];
@@ -579,7 +579,7 @@ impl Side {
         for (from, to) in runs {
             let mut rim = vec![of(from).1[of(from).1.len() - 1]];
             rim.extend((from + 1..=to).map(|i| of(i).1[0]));
-            if rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>() <= tol {
+            if rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>() <= cutoff {
                 centers[from..to].fill(None);
                 continue;
             }
@@ -656,20 +656,26 @@ impl<'a> Ctx<'a> {
         Self { half: width / 2.0, profile, cap: st.cap, join: st.join, miter_limit: st.miter_limit, tol: tol.max(1e-4), trim }
     }
 
+    /// Resolve tight turns even in coarse outlines, while honoring finer drawing tolerances.
+    fn sample_tol(&self) -> f64 {
+        if self.trim { self.tol.min(OUTLINE_TOL) } else { self.tol }
+    }
+
     /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
     fn flatten(&self, segs: &[PathSeg], closed: bool) -> Flat {
-        let flat = flatten(segs, closed, self.tol);
+        let tol = self.sample_tol();
+        let flat = flatten(segs, closed, tol);
         // No points means unit width; explicit zero factors still mean zero reach.
         let factor = if self.profile.points.is_empty() { 1.0 } else { self.profile.points.iter().flat_map(|p| [p.1, p.2]).fold(0.0, f64::max) };
         let reach = self.half * factor;
-        if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, self.tol) } else { flat }
+        if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, tol) } else { flat }
     }
 
     /// Append the subpath's outline and report whether any inner lobes were found.
     fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) -> bool {
         // The flattened edge and its cubic fit are already within `tol`, so a width bend that
         // strays further would show as a dent or a bulge that the plain stroke does not have.
-        let bend = self.tol.max(1e-9) / self.half.max(1e-12);
+        let bend = self.sample_tol().max(1e-9) / self.half.max(1e-12);
         let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, span, bend);
         let n = pts.len();
         let seg_count = if closed { n } else { n - 1 };
@@ -742,7 +748,9 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut far = Vec::new();
-        let (lpts, rpts) = (l.finish(closed, 1.0, self.tol, &mut far), r.finish(closed, -1.0, self.tol, &mut far));
+        let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        let lpts = l.finish(closed, 1.0, cutoff, self.tol, &mut far);
+        let rpts = r.finish(closed, -1.0, cutoff, self.tol, &mut far);
         // The parts past the crossings are the inner lobes of tight turns.
         let lobes = !far.is_empty();
         if !self.trim {
@@ -1124,6 +1132,33 @@ mod tests {
         let mut st = StrokeLayer::new(vectorcraft_color::Paint::None, 10.0);
         st.cap = cap;
         st
+    }
+
+    #[test]
+    fn profile_lobe_detection_uses_the_same_cutoff_at_each_scale() {
+        let arc = BezPath::from_svg("M.1 0 C.1 .05523 .05523 .1 0 .1 C-.05523 .1 -.1 .05523 -.1 0 C-.1 -.05523 -.05523 -.1 0 -.1").unwrap();
+        let st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 0.3);
+        let profile = WidthProfile::default();
+        for (path, width, expected) in [(&arc, 0.3, true), (&arc, 0.1, false), (&BezPath::new(), 0.3, false)] {
+            for tol in [0.001, OUTLINE_TOL, 1.0] {
+                let (_, lobes) = super::width_outline(path, width, &profile, &st, tol, true);
+                assert_eq!(lobes, expected, "width {width}, tolerance {tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_preserves_fine_profile_sampling_on_shallow_curves() {
+        let curve = BezPath::from_svg("M0 0 Q50 .008 100 0").unwrap();
+        let st = capped(LineCap::Butt);
+        let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let fine = 0.0001;
+        let (untrimmed, _) = super::width_outline(&curve, 0.02, &profile, &st, fine, false);
+        let (trimmed, lobes) = super::width_outline(&curve, 0.02, &profile, &st, fine, true);
+        let (coarse, _) = super::width_outline(&curve, 0.02, &profile, &st, OUTLINE_TOL, true);
+        assert!(!lobes);
+        assert!(untrimmed.bounding_box().y1 - coarse.bounding_box().y1 > 10.0 * fine);
+        assert!((trimmed.bounding_box().y1 - untrimmed.bounding_box().y1).abs() <= fine);
     }
 
     #[test]

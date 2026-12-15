@@ -75,7 +75,8 @@ pub use bake::{
     fresh_ids, needs_bake,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent,
+    warp_pieces_translucent_under,
 };
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,

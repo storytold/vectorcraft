@@ -623,6 +623,8 @@ fn encode_carrying_at(
         .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
+    // The transparency flattener can extend an opaque image and its clip past the source art.
+    // Select the artwork for raster effects after those edges have been generated.
     let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, set, p, &regions));
     let (flat, flattened, gradients) = flat?;
     vectorcraft_doc::cancel::check()?;
@@ -637,7 +639,8 @@ fn encode_carrying_at(
             notes.push(Note::loss(GRADIENTS_RASTERIZED));
         }
     }
-    let r = super::super::rasterfx::export_pdf_with_report(flat.as_ref().unwrap_or(doc), &opts).map_err(|e| pdf_error(cmd, e))?;
+    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), if opts.artboards.is_some() { &regions } else { &[] });
+    let r = super::super::rasterfx::export_pdf_with_report(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
     // The flattener, the editing data and the PDF pages can report the same fallback.
     for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
         if warning != STROKE_OUTLINE_LOBES || !notes.iter().any(|n| n.text == warning) {

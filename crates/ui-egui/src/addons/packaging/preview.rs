@@ -434,9 +434,9 @@ impl View {
     }
 
     /// The print to draw for `want`: the one shown when it is of the same document, blank region and
-    /// Show Fold Lines setting (an older revision while the new one renders), else none.
+    /// Show Fold Lines and stroke trimming settings, including an older revision while the new one renders.
     fn print_for(&self, want: &PrintKey) -> Option<(PrintKey, Arc<Print>)> {
-        let same = |k: &PrintKey| (k.uid, k.fold_lines, k.region) == (want.uid, want.fold_lines, want.region);
+        let same = |k: &PrintKey| (k.uid, k.fold_lines, k.region, k.trim & 1) == (want.uid, want.fold_lines, want.region, want.trim & 1);
         self.print.as_ref().filter(|(k, _)| same(k)).map(|(k, p)| (*k, p.clone()))
     }
 

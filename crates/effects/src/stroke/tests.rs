@@ -40,6 +40,30 @@ fn scoped_lobe_fallback_passes_on_nested_reports() {
     assert_eq!(with_lobe_fallback(|| ()), ((), false));
 }
 
+#[test]
+fn bounds_probes_do_not_report_outline_fallbacks_to_output() {
+    let (_, reported) = with_lobe_fallback(|| {
+        without_lobe_fallback(|| {
+            assert!(with_lobe_fallback(note_lobe_fallback).1);
+            note_lobe_fallback();
+        });
+    });
+    assert!(!reported);
+    let (_, reported) = with_lobe_fallback(|| {
+        note_lobe_fallback();
+        assert!(std::panic::catch_unwind(|| without_lobe_fallback(|| panic!("probe failed"))).is_err());
+    });
+    assert!(reported, "a failed probe preserves an earlier output warning");
+    assert!(
+        with_lobe_fallback(|| {
+            without_lobe_fallback(|| ());
+            note_lobe_fallback();
+        })
+        .1,
+        "reporting resumes after the probe"
+    );
+}
+
 /// A cache key follows a scoped change and returns to its previous value afterward.
 #[test]
 fn trim_key_follows_the_scoped_setting() {
@@ -61,6 +85,20 @@ fn curvature_bound_keeps_the_tight_arc() {
     let st = stroke(0.3, |_| {});
     assert!(!may_have_inner_lobe(&gentle, &st, st.width));
     assert!(may_have_inner_lobe(&tight, &st, st.width));
+}
+
+#[test]
+fn trimming_keeps_fine_constant_width_fitting_on_a_shallow_cubic() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.curve_to((0.1, 0.0), (50.0, 0.008), (100.0, 0.0));
+    let style = kurbo::Stroke::new(0.02);
+    let tol = 0.0001;
+    let full = expand(&path, &style, tol);
+    let (trimmed, found) = expand::expand_lobes(&path, &style, tol, true);
+    assert!(!found);
+    assert!(full.bounding_box().y1 > style.width / 2.0 + 10.0 * tol);
+    assert!((trimmed.bounding_box().y1 - full.bounding_box().y1).abs() <= tol);
 }
 
 /// The lobe check on a gentle curve skips construction of its dense dashes.

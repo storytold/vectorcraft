@@ -120,9 +120,9 @@ pub struct Prefs {
     pub scale_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
-    /// center of the turn instead of reaching past it, on the canvas, in Outline Stroke and in the
-    /// PDF, EPS, SVG and metafile exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]). Off, a stroke paints
-    /// everything within half its width of the curve, across it.
+    /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
+    /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
+    /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
     pub trim_inner_stroke_lobes: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.

@@ -21,9 +21,10 @@ mod outline;
 mod width;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
@@ -61,6 +62,93 @@ thread_local! {
 
     /// Whether an outline in the current preview measurement lost any lobes.
     static TRIMMED_OUTLINE: Cell<Option<bool>> = const { Cell::new(None) };
+
+    /// A baked node can carry its own fallback to a writer that filters the resulting art.
+    static BAKED_LOBE_FALLBACKS: Cell<bool> = const { Cell::new(false) };
+
+    /// A raster image can carry an outlining fallback through cloning, cropping and reuse.
+    static RASTER_LOBE_FALLBACKS: RefCell<Option<RasterLobeFallbacks>> = const { RefCell::new(None) };
+}
+
+type RasterLobeFallbacks = HashMap<*const Vec<u8>, Weak<Vec<u8>>>;
+
+/// Attach fallback reports to the geometry produced by baking, so a writer can report them
+/// when it visits that artwork. Ignore reports outside the scope of a baked object.
+pub fn with_baked_lobe_fallbacks<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BAKED_LOBE_FALLBACKS.set(self.0);
+        }
+    }
+
+    let _restore = Restore(BAKED_LOBE_FALLBACKS.replace(true));
+    without_lobe_fallback(f)
+}
+
+pub(crate) fn tracks_baked_lobe_fallbacks() -> bool {
+    BAKED_LOBE_FALLBACKS.get() || tracks_raster_lobe_fallbacks()
+}
+
+/// Track fallback provenance through the encoded image bytes for one export.
+pub fn with_raster_lobe_fallbacks<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<RasterLobeFallbacks>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RASTER_LOBE_FALLBACKS.replace(self.0.take());
+        }
+    }
+
+    let _restore = Restore(RASTER_LOBE_FALLBACKS.replace(Some(HashMap::new())));
+    f()
+}
+
+/// Whether an export is tracking provenance of raster fallbacks.
+pub fn tracks_raster_lobe_fallbacks() -> bool {
+    RASTER_LOBE_FALLBACKS.with_borrow(Option::is_some)
+}
+
+/// Record a raster result that contains a fallback. A weak pointer reserves its identity even
+/// if preparation discards the result and frees its pixels.
+pub fn record_raster_lobe_fallback(bytes: &Arc<Vec<u8>>) {
+    RASTER_LOBE_FALLBACKS.with_borrow_mut(|scope| {
+        if let Some(images) = scope {
+            images.entry(Arc::as_ptr(bytes)).or_insert_with(|| Arc::downgrade(bytes));
+        }
+    });
+}
+
+/// Report the fallback when the image's pixels are actually drawn or written.
+pub fn note_raster_lobe_fallback<'a>(bytes: impl FnOnce() -> Option<&'a Arc<Vec<u8>>>) {
+    let fallback = RASTER_LOBE_FALLBACKS.with_borrow(|scope| {
+        scope.as_ref().is_some_and(|images| !images.is_empty() && bytes().is_some_and(|bytes| images.contains_key(&Arc::as_ptr(bytes))))
+    });
+    if fallback {
+        note_lobe_fallback();
+    }
+}
+
+/// Report a fallback in geometry that is being drawn or written after baking.
+pub fn note_baked_lobe_fallback(n: &vectorcraft_doc::Node) {
+    if n.extras().baked_stroke_lobes && !matches!(n.kind, vectorcraft_doc::NodeKind::Layer { template: true, .. }) {
+        note_lobe_fallback();
+    }
+}
+
+/// Report the paths used by a compound's full outline, including its hidden members.
+pub fn note_baked_compound_lobe_fallback(n: &vectorcraft_doc::Node) {
+    if LOBE_FALLBACK.get() != Some(false) {
+        return;
+    }
+    if let vectorcraft_doc::NodeKind::Compound { children, .. } = &n.kind {
+        for member in children {
+            if member.path_data().is_some_and(|path| !path.is_empty()) {
+                note_baked_lobe_fallback(member);
+            }
+        }
+    }
 }
 
 /// Sets whether the stroke outlines of [`line_outline`], [`outline_region`] and [`for_writer`]
@@ -103,24 +191,30 @@ pub fn with_trim_inner_lobes<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Restores the enclosing scope, passing on a nested fallback when it was collecting warnings.
+struct RestoreLobeFallback(Option<bool>);
+
+impl Drop for RestoreLobeFallback {
+    fn drop(&mut self) {
+        LOBE_FALLBACK.with(|fallback| {
+            let reported = fallback.get() == Some(true);
+            fallback.set(self.0.map(|previous| previous || reported));
+        });
+    }
+}
+
 /// Run `f` and report whether outlining fell back to keeping lobes. Restore the previous
 /// scope on return or unwind, passing any fallback on to it.
 pub fn with_lobe_fallback<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    /// Restores the previous fallback scope.
-    struct Restore(Option<bool>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LOBE_FALLBACK.with(|fallback| {
-                let reported = fallback.get() == Some(true);
-                fallback.set(self.0.map(|previous| previous || reported));
-            });
-        }
-    }
-
-    let _restore = Restore(LOBE_FALLBACK.with(|fallback| fallback.replace(Some(false))));
+    let _restore = RestoreLobeFallback(LOBE_FALLBACK.replace(Some(false)));
     let result = f();
-    (result, LOBE_FALLBACK.with(Cell::get) == Some(true))
+    (result, LOBE_FALLBACK.get() == Some(true))
+}
+
+/// Run preliminary work without counting its outlining fallbacks as output warnings.
+pub fn without_lobe_fallback<R>(f: impl FnOnce() -> R) -> R {
+    let _restore = RestoreLobeFallback(LOBE_FALLBACK.replace(None));
+    f()
 }
 
 /// Report a fallback to the current scope, including one reported by a nested command.
@@ -207,7 +301,8 @@ pub fn curve_may_have_inner_lobe(curve: kurbo::CubicBez, half_width: f64) -> boo
     expand::may_turn_tightly(&curve, &curve.deriv(), half_width)
 }
 
-/// Whether the constant-width stroke along `line` has an inner lobe at `width` and `tol`.
+/// Whether the constant-width stroke along `line` has an inner lobe at `width`.
+/// The fitting tolerance `tol` does not set the lobe cutoff.
 pub fn has_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> bool {
     st.profile.is_none() && lobe_outline(line, st, width, tol).is_some()
 }

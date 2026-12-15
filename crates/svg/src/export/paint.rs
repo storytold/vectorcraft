@@ -229,6 +229,7 @@ impl Writer<'_> {
             self.colorized_hrefs.insert(key.clone(), href.clone());
             href
         };
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
                 Some(id.clone())
@@ -302,6 +303,7 @@ impl Writer<'_> {
             return Some(href.to_owned());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         Some(self.blob_href(&web_image(blob)))
     }
 
@@ -551,7 +553,7 @@ impl Writer<'_> {
         let xf = self.stroke_instance_xf;
         match self.stroke_space {
             StrokeSpace::Placed => xf,
-            StrokeSpace::Inline if stroke::trims_inner_lobes() && !is_similarity(xf) && !vectorcraft_doc::node::flattens(xf) => xf,
+            StrokeSpace::Inline if stroke::trims_inner_lobes() && !is_similarity(xf) => xf,
             StrokeSpace::Inline | StrokeSpace::Text => Affine::IDENTITY,
         }
     }
@@ -584,37 +586,41 @@ impl Writer<'_> {
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => {
-                // Place the centerline before testing for lobes. Map outlines back for paint and clips.
-                let xf = self.stroke_plan_xf();
-                let inline = self.stroke_space == StrokeSpace::Inline;
-                let needs_placement = if inline {
-                    xf != Affine::IDENTITY && xf.inverse().is_finite()
-                } else {
-                    !preserves_stroke_width(xf) && xf.determinant().abs() > 1e-12
-                };
-                if stroke::trims_inner_lobes() && needs_placement {
-                    let placed = xf * &*bp;
-                    let placed_st = self.placed_stroke(st, xf);
-                    if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
-                        let mut stroke = stroke::for_writer(&placed, &placed_st);
-                        if inline && let WrittenShape::Stroke { width } = stroke.shape {
-                            // A lobe can disappear after placement. Keep the placed outline.
-                            let outline = stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL);
-                            stroke.shape = WrittenShape::Fill(vec![outline]);
-                        }
-                        if let WrittenShape::Fill(outlines) = &mut stroke.shape {
-                            let local = xf.inverse();
-                            for outline in outlines {
-                                outline.apply_affine(local);
-                            }
-                        }
-                        return StrokePlan::Written { stroke, placed: Some(placed) };
+            None => self.outline_plan(st, bp),
+        }
+    }
+
+    fn outline_plan(&mut self, st: &StrokeLayer, bp: &BezPath) -> StrokePlan {
+        // Place the centerline before testing for lobes. Map outlines back for paint and clips.
+        let xf = self.stroke_plan_xf();
+        let inline = self.stroke_space == StrokeSpace::Inline;
+        if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) {
+            if vectorcraft_doc::node::flattens(xf) || !xf.inverse().is_finite() {
+                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(st, xf))) {
+                    self.warn("Stroke trimming was skipped under a nearly flat transform.");
+                }
+                let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, st));
+                return StrokePlan::Written { stroke: written, placed: None };
+            }
+            let placed = xf * bp;
+            let placed_st = self.placed_stroke(st, xf);
+            if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
+                let mut stroke = stroke::for_writer(&placed, &placed_st);
+                if inline && let WrittenShape::Stroke { width } = stroke.shape {
+                    // A lobe can disappear after placement. Keep the placed outline.
+                    let outline = stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL);
+                    stroke.shape = WrittenShape::Fill(vec![outline]);
+                }
+                if let WrittenShape::Fill(outlines) = &mut stroke.shape {
+                    let local = xf.inverse();
+                    for outline in outlines {
+                        outline.apply_affine(local);
                     }
                 }
-                StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
+                return StrokePlan::Written { stroke, placed: Some(placed) };
             }
         }
+        StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its
