@@ -510,6 +510,9 @@ fn the_symbol_being_edited_follows_its_editing_layer() {
     s.execute("select.set", &json!({"ids": [label]})).unwrap();
     let group = id_of(&s.execute("object.group", &json!({})).unwrap());
     s.execute("object.textWrap.make", &json!({})).unwrap();
+    let fallback = text(&s, area);
+    assert_eq!(fallback.wrap.len(), 1);
+    let fallback_width = craft_geom::Shape::bounding_box(&fallback.wrap[0].path.to_bezpath()).width();
     s.execute("select.set", &json!({"ids": [area, group]})).unwrap();
     s.execute("symbol.new", &json!({"name": "Card"})).unwrap();
     s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
@@ -530,7 +533,25 @@ fn the_symbol_being_edited_follows_its_editing_layer() {
     let on_layer = wraps(d.node(layer).unwrap());
     let in_symbol = wraps(&d.symbols.iter().find(|x| x.name == "Card").unwrap().art);
     assert_eq!(on_layer.len(), 1);
-    assert_eq!(in_symbol, on_layer);
+    assert_eq!(in_symbol.len(), 1);
+    assert_eq!(on_layer[0].len(), 1);
+    assert_eq!(in_symbol[0].len(), 1);
+    let (on_layer, in_symbol) = (&on_layer[0][0], &in_symbol[0][0]);
+    assert!(craft_geom::Shape::bounding_box(&on_layer.path.to_bezpath()).width() > fallback_width, "the wider font changes the wrap");
+    assert_eq!(in_symbol.wrap, on_layer.wrap);
+    assert_eq!(on_layer.path.subpaths.len(), 1);
+    assert_eq!(in_symbol.path.subpaths.len(), 1);
+    let (on_layer, in_symbol) = (&on_layer.path.subpaths[0], &in_symbol.path.subpaths[0]);
+    assert!(on_layer.closed && in_symbol.closed);
+    assert_eq!(on_layer.anchors.len(), 4);
+    assert_eq!(in_symbol.anchors.len(), 4);
+    // Resolving the wrap independently in the definition and editing layer can round differently.
+    for (stored, edited) in in_symbol.anchors.iter().zip(&on_layer.anchors) {
+        assert_eq!(stored.kind, edited.kind);
+        for (a, b) in [(stored.p, edited.p), (stored.h_in, edited.h_in), (stored.h_out, edited.h_out)] {
+            assert!(a.distance(b) < 1e-9, "stored {a:?}, editing layer {b:?}");
+        }
+    }
 }
 
 /// Cancel in pattern editing mode puts back the pattern's art measured in the fonts now.
