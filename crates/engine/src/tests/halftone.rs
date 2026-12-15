@@ -351,3 +351,46 @@ fn halftone_keeps_a_compound_hole_inside_one_cell() {
         }
     }
 }
+
+/// Euclidean and Elliptical cells just below half tone with corners past it (where a 45% gray meets
+/// a 60% one, on a screen turned 45°) become paths with no overlapping parts, through Object ›
+/// Vector Halftone and through Expand Appearance of the live effect: each path's parts add up to
+/// the area it fills.
+#[test]
+fn halftone_paths_to_edit_have_no_overlapping_parts() {
+    use craft_geom::{FillRule, Rect, Shape, shapes};
+    use craft_pathops::BoolOp;
+    let no_overlaps = |g: &vectorcraft_doc::Node, what: &str| {
+        let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data().cloned()).collect();
+        assert!(!paths.is_empty(), "{what}");
+        for path in paths {
+            let parts: f64 = path.subpaths.iter().map(|s| s.area().abs()).sum();
+            let page = shapes::rectangle(Rect::new(-100.0, -100.0, 300.0, 300.0));
+            let filled = craft_pathops::boolean(&path, FillRule::NonZero, &page, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs();
+            assert!(filled > 0.0 && (parts - filled).abs() < 1e-3 * filled, "{what}: parts {parts} for a fill of {filled}");
+        }
+    };
+    for shape in ["euclidean", "elliptical"] {
+        for live in [false, true] {
+            let mut s = session();
+            let mut ids = vec![];
+            for (x, gray) in [(20, "#8c8c8c"), (60, "#666666")] {
+                let r = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 40, "height": 60})).unwrap();
+                ids.push(r["id"].as_u64().unwrap());
+                s.execute("paint.setFill", &json!({"color": gray})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            }
+            let g = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+            let params = json!({"shape": shape, "frequency": 18, "angle": 45, "clip": false});
+            let dots = if live {
+                s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+                s.execute("effect.expandAppearance", &json!({})).unwrap();
+                node(&s, g)
+            } else {
+                let r = s.execute("object.vectorHalftone", &params).unwrap();
+                node(&s, NodeId(r["id"].as_u64().unwrap()))
+            };
+            no_overlaps(&dots, &format!("{shape}, live {live}"));
+        }
+    }
+}

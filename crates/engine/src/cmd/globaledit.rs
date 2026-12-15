@@ -36,7 +36,8 @@
 //!   before the rotation.
 //! - Selecting one of the repeated objects with the Selection tool highlights the similar objects
 //!   at once, before Global Edit starts. Here they are the objects Start Global Edit would take
-//!   with the current Global Edit Options ([`similar`]).
+//!   with the current Global Edit Options ([`similar`]), while Selection & Anchor Display ›
+//!   Highlight Similar Objects is on (the default).
 //! - While Global Edit is on, an edit made to one of the found objects is made to all of them,
 //!   each in proportion to its own size: halving the height of a 100 pt object halves a 20 pt
 //!   match to 10 pt. Stop Global Edit (or Escape) ends it.
@@ -980,6 +981,8 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
             let StrokeLayer {
                 source_inks: _,
+                plate_source: _,
+                brush_placement: _,
                 paint,
                 width,
                 cap,
@@ -1034,12 +1037,12 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
 /// otherwise as one object, whose new children keep `n`'s ids in order. Mesh effects
 /// take precedence so independently expanded peers keep their artwork. Return whether the caller
 /// should snap the whole result. Groups with expanded meshes snap only the artwork that took edits.
-fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>, check_slots: bool) -> bool {
+fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>, check_slots: bool) -> Result<bool> {
     let mut changed = Changed::between(a, b);
     let give_node = if check_slots {
         // Creation and expansion can already have changed the peer's kind in this edit.
         let peer_slot = match ctx.mesh_effect {
-            MeshEffect::Create { .. } | MeshEffect::Expand => ctx.before.node(n.id).unwrap_or(n),
+            MeshEffect::Create { .. } | MeshEffect::Expand(_) => ctx.before.node(n.id).unwrap_or(n),
             _ => n,
         };
         let can_descend = ctx.ordinary_group_pair(a, peer_slot);
@@ -1049,31 +1052,31 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         let own_edit = changed.properties() || a.bbox_angle != b.bbox_angle || affine;
         let matched = (!can_descend || own_edit) && ctx.corresponding_child(a, peer_slot, 1);
         if !matched && (!can_descend || affine) {
-            return false;
+            return Ok(false);
         }
         matched
     } else {
         true
     };
     if changed.outline
-        && let Some(snap) = ctx.apply_mesh_effect(a, b, n)
+        && let Some(snap) = ctx.apply_mesh_effect(a, b, n)?
     {
-        return snap;
+        return Ok(snap);
     }
     let mesh_group = [a, b, &*n].into_iter().any(|node| group_holds_expanded(node, ctx.session_id));
     let live_mesh = matches!(a.kind, NodeKind::Mesh(_)) || matches!(n.kind, NodeKind::Mesh(_));
     if (mesh_group || live_mesh) && std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) {
         // A baked replacement consumes appearance along with geometry. Preserve both on the peer.
-        return false;
+        return Ok(false);
     }
     if mesh_group || check_slots {
         // A path that declined mesh conversion keeps its own geometry.
         if give_node && matches!((&a.kind, &n.kind), (NodeKind::Group { .. }, NodeKind::Group { .. })) && ctx.give_group_transform(a, b, &m, n) {
-            return false;
+            return Ok(false);
         }
         if [a, b, &*n].into_iter().any(|node| expanded_here(node, ctx.session_id)) {
             changed.apply_properties(&m, n);
-            return false;
+            return Ok(false);
         }
     }
     if changed.outline && live_mesh {
@@ -1098,14 +1101,14 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         if give_node {
             changed.apply_properties(&m, n);
         }
-        return false;
+        return Ok(false);
     }
     if kept {
         if let (Some(ac), Some(bc), Some(mc), Some(nc)) = (a.children(), b.children(), m.children(), n.children_mut()) {
             for (((p, q), mq), t) in ac.iter().zip(bc).zip(mc).zip(nc.iter_mut()) {
                 if !std::sync::Arc::ptr_eq(p, q) && t.visible && !t.locked && !ctx.mesh_effect.has_direct_placement(ctx.before, t.id) {
                     let target = std::sync::Arc::make_mut(t);
-                    if give(p, q, (**mq).clone(), target, ctx, check_slots) && check_slots {
+                    if give(p, q, (**mq).clone(), target, ctx, check_slots)? && check_slots {
                         super::object::keep_pixel_aligned(target, Scaling::default());
                     }
                 }
@@ -1124,7 +1127,7 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
     if give_node {
         changed.apply(m, n);
     }
-    !check_slots
+    Ok(!check_slots)
 }
 
 struct GiveContext<'a> {
@@ -1163,7 +1166,7 @@ fn group_holds_expanded(n: &Node, session_id: u64) -> bool {
 pub(crate) enum MeshEffect<'a> {
     None,
     Create { settings: super::live::MeshCreate, requested: &'a [NodeId] },
-    Expand,
+    Expand(&'a std::cell::Cell<super::live::MeshBudget>),
     Transform(&'a MeshTransform<'a>),
     RecordedTransforms(&'a MeshTransform<'a>),
 }
@@ -1261,15 +1264,15 @@ impl GiveContext<'_> {
     }
 
     /// Replay a mesh command and report whether its result needs to snap to the pixel grid.
-    fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> Option<bool> {
-        match self.mesh_effect {
+    fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> Result<Option<bool>> {
+        Ok(match self.mesh_effect {
             MeshEffect::Create { settings, .. } if !matches!(before.kind, NodeKind::Mesh(_)) && matches!(after.kind, NodeKind::Mesh(_)) => {
                 self.convert_mesh_peer(settings, after, peer);
                 Some(true)
             }
-            MeshEffect::Expand if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
+            MeshEffect::Expand(budget) if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
                 if matches!(peer.kind, NodeKind::Mesh(_)) {
-                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)));
+                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)), budget)?;
                     Some(true)
                 } else if expansion_model(peer, self.session_id) == Some(peer.id)
                     && self.before.node(peer.id).is_some_and(|p| matches!(p.kind, NodeKind::Mesh(_)))
@@ -1282,7 +1285,7 @@ impl GiveContext<'_> {
                 }
             }
             _ => None,
-        }
+        })
     }
 
     fn convert_mesh_peer(&mut self, settings: super::live::MeshCreate, model: &Node, peer: &mut Node) {
@@ -1390,7 +1393,13 @@ pub(crate) struct Propagation {
 /// about it, placed by the members' transforms. → the members it changed so (which
 /// [`Session::edit`] checks stay within the canvas,
 /// as it checks the selection), and why any mesh conversions were refused.
-pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2], mesh_effect: MeshEffect<'_>) -> Propagation {
+pub(crate) fn propagate(
+    before: &Document,
+    d: &mut Document,
+    ge: &GlobalEdit,
+    selected: [&[NodeId]; 2],
+    mesh_effect: MeshEffect<'_>,
+) -> Result<Propagation> {
     let mut models = ge.members.iter().filter_map(|(id, xf)| {
         let (a, b) = (before.node(*id)?, d.node(*id)?);
         if std::ptr::eq(a, b) || !Changed::between(a, b).any() || !selected.iter().any(|s| holds(a, s) || holds(b, s)) {
@@ -1399,7 +1408,7 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         Some((*id, *xf, a, b))
     });
     let mut result = Propagation::default();
-    let Some(first) = models.next() else { return result };
+    let Some(first) = models.next() else { return Ok(result) };
     let replay_affine = matches!(mesh_effect, MeshEffect::Transform(_) | MeshEffect::RecordedTransforms(_));
     let holds_expanded = |a, b| group_holds_expanded(a, ge.id) || group_holds_expanded(b, ge.id);
     // A directly moved descendant can make its group the first changed member.
@@ -1426,12 +1435,12 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         let placement = *xf * back;
         let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result };
         let original = (replay_affine && n.children().is_some()).then(|| n.clone());
-        let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n) {
+        let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n)? {
             snap
         } else {
             let mut placed = model.clone();
             placed.transform(placement, Scaling::default());
-            give(was, &model, placed, &mut n, &mut ctx, false)
+            give(was, &model, placed, &mut n, &mut ctx, false)?
         };
         if snap {
             super::object::keep_pixel_aligned(&mut n, Scaling::default());
@@ -1446,7 +1455,10 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         super::object::keep_compound_aligned(d, *id, Scaling::default());
     }
     keep_series_changes(before, d, &result.edited);
-    result
+    if matches!(mesh_effect, MeshEffect::Expand(_)) && !result.edited.is_empty() {
+        super::live::check_mesh_document_budget(d)?;
+    }
+    Ok(result)
 }
 
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph
@@ -1468,10 +1480,14 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// no selected object and sit inside no selected object, in their layer's colour: the canvas
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
-/// ([`similar`]).
+/// ([`similar`]), or none with Highlight Similar Objects off.
 pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
+    // A rollback can restore the preview cache even while Global Edit supplies the outlines.
+    if !s.prefs.highlight_similar_objects {
+        forget_similar(st);
+    }
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
@@ -1497,15 +1513,30 @@ pub struct Similar {
     out: Arc<Highlights>,
 }
 
+/// Drop the outlines [`similar`] kept for a document, if any, and the forms they were found from,
+/// with the document and the layers those hold: Highlight Similar Objects is off.
+pub(crate) fn forget_similar(st: &crate::DocState) {
+    if st.similar_outlines.take().is_some() {
+        st.global_edit_forms.0.take();
+    }
+}
+
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
-/// shows them as soon as the object is selected. None while an interaction (a drag) is in
-/// progress, or when fewer than two objects would be taken. Kept per document revision and
+/// shows them as soon as the object is selected. None while Selection & Anchor Display ›
+/// Highlight Similar Objects is off (without a walk), during a document-editing interaction,
+/// or when fewer than two objects would be taken. Kept per document revision and
 /// options, as finding them walks the whole document. After an edit that replaced only the
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
 pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
+    if !s.prefs.highlight_similar_objects {
+        // A document put back after a failed batch or script can bring outlines kept before the
+        // preference was turned off.
+        forget_similar(st);
+        return NO_HIGHLIGHTS.clone();
+    }
     // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
         return NO_HIGHLIGHTS.clone();

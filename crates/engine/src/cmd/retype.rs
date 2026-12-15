@@ -35,7 +35,7 @@ use kurbo::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
-use vectorcraft_text::retype::{GlyphMatch, RetypeIndex};
+use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
 
 use super::edit::selected_roots;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selected_path};
@@ -1828,18 +1828,26 @@ fn candidates(indexes: &[&RetypeIndex], path: &BezPath, part: bool, near: bool, 
 }
 
 /// Joins whole shape `pc`, whose matches `ms` are near ones in faces other than `l`'s alone, to line
-/// `l` by its near matches among the glyphs of `l`'s face in `indexes`: the 256 glyphs closest to a
-/// shape in proportion can all be glyphs of other faces drawn alike (a period, a dot). Those
-/// matches when the shape joins, `None` when it does not (`l` unchanged). `tolerance` is the
-/// shape's own: for a letter traced from an image, its glyphs must paint its ink as
-/// [`traced_painted`] checks.
+/// `l` by its near matches among the glyphs of `l`'s face in `indexes`: the 256 outlines closest to
+/// a shape in proportion can all belong to other faces. Returns those matches when the shape
+/// joins and `None` when the line stays unchanged. `tolerance` is the shape's own: for a letter
+/// traced from an image, its glyphs must paint its ink as [`traced_painted`] checks.
 fn join_in_line_face(l: &mut Line, pc: &Piece, ms: &[GlyphMatch], indexes: &[RetypeIndex], tolerance: f64) -> Option<Vec<GlyphMatch>> {
     let face = l.face.id();
     if ms.iter().any(|m| m.exact || m.face.id() == face) {
         return None;
     }
+    let own = near_in_face(pc, indexes, tolerance, face);
+    join(l, pc, &own).then_some(own)
+}
+
+/// The near matches of whole shape `pc` among the glyphs of the face with id `face` in `indexes`
+/// alone, within `tolerance` ([`RetypeIndex::near_matches_in`]), kept to those that paint what the
+/// shape paints: a letter traced from an image as [`traced_painted`] checks, a shape with a visible
+/// fill under its fill rule.
+fn near_in_face(pc: &Piece, indexes: &[RetypeIndex], tolerance: f64, face: u32) -> Vec<GlyphMatch> {
     let fill = pc.filled.then_some(pc.nonzero);
-    let own: Vec<GlyphMatch> = indexes
+    indexes
         .iter()
         .flat_map(|ix| {
             let found = ix.near_matches_in(&pc.path, tolerance, face);
@@ -1849,8 +1857,99 @@ fn join_in_line_face(l: &mut Line, pc: &Piece, ms: &[GlyphMatch], indexes: &[Ret
                 None => found,
             }
         })
+        .collect()
+}
+
+/// The most faces [`matched_in_shared_faces`] tries for one shape.
+const MAX_SHARED_FACES: usize = 4;
+
+/// Each face the parts in `found` fit, with how many parts fit it and the leftover distance of the
+/// closest glyph in it summed over them, in the order the faces are first seen.
+fn face_votes(found: &[Vec<Vec<GlyphMatch>>]) -> Vec<(u32, usize, f64)> {
+    let mut votes: Vec<(u32, usize, f64)> = vec![];
+    for ms in found.iter().flatten() {
+        // Each part votes once for each face it fits, with the leftover distance of its
+        // closest glyph in that face.
+        let mut faces: Vec<(u32, f64)> = vec![];
+        for m in ms {
+            let residual = if m.residual.is_finite() { m.residual } else { f64::INFINITY };
+            match faces.iter_mut().find(|(f, _)| *f == m.face.id()) {
+                Some(f) => f.1 = f.1.min(residual),
+                None => faces.push((m.face.id(), residual)),
+            }
+        }
+        for (f, residual) in faces {
+            match votes.iter_mut().find(|(v, ..)| *v == f) {
+                Some(v) => {
+                    v.1 += 1;
+                    v.2 += residual;
+                }
+                None => votes.push((f, 1, residual)),
+            }
+        }
+    }
+    votes
+}
+
+/// Shapes eligible for the shared-face retry, in piece order, and the near keys to index.
+/// Once the key limit is reached, only shapes with a key already admitted can still be retried.
+fn shared_face_misses(pieces: &[Piece], found: &[Vec<Vec<GlyphMatch>>], tolerance: f64, image_tolerance: f64) -> (Vec<(usize, f64)>, Vec<NearKey>) {
+    let mut misses = vec![];
+    let mut near = vec![];
+    for (i, (pc, parts)) in pieces.iter().zip(found.iter()).enumerate() {
+        let tol = if pc.image.is_some() { image_tolerance } else { tolerance };
+        if pc.keeps_outline || !parts.is_empty() || tol <= 0.0 {
+            continue;
+        }
+        let Some(key) = near_key(&pc.path) else { continue };
+        if !near.contains(&key) {
+            if near.len() >= MAX_NEAR_KEYS {
+                continue;
+            }
+            near.push(key);
+        }
+        misses.push((i, tol));
+    }
+    (misses, near)
+}
+
+/// Matches whole shapes with no parts in `found`, a positive tolerance, and a near key. `build`
+/// indexes only the near keys of these shapes and up to [`MAX_SHARED_FACES`] faces, ranked by
+/// votes and then by the least summed distance ([`face_votes`]). Returns the indices of the shapes
+/// that gain matches.
+fn matched_in_shared_faces(
+    pieces: &[Piece],
+    found: &mut [Vec<Vec<GlyphMatch>>],
+    build: impl Fn(Vec<Arc<vectorcraft_text::FontFace>>, &[NearKey]) -> RetypeIndex,
+    tolerance: f64,
+    image_tolerance: f64,
+) -> std::collections::HashSet<usize> {
+    let mut rescued = std::collections::HashSet::new();
+    let (misses, near) = shared_face_misses(pieces, found, tolerance, image_tolerance);
+    if misses.is_empty() {
+        return rescued;
+    }
+    let mut votes = face_votes(found);
+    votes.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)));
+    let faces: Vec<Arc<vectorcraft_text::FontFace>> = votes
+        .iter()
+        .take(MAX_SHARED_FACES)
+        .filter_map(|(id, ..)| found.iter().flatten().flatten().find(|m| m.face.id() == *id).map(|m| m.face.clone()))
         .collect();
-    join(l, pc, &own).then_some(own)
+    if faces.is_empty() {
+        return rescued;
+    }
+    let ids: Vec<u32> = faces.iter().map(|f| f.id()).collect();
+    let index = [build(faces, &near)];
+    for (i, tol) in misses {
+        let pc = &pieces[i];
+        let ms: Vec<GlyphMatch> = ids.iter().flat_map(|face| near_in_face(pc, &index, tol, *face)).collect();
+        if !ms.is_empty() {
+            rescued.insert(i);
+            found[i] = vec![ms];
+        }
+    }
+    rescued
 }
 
 /// The parts of the shape `path` ([`parts`]: the whole shape, or the glyphs of its contour
@@ -2102,28 +2201,10 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         // part that fits it takes the same face, exact matches as near ones. Simplified outlines
         // of one font can nearly fit another font's look-alike glyphs, some of them more closely.
         // A part's matches are all exact or all near, so the distances a face sums compare alike.
-        let mut votes: Vec<(u32, usize, f64)> = vec![];
-        for ms in found.iter().flatten() {
-            // Each shape votes once for each face it fits, with the leftover distance of its
-            // closest glyph in that face.
-            let mut faces: Vec<(u32, f64)> = vec![];
-            for m in ms {
-                let residual = if m.residual.is_finite() { m.residual } else { f64::INFINITY };
-                match faces.iter_mut().find(|(f, _)| *f == m.face.id()) {
-                    Some(f) => f.1 = f.1.min(residual),
-                    None => faces.push((m.face.id(), residual)),
-                }
-            }
-            for (f, residual) in faces {
-                match votes.iter_mut().find(|(v, ..)| *v == f) {
-                    Some(v) => {
-                        v.1 += 1;
-                        v.2 += residual;
-                    }
-                    None => votes.push((f, 1, residual)),
-                }
-            }
-        }
+        let votes = face_votes(&found);
+        // A shape no glyph matched may still be a glyph of the faces the other shapes fit.
+        let build_shared = |faces, near: &[NearKey]| RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near);
+        let rescued = matched_in_shared_faces(&pieces, &mut found, build_shared, tolerance, image_tolerance);
         let rank = |face: u32| votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
         // Most votes, then the least summed distance, then the first (the matches come upright and
         // closest first).
@@ -2138,7 +2219,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         let mut spacing: std::collections::HashMap<PartKey, GlyphMatch> = std::collections::HashMap::new();
         // How many glyphs each shape is: a shape of several becomes type only when all of them do.
         let mut glyphs_of: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
-        for (pc, parts) in pieces.iter().zip(&found) {
+        for (i, (pc, parts)) in pieces.iter().zip(&found).enumerate() {
             if pc.after_barrier {
                 open = false;
             }
@@ -2154,10 +2235,19 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
                 // The part's candidates in the face most shapes fit (see `ranked`).
                 let face = ms.iter().enumerate().max_by(ranked).map(|(_, m)| m.face.id());
                 let mut cands: Vec<GlyphMatch> = ms.iter().filter(|m| Some(m.face.id()) == face).cloned().collect();
-                let mut joined = match lines.last_mut() {
-                    Some(l) if open => join(l, pc, &cands),
-                    _ => false,
-                };
+                // A shape matched in its neighbors' faces joins the line in the line's face when it
+                // has a glyph there that fits; a line it starts takes the face most shapes fit.
+                let mut joined = lines.last_mut().filter(|_| open).is_some_and(|l| {
+                    let line_face = l.face.id();
+                    if rescued.contains(&i) && Some(line_face) != face {
+                        let own: Vec<GlyphMatch> = ms.iter().filter(|m| m.face.id() == line_face).cloned().collect();
+                        if !own.is_empty() && join(l, pc, &own) {
+                            cands = own;
+                            return true;
+                        }
+                    }
+                    join(l, pc, &cands)
+                });
                 if !joined
                     && open
                     && parts.len() == 1

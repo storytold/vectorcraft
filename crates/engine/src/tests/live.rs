@@ -2394,6 +2394,12 @@ fn mesh_global_edit_replaced_lines_do_not_restore_correspondence() {
     assert_eq!(mesh_of(&s, b).points[center].paint(), mesh_of(&s, a).points[center].paint());
 }
 
+fn expected_mesh_expansion(s: &Session, id: NodeId) -> Node {
+    let mesh = mesh_of(s, id);
+    let pieces = vectorcraft_doc::live::mesh_piece_nodes(&mesh, mesh.overlapping_pieces(8));
+    vectorcraft_doc::live::expanded_group_with_children(&node(s, id), pieces)
+}
+
 #[test]
 fn mesh_global_edit_expands_peers_using_their_own_art() {
     let mut s = session();
@@ -2401,7 +2407,7 @@ fn mesh_global_edit_expands_peers_using_their_own_art() {
     s.execute("paint.setFill", &json!({"ids": [b.0], "color": "#1122ff"})).unwrap();
     s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
     s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 50, "y": 50})).unwrap();
-    let expected = vectorcraft_doc::live::expanded_group(&node(&s, b), None);
+    let expected = expected_mesh_expansion(&s, b);
     let r = s.execute("object.mesh.expand", &json!({})).unwrap();
     assert_eq!(r["ids"], json!([a.0]));
     let got = node(&s, b);
@@ -2640,7 +2646,7 @@ fn mesh_global_edit_expands_a_second_mesh_in_the_same_slot() {
     let before = mesh_of(&s, peer_second);
     s.execute("object.mesh.addLine", &json!({"id": peer_second.0, "x": 215, "y": 130})).unwrap();
     assert!(mesh_of(&s, peer_second).points.len() > before.points.len());
-    let expected = vectorcraft_doc::live::expanded_group(&node(&s, peer_second), None);
+    let expected = expected_mesh_expansion(&s, peer_second);
     sel(&mut s, &[second]);
     s.execute("object.mesh.expand", &json!({})).unwrap();
     let peer = node(&s, peer_second);
@@ -2685,7 +2691,7 @@ fn mesh_global_edit_moves_a_nested_mesh_after_an_independent_corner_edit() {
 fn mesh_global_edit_expands_a_nested_mesh_after_an_independent_corner_edit() {
     let mut s = session();
     let (live, peer) = mesh_global_edit_independent_nested_meshes(&mut s);
-    let expected = vectorcraft_doc::live::expanded_group(&node(&s, peer), None);
+    let expected = expected_mesh_expansion(&s, peer);
     sel(&mut s, &[live]);
     s.execute("object.mesh.expand", &json!({})).unwrap();
     let peer = node(&s, peer);

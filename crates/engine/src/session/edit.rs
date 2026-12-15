@@ -260,12 +260,12 @@ impl Session {
         let mut bound_art = vec![];
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
-        let result = match edited.map(|v| {
+        let result = match edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
-                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect);
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect)?;
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
@@ -281,7 +281,7 @@ impl Session {
                 cmd::keep_aligned_in(doc, &placed);
             }
             let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
-            (v, bound_art)
+            Ok((v, bound_art))
         }) {
             Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),

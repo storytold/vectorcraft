@@ -469,9 +469,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Point at a path", true),
             (" to read its lengths and area", false),
         ],
-        "objectsOnPath" => {
-            &[("Click", true), (" a path to attach the selected objects to it  |  ", false), ("Double-click the tool", true), (" for options", false)]
-        }
+        "objectsOnPath" => &[
+            ("Click", true),
+            (" a path to attach the selected objects to it  |  ", false),
+            ("Drag", true),
+            (" a selected group's handles to rotate, space or move its objects  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
         "symbolSprayer" => &[
             ("Click or drag", true),
             (" to spray symbols  |  ", false),

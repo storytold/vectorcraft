@@ -193,7 +193,14 @@ fn the_color_model_and_anti_alias_reach_the_pixels() {
     shadowed(&mut s);
     s.execute(C, &json!({"colorModel": "bitmap", "antiAlias": false})).unwrap();
     let img = effect_image(&s.doc().unwrap().doc);
-    assert!(img.pixels().filter(|p| p[3] > 0).all(|p| p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == 255)), "black and white");
+    assert!(img.pixels().all(|p| p.0 == [0; 4] || p.0 == [0, 0, 0, 255]), "black and clear");
+    assert!(img.pixels().any(|p| p[3] == 0) && img.pixels().any(|p| p[3] == 255));
+    // On white, black and white, also where the shadow's blur covers part of a pixel.
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.raster_effects.background = Background::White;
+    let img = effect_image(&d);
+    assert!(img.pixels().all(|p| p.0 == [255; 4] || p.0 == [0, 0, 0, 255]), "black and white");
+    assert!(img.pixels().any(|p| p[0] == 0) && img.pixels().any(|p| p[0] == 255));
     // Anti-alias off: Rasterize leaves no partly covered pixel on a circle's edge.
     let e = id(&s.execute("shape.ellipse", &json!({"x": 180, "y": 180, "width": 50, "height": 50})).unwrap());
     s.execute("select.set", &json!({"ids": [e.0]})).unwrap();

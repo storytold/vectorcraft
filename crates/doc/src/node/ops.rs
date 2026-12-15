@@ -41,7 +41,11 @@ impl Node {
             return None;
         }
         let ap = t.type_path_appearance()?;
-        Some(Node::path(self.id, t.type_path_outline()?, ap.clone()))
+        let mut frame = Node::path(self.id, t.type_path_outline()?, ap.clone());
+        if let Some(paths) = &self.extras().mounted_stroke_path {
+            frame.extras_mut().mounted_stroke_path = Some(paths.clone());
+        }
+        Some(frame)
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
