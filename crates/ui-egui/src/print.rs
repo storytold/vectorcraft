@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::print::to_postscript;
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
+use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
@@ -702,6 +703,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
+    let warnings = v["warnings"].clone();
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
@@ -720,7 +722,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                 let receipt = result.inspect_err(|e| {
                     crate::background::show_print_failure(app, |app| show_failure(app, format!("{failed}: {e}")));
                 })?;
-                app.status(receipt.get("note").and_then(Value::as_str).unwrap_or_default());
+                show_print_receipt(app, receipt["note"].as_str().unwrap_or_default(), &warnings);
                 Ok(json!({ "printer": receipt["printer"], "printed": true }))
             },
         )?;
@@ -739,10 +741,35 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let done =
         service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
-    app.status(done);
+    show_print_receipt(app, &done, &warnings);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
     Ok(v)
+}
+
+fn show_print_receipt(app: &mut VectorcraftApp, receipt: &str, warnings: &Value) {
+    if warnings.as_array().is_some_and(|notes| notes.iter().any(|w| w.as_str() == Some(STROKE_OUTLINE_LOBES))) {
+        io::show_with_notes(app, format!("{receipt} ({STROKE_OUTLINE_LOBES})"), vec![receipt.into(), STROKE_OUTLINE_LOBES.into()]);
+    } else {
+        app.status(receipt);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn print_receipt_shows_the_final_outline_warning() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let receipt = "Sent to Office Laser";
+    let other = "Art is larger than the imageable area";
+    show_print_receipt(&mut app, receipt, &json!([other]));
+    assert_eq!(app.ui.status, receipt);
+    assert!(app.ui.status_notes.is_none());
+
+    show_print_receipt(&mut app, receipt, &json!([other, STROKE_OUTLINE_LOBES]));
+    assert!(app.ui.status.starts_with(receipt));
+    assert!(app.ui.status.contains(STROKE_OUTLINE_LOBES));
+    let (_, notes) = app.ui.status_notes.unwrap();
+    assert_eq!(notes, [receipt, STROKE_OUTLINE_LOBES]);
 }
 
 /// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.

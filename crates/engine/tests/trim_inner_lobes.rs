@@ -64,17 +64,19 @@ fn outlined_path(s: &mut Session, cmd: &str, params: &Value) -> PathData {
     PathData::from_bezpath(&s.doc().unwrap().doc.node(id).unwrap().stroke_path().unwrap())
 }
 
-/// Whether the SVG of the document writes a plain 150 pt stroke.
-fn svg_strokes(s: &mut Session) -> bool {
-    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
-    svg["text"].as_str().unwrap().contains("stroke-width=\"150\"")
+fn svg_text(s: &mut Session) -> String {
+    let svg = s.execute("document.serialize", &json!({"format": "svg", "svg": {"units": "pt"}})).unwrap();
+    svg["text"].as_str().unwrap().to_string()
+}
+
+fn emf_bytes(s: &Session) -> Vec<u8> {
+    let doc = &s.doc().unwrap().doc;
+    vectorcraft_metafile::export(doc, Rect::new(0.0, 0.0, 400.0, 300.0), vectorcraft_metafile::Kind::Emf).unwrap().bytes
 }
 
 /// How many pens (EMR_EXTCREATEPEN records) the EMF of the document creates.
-fn emf_pens(s: &Session) -> usize {
-    let doc = &s.doc().unwrap().doc;
-    let out = vectorcraft_metafile::export(doc, Rect::new(0.0, 0.0, 400.0, 300.0), vectorcraft_metafile::Kind::Emf).unwrap();
-    let (b, mut at, mut pens) = (&out.bytes, 0, 0);
+fn emf_pens(b: &[u8]) -> usize {
+    let (mut at, mut pens) = (0, 0);
     while at + 8 <= b.len() {
         let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
         let (kind, size) = (word(at), word(at + 4));
@@ -121,7 +123,7 @@ fn the_preference_shapes_every_stroke_outline_and_redraws_the_canvas() {
     // Off: the writers draw a plain stroke, and the canvas paints the lobe.
     assert!(!trims_inner_lobes(), "off by default");
     arc(&mut s);
-    assert!(svg_strokes(&mut s) && emf_pens(&s) == 1, "off, SVG and EMF write a plain stroke");
+    assert!(svg_text(&mut s).contains("stroke-width=\"150\"") && emf_pens(&emf_bytes(&s)) == 1, "off, SVG and EMF write a plain stroke");
     assert!(red(&mut canvas, &s, lobe()) < 128 && red(&mut canvas, &s, band()) < 128, "off, the canvas paints the lobe and the band");
 
     // On: the renderer that drew the arc draws it again without the lobe, the writers fill the
@@ -141,8 +143,17 @@ fn the_preference_shapes_every_stroke_outline_and_redraws_the_canvas() {
     // away from the edge and its click tolerance.
     assert_eq!(hit_at(&s, lobe()), None, "on, a click in the removed lobe misses the stroke");
     assert_eq!(hit_at(&s, band()), Some(HitKind::Stroke), "and a click in the band hits it");
-    assert!(!svg_strokes(&mut s), "on, SVG writes the trimmed outline instead of a plain stroke");
-    assert_eq!(emf_pens(&s), 0, "and EMF fills it without a pen");
+    let svg = svg_text(&mut s);
+    let emf = emf_bytes(&s);
+    let svg = vectorcraft_svg::import(&svg).unwrap();
+    let emf = vectorcraft_metafile::import(&emf).unwrap().document;
+    with_trim_inner_lobes(false, || {
+        for (format, doc) in [("SVG", svg), ("EMF", emf)] {
+            let hit = |p| hit_test(&doc, p, HitOptions::default()).map(|h| h.kind);
+            assert_eq!(hit(band()), Some(HitKind::Fill), "{format} fills the kept band");
+            assert_eq!(hit(lobe()), None, "{format} leaves out the lobe");
+        }
+    });
     assert!(strokepath_fills_lobe(), "strokepath keeps the file's own geometry");
 
     // Off again: the same renderer paints the lobe again.

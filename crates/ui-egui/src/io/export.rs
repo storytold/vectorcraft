@@ -792,4 +792,21 @@ mod tests {
         .unwrap();
         assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
     }
+
+    #[test]
+    fn svg_browser_selection_crop_reports_kept_lobes_once() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+        let st = app.session.active().unwrap();
+        let (_, encoded) = with_trim_inner_lobes(true, || {
+            crate::dialogs::svg_options::encode_page(st, &json!({}), true, |st, cmd, text| {
+                note_lobe_fallback();
+                note_lobe_fallback();
+                fileio::selection_doc(st, cmd, text)
+            })
+        })
+        .unwrap();
+        assert_eq!(encoded.notes(), [STROKE_OUTLINE_LOBES]);
+    }
 }

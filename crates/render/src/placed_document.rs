@@ -260,21 +260,25 @@ impl Bitmaps {
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
-    /// requested trimming setting. With `rendered_only`, skip saved previews.
-    fn nearest(&self, key: &BitmapKey, rendered_only: bool) -> Option<(Arc<Pixmap>, f64)> {
+    /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
+    fn nearest(&self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
-        self.map
+        let candidates = self
+            .map
             .iter()
-            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!rendered_only && t == trim)))
+            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim)));
+        if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
+            return None;
+        }
+        candidates
             .min_by(|((_, _, _, _, ta), a), ((_, _, _, _, tb), b)| {
                 (ta != trim).cmp(&(tb != trim)).then_with(|| (a.step / step).log2().abs().total_cmp(&(b.step / step).log2().abs()))
             })
             .map(|(_, b)| (b.pm.clone(), b.step))
     }
 
-    /// The exact bitmap and whether it is stale. If the file could not be read for this key,
-    /// prefer a render at another zoom or trimming setting over the saved preview.
+    /// The exact bitmap and whether it is stale, with a render across trimming settings as a fallback for unread files.
     fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool)> {
         let (pm, inputs) = self.get(key)?;
         let pm = if inputs.unread { self.nearest(key, true).map_or(pm, |(rendered, _)| rendered) } else { pm };
@@ -1035,6 +1039,11 @@ mod tests {
         assert!(Arc::ptr_eq(&other, &b.nearest(&current, false).unwrap().0));
 
         let unread = Inputs { unread: true, ..Inputs::default() };
+        let off_zoom = key(2.0, false);
+        assert!(b.insert(off_zoom.clone(), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        let preview = b.get(&off_zoom).unwrap().0;
+        assert!(Arc::ptr_eq(&preview, &b.for_display(&off_zoom).unwrap().0));
+
         assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
         assert!(Arc::ptr_eq(&other, &b.for_display(&current).unwrap().0));

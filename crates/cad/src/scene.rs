@@ -952,6 +952,16 @@ impl<'a> Scene<'a> {
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer) {
+        self.stroke_with_outline(bp, rule, st, stroke::outline_region);
+    }
+
+    fn stroke_with_outline(
+        &mut self,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        outline: impl FnOnce(&PathData, FillRule, &StrokeLayer) -> PathData,
+    ) {
         let appearance = self.o.preserve == Preserve::Appearance;
         if appearance
             && st.brush.is_some()
@@ -976,7 +986,7 @@ impl<'a> Scene<'a> {
         // Alter Paths for Appearance outlines a stroke only when a line can't draw it.
         let width_needs_outline = self.o.alter_paths && !self.line_keeps_width(st.width);
         if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st);
+            let region = outline(&PathData::from_bezpath(bp), rule, st);
             if !region.is_empty() || !plain || !dash_starts_with_pattern || width_needs_outline {
                 let style = self.style(rgb, st.opacity, None, None);
                 self.area(&region.to_bezpath(), FillRule::NonZero, &style, true);
@@ -1531,6 +1541,31 @@ fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
         _ => None,
     });
     own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
+}
+
+#[cfg(test)]
+#[test]
+fn failed_trimmed_stroke_outline_writes_a_line_and_warning() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::LineCap;
+
+    let k = 30.0 * craft_geom::shapes::KAPPA;
+    let mut arc = BezPath::new();
+    arc.move_to((60.0, 30.0));
+    arc.curve_to((60.0, 30.0 + k), (30.0 + k, 60.0), (30.0, 60.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    st.cap = LineCap::Butt;
+    let doc = Document::new(100.0, 100.0);
+    let o = DxfOptions { region: doc.artboards[0].rect, version: crate::DxfVersion::R2018, ..DxfOptions::default() };
+    let mut scene = Scene::new(&doc, &o);
+    stroke::with_trim_inner_lobes(true, || {
+        scene.stroke_with_outline(&arc, FillRule::NonZero, &st, |_, _, _| PathData::default());
+    });
+    let out = scene.run();
+    let dxf = std::str::from_utf8(&out.bytes).unwrap();
+    let lines: Vec<_> = dxf.lines().collect();
+    assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == "ARC"));
+    assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
 }
 
 #[cfg(test)]

@@ -12604,8 +12604,9 @@ When a trimmed stroke outline is too complex to unite, it falls back to a simple
 These commands report the fallback in `warning` alongside any existing warning.
 A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
 stroke as a stroke, and opening a file reads the outlines it defines
-(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. SVG type kept as text keeps its strokes as
-strokes. Off, a stroke paints every point within half its width of the curve, measured along the curve's normals. `blackOnScreen`
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. Strokes written on SVG text remain strokes.
+Inside- and outside-aligned character strokes are written as outlines. Off, a stroke paints every point within
+half its width of the curve, measured along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›

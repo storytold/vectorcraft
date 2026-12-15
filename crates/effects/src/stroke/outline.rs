@@ -46,9 +46,7 @@ pub enum WrittenShape {
     Fill(Vec<BezPath>),
 }
 
-/// Does `st` draw as a plain centered stroke on every path (no alignment, arrowheads, width
-/// profile, brush, fitted dashes, dots or gradient along or across it)? Writers then need no
-/// geometry for it.
+/// Is `st` a plain centered stroke style? Use [`is_plain_along`] to check a specific path.
 pub fn is_plain(st: &StrokeLayer) -> bool {
     st.align == StrokeAlign::Center
         && st.start_arrow.is_none()
@@ -401,6 +399,38 @@ fn region_by(
     }
     let kept_body = !body_failed && !region.is_empty();
     (region, kept_body)
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_trimmed_union_recovers_the_untrimmed_body() {
+    use std::cell::Cell;
+
+    use super::{with_lobe_fallback, with_trim_inner_lobes};
+    use vectorcraft_color::{Color, Paint};
+
+    let curve = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    let mut arc = BezPath::new();
+    arc.move_to((30.0, 0.0));
+    curve.to_cubic_beziers(OUTLINE_TOL, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    st.cap = LineCap::Butt;
+    let lobe = Point::new(14.0, -14.0);
+    let band = Point::new(-42.0, 42.0);
+    let calls = Cell::new(0);
+    let union = |parts: &[BezPath]| {
+        calls.set(calls.get() + 1);
+        assert!(fill_contains(&parts[0], FillRule::NonZero, band));
+        if fill_contains(&parts[0], FillRule::NonZero, lobe) { craft_pathops::stroke_region(parts) } else { PathData::default() }
+    };
+    let ((region, kept_body), reported) =
+        with_trim_inner_lobes(true, || with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip_region)));
+    assert_eq!(calls.get(), 2);
+    assert!(kept_body && reported);
+    let recovered = region.to_bezpath();
+    assert!(fill_contains(&recovered, FillRule::NonZero, band));
+    assert!(fill_contains(&recovered, FillRule::NonZero, lobe));
 }
 
 /// If both body unions fail, the arrowhead survives without a kept-lobes report.
