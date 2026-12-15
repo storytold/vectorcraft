@@ -1682,7 +1682,7 @@ fn recent_colors_stand_between_the_fill_stroke_row_and_the_swatches() {
         let swatch = panel.rect_role("[None]", Role::LIST_ITEM);
         assert!(chip.top() >= stroke.bottom() && chip.top() >= list.bottom(), "{chip:?} is under {stroke:?} and {list:?}");
         assert!(swatch.top() >= chip.bottom(), "{swatch:?} is under {chip:?}");
-        assert!((chip.center().x - swatch.center().x).abs() <= 1.0, "{chip:?} starts in the column of {swatch:?}");
+        assert!((chip.left() - swatch.left()).abs() <= 1.0, "{chip:?} starts in the column of {swatch:?}");
     }
 }
 
