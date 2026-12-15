@@ -140,7 +140,7 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
-    /// SVG Source Actions only track nodes they edit. History restores discard IDs that can be allocated again.
+    /// Identity stamps for the live targets of recorded SVG Source edits.
     pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
     /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document

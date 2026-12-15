@@ -485,19 +485,24 @@ pub(super) fn link(n: &mut Node, url: &str) {
     }
 }
 
+pub(super) struct Label {
+    pub(super) name: String,
+    pub(super) from_data_name: bool,
+}
+
 /// The names apps keep beside element ids, by id: `data-name`, `inkscape:label`, `serif:id` or
 /// `aria-label` (the first one present).
-pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, String> {
+pub(super) fn labels(xml: &roxmltree::Document) -> HashMap<String, Label> {
     const SERIF: &str = "http://www.serif.com/";
     xml.descendants()
         .filter_map(|n| {
             let id = n.attribute("id").filter(|id| !id.is_empty())?;
-            let name = n
-                .attribute("data-name")
+            let data_name = n.attribute("data-name");
+            let name = data_name
                 .or_else(|| n.attribute((INKSCAPE, "label")))
                 .or_else(|| n.attribute((SERIF, "id")))
                 .or_else(|| n.attribute("aria-label"))?;
-            Some((id.to_string(), name.to_string()))
+            Some((id.to_string(), Label { name: name.to_string(), from_data_name: data_name.is_some() }))
         })
         .collect()
 }

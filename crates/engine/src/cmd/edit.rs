@@ -858,6 +858,8 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
+    // Stamps at or above the restored allocation counter belong to the snapshot Redo keeps.
+    turned.svg_source_targets = st.svg_source_targets.split_off(&NodeId(st.doc.peek_next_id())).into_iter().collect();
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
@@ -921,6 +923,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
+    st.svg_source_targets.extend(e.svg_source_targets);
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();

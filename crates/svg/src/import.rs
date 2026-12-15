@@ -46,7 +46,7 @@ pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, labels, prepass};
+use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -349,6 +349,7 @@ pub(crate) fn import_finding(
             }
             im.add_unclipped(&mut l, 0, std::mem::take(&mut loose));
             l.visible = !im.hidden.contains(g.id());
+            Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
             im.keep_data(g.id(), &mut l);
             im.keep_events(g.id(), &mut l);
             im.keep_foreign(g.id(), &mut l);
@@ -369,9 +370,11 @@ pub(crate) fn import_finding(
             if let Some(ch) = l.children_mut() {
                 *ch = children;
             }
+            let id = root_name.as_ref().and(layers::root_layer_id(xml.root_element())).unwrap_or_default();
             if root_name.is_some() {
                 l.name = root_name;
             }
+            Importer::keep_imported_id(id, im.labels.get(id), l);
         }
     }
     if let Some(err) = im.error {
@@ -422,7 +425,7 @@ struct Importer {
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
     linear_rgb: HashSet<String>,
     /// Object names by element id (see [`labels`]).
-    labels: HashMap<String, String>,
+    labels: HashMap<String, Label>,
     /// Ids of the undisplayed objects shown for usvg ([`prepass`]).
     hidden: HashSet<String>,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id ([`prepass`]).

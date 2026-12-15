@@ -1,6 +1,6 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, rule, uncut, unique_name, without_ids};
 use super::layers::filter_names;
-use super::prepass::link;
+use super::prepass::{Label, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
@@ -126,7 +126,31 @@ impl Importer {
 
     /// The object name for an element id: its label (see [`labels`]), else the id itself.
     pub(super) fn name_of<'a>(&'a self, id: &'a str) -> &'a str {
-        self.labels.get(id).map_or(id, String::as_str)
+        self.labels.get(id).map_or(id, |label| label.name.as_str())
+    }
+
+    /// Store custom IDs independently of the Layers name. IDs generated from that name
+    /// should continue to follow renames.
+    pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
+        let Some(label) = label.filter(|label| label.from_data_name) else { return };
+        if made_up(id) || !crate::source::valid_id(id) {
+            return;
+        }
+        let base = crate::export::sanitize_id(&label.name);
+        let derived = |candidate: &str| {
+            candidate == base
+                || candidate.strip_prefix(&base).and_then(|rest| rest.strip_prefix('-')).is_some_and(|suffix| {
+                    !suffix.starts_with('0') && suffix.bytes().all(|b| b.is_ascii_digit()) && suffix.parse::<usize>().is_ok_and(|n| n >= 2)
+                })
+        };
+        // Unique export IDs prepend `u`, ten lowercase hex digits and a hyphen.
+        let without_prefix = id
+            .strip_prefix('u')
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(hex, rest)| (hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(rest));
+        if id != base && !without_prefix.is_some_and(derived) {
+            node.edit_attrs(|attrs| attrs.svg_id = Some(id.to_owned()));
+        }
     }
 
     /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
@@ -267,6 +291,7 @@ impl Importer {
         let mut n = Node::new(nid, kind);
         if !id.is_empty() && !made_up(id) {
             n.name = Some(self.name_of(id).to_string());
+            Self::keep_imported_id(id, self.labels.get(id), &mut n);
             if self.wanted.contains(id) {
                 self.found.entry(id.to_string()).or_insert(nid);
             }

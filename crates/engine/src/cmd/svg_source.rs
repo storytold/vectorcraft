@@ -12,7 +12,7 @@ use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 const QUERY: &str = "document.svgSource";
 const EDIT: &str = "document.editSvgSource";
 
-// Document IDs start again in a new process. A recording belongs to the original open drawing.
+// Document IDs start again in a new process. Drafts and recordings belong to the original open drawing.
 static ACTION_SCOPE: LazyLock<String> = LazyLock::new(|| format!("{:016x}", RandomState::new().build_hasher().finish()));
 
 #[derive(Deserialize)]
@@ -28,13 +28,13 @@ struct RecordedEdit {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, source}", has_doc, query),
+        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, identity, source}", has_doc, query),
         cmd!(
             "document.editSvgSource",
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, source} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. The source and revision come from document.svgSource. A stale revision, invalid XML or unsupported change leaves the art unchanged. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity?, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. Invalid XML or unsupported changes leave the art unchanged. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
     let params = json!({"svg":{"images":"link"}});
     super::fileio::check_linked_scripts(cmd, "svg", st, &params)?;
-    super::fileio::check_linked_images(cmd, "svg", st, &st.doc, &params)?;
+    super::fileio::check_svg_source_images(cmd, st)?;
     let projection = project(&st.doc);
     if projection.source.len() > MAX_BYTES {
         return Err(bad(cmd, "SVG Source is limited to 1 MiB"));
@@ -55,12 +55,17 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":draft_identity(st),"source":source}))
+}
+
+/// Any of these snapshot replacements can give a numeric ID to a different object.
+fn draft_identity(st: &crate::DocState) -> String {
+    format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), st.uid, st.reverts, st.history_restores, st.rollbacks)
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(recorded) = p.get("recorded") {
-        if p.get("uid").is_none() && p.get("revision").is_none() && p.get("source").is_none() {
+        if ["uid", "revision", "identity", "source", "baseSource"].iter().all(|key| p.get(key).is_none()) {
             return edit_recorded(s, recorded);
         }
         if !s.replaying() {
@@ -68,15 +73,28 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let st = s.doc()?;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("revision").and_then(Value::as_u64) != Some(st.revision) {
-        return Err(bad(EDIT, "The document changed. Refresh SVG Source before editing."));
+    let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
+    let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
+    let rebasing = revision != st.revision;
+    let identity = p.get("identity");
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
+        || (rebasing && (identity.is_none() || p.get("baseSource").is_none()))
+        || identity.is_some_and(|id| id.as_str() != Some(draft_identity(st).as_str()))
+    {
+        return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
     let old = encode(st, EDIT)?;
+    if rebasing && p.get("baseSource").and_then(Value::as_str) != Some(old.source.as_str()) {
+        return Err(stale());
+    }
     let changes = changes_with_ids(&old.source, source).map_err(|e| bad(EDIT, e))?;
-    let SourceChanges { edits, ids, patches } = changes;
+    let SourceChanges { edits, ids, mut patches } = changes;
     let result = apply_changes(s, &old, edits, ids)?;
     let st = s.doc_mut()?;
+    for patch in &mut patches {
+        patch.capture_committed_path(&st.doc);
+    }
     let targets: BTreeMap<_, _> = patches
         .iter()
         .map(|patch| {
@@ -135,8 +153,7 @@ fn apply_changes(s: &mut Session, old: &Projection, edits: Vec<SourceEdit>, ids:
             if let Some(path) = edit.path {
                 let slot = node.path_data_mut().ok_or_else(|| bad(EDIT, "The edited object is not a path"))?;
                 *slot = path.path;
-                selection.anchors.remove(&edit.node);
-                selection.segments.remove(&edit.node);
+                selection.select_path_whole(edit.node);
             }
             if edit.id.is_some() || edit.class.is_some() {
                 let mut extras = node.extras_mut();
@@ -192,6 +209,196 @@ mod tests {
     fn marked_element(source: &str, id: NodeId) -> &str {
         let marker = format!("data-vc-source-node=\"{}\"", id.0);
         source.lines().find(|line| line.contains(&marker)).unwrap().trim()
+    }
+
+    #[test]
+    fn svg_source_checks_working_layer_image_access() {
+        use vectorcraft_doc::{ImageObject, LinkInfo, Node};
+        let dir = vectorcraft_testkit::TempDir::new("source-image");
+        let path = dir.join("linked.png");
+        std::fs::write(&path, []).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        for symbol in [true, false] {
+            let mut session = editing_session();
+            let id = add_named_path(&mut session, "Artwork", None);
+            if symbol {
+                session.execute("symbol.new", &json!({"name":"Artwork","ids":[id.0]})).unwrap();
+                session.execute("symbol.edit", &json!({"name":"Artwork"})).unwrap();
+            } else {
+                session.execute("transparency.makeOpacityMask", &json!({"ids":[id.0]})).unwrap();
+            }
+            // Put the linked image directly on the live work layer, before any sync to its definition.
+            let st = session.doc_mut().unwrap();
+            let doc = std::sync::Arc::make_mut(&mut st.doc);
+            let layer = doc.symbol_edit.as_ref().map(|e| e.layer).or(doc.mask_edit.map(|e| e.layer)).unwrap();
+            let image = doc.alloc_id();
+            let node = Node::new(
+                image,
+                NodeKind::Image(Box::new(ImageObject {
+                    key: "linked".into(),
+                    width: 10,
+                    height: 10,
+                    xf: craft_geom::Affine::IDENTITY,
+                    link: Some(LinkInfo { path: path.to_string_lossy().into_owned(), ..Default::default() }),
+                    placement: Default::default(),
+                    pixels: None,
+                })),
+            );
+            doc.insert(Some(layer), 0, node).unwrap();
+            let allowed = crate::file_access::confine(roots.as_ref(), || session.execute(QUERY, &json!({}))).unwrap();
+            assert!(allowed["source"].as_str().unwrap().contains("linked.png"));
+            let denied = crate::file_access::AutomationRoots::none();
+            let query = crate::file_access::confine(Some(&denied), || session.execute(QUERY, &json!({})));
+            assert!(query.is_err(), "working layer images require read access");
+            let edit = crate::file_access::confine(Some(&denied), || session.execute(EDIT, &allowed));
+            assert!(edit.is_err(), "a draft also requires read access to its projection");
+        }
+    }
+
+    #[test]
+    fn svg_source_records_committed_pixel_geometry() {
+        let mut session = editing_session();
+        session.paint.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        session.paint.stroke = vectorcraft_color::Paint::None;
+        let made = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        session.execute("object.setPixelAligned", &json!({"id":id.0,"on":true})).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let start = session.journal.len();
+        let draft = source.replace("M10 10 L50 10", "M10 10.2 L60 10.2");
+        assert_ne!(draft, source);
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let committed = session.execute(QUERY, &json!({})).unwrap();
+        assert!(committed["source"].as_str().unwrap().contains("M10 10 L60 10"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+    }
+
+    #[test]
+    fn svg_source_geometry_replacement_clears_the_key_anchor() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Shape", None);
+        let key = Some((id, (0, 1)));
+        session
+            .select(|_, selection| {
+                selection.objects = vec![id];
+                selection.key_anchor = key;
+            })
+            .unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        assert_eq!(apply_source(&mut session, &original, source.replace("C20 10 30 50 50 10", "L70 10"))["changed"], 1);
+        assert_eq!(session.doc().unwrap().selection.key_anchor, None);
+        assert_eq!(session.doc().unwrap().selection.objects, vec![id]);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().selection.key_anchor, key);
+    }
+
+    #[test]
+    fn svg_source_disallows_geometry_edits_with_object_effects() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Shape", None);
+        session.execute("effect.apply", &json!({"ids":[id.0],"effect":"blur.gaussian","item":null,"params":{"radius":3}})).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let old = "C20 10 30 50 50 10";
+        assert!(source.contains(old));
+        let draft = source.replace(old, "C20 10 30 70 50 10");
+        let error = session.execute(EDIT, &json!({"uid":original["uid"],"revision":original["revision"],"source":draft})).unwrap_err();
+        assert!(error.to_string().contains("ordinary paths"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
+    }
+
+    #[test]
+    fn svg_source_draft_survives_selection_but_rejects_a_changed_projection() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Shape", None);
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let base = original["source"].as_str().unwrap();
+        let request = json!({
+            "uid": original["uid"], "revision": original["revision"], "identity": original["identity"], "baseSource": base,
+            "source": base.replace("id=\"Shape\"", "id=\"Edited\""),
+        });
+        session.execute("select.none", &json!({})).unwrap();
+        assert_ne!(session.doc().unwrap().revision, original["revision"].as_u64().unwrap());
+        let mut unverified = request.clone();
+        unverified.as_object_mut().unwrap().remove("identity");
+        assert!(session.execute(EDIT, &unverified).unwrap_err().to_string().contains("Refresh SVG Source"));
+        assert_eq!(session.execute(EDIT, &request).unwrap()["changed"], 1);
+        let changed = session.execute(QUERY, &json!({})).unwrap();
+        assert!(marked_element(changed["source"].as_str().unwrap(), id).contains("id=\"Edited\""));
+        assert!(session.execute(EDIT, &request).unwrap_err().to_string().contains("Refresh SVG Source"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), changed);
+    }
+
+    #[test]
+    fn svg_source_draft_rejects_an_identical_replacement_after_undo() {
+        let mut session = editing_session();
+        let path = json!({"d":"M10 10 L50 10"});
+        let created = session.execute("path.create", &path).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let base = original["source"].as_str().unwrap();
+        let draft = base.replace("L50 10", "L70 10");
+        assert_ne!(draft, base);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute("path.create", &path).unwrap()["id"], created["id"]);
+        let replacement = session.execute(QUERY, &json!({})).unwrap();
+        assert_eq!(replacement["source"], original["source"]);
+        let error = session
+            .execute(
+                EDIT,
+                &json!({
+                    "uid": original["uid"], "revision": original["revision"], "identity": original["identity"],
+                    "baseSource": base, "source": draft,
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Refresh SVG Source"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), replacement);
+    }
+
+    #[test]
+    fn svg_source_draft_rejects_identical_art_after_revert() {
+        let mut session = editing_session();
+        add_named_path(&mut session, "Shape", None);
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let base = original["source"].as_str().unwrap();
+        let document = (*session.doc().unwrap().doc).clone();
+        assert!(session.replace_document(0, document));
+        let replacement = session.execute(QUERY, &json!({})).unwrap();
+        assert_eq!(replacement["source"], original["source"]);
+        let request = json!({
+            "uid": original["uid"], "revision": original["revision"], "identity": original["identity"],
+            "baseSource": base, "source": base.replace("id=\"Shape\"", "id=\"Edited\""),
+        });
+        assert!(session.execute(EDIT, &request).unwrap_err().to_string().contains("Refresh SVG Source"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), replacement);
+    }
+
+    #[test]
+    fn svg_source_action_replays_when_redo_restores_its_object() {
+        let mut session = editing_session();
+        let made = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let draft = source.replace("M10 10 L50 10", "M10 10 L70 10");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert!(session.execute(command, params).is_err(), "the object has not been restored yet");
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        let after = session.execute(QUERY, &json!({})).unwrap();
+        assert!(marked_element(after["source"].as_str().unwrap(), id).contains("M10 10 L70 10"));
     }
 
     #[test]

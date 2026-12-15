@@ -1044,6 +1044,13 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
 }
 
+impl SavePlan {
+    /// Check that a save job can be prepared before a frontend applies pending document edits.
+    pub fn validate(&self, s: &Session) -> Result<()> {
+        job_for(s, s.doc()?, self.clone()).map(drop)
+    }
+}
+
 impl SaveJob {
     pub fn plan(&self) -> &SavePlan {
         &self.plan

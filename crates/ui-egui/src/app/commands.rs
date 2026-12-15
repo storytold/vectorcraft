@@ -19,9 +19,11 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Link updates
 /// and paste commands list image and swatch warnings, and `prefs.import` warns when the build cannot show the
-/// imported Regular-Width Tab Titles setting. `None` for other commands and for an empty list.
+/// imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
 fn listed_warnings(id: &str, v: &Value) -> Option<String> {
-    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update" | "prefs.import") && !id.starts_with("edit.paste") {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update" | "prefs.import" | "document.save")
+        && !id.starts_with("edit.paste")
+    {
         return None;
     }
     let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
@@ -347,10 +349,11 @@ impl VectorcraftApp {
     /// [`Self::run_command`]'s work.
     fn run_now(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
-        // In debug builds the app's own calls are held to the params descriptions too (#1442): a
-        // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
-        // checked ([`Self::replay`]).
-        if cfg!(debug_assertions)
+        // Save validates its parameters before it can apply a draft. In debug builds, validate
+        // the app's other calls here too (#1442). Saved steps keep their historical keys.
+        let saving_draft = (id == "file.save" || fileio::SaveMode::of(id).is_some())
+            && self.session.active().is_some_and(|doc| self.ui.svg_source_editor.dirty_for(doc.uid));
+        if (cfg!(debug_assertions) || saving_draft)
             && !self.session.replaying()
             && let Err(e) = menus::check_params(&self.session, id, &params)
         {
@@ -457,9 +460,18 @@ impl VectorcraftApp {
             self.set_command_error(id, &e);
             return Err(e);
         }
+        let draft_note = if id == "document.save" {
+            panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = self.execute_engine_command(id, &params, for_download);
+        let mut r = self.execute_engine_command(id, &params, for_download);
+        if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
+            io::prepend_save_note(reply, note);
+        }
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
@@ -518,7 +530,9 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                if let Some((warning, source_id)) = command_status_warning(id, &params, v) {
+                if let Some(path) = v["path"].as_str().filter(|_| draft_note.is_some()) {
+                    io::report_saved(self, path, v);
+                } else if let Some((warning, source_id)) = command_status_warning(id, &params, v) {
                     self.set_command_warning(id, source_id, &warning);
                 }
             }

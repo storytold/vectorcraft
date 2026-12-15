@@ -76,6 +76,17 @@ pub struct SourcePatch {
     after: Option<String>,
 }
 
+impl SourcePatch {
+    /// Use the native geometry after the engine's edit processing, including pixel alignment.
+    pub fn capture_committed_path(&mut self, doc: &NativeDocument) {
+        if self.attribute == SourceAttribute::D
+            && let Some(path) = doc.node(self.node).and_then(vectorcraft_doc::Node::path_data)
+        {
+            self.after = Some(crate::export::source_path_data(path));
+        }
+    }
+}
+
 /// The live editor's SVG along with the writer's reserved object IDs, including hidden art.
 pub struct Projection {
     pub source: String,
@@ -134,7 +145,10 @@ fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -
         .collect()
 }
 
-fn valid_id(value: &str) -> bool {
+pub(crate) fn valid_id(value: &str) -> bool {
+    if value.len() > 256 {
+        return false;
+    }
     let mut chars = value.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
@@ -212,7 +226,7 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
         let Some(node) = path_key else { continue };
         let different = |name| (a.attribute(name) != b.attribute(name)).then(|| b.attribute(name).unwrap_or_default());
         let id = edit_key.and_then(|_| different("id")).map(str::to_owned);
-        if id.as_ref().is_some_and(|id| !id.is_empty() && (id.len() > 256 || !valid_id(id))) {
+        if id.as_ref().is_some_and(|id| !id.is_empty() && !valid_id(id)) {
             return Err("Use an SVG ID beginning with a letter or underscore, with letters, numbers, periods, hyphens or underscores".into());
         }
         let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
@@ -369,6 +383,60 @@ mod tests {
     const SOURCE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path data-vc-source-node="42" id="mark" d="M0 0 L10 10"/></svg>"#;
 
     #[test]
+    fn svg_source_import_preserves_custom_object_and_layer_ids() {
+        let input = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="100">
+            <g id="custom-layer" data-name="Layer Name">
+                <path id="custom-path" data-name="Path Name" d="M10 10 L50 10 L50 50 Z"/>
+                <path d="M60 10 L100 10 L100 50 Z"/>
+            </g>
+            <g id="other-layer"><path d="M10 60 L50 60 L50 90 Z"/></g>
+        </svg>"#;
+        for id in ["custom-layer", "Layer_Name-2"] {
+            let doc = crate::import(&input.replace("custom-layer", id)).unwrap();
+            let children = doc.layers[0].children().unwrap();
+            assert_eq!(children[1].name, None);
+            assert!(children[1].extras().attrs.as_ref().is_none_or(|attrs| attrs.svg_id.is_none()));
+            let exported = crate::export(&doc, &Default::default());
+            assert!(exported.contains(&format!("id=\"{id}\"")) && exported.contains("data-name=\"Layer Name\""), "{exported}");
+            assert!(exported.contains("id=\"custom-path\"") && exported.contains("data-name=\"Path Name\""), "{exported}");
+        }
+
+        let root = r#"<svg xmlns="http://www.w3.org/2000/svg" id="custom-root" data-name="Root Layer" width="120" height="100">
+            <path d="M10 10 L50 10 L50 50 Z"/>
+        </svg>"#;
+        let exported = crate::export(&crate::import(root).unwrap(), &Default::default());
+        assert!(exported.contains("id=\"custom-root\"") && exported.contains("data-name=\"Root Layer\""), "{exported}");
+    }
+
+    #[test]
+    fn svg_source_import_leaves_derived_and_unsupported_ids_unset() {
+        for (id, label) in [
+            ("Layer_Name", "Layer Name"),
+            ("u0123456789-Layer_Name", "Layer Name"),
+            ("u012345abcd-Layer_Name-3", "Layer Name"),
+            ("custom:layer", "Layer Name"),
+            (&"a".repeat(257), "Layer Name"),
+            ("unchanged", ""),
+        ] {
+            let label_attr = if label.is_empty() { String::new() } else { format!(r#" data-name="{label}""#) };
+            let path = r#"<path d="M10 10 L50 10 L50 50 Z"/>"#;
+            for input in [
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg" id="{id}"{label_attr}>{path}</svg>"#),
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="{id}"{label_attr}>{path}</g></svg>"#),
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="{id}"{label_attr} d="M10 10 L50 10 L50 50 Z"/></svg>"#),
+            ] {
+                let doc = crate::import(&input).unwrap();
+                let mut found = false;
+                doc.walk(|node| {
+                    found |= node.name.as_deref() == Some(if label.is_empty() { id } else { label });
+                    assert!(node.extras().attrs.as_deref().is_none_or(|attrs| attrs.svg_id.is_none()), "{input}");
+                });
+                assert!(found, "{input}");
+            }
+        }
+    }
+
+    #[test]
     fn only_supported_attributes_are_changed() {
         let next = SOURCE.replace("id=\"mark\"", "id=\"icon\" class=\"brand primary\"").replace("L10 10", "L20 15");
         let edits = changes(SOURCE, &next).unwrap();
@@ -383,9 +451,40 @@ mod tests {
     }
 
     #[test]
+    fn svg_source_patch_records_committed_geometry() {
+        let mut doc = NativeDocument::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        let original = SOURCE.replace("node=\"42\"", &format!("node=\"{}\"", id.0));
+        let requested = original.replace("L10 10", "L20 10.2");
+        let committed = original.replace("L10 10", "L20 10");
+        let path = PathData::from_bezpath(&BezPath::from_svg("M0 0 L20 10").unwrap());
+        let node = vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut patches = changes_with_ids(&original, &requested).unwrap().patches;
+        for patch in &mut patches {
+            patch.capture_committed_path(&doc);
+        }
+        assert_eq!(replay_draft(&committed, &patches).unwrap(), committed);
+    }
+
+    #[test]
     fn svg_source_refuses_classes_that_export_would_discard() {
         let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
         assert!(changes(SOURCE, &rejected).is_err());
+    }
+
+    #[test]
+    fn svg_source_id_limits_apply_only_to_new_ids() {
+        let legacy = SOURCE.replace("mark", "café");
+        let with_class = legacy.replace("id=\"café\"", "id=\"café\" class=\"primary\"");
+        assert_eq!(changes(&legacy, &with_class).unwrap()[0].id, None);
+        let allowed = format!("_A9-.{}", "a".repeat(251));
+        let draft = legacy.replace("café", &allowed);
+        assert_eq!(changes(&legacy, &draft).unwrap()[0].id.as_deref(), Some(allowed.as_str()));
+        for value in ["café2", "1new", "new:name", &format!("{allowed}a")] {
+            assert!(changes(&legacy, &legacy.replace("café", value)).is_err(), "{value}");
+        }
     }
 
     #[test]

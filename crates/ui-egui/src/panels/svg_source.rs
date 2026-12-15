@@ -21,13 +21,25 @@ pub(crate) struct Editor {
 #[derive(Clone, Debug, Default)]
 struct Draft {
     key: Option<(u64, u64)>,
+    identity: String,
     source: String,
     draft: String,
     try_at: Option<f64>,
     error: Option<String>,
 }
 
+impl Draft {
+    fn dirty(&self) -> bool {
+        (self.try_at.is_some() || self.error.is_some()) && self.draft != self.source
+    }
+}
+
 impl Editor {
+    pub(crate) fn dirty_for(&self, uid: u64) -> bool {
+        let draft = if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) };
+        draft.is_some_and(Draft::dirty)
+    }
+
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
         self.parked.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
         if let Some((previous, _)) = self.current.key
@@ -36,7 +48,7 @@ impl Editor {
             let restored = self.parked.remove(&uid).unwrap_or_default();
             let leaving = std::mem::replace(&mut self.current, restored);
             // A clean projection can be regenerated. Keep unsaved text only for open documents.
-            if leaving.draft != leaving.source && documents.iter().any(|doc| doc.uid == previous) {
+            if leaving.dirty() && documents.iter().any(|doc| doc.uid == previous) {
                 self.parked.insert(previous, leaving);
             }
         }
@@ -48,6 +60,7 @@ fn load(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
     editor.try_at = None;
     match app.run("document.svgSource", json!({})) {
         Ok(result) => {
+            editor.identity = result["identity"].as_str().unwrap_or_default().to_owned();
             editor.source = result["source"].as_str().unwrap_or_default().to_owned();
             editor.draft.clone_from(&editor.source);
             editor.error = None;
@@ -58,6 +71,57 @@ fn load(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
             editor.error = Some(error);
         }
     }
+}
+
+fn apply_pending(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
+    let Some((uid, revision)) = editor.key.filter(|(uid, _)| *uid == key.0) else { return };
+    editor.try_at = None;
+    let mut input = json!({"uid":uid,"revision":revision,"identity":editor.identity,"source":editor.draft});
+    if revision != key.1 {
+        input["baseSource"] = json!(editor.source);
+    }
+    match app.run("document.editSvgSource", input) {
+        Ok(result) if result["changed"].as_u64() == Some(0) => {
+            editor.key = Some(key);
+            editor.error = None;
+        }
+        Ok(_) => {
+            if let Some(next) = app.session.active().map(|st| (st.uid, st.revision)) {
+                load(app, editor, next);
+            }
+        }
+        Err(error) => editor.error = Some(error),
+    }
+}
+
+/// Validate the save before applying a pending draft, then report any draft left out.
+pub(crate) fn flush_for_save(
+    app: &mut VectorcraftApp,
+    validate: impl FnOnce(&vectorcraft_engine::Session) -> vectorcraft_engine::Result<()>,
+) -> vectorcraft_engine::Result<Option<&'static str>> {
+    let Some(key) = app.session.active().map(|st| (st.uid, st.revision)) else { return Ok(None) };
+    if !app.ui.svg_source_editor.dirty_for(key.0) {
+        return Ok(None);
+    }
+    validate(&app.session)?;
+    app.ui.svg_source_editor.show_document(key.0, app.session.documents());
+    let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
+    apply_pending(app, &mut editor, key);
+    let omitted = editor.dirty();
+    app.ui.svg_source_editor.current = editor;
+    Ok(omitted.then(|| tl!("The SVG Source draft was left out of the save. Open SVG Source to see the issue.")))
+}
+
+#[cfg(test)]
+pub(crate) fn stage_draft_for_test(app: &mut VectorcraftApp, edit: impl FnOnce(&str) -> String) {
+    let key = app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+    app.ui.svg_source_editor.show_document(key.0, app.session.documents());
+    let mut editor = Draft::default();
+    load(app, &mut editor, key);
+    editor.draft = edit(&editor.source);
+    assert_ne!(editor.draft, editor.source);
+    editor.try_at = Some(0.3);
+    app.ui.svg_source_editor.current = editor;
 }
 
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -71,11 +135,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     app.ui.svg_source_editor.show_document(key.0, app.session.documents());
     let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
     let refresh = Button::new(tl!("Refresh")).show(ui).clicked();
-    if refresh || editor.key.is_none() || (editor.key != Some(key) && editor.draft == editor.source) {
+    if refresh || editor.key.is_none() || (editor.key != Some(key) && !editor.dirty()) {
         load(app, &mut editor, key);
-    } else if editor.key != Some(key) {
-        editor.error = Some(tl!("The document changed. Refresh SVG Source before editing.").to_string());
-        editor.try_at = None;
     }
     let now = ui.input(|i| i.time);
     let lines = ((ui.available_height() - 38.0) / 18.0).clamp(4.0, 40.0) as usize;
@@ -93,21 +154,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(try_at) = editor.try_at {
         if now >= try_at {
-            editor.try_at = None;
-            if let Some((uid, revision)) = editor.key {
-                let input = json!({"uid":uid,"revision":revision,"source":editor.draft});
-                match app.run("document.editSvgSource", input) {
-                    Ok(result) => {
-                        if result["changed"].as_u64() == Some(0) {
-                            editor.source.clone_from(&editor.draft);
-                            editor.error = None;
-                        } else if let Some(next) = app.session.active().map(|st| (st.uid, st.revision)) {
-                            load(app, &mut editor, next);
-                        }
-                    }
-                    Err(error) => editor.error = Some(error),
-                }
-            }
+            apply_pending(app, &mut editor, key);
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(try_at - now));
         }
@@ -195,6 +242,7 @@ mod tests {
         assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
 
         assert!(panel.app().session.set_active(0));
+        panel.app().run("select.all", json!({})).unwrap();
         panel.frame();
         panel.advance(0.4);
         panel.frame();
@@ -217,12 +265,159 @@ mod tests {
         let second = session.active().unwrap().uid;
         let mut editor = Editor::default();
         editor.show_document(first, session.documents());
-        editor.current = Draft { key: Some((first, 1)), source: "source".into(), draft: "partial".into(), ..Default::default() };
+        editor.current = Draft { key: Some((first, 1)), source: "source".into(), draft: "partial".into(), try_at: Some(0.3), ..Default::default() };
         editor.show_document(second, session.documents());
         assert_eq!(editor.parked.get(&first).map(|d| d.draft.as_str()), Some("partial"));
         assert!(session.close_document(0));
         session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
         editor.show_document(second, session.documents());
         assert!(!editor.parked.contains_key(&first));
+    }
+
+    #[test]
+    fn svg_source_save_applies_pending_draft_without_drawing_the_panel() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();
+        session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        session.prefs.background_save = false;
+        let mut app = VectorcraftApp::new(
+            session,
+            crate::Services {
+                write: Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string()))),
+                ..Default::default()
+            },
+        );
+        let dir = vectorcraft_testkit::TempDir::new("source-save");
+        for (command, before, expected, valid, name) in [
+            ("file.saveAs", "L50 10", "L70 10", true, "first.vectorcraft"),
+            ("document.save", "L70 10", "L80 10", true, "second.vectorcraft"),
+            ("file.saveAs", "L80 10", "L80 10", false, "invalid.vectorcraft"),
+        ] {
+            let original = app.run("document.svgSource", json!({})).unwrap();
+            let source = original["source"].as_str().unwrap().to_owned();
+            let key = app.session.active().map(|st| (st.uid, st.revision));
+            let draft = if valid { source.replace(before, expected) } else { format!("{source}<unfinished") };
+            let identity = original["identity"].as_str().unwrap().to_owned();
+            app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), error: None };
+            let path = dir.join(name);
+            let result = app.run(command, json!({"path":path,"options":{}})).unwrap();
+            let reopened = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(vectorcraft_svg::source::project(&reopened).source.contains(expected), "{command} wrote the wrong geometry");
+            assert_eq!(app.ui.svg_source_editor.current.error.is_none(), valid);
+            let warned = crate::io::notes_of(&result).iter().any(|note| note.contains("SVG Source draft"));
+            assert_eq!(warned, !valid, "{command}: {result}");
+            if !valid {
+                assert!(app.ui.status.contains("SVG Source draft"), "{}", app.ui.status);
+                let resaved = app.run("document.save", json!({"path":path})).unwrap();
+                assert!(crate::io::notes_of(&resaved).iter().any(|note| note.contains("SVG Source draft")), "{resaved}");
+                assert!(app.ui.status.starts_with("Saved ") && app.ui.status.contains("SVG Source draft"), "{}", app.ui.status);
+            }
+        }
+    }
+
+    #[test]
+    fn svg_source_save_retries_a_draft_after_unlocking() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        let path = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+        app.run("object.lock", json!({"ids":[path["id"]]})).unwrap();
+
+        let key = app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+        let mut draft = std::mem::take(&mut app.ui.svg_source_editor.current);
+        apply_pending(&mut app, &mut draft, key);
+        assert!(draft.error.as_deref().unwrap().contains("locked"));
+        assert!(draft.try_at.is_none());
+        app.ui.svg_source_editor.current = draft;
+
+        app.run("object.unlockAll", json!({})).unwrap();
+        let reply = app.run("document.save", json!({"pdfCompatible":false})).unwrap();
+        let notes = crate::io::notes_of(&reply);
+        assert!(notes.is_empty(), "{notes:?}");
+        let bytes = vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+        let saved = vectorcraft_format::load(&bytes).unwrap();
+        assert!(vectorcraft_svg::source::project(&saved).source.contains("L70 10"));
+        assert!(!app.ui.svg_source_editor.dirty_for(key.0));
+    }
+
+    #[test]
+    fn svg_source_save_rejects_bad_params_before_applying_draft() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+        let doc = app.session.active().unwrap();
+        let (uid, revision) = (doc.uid, doc.revision);
+        let journal = app.session.journal.len();
+        let dir = vectorcraft_testkit::TempDir::new("source-bad-save");
+        let path = dir.join("drawing.vectorcraft");
+
+        for (id, bad) in [
+            ("document.save", json!({"path":path,"unknownSaveKey":true})),
+            ("document.save", json!({"path":path,"useRememberedOptions":"yes"})),
+            ("document.save", json!({"path":path,"precision":99})),
+            ("file.saveAs", json!({"path":path,"options":{"precision":99}})),
+        ] {
+            assert!(app.run(id, bad.clone()).is_err(), "{id} {bad}");
+            assert!(!path.exists());
+            assert_eq!(app.session.active().unwrap().revision, revision, "{bad} applied the draft");
+            assert_eq!(app.session.journal.len(), journal);
+            assert!(app.ui.svg_source_editor.dirty_for(uid));
+        }
+        let reply = app.run("document.save", json!({"path":path,"pdfCompatible":false})).unwrap();
+        assert!(crate::io::notes_of(&reply).is_empty(), "{reply}");
+        let saved = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
+        assert!(vectorcraft_svg::source::project(&saved).source.contains("L70 10"));
+    }
+
+    #[test]
+    fn svg_source_byte_save_warns_about_omitted_draft() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+
+        let reply = app.run("document.save", json!({"pdfCompatible":false})).unwrap();
+        assert!(reply["dataBase64"].as_str().is_some_and(|bytes| !bytes.is_empty()), "{reply}");
+        assert!(reply["name"].is_string() && reply["path"].is_null());
+        let notes = crate::io::notes_of(&reply);
+        assert!(notes.first().is_some_and(|note| note.contains("SVG Source draft")), "{notes:?}");
+        assert_eq!(app.ui.status, notes.join("; "));
+        assert!(app.ui.svg_source_editor.current.error.is_some());
+        assert!(app.session.active().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn svg_source_background_save_warns_when_history_makes_a_draft_stale() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();
+        let path = json!({"d":"M10 10 L50 10"});
+        session.execute("path.create", &path).unwrap();
+        session.prefs.background_save = true;
+        let mut app = VectorcraftApp::new(
+            session,
+            crate::Services {
+                write_shared: Some(std::sync::Arc::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string()))),
+                ..Default::default()
+            },
+        );
+        crate::tests::background::threaded(&mut app);
+        let key = app.session.active().map(|st| (st.uid, st.revision));
+        let mut editor = Draft::default();
+        load(&mut app, &mut editor, key.unwrap());
+        editor.draft = editor.source.replace("L50 10", "L70 10");
+        editor.try_at = Some(0.3);
+        app.ui.svg_source_editor.current = editor;
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("path.create", path).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("source-save-background");
+        let file = dir.join("original.vectorcraft");
+        let reply = app.run("file.saveAs", json!({"path":file,"options":{}})).unwrap();
+        assert_eq!(reply["background"], true);
+        assert!(crate::io::notes_of(&reply).iter().any(|note| note.contains("SVG Source draft")), "{reply}");
+        crate::background::wait_all(&mut app);
+        assert!(app.ui.status.contains("SVG Source draft"), "{}", app.ui.status);
+        assert!(app.ui.svg_source_editor.current.error.as_deref().unwrap().contains("Refresh SVG Source"));
+        let reopened = vectorcraft_format::load(&std::fs::read(file).unwrap()).unwrap();
+        assert!(vectorcraft_svg::source::project(&reopened).source.contains("L50 10"));
     }
 }

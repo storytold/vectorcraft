@@ -21239,15 +21239,26 @@ Swatch choice lists the document's global and spot swatches.
 ### SVG Source
 
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
-an ordinary path that shows its native geometry update the canvas after a brief pause. Invalid XML, an unsupported
-edit, or a change to the drawing while a draft is open leaves the artwork as it was. Refresh reloads the canvas version.
+an ordinary path that shows its native geometry update the canvas after a brief pause. Saving applies a pending
+valid draft first. If the draft cannot be applied, the save warns that it used the last valid artwork.
+Closing a document with an unsaved draft prompts you first, and choosing Save keeps the document open if the draft cannot be applied.
+A save inside `command.batch` or `action.batch` omits a pending draft and gives no warning about it, so apply
+it with `document.editSvgSource` or save outside the batch first. A selection change leaves the draft valid
+when the projected SVG stays the same. Undo, Redo, Revert, and other snapshot restores invalidate it even
+when the SVG looks identical. Refresh reloads the canvas version.
 
-`document.svgSource` returns `{uid, revision, source}`. `document.editSvgSource` accepts the same keys with edited
+`document.svgSource` returns `{uid, revision, identity, source}`. `document.editSvgSource` accepts the same keys with edited
 source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
-editor can identify the original objects. Edit `d` on a path carrying `data-vc-source-node` or on its child marked
-`data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs a group.
-The marked path updates the geometry of the whole object. Use the canvas when the projection has no marked path,
-such as artwork drawn only with conic-gradient wedges or images. The editor accepts up to 1 MiB of SVG source.
+editor can identify the original objects. To submit an older revision, include the original `identity` and source
+as `baseSource`. Both must exactly match the current drawing's identity and projection. New IDs can be up to
+256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
+underscores, hyphens, or periods. Existing IDs outside these limits can still appear in the editor.
+
+Edit `d` on an ordinary path with no object-level effects that carries `data-vc-source-node`, or on its child
+marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
+a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
+effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
+wedges or images. The editor accepts up to 1 MiB of SVG source.
 Actions record the object edits and replay them on the original objects in their original open drawing.
 
 ### Smart Connectors
