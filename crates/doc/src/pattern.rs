@@ -432,7 +432,7 @@ pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scalin
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
 /// inside mask art included.
-fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
+pub(crate) fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let linked = mask.linked;
         let art = Arc::make_mut(&mut mask.art);
@@ -512,7 +512,8 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     // Without pattern paints there is nothing to change: don't copy the shared appearance.
     let patterned = |it: &AppearanceItem| {
         matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }))
-            || matches!(it, AppearanceItem::Stroke(s) if matches!(s.paint, Paint::Pattern { .. }))
+            || matches!(it, AppearanceItem::Stroke(s) if matches!(s.paint, Paint::Pattern { .. })
+                || matches!(s.plate_source.as_deref(), Some(Paint::Pattern { .. })))
     };
     if n.appearance.items.iter().any(patterned) {
         move_pattern_tiles(n.appearance.items.iter_mut(), m);
@@ -524,15 +525,21 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     }
 }
 
-/// Apply `m` to the pattern placement of each pattern paint of `items`.
+/// Apply `m` to the pattern placement of each pattern paint of `items`, a stroke's plate source
+/// included.
 fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
-    for it in items {
-        let p = match it {
-            AppearanceItem::Fill(f) => &mut f.paint,
-            AppearanceItem::Stroke(s) => &mut s.paint,
-        };
+    let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
             *xf = m * *xf;
+        }
+    };
+    for it in items {
+        match it {
+            AppearanceItem::Fill(f) => transform(&mut f.paint),
+            AppearanceItem::Stroke(s) => {
+                transform(&mut s.paint);
+                s.plate_source.as_deref_mut().into_iter().for_each(transform);
+            }
         }
     }
 }

@@ -516,6 +516,79 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
 }
 
+#[test]
+fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.recent_files.push("/art/Recent sample.vectorcraft".to_owned());
+    // Draw Home through the canvas in a room tall enough to show both Recent and Learn.
+    let mut window = Shown::new(app, egui::vec2(1000.0, 2400.0), crate::canvas::show);
+    window.fixture.os(craft::window::policy::Os::Windows);
+    window.settle();
+    for name in ["Welcome to VectorCraft", "New file", "Open", "Recent sample.vectorcraft", "Quick skill guide", "Join our Discord"] {
+        assert!(window.shows(name), "Home keeps {name:?}");
+    }
+    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+        assert!(!window.shows(name), "Home no longer lists {name:?}");
+    }
+
+    // Mount the production title slot so its fitted bar can make the menu narrower than
+    // its natural width. The same shell shows the About dialog after the menu fires.
+    window
+        .draw(|app, ui| {
+            use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+            AppShell::new(WindowKey::main()).title_bar_if(true, |_| None, super::app_bar).show(ui, app);
+        })
+        .room(egui::vec2(1600.0, 1000.0))
+        .settle();
+    assert!(crate::menus::home_showing(&window.app()));
+    let links = ["Join Our Discord", "ArtCraft Website", "VectorCraft on getartcraft.com", "VectorCraft on GitHub"];
+    let help = window.app_bar_control("Help").expect("Help is visible in the wide Home bar");
+    window.click_on(&help).settle();
+    for name in links {
+        assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
+    }
+    assert!(window.find("About VectorCraft").is_some());
+    window.key(egui::Key::Escape).settle();
+
+    // Keep the supported 800-point desktop window, and vary UI Scaling as the host does.
+    let overflow = [1.0_f32, 1.25, 1.5, 1.75, 2.0]
+        .into_iter()
+        .find_map(|scale| {
+            window.app().session.prefs.ui_scaling = f64::from(scale);
+            window.fixture.ctx().set_zoom_factor(scale);
+            let room = egui::vec2(800.0, 1000.0) / scale;
+            window.fixture.window(room);
+            window.settle();
+            assert!((window.fixture.ctx().content_rect().width() - room.x).abs() < 0.5);
+            if window.app_bar_control("Help").is_some() {
+                return None;
+            }
+            window.app_bar_control("…").or_else(|| window.app_bar_control("Menu"))
+        })
+        .expect("Help moves into the overflow menu as Home narrows");
+    window.click_on(&overflow).settle();
+    let help = window.named("Help");
+    window.frame(vec![egui::Event::PointerMoved(help.center())]).settle();
+    for name in links {
+        assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
+    }
+    window.click("About VectorCraft");
+    window.app().session.prefs.ui_scaling = 1.0;
+    window.fixture.ctx().set_zoom_factor(1.0);
+    window.room(egui::vec2(1600.0, 1000.0)).settle();
+    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+        assert!(window.find(name).is_some(), "About exposes {name:?}");
+    }
+
+    let about = crate::credits::about_info(&mut window.app());
+    assert_eq!(about.community.as_ref().map(|link| link.url.as_str()), Some("https://discord.gg/artcraft"));
+    assert_eq!(
+        about.links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
+        ["https://getartcraft.com", "https://getartcraft.com/apps/vectorcraft", "https://github.com/storytold/vectorcraft"]
+    );
+}
+
 /// A click on the title bar's Close caption button asks the window to close, and the close reaches the app's close guard
 /// as an OS close does: with a modified document the window stays and the Unsaved Changes question shows.
 #[test]
@@ -2321,6 +2394,23 @@ fn a_nightly_window_title_carries_the_nightly_name() {
 fn tabs_with_views(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
     app.sync_views();
     super::doc_tabs(app, ui);
+}
+
+#[test]
+fn the_document_title_leaves_room_beside_its_close_button() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "name": "Spacing proof"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(800.0, 100.0), tabs_with_views);
+    bar.settle();
+    let tab = bar.fixture.by_role(Role::TAB).into_iter().next().expect("the document tab");
+    let title = bar.tree().name_of(tab.node).expect("the tab's accessible name");
+    let close = bar.find(&format!("Close {title}")).expect("the tab's close button").rect;
+    let title = bar.texts().into_iter().find(|text| text.text.contains("Spacing proof")).expect("the visible title").bounds;
+    let inline = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.inline;
+    let vertical = (title.top() - tab.rect.top()).min(tab.rect.bottom() - title.bottom());
+    assert!(vertical + 0.5 >= inline, "title {title:?} has {vertical} points above and below it inside {:?}", tab.rect);
+    let gap = (close.left() - title.right()).max(title.left() - close.right());
+    assert!(gap + 0.5 >= inline, "title {title:?} is {gap} points from the close button {close:?}, at least the comfortable inline gap {inline}");
 }
 
 /// The document tabs, in the strip's order.
@@ -4728,4 +4818,62 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     for (side, end) in [("left", left), ("right", right)] {
         assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
     }
+}
+
+/// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
+/// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
+/// keep their widths either way. Without the condensed face, the preference has no visible effect.
+/// Source Sans 3 Semibold stands in for the condensed face.
+#[test]
+fn regular_width_tab_titles_widens_the_document_tabs() {
+    use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
+    const TAB: EmbeddedFace = EmbeddedFace {
+        family: "Source Sans 3",
+        style: "Semibold",
+        scripts: &["Latn"],
+        bytes: include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        index: 0,
+        role: Some("tab"),
+    };
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
+    let fonts = |faces: &[EmbeddedFace]| {
+        let semibold = Family::named(SEMIBOLD).weight(600);
+        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+    };
+    fonts(&[TAB]).install(bar.fixture.ctx());
+    let read = |bar: &mut Shown| -> Vec<f32> {
+        bar.settle();
+        bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.width()).collect()
+    };
+    let widths = |bar: &mut Shown, key: &str, on: bool| {
+        bar.app().run("prefs.set", json!({"key": key, "value": on})).unwrap();
+        read(bar)
+    };
+    let default = read(&mut bar);
+    let condensed = widths(&mut bar, "regularWidthTabTitles", false);
+    let regular = widths(&mut bar, "regularWidthTabTitles", true);
+    let back = widths(&mut bar, "regularWidthTabTitles", false);
+    assert_eq!(condensed.len(), 2, "both document tabs are shown: {condensed:?}");
+    assert_eq!(default.len(), condensed.len(), "the same number of tabs are shown by default: {default:?}");
+    for at in 0..2 {
+        assert!((default[at] - condensed[at]).abs() < 0.01, "tab {at} has its condensed width by default: {default:?} vs {condensed:?}");
+        assert!(condensed[at] < regular[at], "tab {at} widens for a regular-width title: {condensed:?} vs {regular:?}");
+        assert!((back[at] - condensed[at]).abs() < 0.01, "turning the preference off narrows tab {at} back: {back:?} vs {condensed:?}");
+    }
+    let large = widths(&mut bar, "largeTabs", true);
+    let large_regular = widths(&mut bar, "regularWidthTabTitles", true);
+    assert_eq!(large.len(), 2, "both large tabs are shown: {large:?}");
+    for at in 0..2 {
+        assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
+    }
+
+    fonts(&[]).install(bar.fixture.ctx());
+    let without_face = widths(&mut bar, "largeTabs", false);
+    let fallback = widths(&mut bar, "regularWidthTabTitles", false);
+    assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
+    assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
 }

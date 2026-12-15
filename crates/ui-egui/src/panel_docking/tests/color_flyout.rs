@@ -4,7 +4,7 @@ use super::*;
 
 impl Harness {
     /// The rect of the node labeled `label` in the last frame.
-    fn labeled(&self, label: &str) -> Option<Rect> {
+    pub(super) fn labeled(&self, label: &str) -> Option<Rect> {
         self.nodes
             .iter()
             .filter(|(_, node)| node.label() == Some(label))

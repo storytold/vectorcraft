@@ -665,7 +665,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.toolbarAdvanced" => opt_bool(p, "advanced").and_then(|advanced| match advanced {
             Some(advanced) => crate::edit_toolbar::pick_layout(app, advanced).map(|()| json!(advanced)),
-            None => flag(&mut app.ui.toolbar_advanced),
+            None => {
+                let advanced = !app.ui.toolbar_advanced;
+                crate::edit_toolbar::set_layout(app, advanced);
+                Ok(json!(advanced))
+            }
         }),
         "imageTrace.preview" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.image_trace_preview);
@@ -849,6 +853,13 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             switched.map(|()| json!({"tool": app.session.tool_id()}))
         }
         "tool.switchSelectionTools" => {
+            if app.session.prefs.keep_drawing_tool_during_selection_hold
+                && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+            {
+                app.canvas.hover_cursor = None;
+                return Some(Ok(json!({"tool": tool})));
+            }
             let tool = if app.session.tool_id() == "selection" { "directSelection" } else { "selection" };
             app.try_select_tool(tool).map(|()| json!({"tool": app.session.tool_id()}))
         }

@@ -199,6 +199,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" for exact size", false),
         ],
+        vectorcraft_tools::connector::ID => {
+            &[("Drag", true), (" between objects to snap the connector to their anchors  |  ", false), ("Esc", true), (" cancels", false)]
+        }
         "arc" => &[
             ("Drag", true),
             (" to draw  |  ", false),
@@ -466,9 +469,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Point at a path", true),
             (" to read its lengths and area", false),
         ],
-        "objectsOnPath" => {
-            &[("Click", true), (" a path to attach the selected objects to it  |  ", false), ("Double-click the tool", true), (" for options", false)]
-        }
+        "objectsOnPath" => &[
+            ("Click", true),
+            (" a path to attach the selected objects to it  |  ", false),
+            ("Drag", true),
+            (" a selected group's handles to rotate, space or move its objects  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
         "symbolSprayer" => &[
             ("Click or drag", true),
             (" to spray symbols  |  ", false),

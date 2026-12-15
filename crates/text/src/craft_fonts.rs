@@ -105,6 +105,16 @@ fn document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
     v
 }
 
+/// Whether the build embeds the condensed tab-title face (role `tab`) that document tab titles draw in. False when
+/// built without craft-fonts and in web builds.
+pub fn has_tab_title_face() -> bool {
+    has_tab_title_face_in(CRAFT_FONTS)
+}
+
+fn has_tab_title_face_in(fonts: &[EmbeddedFace]) -> bool {
+    fonts.iter().any(|f| f.role == Some(craft_fonts_build::TAB_ROLE))
+}
+
 /// The craft-fonts faces for Japanese text, best for UI text first: Gothic (sans) families, then
 /// the others; `bold` puts bold faces before regular ones. Empty when built without craft-fonts.
 pub fn japanese_ui_fonts(bold: bool) -> Vec<&'static EmbeddedFace> {
@@ -155,6 +165,16 @@ mod tests {
         let tab = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", role: Some(craft_fonts_build::TAB_ROLE), ..latin };
         let listed: Vec<_> = document_fonts_from(&[latin, tab]).into_iter().map(|f| f.family).collect();
         assert_eq!(listed, ["Latin"]);
+    }
+
+    #[test]
+    fn the_tab_title_face_is_found_only_by_its_role() {
+        let latin = EmbeddedFace { family: "Latin", style: "Regular", scripts: &["Latn"], index: 0, bytes: &[], role: None };
+        let named_alike = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", ..latin };
+        let tab = EmbeddedFace { role: Some(craft_fonts_build::TAB_ROLE), ..named_alike };
+        assert!(!has_tab_title_face_in(&[]), "no faces");
+        assert!(!has_tab_title_face_in(&[latin, named_alike]), "a condensed face without the tab role");
+        assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
     }
 
     #[test]
