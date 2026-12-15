@@ -33,12 +33,12 @@
 //! edit. Its width points selected before it took the brush show no handles, and Delete,
 //! Backspace and Escape do what they do with no width points selected.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, Shape};
-use craft_geom::{BezPath, FillRule, Point, SubPath, Vec2};
+use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer};
@@ -299,20 +299,99 @@ fn snap_start_fraction(sp: &SubPath, t: f64) -> f64 {
     best
 }
 
-fn owner_shape(doc: &Document, owner: NodeId) -> Option<(BezPath, FillRule)> {
-    let n = doc.node(owner)?;
-    match &n.kind {
-        NodeKind::Path { path, rule, .. } => Some((path.to_bezpath(), *rule)),
-        NodeKind::Compound { children, rule } => {
-            let mut bp = BezPath::new();
-            for c in children {
-                if let Some(p) = c.path_data() {
-                    bp.extend(p.to_bezpath());
+fn subpath_control_bounds(sp: &SubPath) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    for a in &sp.anchors {
+        for pt in [a.p, a.h_in, a.h_out] {
+            let b = Rect::from_points(pt, pt);
+            r = Some(r.map_or(b, |acc| acc.union(b)));
+        }
+    }
+    r
+}
+
+fn rect_holds(r: Rect, q: Point) -> bool {
+    r.x0 <= q.x && q.x <= r.x1 && r.y0 <= q.y && q.y <= r.y1
+}
+
+enum ShapeBvh {
+    Leaf(usize, usize),
+    Split { bounds: Rect, left: Box<ShapeBvh>, right: Box<ShapeBvh> },
+}
+
+fn build_shape_bvh(items: &mut [(Rect, &SubPath)], start: usize, end: usize) -> ShapeBvh {
+    let bounds = items[start..end].iter().map(|(r, _)| *r).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+    if end - start <= 8 {
+        return ShapeBvh::Leaf(start, end);
+    }
+    let mid = start + (end - start) / 2;
+    let x_axis = bounds.width() >= bounds.height();
+    items[start..end].select_nth_unstable_by(mid - start, |a, b| {
+        let ca = if x_axis { a.0.x0 + a.0.x1 } else { a.0.y0 + a.0.y1 };
+        let cb = if x_axis { b.0.x0 + b.0.x1 } else { b.0.y0 + b.0.y1 };
+        ca.total_cmp(&cb)
+    });
+    let left = Box::new(build_shape_bvh(items, start, mid));
+    let right = Box::new(build_shape_bvh(items, mid, end));
+    ShapeBvh::Split { bounds, left, right }
+}
+
+/// BVH-indexed owner shape so Inside/Outside left-reach probes touch only enclosing subpaths.
+struct OwnerFillIndex<'a> {
+    rule: FillRule,
+    items: Vec<(Rect, &'a SubPath)>,
+    root: ShapeBvh,
+}
+
+impl<'a> OwnerFillIndex<'a> {
+    fn new(doc: &'a Document, owner: NodeId) -> Option<Self> {
+        let n = doc.node(owner)?;
+        let (rule, mut items) = match &n.kind {
+            NodeKind::Path { path, rule, .. } => {
+                let items = path.subpaths.iter().filter_map(|sp| subpath_control_bounds(sp).map(|r| (r, sp))).collect();
+                (*rule, items)
+            }
+            NodeKind::Compound { children, rule } => {
+                let mut items = Vec::new();
+                for c in children {
+                    if let Some(p) = c.path_data() {
+                        items.extend(p.subpaths.iter().filter_map(|sp| subpath_control_bounds(sp).map(|r| (r, sp))));
+                    }
+                }
+                (*rule, items)
+            }
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let len = items.len();
+        let root = build_shape_bvh(&mut items, 0, len);
+        Some(Self { rule, items, root })
+    }
+
+    fn collect(&self, node: &ShapeBvh, q: Point, out: &mut BezPath) {
+        match node {
+            ShapeBvh::Leaf(start, end) => {
+                for (r, sp) in &self.items[*start..*end] {
+                    if rect_holds(*r, q) {
+                        sp.to_bezpath_into(out);
+                    }
                 }
             }
-            Some((bp, *rule))
+            ShapeBvh::Split { bounds, left, right } => {
+                if rect_holds(*bounds, q) {
+                    self.collect(left, q, out);
+                    self.collect(right, q, out);
+                }
+            }
         }
-        _ => None,
+    }
+
+    fn contains(&self, q: Point, scratch: &mut BezPath) -> bool {
+        scratch.truncate(0);
+        self.collect(&self.root, q, scratch);
+        !scratch.elements().is_empty() && fill_contains(scratch, self.rule, q)
     }
 }
 
@@ -346,16 +425,16 @@ fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
 }
 
 /// Outer painted left-side reach at the seam (`t = 0`), respecting discontinuous seam steps and
-/// closed-path stroke alignment against the complete owner shape.
-fn start_left_reach(st: &StrokeLayer, sp: &SubPath, start: f64, shape: Option<&(BezPath, FillRule)>) -> f64 {
+/// closed-path stroke alignment against the indexed owner shape.
+fn start_left_reach(st: &StrokeLayer, sp: &SubPath, start: f64, shape: Option<&OwnerFillIndex<'_>>, scratch: &mut BezPath) -> f64 {
     let seam_left = st.profile.as_ref().map_or(1.0, |pr| pr.around(1.0).0.0.max(pr.around(0.0).1.0).max(0.0));
     if st.align == StrokeAlign::Center {
         return seam_left * st.width / 2.0;
     }
-    let outside_left = if let Some((bp, rule)) = shape
+    let outside_left = if let Some(idx) = shape
         && let Some((probe_p, probe_n, eps)) = interior_left_probe(sp, start)
     {
-        !fill_contains(bp, *rule, probe_p + probe_n * eps)
+        !idx.contains(probe_p + probe_n * eps, scratch)
     } else {
         craft_geom::PathData::single(sp.clone()).to_bezpath().area() >= 0.0
     };
@@ -365,6 +444,50 @@ fn start_left_reach(st: &StrokeLayer, sp: &SubPath, start: f64, shape: Option<&(
             StrokeAlign::Inside if !outside_left => st.width,
             _ => 0.0,
         }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PathGeomSig {
+    id: NodeId,
+    editable: bool,
+    subpaths: usize,
+    hash: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StartHandleKey {
+    owner: NodeId,
+    revision: (u64, u64),
+    profile_start: u64,
+    width: u64,
+    align: u8,
+    seam_left: u64,
+    geom_sig: Vec<PathGeomSig>,
+}
+
+struct CachedStartHandles {
+    key: StartHandleKey,
+    handles: Vec<StartHandle>,
+}
+
+fn path_geom_hash(sp_list: &[SubPath]) -> u64 {
+    let mut h = sp_list.len() as u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc = acc.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+    };
+    for sp in sp_list {
+        mix(&mut h, u64::from(sp.closed));
+        mix(&mut h, sp.anchors.len() as u64);
+        if let Some(a) = sp.anchors.first() {
+            mix(&mut h, a.p.x.to_bits());
+            mix(&mut h, a.p.y.to_bits());
+        }
+        if let Some(a) = sp.anchors.last() {
+            mix(&mut h, a.p.x.to_bits());
+            mix(&mut h, a.p.y.to_bits());
+        }
+    }
+    h
 }
 
 #[derive(Default)]
@@ -386,6 +509,8 @@ pub struct WidthTool {
     /// The document's brush library as it was at a revision, so pointer moves and overlays do not
     /// parse it again ([`Self::keeps_size`]).
     brushes: Cell<Option<BrushesAt>>,
+    /// Cached per-owner start handles while the document revision/geometry stays unchanged.
+    start_cache: RefCell<Vec<CachedStartHandles>>,
 }
 
 /// A document revision and its brush library ([`WidthTool::keeps_size`]).
@@ -567,15 +692,11 @@ impl WidthTool {
             .collect()
     }
 
-    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
-    fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+    fn build_start_handles(cx: &ToolContext, owner: NodeId, st: &StrokeLayer) -> Vec<StartHandle> {
         let editable = cx.editable_in_isolation();
-        if !editable(owner) || self.keeps_size(cx, owner) || !closed_stroke(cx.doc, owner) {
-            return vec![];
-        }
-        let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
         let start = st.profile_start_norm();
-        let shape = (st.align != StrokeAlign::Center).then(|| owner_shape(cx.doc, owner)).flatten();
+        let shape = (st.align != StrokeAlign::Center).then(|| OwnerFillIndex::new(cx.doc, owner)).flatten();
+        let mut scratch = BezPath::new();
         let mut out = vec![];
         for id in paths_of(cx.doc, owner) {
             if !editable(id) {
@@ -588,12 +709,64 @@ impl WidthTool {
                 }
                 if let Some((p, tan)) = eval_fraction(sp, start) {
                     let u = unit_vec(tan);
-                    let left = start_left_reach(st, sp, start, shape.as_ref());
+                    let left = start_left_reach(st, sp, start, shape.as_ref(), &mut scratch);
                     out.push(StartHandle { owner, id, sub, start, p, tan: u, n: left_normal(u), left });
                 }
             }
         }
         out
+    }
+
+    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
+    fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+        let editable = cx.editable_in_isolation();
+        if !editable(owner) || self.keeps_size(cx, owner) || !closed_stroke(cx.doc, owner) {
+            return vec![];
+        }
+        let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
+        let start = st.profile_start_norm();
+        let seam_left = st.profile.as_ref().map_or(1.0, |pr| pr.around(1.0).0.0.max(pr.around(0.0).1.0).max(0.0));
+        let align = match st.align {
+            StrokeAlign::Center => 0,
+            StrokeAlign::Inside => 1,
+            StrokeAlign::Outside => 2,
+        };
+        let geom_sig: Vec<PathGeomSig> = paths_of(cx.doc, owner)
+            .into_iter()
+            .map(|id| {
+                let (subpaths, hash) = match cx.doc.node(id).map(|n| &n.kind) {
+                    Some(NodeKind::Path { path, .. }) => (path.subpaths.len(), path_geom_hash(&path.subpaths)),
+                    _ => (0, 0),
+                };
+                PathGeomSig { id, editable: editable(id), subpaths, hash }
+            })
+            .collect();
+        let key = StartHandleKey {
+            owner,
+            revision: cx.revision,
+            profile_start: start.to_bits(),
+            width: st.width.to_bits(),
+            align,
+            seam_left: seam_left.to_bits(),
+            geom_sig,
+        };
+        {
+            let cache = self.start_cache.borrow();
+            if let Some(hit) = cache.iter().find(|c| c.key == key) {
+                return hit.handles.clone();
+            }
+        }
+        let handles = Self::build_start_handles(cx, owner, st);
+        let mut cache = self.start_cache.borrow_mut();
+        if let Some(slot) = cache.iter_mut().find(|c| c.key.owner == owner) {
+            *slot = CachedStartHandles { key, handles: handles.clone() };
+        } else {
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push(CachedStartHandles { key, handles: handles.clone() });
+        }
+        handles
     }
 
     /// The hovered starting-point handle while its stroke still shows it and the pointer still
@@ -1051,8 +1224,9 @@ impl Tool for WidthTool {
                     let u = unit_vec(tan);
                     let left = stroke_of(cx.doc, h.owner)
                         .map(|st| {
-                            let shape = (st.align != StrokeAlign::Center).then(|| owner_shape(cx.doc, h.owner)).flatten();
-                            start_left_reach(st, sp, start, shape.as_ref())
+                            let shape = (st.align != StrokeAlign::Center).then(|| OwnerFillIndex::new(cx.doc, h.owner)).flatten();
+                            let mut scratch = BezPath::new();
+                            start_left_reach(st, sp, start, shape.as_ref(), &mut scratch)
                         })
                         .unwrap_or(h.left);
                     (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, left_normal(u), left);
@@ -2503,5 +2677,48 @@ mod tests {
         assert!(!t2.overlays(&c2).iter().any(|o| matches!(o, Overlay::HoverText { .. })), "start hover text must stay hidden");
         t2.pointer(&c2, &ev(PointerKind::Down, tri_center.x, tri_center.y, Mods::default()));
         assert!(t2.start_drag.is_none(), "Down must not drag start triangle over selected width handle");
+    }
+
+    #[test]
+    fn indexed_start_handles_scale_to_many_subpaths_and_cache() {
+        let p = paint();
+        let mut d = Document::new(20_000.0, 20_000.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+        }
+        // 400 disjoint rectangles plus an enclosing outer + inner hole compound check.
+        let mut subs: Vec<SubPath> = (0..400)
+            .map(|i| {
+                let x = (i % 20) as f64 * 200.0 + 10.0;
+                let y = (i / 20) as f64 * 200.0 + 10.0;
+                SubPath::polyline(&[Point::new(x, y), Point::new(x + 80.0, y), Point::new(x + 80.0, y + 80.0), Point::new(x, y + 80.0)], true)
+            })
+            .collect();
+        subs.push(SubPath::polyline(
+            &[Point::new(5000.0, 5000.0), Point::new(5200.0, 5000.0), Point::new(5200.0, 5200.0), Point::new(5000.0, 5200.0)],
+            true,
+        ));
+        subs.push(SubPath::polyline(
+            &[Point::new(5040.0, 5040.0), Point::new(5040.0, 5160.0), Point::new(5160.0, 5160.0), Point::new(5160.0, 5040.0)],
+            true,
+        ));
+        d.insert(Some(l), 0, Node::path(id, PathData::new(subs), ap)).unwrap();
+        let sel = Selection { objects: vec![id], ..Default::default() };
+        let c = cx(&d, &sel, &p);
+        let tool = WidthTool::default();
+        let hs = tool.start_handles_for(&c, id);
+        assert_eq!(hs.len(), 402);
+        assert!((hs[0].left - 20.0).abs() < 1e-6);
+        assert!((hs[401].left - 20.0).abs() < 1e-6, "inner hole keeps +20 outer reach: {}", hs[401].left);
+        assert_eq!(tool.start_cache.borrow().len(), 1);
+        let hs_again = tool.start_handles_for(&c, id);
+        assert_eq!(hs_again.len(), 402);
+        assert!((hs_again[401].left - 20.0).abs() < 1e-6);
     }
 }

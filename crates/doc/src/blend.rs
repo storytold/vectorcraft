@@ -518,22 +518,30 @@ impl StrokeClosure {
     fn of(node: &Node) -> Self {
         let mut any = false;
         let mut all = true;
-        let mut inspect = |pd: &PathData| {
-            for sp in &pd.subpaths {
-                any |= sp.closed;
-                all &= sp.closed;
-            }
-        };
-        match &node.kind {
-            NodeKind::Path { path, .. } => inspect(path),
-            NodeKind::Compound { children, .. } => {
-                for c in children {
-                    if let Some(pd) = c.path_data() {
-                        inspect(pd);
+        let mut saw = false;
+        fn walk(node: &Node, saw: &mut bool, any: &mut bool, all: &mut bool) {
+            match &node.kind {
+                NodeKind::Path { path, .. } => {
+                    for sp in &path.subpaths {
+                        *saw = true;
+                        *any |= sp.closed;
+                        *all &= sp.closed;
                     }
                 }
+                NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => {
+                    for c in children {
+                        walk(c, saw, any, all);
+                    }
+                }
+                _ => {
+                    *saw = true;
+                    *any = true;
+                }
             }
-            _ => return Self::Closed,
+        }
+        walk(node, &mut saw, &mut any, &mut all);
+        if !saw {
+            return if matches!(node.kind, NodeKind::Path { .. }) { Self::Open } else { Self::Closed };
         }
         match (any, all) {
             (false, _) => Self::Open,
@@ -5390,6 +5398,46 @@ mod tests {
         let open_to_sq = stroke(&Lerp::new(&open_uniform, &sq_shifted, (Some(0), Some(0))).at(0.5));
         assert_eq!(open_to_sq.profile_start, 0.0);
         assert!((open_to_sq.profile.as_ref().unwrap().at(0.1875).0 - 0.96875).abs() < 2e-3);
+
+        // Groups classify closure by their member paths so open-only groups stay Open and groups
+        // with closed members stay Closed (preserving their start offset).
+        let bare_open =
+            Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0)], false)), Appearance::default());
+        let bare_sq = Node::path(
+            NodeId(3),
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0), Point::new(0.0, 20.0)], true)),
+            Appearance::default(),
+        );
+        let mut open_ap = Appearance::default();
+        open_ap.set_stroke(Paint::solid(Color::BLACK));
+        open_ap.stroke_mut().unwrap().profile_start = 0.25;
+        let mut open_group = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(bare_open.clone())], clip: false });
+        open_group.appearance = open_ap.into();
+        let mut closed_ap = Appearance::default();
+        closed_ap.set_stroke(Paint::solid(Color::BLACK));
+        closed_ap.stroke_mut().unwrap().profile = Some(WidthProfile::taper_start());
+        closed_ap.stroke_mut().unwrap().profile_start = 0.25;
+        let mut closed_group = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(bare_sq.clone()), Arc::new(bare_sq)], clip: false });
+        closed_group.appearance = closed_ap.into();
+        let mixed_group = Node::new(
+            NodeId(6),
+            NodeKind::Group {
+                children: vec![
+                    Arc::new(bare_open),
+                    Arc::new(Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default())),
+                ],
+                clip: false,
+            },
+        );
+        assert_eq!(StrokeClosure::of(&open_group), StrokeClosure::Open);
+        assert_eq!(StrokeClosure::of(&closed_group), StrokeClosure::Closed);
+        assert_eq!(StrokeClosure::of(&mixed_group), StrokeClosure::Mixed);
+        let open_grp_step = Lerp::new(&open_group, &closed_group, (None, None)).at(0.5);
+        assert_eq!(stroke(&open_grp_step).profile_start, 0.0, "open-only group must keep unshifted blend");
+        assert!(
+            (stroke(&open_grp_step).profile.as_ref().unwrap().at(0.1875).0 - 0.96875).abs() < 2e-3,
+            "open group blended with shifted closed group must shift closed side cleanly"
+        );
     }
 
     #[test]
