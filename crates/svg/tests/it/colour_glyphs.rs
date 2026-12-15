@@ -42,7 +42,7 @@ fn scaled_stroked_type_keeps_its_bitmap_glyph_transform() {
         type_object.runs[0].style.stroke_width = size * 0.1;
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), type_object);
         let (_, image_xf) = layout.glyphs.iter().find_map(|glyph| glyph.placed_image()).expect("a bitmap glyph");
-        let expected = image_xf.as_coeffs();
+        let expected = (type_object.xf * image_xf).as_coeffs();
         let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
         let image = svg.split("<image ").nth(1).unwrap().split('>').next().unwrap();
         let xf = image.split("transform=\"matrix(").nth(1).unwrap().split(')').next().unwrap();
@@ -110,7 +110,20 @@ fn outlined_colour_glyphs_stay_under_their_runs_paint() {
     let outlined = ExportOptions { outline_text: true, ..Default::default() };
     let svg = export_full(&doc(), &outlined, None).svg;
     assert!(svg.find("<image ").unwrap() < svg.find("<path").unwrap(), "the emoji, then the run: {svg}");
-    let svg = export_full(&colr_doc(false, format!("{COLOUR_CHAR}F")), &outlined, None).svg;
+    let mut d = colr_doc(false, format!("{COLOUR_CHAR}F"));
+    let id = d.layers[0].editing_children()[0].id;
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+    t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+    let svg = export_full(&d, &outlined, None).svg;
     let first = &svg[svg.find("<path").unwrap()..];
-    assert!(first[..first.find('>').unwrap()].contains("f00"), "the red layer first: {svg}");
+    let first = &first[..=first.find('>').unwrap()];
+    assert!(first.contains("f00"), "the red layer first: {svg}");
+
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    t.runs[0].style.stroke_width = 1.0;
+    let stroked = export_full(&d, &outlined, None).svg;
+    let art = stroked.find("<path").unwrap();
+    assert!(stroked[art..].starts_with(first), "{stroked}");
+    assert!(art < stroked.find("<g transform=\"matrix(").unwrap(), "{stroked}");
 }

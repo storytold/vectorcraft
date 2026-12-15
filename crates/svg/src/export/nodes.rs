@@ -216,7 +216,10 @@ struct ShapePaint {
     stroke_scale: Option<f64>,
 }
 
-fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> StrokePlan {
+fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> Option<StrokePlan> {
+    if !(stroke.width > 0.0 && stroke.width.is_finite()) || path.is_empty() {
+        return Some(StrokePlan::Written(Written { shape: WrittenShape::Fill(Vec::new()), side: None }));
+    }
     let region = if scale > 1.0 {
         // Outline at the displayed scale so the geometry tolerance stays in document units.
         // The returned geometry is mapped back to the paint space for SVG serialization.
@@ -231,8 +234,10 @@ fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scal
     } else {
         stroke::outline_region(path, rule, stroke).to_bezpath()
     };
-    let outlines = if region.elements().is_empty() { Vec::new() } else { vec![region] };
-    StrokePlan::Written(Written { shape: WrittenShape::Fill(outlines), side: None })
+    if region.elements().is_empty() {
+        return None;
+    }
+    Some(StrokePlan::Written(Written { shape: WrittenShape::Fill(vec![region]), side: None }))
 }
 
 impl Writer<'_> {
@@ -276,7 +281,9 @@ impl Writer<'_> {
             .iter()
             .map(|i| match i {
                 AppearanceItem::Stroke(s) => match stroke_scale {
-                    Some(scale) => paths.first().map(|path| glyph_stroke_plan(path, rule, s, scale)),
+                    Some(scale) => {
+                        paths.first().map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, &mut bp, paths)))
+                    }
                     None => Some(self.stroke_plan(s, &mut bp, paths)),
                 },
                 AppearanceItem::Fill(_) => None,
@@ -1320,6 +1327,13 @@ mod path_format_tests {
     use craft_geom::shapes;
     use vectorcraft_color::Color;
     use vectorcraft_doc::Appearance;
+
+    #[test]
+    fn glyph_stroke_requests_fallback_when_scaled_width_overflows() {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5));
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        assert!(glyph_stroke_plan(&path, FillRule::NonZero, &stroke, f64::MAX).is_none());
+    }
 
     fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {
         let mut doc = Document::new(200., 200.);

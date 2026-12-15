@@ -217,17 +217,17 @@ impl Writer<'_> {
         let saved = (self.xf, self.decimals);
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
-        let tr = scale.map_or_else(String::new, |_| format!(" transform=\"{}\"", super::paint::exact_matrix(xf)));
-        self.line(&format!("<g{id}{a}{label}{tr}>"));
+        let matrix = scale.map(|_| super::paint::exact_matrix(xf));
+        self.line(&format!("<g{id}{a}{label}>"));
         self.depth += 1;
-        self.glyph_space(xf, scale);
+        self.xf = xf;
         for ((bp, run), glyphs) in runs.iter().zip(&t.runs).zip(&run_glyphs) {
             // Colour glyphs paint themselves, under their run's paint: bitmap glyphs (emoji) as
             // their images, COLR and SVG glyphs as their art.
             for g in glyphs {
                 if let Some((image, to_text)) = g.placed_image() {
-                    let xf = self.xf * to_text;
-                    let m = if scale.is_some() { super::paint::exact_matrix(xf) } else { self.matrix(xf) };
+                    let image_xf = xf * to_text;
+                    let m = if scale.is_some() { super::paint::exact_matrix(image_xf) } else { self.matrix(image_xf) };
                     let href = self.blob_href(&image.blob);
                     self.line(&format!(
                         "<image width=\"{}\" height=\"{}\" transform=\"{m}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
@@ -243,7 +243,17 @@ impl Writer<'_> {
             if bp.elements().is_empty() {
                 continue;
             }
+            if let Some(matrix) = &matrix {
+                self.line(&format!("<g transform=\"{matrix}\">"));
+                self.depth += 1;
+                self.glyph_space(xf, scale);
+            }
             self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
+            if matrix.is_some() {
+                (self.xf, self.decimals) = (xf, saved.1);
+                self.depth -= 1;
+                self.line("</g>");
+            }
         }
         (self.xf, self.decimals) = saved;
         self.depth -= 1;
