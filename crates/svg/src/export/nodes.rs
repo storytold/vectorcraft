@@ -1153,7 +1153,10 @@ impl Writer<'_> {
                         break 'instance_art;
                     }
                     let m = self.xf * *xf;
-                    if let Some(def) = self.symbol_use(sym, n, m) {
+                    // The inline placement, including the transform inherited by the text, scales
+                    // its strokes with the art. Ordinary instances inside start in this symbol's space.
+                    let stroke_xf = if inline { Affine::IDENTITY } else { self.stroke_instance_xf * *xf };
+                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
                         break 'instance_art;
@@ -1168,7 +1171,7 @@ impl Writer<'_> {
                     let saved = (self.xf, self.instance_xf, self.stroke_instance_xf);
                     self.xf = saved.0 * *xf;
                     self.instance_xf = moved;
-                    self.stroke_instance_xf = saved.2 * *xf;
+                    self.stroke_instance_xf = stroke_xf;
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     // The symbol's art is the instance's own picture, outside any knockout around it.
@@ -1214,7 +1217,8 @@ impl Writer<'_> {
     /// own: the instance's transform after those of the instances it sits in), written on first
     /// use. `None` when the instance needs its own copy of the art: stained by its fill, or moved
     /// by a transform under which the def would not look as the canvas paints it ([`Reuse`]).
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine) -> Option<String> {
+    /// When trimming, `stroke_xf` must also allow reuse, since strokes are planned in that space.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
             return None;
@@ -1225,7 +1229,7 @@ impl Writer<'_> {
             self.symbols.insert(sym.name.clone(), SymbolDef { id: None, reuse, nodes: 0 });
         }
         let def = self.symbols.get(&sym.name)?;
-        if !def.reuse.allows(xf) {
+        if !def.reuse.allows(xf) || (stroke::trims_inner_lobes() && !def.reuse.allows(stroke_xf)) {
             return None;
         }
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to

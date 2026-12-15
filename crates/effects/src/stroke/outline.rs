@@ -308,19 +308,20 @@ impl Written {
 /// If the trimmed body cannot be united, retry with the untrimmed stroke. A constant-width
 /// untrimmed body that exceeds the union limit retries with a simpler outline.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, trims_inner_lobes())
+    region_by(path, rule, st, trims_inner_lobes(), &craft_pathops::stroke_region).0
 }
 
 /// [`outline_region`] with the inner lobes of tight turns kept, including for width profiles,
 /// regardless of [`super::trims_inner_lobes`]. Use for geometry a file defines, such as arrowhead art.
 pub fn outline_region_untrimmed(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, false)
+    region_by(path, rule, st, false, &craft_pathops::stroke_region).0
 }
 
-/// Build the stroke region with the requested trimming and report a fallback that keeps lobes.
-fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> PathData {
+/// Build the stroke region with the requested trimming and return whether its body survived.
+/// Report a fallback when retrying without trimming preserves the body.
+fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool, union: &impl Fn(&[BezPath]) -> PathData) -> (PathData, bool) {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
-        return PathData::default();
+        return (PathData::default(), false);
     }
     let bp = path.to_bezpath();
     let closed = is_closed(&bp);
@@ -340,31 +341,33 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
         outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim)
     }];
     let has_body = !body[0].elements().is_empty();
-    let mut region = craft_pathops::stroke_region(&body);
+    let mut region = union(&body);
     let trimmed_body = trim && had_lobes && !region.is_empty();
     if region.is_empty() && st.profile.is_none() && has_body && !(trim && had_lobes) {
         // The simpler outline needs fewer points, keeps the lobes of tight turns and leaves out
         // a closed loop's inner contour when the stroke is wider than the loop.
         body[0] = outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL, false);
-        region = craft_pathops::stroke_region(&body);
+        region = union(&body);
     }
     let body_failed = region.is_empty();
     let heads: Vec<BezPath> = pieces.heads.into_iter().map(|h| h.outline).collect();
     if !heads.is_empty() {
         if region.is_empty() {
-            region = craft_pathops::stroke_region(&heads);
+            region = union(&heads);
         } else {
             // The body is already one clean region: unite that with the heads, not its raw outline.
             let mut parts = vec![region.to_bezpath()];
             parts.extend(heads);
-            region = craft_pathops::stroke_region(&parts);
+            region = union(&parts);
         }
     }
     if trim && had_lobes && (body_failed || region.is_empty()) {
-        let untrimmed = region_by(path, rule, st, false);
+        let (untrimmed, kept_body) = region_by(path, rule, st, false, union);
         if !untrimmed.is_empty() {
-            note_lobe_fallback();
-            return untrimmed;
+            if kept_body {
+                note_lobe_fallback();
+            }
+            return (untrimmed, kept_body);
         }
     }
     let region = match st.align {
@@ -375,5 +378,40 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
     if trimmed_body && !region.is_empty() {
         note_trimmed_outline();
     }
-    region
+    let kept_body = !body_failed && !region.is_empty();
+    (region, kept_body)
+}
+
+/// If both body unions fail, the arrowhead survives without a kept-lobes report.
+#[cfg(test)]
+#[test]
+fn arrowheads_alone_do_not_report_a_lobe_fallback() {
+    use super::{loses_inner_lobe, with_lobe_fallback, with_trim_inner_lobes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{ArrowAlign, Arrowhead};
+
+    let mut arc = BezPath::new();
+    arc.move_to((30.0, 0.0));
+    let curve = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    curve.to_cubic_beziers(OUTLINE_TOL, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    (st.cap, st.end_arrow, st.arrow_align) = (LineCap::Butt, Some(Arrowhead::Triangle), ArrowAlign::Extend);
+    assert!(loses_inner_lobe(&path.to_bezpath(), &st));
+    let pieces = stroke_pieces(&path.to_bezpath(), &st).heads;
+    let [head] = pieces.as_slice() else { panic!("the fixture has one arrowhead") };
+    let head_region = PathData::from_bezpath(&head.outline);
+    assert!(!head_region.is_empty());
+    let union = |parts: &[BezPath]| match parts {
+        [part] if part.elements() == head.outline.elements() => head_region.clone(),
+        _ => PathData::default(),
+    };
+    for trim in [false, true] {
+        with_trim_inner_lobes(trim, || {
+            let ((region, kept_body), reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union));
+            assert_eq!(region.to_bezpath().elements(), head_region.to_bezpath().elements());
+            assert!(!kept_body);
+            assert!(!reported);
+        });
+    }
 }

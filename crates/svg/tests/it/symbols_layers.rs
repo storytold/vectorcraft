@@ -357,6 +357,101 @@ fn scaled_symbols_trim_their_placed_curves() {
     });
 }
 
+/// Direct strokes in a reduced inline graphic trim in symbol space, even inside a scaled instance.
+#[test]
+fn reduced_inline_graphics_trim_in_symbol_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, LineCap, StrokeLayer, TextObject, TextRun, WidthProfile};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+    use vectorcraft_svg::Profile;
+    use vectorcraft_text::{FontDb, layout};
+
+    let opts = ExportOptions { outline_text: true, profile: Profile::Tiny12, ..Default::default() };
+    let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+    for profiled in [false, true] {
+        for (radius, tight) in [(120.0, false), (30.0, true)] {
+            let mut arc = BezPath::new();
+            arc.move_to((radius, 0.0));
+            let curve = kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+            curve.to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+            let path = PathData::from_bezpath(&arc);
+            let arc = path.to_bezpath();
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+            stroke.cap = LineCap::Butt;
+            stroke.profile = profiled.then(|| WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+            let mut d = Document::new(400.0, 400.0);
+            let art = Node::path(d.alloc_id(), path, ap);
+            d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+            let style = CharStyle { size: 12.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(20.0, 20.0), "", style.clone());
+            t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
+            let lay = layout(FontDb::global(), &d.inline_resolved(&t));
+            let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+            let inline_xf = t.xf * inline.xf;
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+
+            for (outer_xf, nested) in [(Affine::IDENTITY, false), (Affine::scale(4.0), true)] {
+                let mut doc = d.clone();
+                if nested {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+                    instance(&mut doc, "Type", outer_xf);
+                } else {
+                    doc.insert(Some(d.layers[0].id), usize::MAX, text.clone()).unwrap();
+                }
+                let off = with_trim_inner_lobes(false, || export(&doc, &opts));
+                with_trim_inner_lobes(true, || {
+                    let on = export(&doc, &opts);
+                    if tight {
+                        let WrittenShape::Fill(outlines) = for_writer(&arc, &stroke).shape else { panic!("the tight arc trims") };
+                        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+                        let mut expected = Document::new(400.0, 400.0);
+                        let placed = PathData::from_bezpath(outline).transformed(outer_xf * inline_xf);
+                        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                        let shape = Node::path(expected.alloc_id(), placed, ap);
+                        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+                        let trimmed = paths(&on);
+                        assert_eq!(trimmed.len(), 1, "{on}");
+                        assert_eq!(trimmed, paths(&export(&expected, &opts)));
+                        assert_ne!(trimmed, paths(&off));
+                    } else {
+                        assert_eq!(paths(&on).len(), 1, "{on}");
+                        assert_eq!(on, off);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// A nested ordinary instance plans its stroke in the inline graphic's space even when the two scales cancel.
+#[test]
+fn inline_graphics_keep_nested_instance_stroke_placement() {
+    use craft_geom::{BezPath, PathData, Point};
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut d = Document::new(400.0, 400.0);
+    let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+    let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Arc".into(), xf: Affine::scale(4.0) });
+    d.symbols.push(Symbol { dynamic: false, name: "Inline".into(), art: Arc::new(nested) });
+    let size = d.inline_art_bounds("Inline").unwrap().height() / 4.0;
+    let style = CharStyle { size, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 100.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Inline"), style)];
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+    let off = with_trim_inner_lobes(false, || export(&d, &opts));
+    assert!(off.contains("<use "), "{off}");
+    let on = with_trim_inner_lobes(true, || export(&d, &opts));
+    assert!(on.contains("stroke-width=\"150\""), "{on}");
+}
+
 /// Outlined character strokes trim in text space before the instance scales them.
 #[test]
 fn scaled_symbol_character_strokes_trim_in_text_space() {

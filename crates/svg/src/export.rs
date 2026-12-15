@@ -356,7 +356,8 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,
-    /// The instance transform for stroke placement, local to the definition being drawn.
+    /// The transform of ordinary instances for stroke placement, relative to the current
+    /// definition or inline graphic.
     stroke_instance_xf: Affine,
     /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
     symbols: HashMap<String, SymbolDef>,
