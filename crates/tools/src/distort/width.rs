@@ -328,10 +328,13 @@ fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
     for (i, &len) in lens.iter().enumerate() {
         if (target <= len || i + 1 == lens.len()) && len > 1e-12 {
             let c = sp.segment(i);
-            let u = c.inv_arclen(target.clamp(0.0, len), 1e-4).clamp(0.02, 0.98);
+            let guard = (len * 1e-3).clamp(1e-4, 0.05).min(len * 0.25);
+            let s_probe = target.clamp(guard, (len - guard).max(guard));
+            let u = c.inv_arclen(s_probe, 1e-4).clamp(0.0, 1.0);
             let tan = tangent(&c, u);
             let n = left_normal(tan);
-            return Some((c.eval(u), n, (len * 1e-3).clamp(1e-5, 1e-2)));
+            let eps = (guard * 0.25).clamp(1e-5, 1e-2);
+            return Some((c.eval(u), n, eps));
         }
         target -= len;
     }
@@ -601,9 +604,7 @@ impl WidthTool {
         if point_to_tri_dist(p, cur.triangle(cx)) > cx.tol(3.5) {
             return None;
         }
-        if let Ok(spot) = self.edit_spot_at(cx, p)
-            && Self::hit(cx, &spot, p).is_some()
-        {
+        if self.has_visible_width_hit(cx, p) {
             return None;
         }
         Some(cur)
@@ -646,25 +647,48 @@ impl WidthTool {
             .filter(|(d, _)| *d <= tol)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, h)| h)?;
-        if let Ok(spot) = self.edit_spot_at(cx, p)
-            && Self::hit(cx, &spot, p).is_some()
-        {
+        if self.has_visible_width_hit(cx, p) {
             return None;
         }
         Some(handle)
     }
 
-    /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
-    /// left (`Some(true)`) or right (`Some(false)`) handle.
-    fn hit(cx: &ToolContext, spot: &Spot, p: Point) -> Option<(WPoint, Option<bool>)> {
+    fn hit_in_points(cx: &ToolContext, pts: impl IntoIterator<Item = WPoint>, p: Point) -> Option<(WPoint, Option<bool>)> {
         let tol = cx.tol(5.0);
-        Self::points_of(cx, spot.owner, spot.id, spot.sub, Self::hidden_seam(cx, spot.owner))
-            .into_iter()
+        pts.into_iter()
             .flat_map(|w| [(w, None, w.p), (w, Some(true), w.p + w.n * w.left), (w, Some(false), w.p - w.n * w.right)])
             .map(|(w, part, q)| (q.distance(p), w, part))
             .filter(|h| h.0 <= tol)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, w, part)| (w, part))
+    }
+
+    /// True when `p` hits any visible width-point centre or handle end (across `selected`,
+    /// `live_hover`, and `edit_spot_at`), so it takes priority over a start-point triangle.
+    fn has_visible_width_hit(&self, cx: &ToolContext, p: Point) -> bool {
+        let editable = cx.editable_in_isolation();
+        let mut owners = Vec::with_capacity(3);
+        let mut push_owner = |owner: NodeId| {
+            if editable(owner) && !self.keeps_size(cx, owner) && !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        };
+        if let Some((owner, _)) = &self.selected {
+            push_owner(*owner);
+        }
+        if let Some(spot) = self.live_hover(cx) {
+            push_owner(spot.owner);
+        }
+        if let Ok(spot) = self.edit_spot_at(cx, p) {
+            push_owner(spot.owner);
+        }
+        owners.into_iter().any(|owner| Self::hit_in_points(cx, Self::all_points(cx, owner), p).is_some())
+    }
+
+    /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
+    /// left (`Some(true)`) or right (`Some(false)`) handle.
+    fn hit(cx: &ToolContext, spot: &Spot, p: Point) -> Option<(WPoint, Option<bool>)> {
+        Self::hit_in_points(cx, Self::points_of(cx, spot.owner, spot.id, spot.sub, Self::hidden_seam(cx, spot.owner)), p)
     }
 
     fn is_selected(&self, id: NodeId, t: f64, seam: bool) -> bool {
@@ -2405,5 +2429,79 @@ mod tests {
         let active_h = to.start_drag.as_ref().unwrap().0;
         assert!((active_h.left - 20.0).abs() < 1e-6, "exposed top edge recomputes h.left to 20: {}", active_h.left);
         to.pointer(&co, &ev(PointerKind::Up, hc0.x, hc0.y - 200.0, Mods::default()));
+    }
+
+    #[test]
+    fn start_probe_stays_local_near_overlap() {
+        let p = paint();
+        // Long edge (10,000 pt) with start at 1/8500 stays clear of an overlapping sibling contour
+        // starting just 5 pt past x = 100.
+        let mut d = Document::new(11000.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+            st.profile_start = 1.0 / 8500.0;
+        }
+        let main_rect =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(10100.0, 100.0), Point::new(10100.0, 200.0), Point::new(100.0, 200.0)], true);
+        let sibling =
+            SubPath::polyline(&[Point::new(105.0, 50.0), Point::new(500.0, 50.0), Point::new(500.0, 200.0), Point::new(105.0, 200.0)], true);
+        d.insert(Some(l), 0, Node::path(id, PathData::new(vec![main_rect, sibling]), ap)).unwrap();
+        let sel = Selection { objects: vec![id], ..Default::default() };
+        let c = cx(&d, &sel, &p);
+        let hs = WidthTool::default().visible_start_handles(&c);
+        assert!((hs[0].left - 20.0).abs() < 1e-6, "start near x=102.4 stays outside sibling overlap: {}", hs[0].left);
+    }
+
+    #[test]
+    fn visible_width_handle_beats_start_triangle() {
+        let p = paint();
+        let mut d2 = Document::new(500.0, 500.0);
+        let l2 = d2.layers[0].id;
+        let owner_b = d2.alloc_id();
+        let mut ap_b = Appearance::default_art();
+        {
+            let st = ap_b.stroke_mut().unwrap();
+            st.width = 40.0;
+            // Start at t=0 has narrow half-width 4 pt (so tri_center is 11 pt off centerline: within
+            // `edit_spot_at` reach=24, yet outside `owner_b`'s own width handle tol=5).
+            st.profile = Some(WidthProfile { points: vec![(0.0, 0.2, 0.2), (0.5, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        }
+        let path_b = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 180.0), Point::new(200.0, 180.0), Point::new(200.0, 240.0), Point::new(100.0, 240.0)],
+            true,
+        ));
+        d2.insert(Some(l2), 0, Node::path(owner_b, path_b, ap_b)).unwrap();
+        let sel_b = Selection { objects: vec![owner_b], ..Default::default() };
+        let c_tri = cx(&d2, &sel_b, &p);
+        let tri_h = WidthTool::default().visible_start_handles(&c_tri)[0];
+        let tri_center = tri_h.center(&c_tri);
+
+        let owner_a = d2.alloc_id();
+        let mut ap_a = Appearance::default_art();
+        {
+            let st = ap_a.stroke_mut().unwrap();
+            st.width = 40.0;
+            st.profile = Some(WidthProfile::lens());
+        }
+        let path_a = PathData::single(SubPath::polyline(
+            &[Point::new(tri_center.x - 50.0, tri_center.y - 20.0), Point::new(tri_center.x + 50.0, tri_center.y - 20.0)],
+            false,
+        ));
+        d2.insert(Some(l2), 1, Node::path(owner_a, path_a, ap_a)).unwrap();
+        let mut t2 = WidthTool { selected: Some((owner_a, vec![0.5])), hover_start: Some((tri_h, tri_center)), ..Default::default() };
+        let c2 = cx(&d2, &sel_b, &p);
+        assert!(t2.live_hover_start(&c2).is_none(), "selected visible handle end clears live_hover_start");
+        assert!(t2.start_handle_at(&c2, tri_center).is_none(), "selected visible handle end beats start triangle");
+        t2.pointer(&c2, &ev(PointerKind::Move, tri_center.x, tri_center.y, Mods::default()));
+        assert!(t2.hover_start.is_none(), "Move must not hover start triangle over selected width handle");
+        assert!(!t2.overlays(&c2).iter().any(|o| matches!(o, Overlay::HoverText { .. })), "start hover text must stay hidden");
+        t2.pointer(&c2, &ev(PointerKind::Down, tri_center.x, tri_center.y, Mods::default()));
+        assert!(t2.start_drag.is_none(), "Down must not drag start triangle over selected width handle");
     }
 }

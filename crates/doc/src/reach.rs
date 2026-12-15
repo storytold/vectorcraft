@@ -97,19 +97,35 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
     out
 }
 
-fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
-    let s = if closed && start != 0.0 {
+fn shifted_profile_u(start: f64, closed: bool, u: f64) -> f64 {
+    if closed && start != 0.0 {
         let wrapped = (u - start).rem_euclid(1.0);
         if wrapped >= 1.0 - 1e-9 || wrapped <= 1e-9 { 0.0 } else { wrapped }
     } else {
         u
-    };
-    if closed && start != 0.0 && s == 0.0 {
-        let (bl, br) = profile.around(1.0).0;
-        let (al, ar) = profile.around(0.0).1;
-        (bl.max(al), br.max(ar))
+    }
+}
+
+fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
+    let (bl, br) = profile.around(1.0).0;
+    let (al, ar) = profile.around(0.0).1;
+    (bl.max(al), br.max(ar))
+}
+
+fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
+    let s = shifted_profile_u(start, closed, u);
+    if closed && start != 0.0 && s == 0.0 { seam_join_width(profile) } else { profile.at(s) }
+}
+
+/// Width at a corner join: takes the maximum of incoming and outgoing limits so step discontinuities
+/// right at a vertex retain full painted join reach.
+fn join_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
+    let s = shifted_profile_u(start, closed, u);
+    if closed && (s <= 1e-9 || s >= 1.0 - 1e-9) {
+        seam_join_width(profile)
     } else {
-        profile.at(s)
+        let ((bl, br), (al, ar)) = profile.around(s);
+        (bl.max(al), br.max(ar))
     }
 }
 
@@ -149,7 +165,7 @@ fn profile_at(
     let end = if i + 1 == n { 0.0 } else { before + lens[i] };
     for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
-            let (l, r) = profile_sample_at(profile, start, closed, at / total);
+            let (l, r) = join_sample_at(profile, start, closed, at / total);
             if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
                 w = (w.0.max(l), w.1.max(r));
             }
@@ -1275,7 +1291,7 @@ fn profile_at_prefix(
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
     for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
-            let (l, r) = profile_sample_at(profile, start, closed, at / al.total);
+            let (l, r) = join_sample_at(profile, start, closed, at / al.total);
             if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
                 w = (w.0.max(l), w.1.max(r));
             }
@@ -2152,5 +2168,24 @@ mod tests {
             dot_spike.hits_segment(&sq, FillRule::NonZero, Point::new(44.0, -2.0), Point::new(56.0, -2.0)),
             "passing segment across dot top at (44,-2)..(56,-2) hits"
         );
+    }
+
+    #[test]
+    fn bevel_join_uses_both_limits_for_step_at_corner() {
+        let sq = PathData::single(craft_geom::SubPath::polyline(
+            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+            true,
+        ))
+        .to_bezpath();
+        let st = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile {
+                points: vec![(0.0, 0.0, 0.0), (0.25, 0.0, 0.0), (0.25, 1.0, 1.0), (0.375, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)],
+            });
+            s.profile_start = 0.75;
+        });
+        assert!(st.hits(&sq, FillRule::NonZero, Point::new(-1.0, -1.0), 0.1), "point inside beveled step corner hits");
+        assert!(st.hits_segment(&sq, FillRule::NonZero, Point::new(-2.0, -1.0), Point::new(-1.0, -1.0)), "segment inside beveled step corner hits");
     }
 }
