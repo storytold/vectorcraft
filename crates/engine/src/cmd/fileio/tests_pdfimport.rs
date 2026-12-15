@@ -658,6 +658,28 @@ fn a_canceled_page_read_does_not_retry_the_file() {
     cancel::scope(&token, None, || recover(super::err(vectorcraft_pdf::PdfError::PlaceholderOnly)));
 }
 
+#[test]
+fn cancellation_during_a_page_retry_replaces_the_original_page_error() {
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+
+    let bytes = three_pages();
+    let opts = LoadOptions::default();
+    let retry = || page_or_editing_data("pages.pdf", &bytes, None, &opts, 0, Err(super::err("original page error")));
+    assert_eq!(retry().unwrap_err().to_string(), "original page error");
+
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = Rc::new(move |_, _, what| {
+        if what == vectorcraft_pdf::PAGE_STEP {
+            stop.cancel();
+        }
+    });
+    let read = cancel::scope(&token, Some(sink), retry);
+    assert!(token.is_cancelled());
+    assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+}
+
 /// Opening a PDF's pages as art or links reports before each page and after the last page.
 /// Cancel at any report returns [`crate::EngineError::Cancelled`] and opens nothing.
 #[test]

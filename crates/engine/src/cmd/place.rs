@@ -1398,6 +1398,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
     let thumbnail = p.get("thumbnail").and_then(Value::as_f64);
     let (mut entries, mut files, mut skipped) = (vec![], vec![], vec![]);
     for mut q in queued {
+        crate::cancel::check()?;
         for k in ["link", "template", "page", "crop", "text", "dxf", "layers", "hiddenLayers", "importSlices", "importer", "params"] {
             if let Some(v) = p.get(k) {
                 q[k] = v.clone();
@@ -1429,7 +1430,9 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
                 }
                 files.push(f);
             }
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             Err(e) => {
+                crate::cancel::check()?;
                 let name = str_param(&q, "path").or(str_param(&q, "name")).map(fileio::file_name).unwrap_or_default();
                 // An encrypted PDF stays, at a size of its own, so that a click in the app can ask
                 // for its password.
@@ -1443,6 +1446,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
             }
         }
     }
+    crate::cancel::check()?;
     Ok(QueueRead { doc, params: p, entries, files, skipped })
 }
 
@@ -1494,6 +1498,7 @@ fn queue(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => s.prepare_place_queue(p)?.read()?,
     };
+    crate::cancel::check()?;
     let QueueRead { entries, files, skipped, .. } = read;
     if entries.is_empty() {
         let why = skipped.first().and_then(|e| e["error"].as_str()).unwrap_or("nothing to place");

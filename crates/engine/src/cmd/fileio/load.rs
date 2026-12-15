@@ -490,6 +490,7 @@ pub(crate) fn page_or_editing_data(
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
+            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
         },
         Err(e) => Err(e),

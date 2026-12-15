@@ -4,12 +4,11 @@
 //! runs it inside [`scope`] with a [`CancelToken`]. Code deep below, which has no handle on the
 //! host, calls [`check`] (or [`is_cancelled`] where it can't return an error) at points where
 //! stopping is safe, and returns [`Cancelled`] up through the same `Result`s it already has. The
-//! token is tied to the thread that entered the scope, so concurrent sessions on other threads
-//! (and tests running in parallel) never see each other's cancellation, and code outside any
-//! scope is never cancelled.
+//! scope ties the token to its work, including work handed off by [`crate::depth::with_deep_stack`].
+//! Concurrent sessions and tests have independent scopes.
 //!
-//! Work that stops early leaves nothing behind: callers drop whatever was half built and report
-//! the error, so a cancelled command changes nothing.
+//! Callers discard unfinished work when they observe cancellation. A batch may have already
+//! committed some items at earlier checkpoints.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
