@@ -121,20 +121,36 @@ fn press_save_summary(app: &mut VectorcraftApp) {
     settle(app);
 }
 
-/// The PDF pages `f` writes on this thread: the PDF writer reports page starts through a thread-local
-/// sink, which a worker's reports cannot reach.
+/// Count starts at the encoder boundary on this thread, independent of the job's progress scope.
 fn pages_on_this_thread(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp)) -> u32 {
     use std::cell::Cell;
-    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
-    let pages = Rc::new(Cell::new(0));
-    let seen = pages.clone();
-    let progress: ProgressSink = Rc::new(move |_, _, step| {
-        if step.starts_with("Writing page ") {
-            seen.set(seen.get() + 1);
+    use std::sync::Once;
+
+    thread_local! {
+        static PAGES: Cell<u32> = const { Cell::new(0) };
+    }
+    struct Pages;
+    impl log::Log for Pages {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "vectorcraft_pdf::page"
         }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                PAGES.with(|pages| pages.set(pages.get() + 1));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+    static LOGGER: Once = Once::new();
+    LOGGER.call_once(|| {
+        log::set_logger(&Pages).expect("isolated test installs its page observer");
+        log::set_max_level(log::LevelFilter::Trace);
     });
-    scope(&CancelToken::new(), Some(progress), || f(app));
-    pages.get()
+    PAGES.with(|pages| pages.set(0));
+    f(app);
+    PAGES.with(Cell::get)
 }
 
 /// OK of the dialog `id`: a held OK is answered in the first frame and the dialog closes in the second.
@@ -838,7 +854,7 @@ fn opening_summary_does_not_encode_pdf_pages_on_the_ui_thread() {
     jobs.run_all();
     pump(&mut app);
     assert_eq!(jobs.count(), 1, "the check of the new fields starts once the first has ended");
-    jobs.run_all();
+    assert!(pages_on_this_thread(&mut app, |_| jobs.run_all()) > 0, "the observer sees an inline check with its own cancellation scope");
     pump(&mut app);
     let text = summary(&app);
     assert!(text.contains("600") && !text.contains("1200") && !text.contains(CHECKING), "the check of the fields now set: {text}");
@@ -889,6 +905,82 @@ fn holding_jobs(app: &mut VectorcraftApp) -> std::sync::Arc<HeldJobs> {
     jobs
 }
 
+#[test]
+fn a_summary_save_stops_when_automation_restores_an_option_between_frames() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_summary_save_stops_when_automation_restores_an_option_between_frames") {
+        return;
+    }
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/restored-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"thumbnails": false})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    press(&mut app, "Save Summary…");
+    assert_eq!(jobs.count(), 1);
+
+    dialog_set(&mut app, "thumbnails", json!(true));
+    dialog_set(&mut app, "thumbnails", json!(false));
+    jobs.run_all();
+    pump(&mut app);
+    assert!(app.ui.status.contains("Save Summary was canceled"), "{}", app.ui.status);
+    assert!(written.borrow().is_empty());
+    assert_eq!(jobs.count(), 1, "the restored options need a fresh check");
+
+    press(&mut app, "Save Summary…");
+    dialog_set(&mut app, "section", json!("general"));
+    dialog_set(&mut app, "thumbnails", json!(false));
+    let refused = dialog_request(
+        &mut app,
+        json!({
+            "fields": [{"field": "thumbnails", "value": true}, {"field": "compression", "value": false}]
+        }),
+    );
+    assert_eq!(refused["ok"], false);
+    assert_eq!(fget(&app, "thumbnails"), false);
+    dialog_set(&mut app, "section", json!("summary"));
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(jobs.count(), 0, "navigation, an unchanged value and rollback keep the check");
+    assert_eq!(written.borrow().len(), 1);
+}
+
+#[test]
+fn a_summary_check_is_canceled_when_the_source_drawing_is_left() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_summary_check_is_canceled_when_the_source_drawing_is_left") {
+        return;
+    }
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/returned-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    press(&mut app, "Save Summary…");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let token = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().cancel.clone();
+    assert!(!token.is_cancelled(), "reactivating the same drawing keeps the check");
+
+    app.run("file.new", json!({})).unwrap();
+    pump(&mut app);
+    assert!(token.is_cancelled(), "leaving the source cancels its check");
+    assert!(summary(&app).contains("original drawing"));
+    assert_eq!(jobs.count(), 1);
+    assert!(app.save_pdf.as_ref().unwrap().checking.is_some(), "retain the canceled worker");
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused while the source drawing is unavailable");
+    assert!(app.save_pdf.as_ref().unwrap().checking.is_some(), "retain the canceled worker after the refused OK");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1, "wait for the canceled worker to end");
+    jobs.run_all();
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1, "returning starts a fresh check");
+    jobs.run_all();
+    pump(&mut app);
+    assert!(written.borrow().is_empty());
+    press_save_summary(&mut app);
+    assert_eq!(written.borrow().len(), 1);
+}
+
 /// A dropped check refuses the pending save. Another press with the same fields checks again.
 #[test]
 fn save_summary_retries_a_dropped_check() {
@@ -903,7 +995,14 @@ fn save_summary_retries_a_dropped_check() {
     set_field(&app, "section", json!("summary"));
     press(&mut app, "Save Summary…");
     assert_eq!(jobs.count(), 1);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // Drain the repaints already requested while the Summary was showing the check.
+    for _ in 0..3 {
+        let _ = ctx.run_ui(Default::default(), |_| {});
+    }
+    assert!(!ctx.has_requested_repaint());
     jobs.drop_all();
+    assert!(ctx.has_requested_repaint(), "a discarded job wakes the idle dialog");
     pump(&mut app);
     assert!(app.ui.status.contains(CHECK_STOPPED), "{}", app.ui.status);
     pump(&mut app);
@@ -998,6 +1097,10 @@ fn a_pending_save_summary_is_dropped_when_the_comparison_preset_changes() {
     assert_eq!(with_pdf(&app, |d| d.settings().clone()), settings);
     jobs.run_all();
     pump(&mut app);
+    assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
+    assert_eq!(jobs.count(), 1, "the previous check is replaced for the changed fields");
+    jobs.run_all();
+    pump(&mut app);
 
     assert!(!summary(&app).contains(CHECKING));
     assert!(written.borrow().is_empty(), "a Summary pressed for another comparison preset is not written");
@@ -1024,6 +1127,10 @@ fn a_pending_save_summary_is_dropped_when_the_artboard_range_changes() {
 
     set_field(&app, "range", json!("2"));
     assert_eq!(with_pdf(&app, |d| d.settings().clone()), settings);
+    jobs.run_all();
+    pump(&mut app);
+    assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
+    assert_eq!(jobs.count(), 1, "the previous check is replaced for the changed fields");
     jobs.run_all();
     pump(&mut app);
 

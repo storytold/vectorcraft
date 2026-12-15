@@ -2092,8 +2092,8 @@ resampled and compressed again (CMYK JPEG or ZIP). `output.conversion` converts 
 to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 On the desktop, the Save PDF dialog's Summary section checks the document in a background job and lists "Checking the
-document…" under Warnings until the check ends. The web checks the document in line without a background job and shows
-the result on the next frame.
+document…" under Warnings until the check ends. Losing the source drawing cancels the check, and a replacement waits
+for it to finish. The web checks the document in line without a background job and shows the result on the next frame.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings) once that check ends, and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
 downloads the file under that name. The button writes nothing when an option changes before the check ends or when the

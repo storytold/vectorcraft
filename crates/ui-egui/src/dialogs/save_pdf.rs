@@ -71,6 +71,8 @@ pub(crate) struct SavePdfOpen {
     /// A Save Summary… press waiting for the check of its settings and document.
     save_summary_for: Option<PendingSummary>,
     shown_warnings: Vec<String>,
+    options: Value,
+    option_generation: u64,
     /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
     flattener_preset: Option<String>,
 }
@@ -227,6 +229,8 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
         stopped: None,
         save_summary_for: None,
         shown_warnings: Vec::new(),
+        options: Value::Null,
+        option_generation: 0,
         flattener_preset,
     });
     Ok(Value::Null)
@@ -313,31 +317,25 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             open_held_with(app, child, custom_ok, HeldOptions { parent: Some(id), ..HeldOptions::default() });
         }
     }
-    follow_flattener_preset(open, &filed.settings);
-    let source = check_source(app, open);
+    let source = summary_source(app, open);
     // Only Summary shows the document report, which generates a PDF in memory on a worker. Editing
     // options uses the widget's own settings and range checks; Export reports its actual write result.
-    let settings = with_custom(open, filed.settings);
-    let mut fields = filed.fields;
-    // The dialog's JSON leaves out the passwords and the job's Custom… flattener options.
-    for key in ["security", "flattener"] {
-        if let Some(value) = settings.get(key) {
-            fields[key] = value.clone();
-        }
-    }
+    let settings = open.observe_dialog_options(filed.settings, filed.fields);
     if filed.ok.is_some() {
-        open.checking = None;
+        if !open.checking.as_ref().is_some_and(|checking| checking.source_lost) {
+            open.checking = None;
+        }
         open.save_summary_for = None;
     } else if filed.save_summary {
         // The check and write may run on later frames, so keep the scope and origin of the press.
         open.save_summary_for = Some(PendingSummary {
-            fields,
+            option_generation: open.option_generation,
             saved_presets: summary_presets(app),
             document: app.session.active().map(|st| (st.uid, st.doc.clone())),
             scope: ScopeHandle::capture(),
             automated: app.automation_asked(),
         });
-    } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, &fields)) {
+    } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, open.option_generation)) {
         open.save_summary_for = None;
         let message = tl!("Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
         app.status(message);
@@ -356,7 +354,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     } else {
         // A stale check is canceled even when the Summary is hidden.
         if let Some(stale) = &open.checking
-            && (stale.key != summary_key(app, &settings) || !stale.scope.same_reads(&scope))
+            && (stale.key != summary_key(app, open.option_generation, &settings) || !stale.scope.same_reads(&scope))
         {
             stale.cancel.cancel();
         }
@@ -410,6 +408,54 @@ fn check_source(app: &VectorcraftApp, open: &SavePdfOpen) -> Result<(), String> 
     Ok(())
 }
 
+fn summary_source(app: &VectorcraftApp, open: &mut SavePdfOpen) -> Result<(), String> {
+    check_source(app, open).inspect_err(|_| {
+        if let Some(checking) = &mut open.checking {
+            checking.source_lost = true;
+            checking.cancel.cancel();
+        }
+    })
+}
+
+impl SavePdfOpen {
+    fn observe_options(&mut self, mut fields: Value, settings: &Value) {
+        // The dialog's JSON leaves out the passwords and the job's Custom… options.
+        for key in ["security", "flattener"] {
+            if let Some(value) = settings.get(key) {
+                fields[key] = value.clone();
+            }
+        }
+        if self.options != fields {
+            self.options = fields;
+            self.option_generation = self.option_generation.wrapping_add(1);
+        }
+    }
+
+    fn observe_dialog_options(&mut self, settings: Value, fields: Value) -> Value {
+        follow_flattener_preset(self, &settings);
+        let settings = with_custom(self, settings);
+        self.observe_options(fields, &settings);
+        settings
+    }
+}
+
+/// Record a successful automation edit before the next request can restore the old value.
+pub(crate) fn observe_dialog_edit(app: &mut VectorcraftApp) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let Some(open) = &mut app.save_pdf else { return };
+    if let Some((settings, fields)) = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(open.id).map(summary_dialog_fields)) {
+        open.observe_dialog_options(settings, fields);
+    }
+}
+
+fn summary_dialog_fields(dialog: &HostedPdfExport) -> (Value, Value) {
+    let mut fields = dialog.json_fields().unwrap_or_default();
+    if let Some(fields) = fields.as_object_mut() {
+        fields.remove("section");
+    }
+    (Value::Object(settings_json(dialog.settings())), fields)
+}
+
 /// OK of Custom…: the open save flattens with its options ([`super::flatten::apply_custom`]); when the saved preset
 /// they started from is gone, Save PDF's flattener preset shows no name.
 fn custom_ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
@@ -431,6 +477,7 @@ fn custom_ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), Strin
         if let Some(open) = app.save_pdf.as_mut() {
             open.flattener_preset = Some(String::new());
         }
+        observe_dialog_edit(app);
     }
     Ok(())
 }
@@ -711,11 +758,12 @@ struct Checking {
     scope: ScopeHandle,
     result: mpsc::Receiver<Result<Vec<String>, String>>,
     cancel: CancelToken,
+    source_lost: bool,
 }
 
 /// A Save Summary… press waiting for the check of its settings and document.
 struct PendingSummary {
-    fields: Value,
+    option_generation: u64,
     saved_presets: String,
     document: Option<(u64, Arc<Document>)>,
     /// The file-access scope for a new check and the write.
@@ -726,8 +774,8 @@ struct PendingSummary {
 
 impl PendingSummary {
     /// Whether the fields, presets and document content still match the press, allowing font relayout.
-    fn matches(&self, app: &VectorcraftApp, fields: &Value) -> bool {
-        self.fields == *fields
+    fn matches(&self, app: &VectorcraftApp, option_generation: u64) -> bool {
+        self.option_generation == option_generation
             && self.saved_presets == summary_presets(app)
             && match (&self.document, app.session.active()) {
                 (Some((uid, doc)), Some(st)) => *uid == st.uid && st.same_content(doc),
@@ -747,7 +795,8 @@ impl Drop for Checking {
 /// until a field, the document, the saved PDF or flattener presets, the loaded color profiles or the
 /// available fonts change, or the caller needs a scope with different read access. The export runs on a
 /// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
-/// and its result dropped. The frame waits for it to end before starting another; `wait` replaces it at once.
+/// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
+/// can replace a stale worker at once, except after the Summary loses its source.
 fn check<'a>(
     app: &VectorcraftApp,
     open: &'a mut SavePdfOpen,
@@ -756,7 +805,7 @@ fn check<'a>(
     wait: bool,
     pressed: bool,
 ) -> Option<Result<&'a [String], &'a str>> {
-    let key = summary_key(app, settings);
+    let key = summary_key(app, open.option_generation, settings);
     // After a worker stops, keep showing the error for this key and scope. Only a new press, the
     // command, or a change of key or scope retries, so repeated failures cannot drive a repaint loop.
     if !pressed && !wait && open.stopped.as_ref().is_some_and(|(k, s)| *k == key && s.same_reads(scope)) {
@@ -774,6 +823,8 @@ fn check<'a>(
                 if matches!(stale.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     return None;
                 }
+            } else if stale.source_lost {
+                let _ = stale.result.recv();
             }
             // Dropping it cancels the worker and drops its receiver.
             open.checking = None;
@@ -813,7 +864,7 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     let (tx, result) = mpsc::channel();
     let stop = CancelToken::new();
     let token = stop.clone();
-    let ctx = app.ui_ctx.clone();
+    let reply = CheckReply { sender: Some(tx), ctx: app.ui_ctx.clone() };
     // The automation roots in force here are in force there, as for a background export.
     let scope = ScopeHandle::capture();
     let worker_scope = scope.clone();
@@ -828,15 +879,34 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
                 })
             })
             .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
-        // The dialog may have closed, or its fields changed, and dropped the receiver; nothing waits then.
-        if tx.send(warnings).is_ok()
-            && let Some(ctx) = ctx
-        {
-            ctx.request_repaint();
-        }
+        reply.send(warnings);
     };
     app.jobs().spawn("pdf-summary", Box::new(job));
-    Ok(Checking { key, scope, result, cancel: stop })
+    Ok(Checking { key, scope, result, cancel: stop, source_lost: false })
+}
+
+/// Wakes the dialog after the host runs or discards the queued job.
+struct CheckReply {
+    sender: Option<mpsc::Sender<Result<Vec<String>, String>>>,
+    ctx: Option<egui::Context>,
+}
+
+impl CheckReply {
+    fn send(self, warnings: Result<Vec<String>, String>) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(warnings);
+        }
+    }
+}
+
+impl Drop for CheckReply {
+    fn drop(&mut self) {
+        // Close the channel before waking the UI so it can observe a missing result.
+        drop(self.sender.take());
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// The saved presets used by the Summary.
@@ -845,15 +915,15 @@ fn summary_presets(app: &VectorcraftApp) -> String {
     serde_json::to_string(&(&prefs.pdf_presets, &prefs.flattener_presets)).unwrap_or_default()
 }
 
-/// The stamp of what [`check`] reads: the `settings`, the active document and its revision, the saved
+/// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the saved
 /// PDF presets (which `preset` can name), the saved flattener presets (which `flattenerPreset` can
 /// name), the loaded color profiles (which `output.destination` and `output.outputIntent` can name)
 /// and the available fonts (which decide what is embedded or outlined).
-fn summary_key(app: &VectorcraftApp, settings: &Value) -> egui::Id {
+fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -> egui::Id {
     let document = app.session.active().map(|s| (s.uid, s.revision));
     let presets = summary_presets(app);
     let shared = (vectorcraft_color::cms::profiles_generation(), vectorcraft_text::FontDb::global().generation());
-    egui::Id::unique((settings.to_string(), document, presets, shared))
+    egui::Id::unique((option_generation, settings.to_string(), document, presets, shared))
 }
 
 /// The pump runs after the dialog paints. Repaint when the next frame will show different warnings,
@@ -920,15 +990,12 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 /// The Summary text of the open dialog `open`, after the document check; the dialog shows the check's
 /// result, its error included.
 fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String, String> {
-    check_source(app, open)?;
+    summary_source(app, open)?;
     let Some(dialogs) = app.dialogs() else { return Err(NOT_OPEN.into()) };
     let id = open.id;
     let not_open = || NOT_OPEN.to_string();
-    let settings =
-        dialogs.with(|host| host.get_mut_by_id::<HostedPdfExport>(id).map(|d| Value::Object(settings_json(d.settings())))).ok_or_else(not_open)?;
-    // A flattener preset chosen, or a saved preset changed, since the last frame counts as the dialog's pump would count it.
-    follow_flattener_preset(open, &settings);
-    let settings = with_custom(open, settings);
+    let (settings, fields) = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(id).map(summary_dialog_fields)).ok_or_else(not_open)?;
+    let settings = open.observe_dialog_options(settings, fields);
     app.session.poll_fonts();
     let checked = check(app, open, &settings, &ScopeHandle::capture(), true, false).ok_or(CHECK_STOPPED)?;
     let warnings = worded(checked);
