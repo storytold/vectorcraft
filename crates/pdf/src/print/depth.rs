@@ -132,6 +132,7 @@ pub(super) struct PlacementDepth {
     structural_symbols: HashMap<usize, StructuralHeight>,
     source_counts: RefCell<HashMap<String, (Weak<Node>, usize)>>,
     drawn_definitions: RefCell<Option<Vec<DefinitionRoot>>>,
+    definition_revision: usize,
     starts_over_depth: bool,
 }
 
@@ -211,6 +212,15 @@ impl PlacementDepth {
             self.drawn_definitions.replace(Some(self.reachable_definitions()));
         }
         Ref::map(self.drawn_definitions.borrow(), |roots| roots.as_deref().unwrap_or_default())
+    }
+
+    pub(super) fn definition_revision(&self) -> usize {
+        self.definition_revision
+    }
+
+    fn invalidate_definitions(&mut self) {
+        *self.drawn_definitions.get_mut() = None;
+        self.definition_revision += 1;
     }
 
     fn reachable_definitions(&self) -> Vec<DefinitionRoot> {
@@ -374,7 +384,7 @@ impl PlacementDepth {
         let old = std::mem::replace(&mut self.art[id].summary, summary);
         let uses = &self.art[id].summary.uses;
         if uses.len() != old.uses.len() || old.uses.keys().any(|r| !uses.contains_key(r)) {
-            *self.drawn_definitions.get_mut() = None;
+            self.invalidate_definitions();
         }
         for reference in old.uses.keys() {
             self.art[reference.target].users.remove(&(id, reference.kind));
@@ -801,12 +811,12 @@ impl PlacementDepth {
         if let Some(r) = reference {
             if at == 0 {
                 if self.art[id].summary.uses.remove(&r).is_some() {
-                    *self.drawn_definitions.get_mut() = None;
+                    self.invalidate_definitions();
                 }
                 self.art[r.target].users.remove(&(id, r.kind));
             } else {
                 if self.art[id].summary.uses.insert(r, at).is_none() {
-                    *self.drawn_definitions.get_mut() = None;
+                    self.invalidate_definitions();
                 }
                 self.art[r.target].users.insert((id, r.kind));
             }

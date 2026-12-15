@@ -276,7 +276,7 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
     let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
     let mut placing =
         Placing { holders, overprint_black, heights: PlacementDepth::of(doc), budget: limit as i128 - held, generation_left: limit, limited: false };
-    let mut counted_patterns = HashMap::new();
+    let mut counted_patterns = PatternCharges::default();
     let mut refused_definitions = HashSet::new();
     // Placement can expose new instances, patterns or inline graphics. Revisit the drawing
     // graph after each pass, up to the drawing depth limit.
@@ -300,7 +300,7 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
             }
             let before = placing.budget;
             if placing.definitions(doc, &[root]) {
-                if let Some(charge) = counted_patterns.get_mut(&root) {
+                if let Some(charge) = counted_patterns.roots.get_mut(&root) {
                     *charge += before - placing.budget;
                 }
                 placing.charge_patterns(doc, &mut counted_patterns);
@@ -398,6 +398,12 @@ struct Placing {
     limited: bool,
 }
 
+#[derive(Default)]
+struct PatternCharges {
+    revision: Option<usize>,
+    roots: HashMap<DefinitionRoot, i128>,
+}
+
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum DefinitionRoot {
     Pattern(usize, usize),
@@ -426,9 +432,14 @@ impl Placing {
         result
     }
 
-    fn charge_patterns(&mut self, doc: &Document, counted: &mut HashMap<DefinitionRoot, i128>) {
+    fn charge_patterns(&mut self, doc: &Document, counted: &mut PatternCharges) {
+        let revision = self.heights.definition_revision();
+        if doc.patterns.is_empty() || counted.revision == Some(revision) {
+            return;
+        }
+        counted.revision = Some(revision);
         let roots = self.heights.definition_roots();
-        counted.retain(|root, charge| {
+        counted.roots.retain(|root, charge| {
             let drawn = roots.binary_search(root).is_ok();
             if !drawn {
                 self.budget += *charge;
@@ -436,7 +447,7 @@ impl Placing {
             drawn
         });
         for &root in roots.iter().take_while(|root| matches!(root, DefinitionRoot::Pattern(..))) {
-            counted.entry(root).or_insert_with(|| {
+            counted.roots.entry(root).or_insert_with(|| {
                 let charge = root.art(doc).count_with_masks() as i128;
                 self.budget -= charge;
                 charge

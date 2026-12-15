@@ -410,8 +410,8 @@ impl Session {
     /// (Refresh Font List, in this session or another of the process) → whether some document
     /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
     /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced: a document whose type measures as it did stays the same document, and
-    /// only threads with a frame that changed flow again and only area type on a layer that
+    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
+    /// Only threads with a frame that changed flow again and only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
