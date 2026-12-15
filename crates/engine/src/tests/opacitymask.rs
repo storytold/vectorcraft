@@ -5,6 +5,7 @@
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
+use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -48,6 +49,33 @@ fn has_edit_layer(d: &Document) -> bool {
 
 fn data(v: &Value) -> Vec<u8> {
     vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+fn test_png() -> Vec<u8> {
+    let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([220, 30, 10, 255])));
+    let mut bytes = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    bytes
+}
+
+fn add_test_bitmap(s: &mut Session, x: f64, y: f64, width: f64, height: f64) -> NodeId {
+    let source =
+        ImageObject { key: "test-bitmap".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let corners = [
+        craft_geom::Point::new(x, y),
+        craft_geom::Point::new(x + width, y),
+        craft_geom::Point::new(x + width, y + height),
+        craft_geom::Point::new(x, y + height),
+    ];
+    s.edit("Place test bitmap", |d, sel| {
+        let mut node = Node::new(d.alloc_id(), NodeKind::Image(Box::new(source.clone())));
+        node.set_image_corners(corners).map_err(|e| EngineError::Other(e.to_string()))?;
+        d.images.insert(source.key.clone(), ImageBlob::new("image/png", test_png()));
+        let id = d.insert(Some(d.layers[0].id), usize::MAX, node)?;
+        sel.set([id]);
+        Ok(id)
+    })
+    .unwrap()
 }
 
 /// #2727: the canvas passes `isolation` while mask art is edited; the editing layer is not drawn on
@@ -654,6 +682,56 @@ fn exports_while_editing_leave_the_editing_layer_out() {
     assert_eq!(svg(&mut s), svg_editing);
     assert_eq!(pdf(&mut s).len(), pdf_editing.len());
     assert_eq!(png(&mut s), png_editing);
+}
+
+#[test]
+fn bitmap_gradient_mask_changes_render_and_exports_as_a_soft_mask() {
+    let mut s = session();
+    let background = rect(&mut s, 0.0, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [background.0]})).unwrap();
+    let image = add_test_bitmap(&mut s, 20.0, 20.0, 200.0, 200.0);
+    let original = Renderer::new().render(doc(&s), 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(original.pixel(40, 100), [220, 30, 10, 255]);
+    assert_eq!(original.pixel(210, 100), [220, 30, 10, 255]);
+
+    s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).unwrap();
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    let rendered = Renderer::new().render(doc(&s), 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    let opaque_side = rendered.pixel(40, 100);
+    let faded_side = rendered.pixel(210, 100);
+    assert!(opaque_side[0] > faded_side[0] + 100, "the red image fades across its frame: {opaque_side:?} → {faded_side:?}");
+    assert!(faded_side[2] > opaque_side[2] + 100, "the underlying blue artwork shows through: {opaque_side:?} → {faded_side:?}");
+
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(svg.contains("<mask") && svg.contains("linearGradient"), "SVG carries the editable gradient opacity mask");
+    let pdf = crate::export_pdf(doc(&s), &Default::default()).unwrap();
+    let pdf_text = String::from_utf8_lossy(&pdf).replace(' ', "");
+    assert!(pdf_text.contains("/SMask") && pdf_text.contains("/S/Luminosity"), "PDF carries a luminosity soft mask");
+
+    let before_doc = doc(&s).clone();
+    let before_selection = s.doc().unwrap().selection.clone();
+    let before_undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).is_err(), "an existing gradient mask cannot be replaced");
+    assert!(*doc(&s) == before_doc);
+    assert_eq!(s.doc().unwrap().selection, before_selection);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
+}
+
+#[test]
+fn bitmap_gradient_mask_refuses_to_replace_an_existing_opacity_mask() {
+    let mut s = session();
+    let image = add_test_bitmap(&mut s, 20.0, 20.0, 200.0, 200.0);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    let original_mask = mask(&s, image).unwrap().clone();
+    let before_doc = doc(&s).clone();
+    let before_selection = s.doc().unwrap().selection.clone();
+    let before_undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("transparency.makeOpacityMask", &json!({"id": image.0, "gradient": true})).is_err());
+    assert!(*doc(&s) == before_doc);
+    assert_eq!(mask(&s, image), Some(&original_mask));
+    assert_eq!(s.doc().unwrap().selection, before_selection);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
 }
 
 #[test]

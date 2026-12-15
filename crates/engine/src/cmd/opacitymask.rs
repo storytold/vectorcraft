@@ -8,9 +8,10 @@
 
 use std::collections::HashSet;
 
+use craft_geom::{PathData, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Selection};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Selection};
 
 use super::maskedit::{begin, finish, mask_group, mask_parts, show_editing};
 use super::pathops::{Beside, separate};
@@ -24,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
+            "{ids?, clip?, invert?, gradient?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask. With one bitmap and `gradient: true`, seed a linked white-to-black linear mask over its exact image frame and enter mask editing; edit its direction and stops with the Gradient Tool. One target is refused in isolation mode and in pattern editing mode → {id, editing}",
             can_make,
             make
         ),
@@ -228,6 +229,7 @@ thread_local! {
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.makeOpacityMask";
+    let gradient = switch_or(p, "gradient", false, C)?;
     let d = &s.doc()?.doc;
     if d.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -252,6 +254,16 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::appearance::subject_roots(s)?,
     };
     check(&ids)?;
+    if gradient {
+        let [id] = ids.as_slice() else { return Err(bad(C, "gradient masks need one selected bitmap")) };
+        let Some(node) = d.node(*id) else { return Err(EngineError::NoNode(*id)) };
+        if !matches!(&node.kind, NodeKind::Image(_)) {
+            return Err(bad(C, "gradient masks need one selected bitmap"));
+        }
+        if node.extras().mask.is_some() {
+            return Err(bad(C, "the bitmap already has an opacity mask"));
+        }
+    }
     let art_of = |id: NodeId| match d.node(id) {
         Some(n) if n.is_layer() && (!n.visible || n.locked || n.is_template()) => vec![],
         Some(n) if n.is_layer() => n.layer_art(true).into_iter().filter(|c| editable(*c)).collect(),
@@ -296,6 +308,12 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
         let mask_art = match mask_id {
             Some(m) => (*d.remove(m)?).clone(),
+            None if gradient => {
+                let target = *art.first().ok_or_else(|| bad(C, "select one bitmap"))?;
+                let image = d.node(target).ok_or(EngineError::NoNode(target))?;
+                let corners = image.image_corners().ok_or_else(|| bad(C, "the selected bitmap has no image frame"))?;
+                gradient_mask(d.alloc_id(), corners)
+            }
             None => mask_group(vec![]),
         };
         // Several objects are grouped so they share one mask.
@@ -329,6 +347,17 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         show_editing(s, layer)?;
     }
     Ok(json!({ "id": id.0, "editing": layer.is_some() }))
+}
+
+/// A linked opacity mask over an image's exact quadrilateral frame, with its existing editable
+/// linear paint running from opaque to transparent across the frame.
+fn gradient_mask(id: NodeId, corners: [craft_geom::Point; 4]) -> Node {
+    let start = corners[0] + (corners[3] - corners[0]) * 0.5;
+    let end = corners[1] + (corners[2] - corners[1]) * 0.5;
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
+    let mut paint = GradientPaint::new(gradient);
+    paint.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+    Node::path(id, PathData::single(SubPath::polyline(&corners, true)), Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 1.0))
 }
 
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
@@ -583,7 +612,9 @@ fn mask_info(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Affine, Point, Vec2};
     use serde_json::json;
+    use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo};
 
     fn session_with_two() -> (Session, u64, u64) {
         let mut s = Session::new();
@@ -595,6 +626,117 @@ mod tests {
 
     fn select(s: &mut Session, ids: &[u64]) {
         s.execute("select.set", &json!({ "ids": ids })).unwrap();
+    }
+
+    fn test_png() -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([220, 30, 10, 255])));
+        let mut bytes = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn an_image_gradient_mask_follows_the_exact_frame_and_keeps_its_source() {
+        let corners = [Point::new(10.0, 20.0), Point::new(130.0, 25.0), Point::new(120.0, 90.0), Point::new(5.0, 80.0)];
+        for link in [None, Some(LinkInfo::new("photo.png"))] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 150})).unwrap();
+            let source = ImageObject {
+                key: "source".into(),
+                width: 100,
+                height: 50,
+                xf: Affine::IDENTITY,
+                link: link.clone(),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = s
+                .edit("Place test image", |d, sel| {
+                    let id = d.alloc_id();
+                    let mut image = Node::new(id, NodeKind::Image(Box::new(source.clone())));
+                    image.set_image_corners(corners).map_err(|e| EngineError::Other(e.to_string()))?;
+                    d.images.insert(source.key.clone(), ImageBlob::new("image/png", test_png()));
+                    let id = d.insert(Some(d.layers[0].id), usize::MAX, image)?;
+                    sel.set([id]);
+                    Ok(id)
+                })
+                .unwrap();
+
+            let result = s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).unwrap();
+            assert_eq!(result["id"], json!(id.0));
+            assert_eq!(result["editing"], json!(true));
+            let doc = &s.doc().unwrap().doc;
+            let image = doc.node(id).unwrap();
+            assert_eq!(image.image_corners(), Some(corners));
+            let NodeKind::Image(image_source) = &image.kind else { panic!("image source kind") };
+            assert_eq!(image_source.link, link, "the linked or embedded source is unchanged");
+            let source_bytes = doc.images["source"].bytes.as_ref();
+            assert!(source_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "the unchanged image source is a valid PNG");
+            let mask = image.extras().mask.as_deref().unwrap();
+            assert!(mask.linked && !mask.disabled && !mask.invert);
+            let path = mask.art.path_data().unwrap().clone();
+            assert_eq!(path.subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>(), corners);
+            let Paint::Gradient(paint) = mask.art.appearance.fill_paint() else { panic!("gradient mask paint") };
+            assert_eq!(paint.gradient.kind, GradientKind::Linear);
+            assert_eq!(paint.gradient.stops.len(), 2);
+            assert_eq!((paint.gradient.stops[0].color, paint.gradient.stops[1].color), (Color::WHITE, Color::BLACK));
+            let geom = paint.geom.unwrap();
+            assert_eq!(geom.start, corners[0] + (corners[3] - corners[0]) * 0.5);
+            assert_eq!(geom.end, corners[1] + (corners[2] - corners[1]) * 0.5);
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.doc().unwrap().doc.node(id).unwrap().extras().mask.is_none(), "one Undo removes the new mask");
+            assert_eq!(s.doc().unwrap().doc.node(id).unwrap().image_corners(), Some(corners));
+            s.execute("edit.redo", &json!({})).unwrap();
+            s.execute("transparency.editOpacityMask", &json!({"id": id.0})).unwrap();
+
+            let start = corners[1] + (corners[2] - corners[1]) * 0.5;
+            let end = corners[0] + (corners[3] - corners[0]) * 0.5;
+            s.execute("paint.setGradientGeom", &json!({"start": [start.x, start.y], "end": [end.x, end.y]})).unwrap();
+            s.execute("paint.editGradient", &json!({"stops": [{"offset": 0.0, "color": "#dddddd"}, {"offset": 1.0, "color": "#000000"}]})).unwrap();
+
+            s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+            let bytes = serde_json::to_vec(&s.doc().unwrap().doc).unwrap();
+            let reopened: Document = serde_json::from_slice(&bytes).unwrap();
+            let reopened_image = reopened.node(id).unwrap();
+            assert_eq!(reopened_image.image_corners(), Some(corners));
+            assert_eq!(reopened_image.extras().mask.as_deref().unwrap().art.path_data().unwrap(), &path);
+            let Paint::Gradient(reopened_paint) = reopened_image.extras().mask.as_deref().unwrap().art.appearance.fill_paint() else {
+                panic!("reopened gradient mask paint")
+            };
+            let reopened_geom = reopened_paint.geom.unwrap();
+            assert_eq!((reopened_geom.start, reopened_geom.end), (start, end), "the gradient vector remains editable and is saved");
+            assert_eq!(reopened_paint.gradient.stops[0].color, Color::rgb8(221, 221, 221));
+
+            s.edit("Move and scale linked image mask", |d, _| {
+                d.node_mut(id).unwrap().transform(Affine::translate(Vec2::new(5.0, 6.0)) * Affine::scale(1.25), false);
+                Ok(())
+            })
+            .unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let image = doc.node(id).unwrap();
+            let affine_corners = image.image_corners().unwrap();
+            let affine_mask = image.extras().mask.as_deref().unwrap().art.path_data().unwrap();
+            assert_eq!(affine_mask.subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>(), affine_corners);
+
+            let before_warp = s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+            let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+            let warped = [[12.0, 14.0], [145.0, 28.0], [124.0, 103.0], [7.0, 79.0]];
+            s.execute("object.distort", &json!({"ids": [id.0], "from": [bounds.x0, bounds.y0, bounds.x1, bounds.y1], "corners": warped})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let image = doc.node(id).unwrap();
+            let moved = image.image_corners().unwrap();
+            assert_ne!(moved, before_warp);
+            let mask_path = image.extras().mask.as_deref().unwrap().art.path_data().unwrap();
+            assert_eq!(
+                mask_path.subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>(),
+                moved,
+                "a projective image warp carries its linked mask frame"
+            );
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.doc().unwrap().doc.node(id).unwrap().extras().mask.is_some());
+            assert_eq!(s.doc().unwrap().doc.node(id).unwrap().image_corners(), Some(before_warp));
+        }
     }
 
     /// Selecting compound members edits the opacity the compound draws, once for both selected paths.

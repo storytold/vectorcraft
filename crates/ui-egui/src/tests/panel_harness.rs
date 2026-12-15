@@ -127,6 +127,10 @@ impl Panel {
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
 
+    pub(crate) fn shows(&self, name: &str) -> bool {
+        self.names().iter().any(|shown| shown == name)
+    }
+
     /// The control named `name` in the latest frame.
     fn look(&self, name: &str) -> Target {
         self.fixture.by_label(name).unwrap_or_else(|| panic!("no {name:?} in {:?}", self.names()))
