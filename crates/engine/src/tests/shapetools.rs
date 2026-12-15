@@ -536,6 +536,26 @@ fn a_rectangle_drag_joining_a_panel_preview_keeps_the_prior_selection() {
     }
 }
 
+#[test]
+fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
+    use PointerKind::{Down, Drag, Up};
+    for select_new in [true, false] {
+        let (mut s, seed) = seeded(select_new);
+        s.prefs.real_time_drawing = true;
+        s.select_tool("rectangle", view()).unwrap();
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+        gesture(&mut s, NONE, &[(Down, 100.0, 100.0), (Drag, 200.0, 180.0)]);
+        let drawn = newest(&s);
+        assert_ne!(drawn, seed);
+        s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 30, 0]})).unwrap();
+        let moved = bounds(&s, drawn);
+        gesture(&mut s, NONE, &[(Up, 200.0, 180.0)]);
+        assert_eq!(bounds(&s, newest(&s)), moved, "select new: {select_new}");
+        assert!(!s.in_interaction());
+    }
+}
+
 /// The Spiral, Arc, Pencil, Blob Brush and Rectangular Grid tools (drags that preview a drawing command, a
 /// freehand stroke, a stroke that runs its command at the release, and a drag that previews a group) select
 /// what they draw by default; with Select Newly Drawn Objects off the selection from before stays,
