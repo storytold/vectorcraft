@@ -11741,14 +11741,14 @@ positions at the top, bottom, left, and right, then divides the intervals as nee
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
 fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
 command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
-no painted reach, fully transparent gradients, missing patterns, and tiles that are empty or contain only hidden,
-transparent, or unpainted art. When only gradients with transparent stops can paint the cut and one of the cuts shows
-no paint, the command is refused. With `cutStroke`, the command adds a 1 pt stroke in that color when SVG would drop
-the stroke it recolors because of that stroke's row opacity or width. The gray canvas placeholder for a missing
-pattern still counts in gap coverage. A gradient used for the new stroke must already have a fixed placement. Drawn
-strokes must be centered and undashed, with constant width. Brushes can draw their own artwork and are refused. The
-command rejects caps that touch each other or the neighboring stroke across a gap, as well as stroke bodies and caps
-that paint a gap's center.
+no painted reach, fully transparent gradients, missing patterns, and tiles without visible export paint. This includes
+tiles painted only by plain strokes whose width rounds to zero. When only gradients with transparent stops can paint
+the cut and one of the cuts shows no paint, the command is refused. With `cutStroke`, the command adds a 1 pt stroke
+in that color when the stroke it would recolor supplies no SVG paint because of its row opacity or width. The gray
+canvas placeholder for a missing pattern still counts in gap coverage. A gradient used for the new stroke must
+already have a fixed placement. Drawn strokes must be centered and undashed, with constant width. Brushes can draw
+their own artwork and are refused. The command rejects caps that touch each other or the neighboring stroke across
+a gap, as well as stroke bodies and caps that paint a gap's center.
 The cut must start outside clipped, masked, and live containers, including Live Paint groups, and outside
 containers with active geometry-changing effects. After grouping or on the destination cut layer, the cut's final
 containers must have no visible fill that paints. The cut and its final containers must have no visible live effects
@@ -11767,7 +11767,12 @@ Gradients that run along the stroke are refused. A gap center counts as clear on
 both in the document and wherever the rounded SVG values can move it. The gap checks allow 0.0011 pt of rounding for
 each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them, and more when the last
 segment of a cut is so short that rounding can turn its cap. The checks widen the stroke at mitered or beveled
-corners between short segments, where rounding moves the tip farther.
+corners between short segments, where rounding moves the tip farther. When consecutive segments can round to
+a single point, the checks allow for movement of that point and bound where a miter can reach using the
+rounded directions of both surviving segments. This bound uses the stroke radius and possible miter tips directly,
+with clearance for movement of the shared point. A join that can form across the midpoint of a single retained span
+is checked against both neighboring caps. Straight horizontal or vertical runs are checked as one segment when
+looking for collapsed joins.
 A bridge layout that leaves a cut within 0.001 pt on both axes is refused. An SVG export with fewer than
 three `decimals` can still close a narrow gap. The command refuses a cut that is hidden or fully
 transparent, or whose final containers are, after grouping or on the cut layer.

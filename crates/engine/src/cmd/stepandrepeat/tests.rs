@@ -1147,6 +1147,7 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
     let bevel = |width| StrokeLayer { join: LineJoin::Bevel, ..butt(width) };
     let square = |width| StrokeLayer { cap: LineCap::Square, ..butt(width) };
     let mitered = |miter_limit| StrokeLayer { miter_limit, ..butt(3.0) };
+    let narrow_miter = |miter_limit| StrokeLayer { miter_limit, ..butt(1.0) };
     let limit_four = |width| StrokeLayer { miter_limit: 4.0, ..butt(width) };
     let wide = "M0 0H50V30H0Z";
     let hairpin = "M8 30H0V0H1V20H10V30Z";
@@ -1157,6 +1158,15 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
     let tip = "M0 0H50V30H40.65L25 2L9.35 30H0Z";
     // Rounding the short segments at this tip lowers its miter ratio from 2.145 to 2.118.
     let short_tip = "M0 0H50V30L38.353 27.347L25.04451 2.08449L25 2L24.95549 2.08449L11.647 27.347L0 30Z";
+    // The plateau rounds to one vertex. The two diagonals then meet in a miter of about 4.90.
+    let collapsed_tip = "M0 0H100V50H60L50.0004 2H49.9996L40 50H0Z";
+    let collapsed_run = "M0 0H100V50H60L50.0004 2H50.0002H49.9998H49.9996L40 50H0Z";
+    let collapsed_curve = "M0 0H100V50H60L50.0004 2C50.0003 2 50.0001 2 50 2H49.9996L40 50H0Z";
+    let collapsed_tip_at_cap = "M0 0H100V50H55L45.0004 2H44.9996L35 50V100H0Z";
+    let offset_tip_at_cap = "M0 0H100V50H54.5L44.5004 1H44.4996L34.5 50H0Z";
+    let offset_tip = "M0 0H100V50H62L52.0004 1H51.9996L42 50H0Z";
+    let raised_tip = "M0 0H100V50H60L50.0004 2.6H49.9996L40 50H0Z";
+    let flat_tip = "M0 0H100V50H60L50.0104 2H49.9896L40 50H0Z";
     let rounded_tip = "M0 0H50V40H42.311951L25.11549 10.22L25 10.02L24.88451 10.22L7.688049 40H0Z";
     let tiny_tip = "M0 0H50V30H35V6.72049L25.01 1.70551L25 1.70049L24.99 1.70551L15 6.72049V30H0Z";
     let bevel_tip = "M0 0H200V100H149.755V64.355L100.09951 14.21049L100 14.11L99.90049 14.21049L50.245 64.355V100H0Z";
@@ -1173,6 +1183,23 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
         ("bevel clear of the gap center", tip, mitered(1.9), top(10.0), None),
         ("short miter at the gap center", short_tip, mitered(2.13), top(10.0), Some("covers the center")),
         ("short bevel clear of the gap center", short_tip, mitered(2.0), top(10.0), None),
+        ("miter formed by rounding at the gap center", collapsed_tip, narrow_miter(10.0), top(10.0), Some("covers the center")),
+        ("miter formed after a straight run rounds away", collapsed_run, narrow_miter(10.0), top(10.0), Some("covers the center")),
+        ("miter formed after a curve and a line round away", collapsed_curve, narrow_miter(10.0), top(10.0), Some("covers the center")),
+        ("miter formed by rounding reaches the neighboring cap", collapsed_tip_at_cap, narrow_miter(10.0), top(10.0), Some("neighboring stroke")),
+        ("bevel formed by rounding clear of the gap center", collapsed_tip, narrow_miter(4.0), top(10.0), None),
+        ("round join formed by rounding clear of the gap center", collapsed_tip, StrokeLayer { join: LineJoin::Round, ..butt(1.0) }, top(10.0), None),
+        (
+            "round joins on a straight return edge stay clear",
+            "M0 0H100V.75H50.0009H50.0004H49.9996H49.9991H0Z",
+            StrokeLayer { join: LineJoin::Round, ..butt(1.0) },
+            top(10.0),
+            None,
+        ),
+        ("miter formed by rounding clear of the gap center", raised_tip, narrow_miter(10.0), top(10.0), None),
+        ("miter formed by rounding points beside the gap center", offset_tip, narrow_miter(10.0), top(20.0), None),
+        ("miter formed by rounding points beside the neighboring cap", offset_tip_at_cap, narrow_miter(10.0), top(10.0), None),
+        ("plateau stays distinct after rounding", flat_tip, narrow_miter(10.0), top(10.0), None),
         ("rounded miter at the gap center", rounded_tip, limit_four(10.0), top(30.0), Some("covers the center")),
         ("rounded miter clear of the gap center", rounded_tip, limit_four(9.0), top(30.0), None),
         ("miter on tiny segments at the gap center", tiny_tip, limit_four(3.0), top(20.0), Some("covers the center")),
@@ -1284,6 +1311,95 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
                 assert!(!before.closed && before.anchors.iter().any(|a| a.p != before.anchors[0].p), "{case}: SVG keeps each cut");
                 assert!(before.anchors.last().unwrap().p != after.anchors[0].p, "{case}: SVG keeps each gap open");
             }
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_check_rounded_joins_across_the_single_span_midpoint() {
+    use craft_geom::kurbo::BezPath;
+
+    let (mut s, cut) = setup();
+    for (contour, refusal) in [
+        ("M0 0H100V50H55L45.0004 2H44.9996L35 50H0V40H-5V20H0Z", true),
+        // Both shoulders are 50 pt long, so the existing join lands exactly at the split.
+        ("M0 0H100V50H59L45 2L31 50H0V40H-5V20H0Z", true),
+        ("M0 0H100V50H55L45.01 2H44.99L35 50H0V40H-5V20H0Z", false),
+    ] {
+        s.edit("Set the cut contour and stroke", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(contour).unwrap());
+            let stroke = StrokeLayer { miter_limit: 10.0, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            node.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
+        if refusal {
+            let err = result.expect_err(contour).to_string();
+            assert!(err.contains("neighboring stroke"), "{contour}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        } else {
+            result.unwrap_or_else(|err| panic!("{contour}: {err}"));
+            assert!(!s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths[0].closed);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_bound_checks_for_joins_created_by_svg_rounding() {
+    use craft_geom::kurbo::BezPath;
+
+    let bridges = json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
+    for (case, vertices, turns, vertical, fails) in [
+        ("a few turns", 8, true, false, false),
+        ("redundant horizontal lines", 600, false, false, false),
+        ("redundant vertical lines and curves", 600, false, true, false),
+        ("many turns", 600, true, false, true),
+    ] {
+        let (mut s, cut) = setup();
+        s.edit("Put short segments in one SVG rounding cell", |doc, _| {
+            let mut contour = BezPath::new();
+            contour.move_to((0.0, 0.0));
+            contour.line_to((100.0, 0.0));
+            contour.line_to((100.0, 30.0));
+            let mut last_x = 100.0;
+            let step = 0.0008 / f64::from(vertices);
+            for i in 0..vertices {
+                let x = 50.0004 - f64::from(i) * step;
+                let y = if turns && i % 2 == 0 { 30.0 + step / 2.0 } else { 30.0 };
+                if vertical && i % 2 == 0 {
+                    contour.curve_to(((last_x + x) / 2.0, y), (x, y), (x, y));
+                } else {
+                    contour.line_to((x, y));
+                }
+                last_x = x;
+            }
+            contour.line_to((0.0, 30.0));
+            contour.close_path();
+            if vertical {
+                contour.apply_affine(craft_geom::kurbo::Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+            }
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0))];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &bridges);
+        if fails {
+            let err = result.expect_err(case).to_string();
+            assert!(err.contains("too complex to check"), "{case}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        } else {
+            result.unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert!(!s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths[0].closed);
         }
     }
 }
@@ -2419,6 +2535,41 @@ fn cut_bridges_skip_pattern_tiles_that_round_to_zero_opacity() {
         .unwrap();
         s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
         assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), lower);
+    }
+}
+
+#[test]
+fn cut_bridges_skip_pattern_tiles_with_strokes_that_round_to_zero_width() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{FillLayer, PatternDef};
+
+    let lower = Paint::solid(Color::gray(0.6));
+    let params = json!({"bridges": {"count": 4, "width": 2.25}});
+    for width in [0.0004, 0.001] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Use a pattern whose tile has only a fine stroke", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            let mut tile = node.clone();
+            tile.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width))];
+            let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+            node.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(lower.clone())), AppearanceItem::Fill(FillLayer::new(pattern))];
+            let tile = doc.reid(&tile);
+            doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &params);
+        let doc = &s.doc().unwrap().doc;
+        if width < 0.001 {
+            result.expect("a tile that SVG exports with zero stroke width cannot supply cut paint");
+            assert_eq!(doc.node(cut).unwrap().appearance.stroke_paint(), lower);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("cannot verify paint on every retained cut"));
+            assert_eq!(*doc, before);
+        }
     }
 }
 
