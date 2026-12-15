@@ -388,6 +388,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         words.as_ref().map(|words| d.summary_text(words))
     });
     if let Some((PendingSummary { scope, automated, .. }, done)) = save_summary {
+        // The Summary announces a failed check when it shows; another section says why the press wrote nothing.
+        let unannounced = done.is_err() && !filed.showing_summary;
         // The button is taken as a request; format its text with this frame's settings and warnings.
         let saved = done.and_then(|()| {
             let text = summary.ok_or(NOT_OPEN)?;
@@ -396,7 +398,11 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         if let Err(e) = saved
             && e != "cancelled"
         {
-            app.status(crate::i18n::message(crate::i18n::current(), &e));
+            let message = crate::i18n::message(crate::i18n::current(), &e);
+            if unannounced {
+                announce(ctx, &message, Politeness::Polite);
+            }
+            app.status(message);
         }
     }
     if let Some(answer) = filed.ok {

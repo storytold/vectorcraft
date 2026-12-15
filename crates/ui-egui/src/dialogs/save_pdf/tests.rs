@@ -1828,51 +1828,32 @@ fn an_error_before_the_check_starts_is_announced() {
     }
 }
 
-/// The checking line and the warnings that replace it are announced through the window's live region.
+/// A check that ends in the frame that starts it, as on the web, shows no checking line: only its end is announced, once.
 #[test]
-fn the_end_of_the_check_is_announced() {
-    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_end_of_the_check_is_announced") {
+fn the_end_of_a_check_that_ends_at_once_is_announced() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_end_of_a_check_that_ends_at_once_is_announced") {
         return;
     }
-    for save in [false, true] {
-        let (mut app, _) = app();
-        let host = app.host.as_ref().clone();
-        let jobs = holding_jobs(&mut app);
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    let (mut app, _) = app();
+    let jobs = ArrivingProfiles::install(&mut app, (0, false), false);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    for finished in [true, false] {
         set_field(&app, "section", json!("summary"));
         pump(&mut app);
-        let (started, finished, _) = status(&mut app);
-        assert!(started, "the start of the check is announced while it runs");
-        assert!(!finished, "the end of the check is announced only once it ends");
-        jobs.run_all();
-        if save {
-            let ctx = app.ui_ctx.clone().expect("a test app has a window");
-            // A font or profile refresh can start another check while the command is waiting.
-            let _host = host.install_scoped(&ctx);
-            app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap();
-        } else {
-            pump(&mut app);
-        }
-        assert!(status(&mut app).1, "the end of the check is announced (save: {save})");
+        assert_eq!(status(&mut app), (false, finished, false), "the end is announced once");
+        set_field(&app, "section", json!("general"));
+        pump(&mut app);
     }
+    assert_eq!(jobs.runs(), 1);
+}
 
-    // A check that ends in the frame that starts it, as on the web, shows no checking line: only its end is announced.
-    {
-        let (mut app, _) = app();
-        let jobs = ArrivingProfiles::install(&mut app, (0, false), false);
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
-        for finished in [true, false] {
-            set_field(&app, "section", json!("summary"));
-            pump(&mut app);
-            assert_eq!(status(&mut app), (false, finished, false), "the end is announced once");
-            set_field(&app, "section", json!("general"));
-            pump(&mut app);
-        }
-        assert_eq!(jobs.runs(), 1);
+/// The outcome of a check that ends while another section shows is announced once, on the return to Summary, also when a
+/// Save Summary… press waits for it. A press that writes nothing because its check failed is announced at once.
+#[test]
+fn the_outcome_of_a_hidden_check_is_announced_on_the_return() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_outcome_of_a_hidden_check_is_announced_on_the_return") {
+        return;
     }
-
-    // The outcome of a check that ends while another section shows is announced once, on the return to Summary, also when
-    // a Save Summary… press waits for it.
     for (dropped, pressed) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut app, written) = app();
         let jobs = holding_jobs(&mut app);
@@ -1899,7 +1880,7 @@ fn the_end_of_the_check_is_announced() {
         pump(&mut app);
         let case = format!("dropped: {dropped}, pressed: {pressed}");
         assert_eq!(written.borrow().len(), usize::from(pressed && !dropped), "the press writes without the Summary showing ({case})");
-        assert_eq!(status(&mut app), (false, false, false), "nothing is announced while the Summary is hidden ({case})");
+        assert_eq!(status(&mut app), (false, false, dropped && pressed), "only a failed press is announced while the Summary is hidden ({case})");
         set_field(&app, "section", json!("summary"));
         pump(&mut app);
         assert_eq!(status(&mut app), (false, !dropped, dropped), "the outcome is announced on the return ({case})");
@@ -1908,6 +1889,35 @@ fn the_end_of_the_check_is_announced() {
             pump(&mut app);
         }
         assert_eq!(status(&mut app), (false, false, false), "the outcome is announced once ({case})");
+    }
+}
+
+/// The checking line and the warnings that replace it are announced through the window's live region.
+#[test]
+fn the_end_of_the_check_is_announced() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_end_of_the_check_is_announced") {
+        return;
+    }
+    for save in [false, true] {
+        let (mut app, _) = app();
+        let host = app.host.as_ref().clone();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        let (started, finished, _) = status(&mut app);
+        assert!(started, "the start of the check is announced while it runs");
+        assert!(!finished, "the end of the check is announced only once it ends");
+        jobs.run_all();
+        if save {
+            let ctx = app.ui_ctx.clone().expect("a test app has a window");
+            // A font or profile refresh can start another check while the command is waiting.
+            let _host = host.install_scoped(&ctx);
+            app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap();
+        } else {
+            pump(&mut app);
+        }
+        assert!(status(&mut app).1, "the end of the check is announced (save: {save})");
     }
 
     // A check that another drawing cancels, or whose job is discarded, did not finish: the reason is announced instead.
