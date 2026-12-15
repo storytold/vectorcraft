@@ -369,16 +369,9 @@ fn save_summary_sees_a_removed_profile() {
     if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_sees_a_removed_profile") {
         return;
     }
-    use vectorcraft_color::cms;
     let name = "Summary Stamp CMYK";
-    // The built-in CMYK profile's file renamed `name`: padded with spaces, which names drop.
-    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
-    let mut bytes = cms::icc_bytes(cms::DEVICE_CMYK).unwrap().to_vec();
-    let (from, to) = (utf16(cms::DEVICE_CMYK), utf16(&format!("{name:<width$}", width = cms::DEVICE_CMYK.len())));
-    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
-    bytes[at..at + to.len()].copy_from_slice(&to);
     let path = vectorcraft_testkit::temp_dir("save-summary-profile").join("stamp.icc");
-    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&path, crate::testing::named_cmyk_profile(name)).unwrap();
     let (mut app, written) = app();
     assert_eq!(app.run("color.loadProfile", json!({"path": path.to_str().unwrap()})).unwrap()["name"], name);
     app.run("file.export.pdf", json!({})).unwrap();
