@@ -79,8 +79,16 @@
 //! A mesh point edit reaches peers whose grids were created together and still correspond.
 //! Adding or removing lines makes that grid independent, even if later edits restore its dimensions.
 //! Whole-object transforms and expansion still reach each peer and use its own grid.
-//! Affine transforms of expanded meshes act on each peer's own pieces.
 //! When a command records how it arranged an object, that placement takes precedence.
+//!
+//! During the session that expanded a mesh, edits to its pieces stay local and group properties
+//! reach peers. Whole-group affine transforms act on each peer's own artwork, preserving hidden,
+//! locked and directly placed descendants. In groups containing expanded meshes, structural
+//! changes stay local and later edits still reach surviving children that correspond in their
+//! slots, including inside ordinary subgroups and on clipping paths. Mesh creation and expansion
+//! compare both slots before the command changes their kinds. Expanded groups match by the
+//! expansion that paired them. Live mesh point edits still require grid correspondence.
+//! Moving an ordinary nested subgroup with mismatched slots leaves the peer subgroup in place.
 //!
 //! A member that is a group takes, of an edit made inside the model group, what changed about
 //! each object in it, given by the same rules to the object at the same place in the member (its
@@ -285,8 +293,12 @@ impl Form {
     fn of(n: &Node) -> Option<Self> {
         #[cfg(test)]
         FORMS_MADE.with(|c| c.set(c.get() + 1));
+        Self::at_depth(n, 0)
+    }
+
+    fn at_depth(n: &Node, depth: usize) -> Option<Self> {
         let mut f = Self { tag: vec![], symbols: vec![], points: vec![], frame: Affine::IDENTITY };
-        f.add(n, 0)?;
+        f.add(n, depth)?;
         let first = *f.points.first()?;
         let b = f.points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p));
         let side = b.width().max(b.height());
@@ -346,16 +358,27 @@ impl Form {
     /// it turns the object: a move and a uniform scale when the two lie the same way, otherwise a
     /// turn too. `None` when `o` is another shape, a reflected copy included.
     fn onto(&self, o: &Form) -> Option<(Affine, bool)> {
-        if self.tag != o.tag || self.symbols != o.symbols || self.points.len() != o.points.len() {
+        if !self.same_structure(o) {
             return None;
         }
-        let near = |xf: Affine| self.points.iter().zip(&o.points).all(|(a, b)| (xf * *a).distance(*b) < SAME);
         let back = self.frame.inverse();
-        if near(Affine::IDENTITY) {
+        if self.points_match(o, Affine::IDENTITY) {
             return Some((o.frame * back, false));
         }
         let turn = self.turn_onto(o)?;
-        near(turn).then(|| (o.frame * turn * back, true))
+        self.points_match(o, turn).then(|| (o.frame * turn * back, true))
+    }
+
+    fn same_structure(&self, o: &Form) -> bool {
+        self.tag == o.tag && self.symbols == o.symbols && self.points.len() == o.points.len()
+    }
+
+    fn points_match(&self, o: &Form, xf: Affine) -> bool {
+        self.points.iter().zip(&o.points).all(|(a, b)| (xf * *a).distance(*b) < SAME)
+    }
+
+    fn matches_at(&self, o: &Form, placement: Affine) -> bool {
+        self.same_structure(o) && self.points_match(o, o.frame.inverse() * placement * self.frame)
     }
 
     /// The turn, uniform scale and move (both forms in their unit boxes) that best lays this
@@ -824,7 +847,11 @@ impl Changed {
     }
 
     fn any(&self) -> bool {
-        self.outline || self.appearance.is_some() || self.opacity || self.blend || self.isolate || self.knockout || self.knockout_shape
+        self.outline || self.properties()
+    }
+
+    fn properties(&self) -> bool {
+        self.appearance.is_some() || self.opacity || self.blend || self.isolate || self.knockout || self.knockout_shape
     }
 
     /// Give `n` what changed, from `model` (the changed member placed on `n`).
@@ -1005,29 +1032,88 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
 /// values of `m` (`b` placed on `n`): in a group that kept its objects (as many, the group still a
 /// group of the same kind), each object's change to the shown and unlocked object at its place;
 /// otherwise as one object, whose new children keep `n`'s ids in order. Mesh effects
-/// take precedence so independently expanded peers keep their artwork.
-fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>) {
+/// take precedence so independently expanded peers keep their artwork. Return whether the caller
+/// should snap the whole result. Groups with expanded meshes snap only the artwork that took edits.
+fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>, check_slots: bool) -> bool {
     let mut changed = Changed::between(a, b);
-    if ctx.give_mesh_change(a, b, &m, n, &mut changed) {
-        return;
+    let give_node = if check_slots {
+        // Creation and expansion can already have changed the peer's kind in this edit.
+        let peer_slot = match ctx.mesh_effect {
+            MeshEffect::Create { .. } | MeshEffect::Expand => ctx.before.node(n.id).unwrap_or(n),
+            _ => n,
+        };
+        let can_descend = ctx.ordinary_group_pair(a, peer_slot);
+        // Check an ordinary group's full contents for edits to the group itself. Descendant
+        // edits can still follow the matching slots when another part of the group diverged.
+        let affine = ctx.recorded_transform(a.id).is_some();
+        let own_edit = changed.properties() || a.bbox_angle != b.bbox_angle || affine;
+        let matched = (!can_descend || own_edit) && ctx.corresponding_child(a, peer_slot, 1);
+        if !matched && (!can_descend || affine) {
+            return false;
+        }
+        matched
+    } else {
+        true
+    };
+    if changed.outline
+        && let Some(snap) = ctx.apply_mesh_effect(a, b, n)
+    {
+        return snap;
     }
+    let mesh_group = [a, b, &*n].into_iter().any(|node| group_holds_expanded(node, ctx.session_id));
+    let live_mesh = matches!(a.kind, NodeKind::Mesh(_)) || matches!(n.kind, NodeKind::Mesh(_));
+    if (mesh_group || live_mesh) && std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) {
+        // A baked replacement consumes appearance along with geometry. Preserve both on the peer.
+        return false;
+    }
+    if mesh_group || check_slots {
+        // A path that declined mesh conversion keeps its own geometry.
+        if give_node && matches!((&a.kind, &n.kind), (NodeKind::Group { .. }, NodeKind::Group { .. })) && ctx.give_group_transform(a, b, &m, n) {
+            return false;
+        }
+        if [a, b, &*n].into_iter().any(|node| expanded_here(node, ctx.session_id)) {
+            changed.apply_properties(&m, n);
+            return false;
+        }
+    }
+    if changed.outline && live_mesh {
+        give_mesh(a, b, &m, n, ctx);
+        changed.outline = false;
+    }
+    let check_slots = mesh_group || (check_slots && matches!(a.kind, NodeKind::Group { .. }));
     let len = a.children().map(Vec::len);
-    let kept = matches!((&a.kind, &b.kind, &n.kind), (NodeKind::Group { clip: x, .. }, NodeKind::Group { clip: y, .. }, NodeKind::Group { .. }) if x == y)
-        && [b, &m, &*n].iter().all(|x| x.children().map(Vec::len) == len);
+    let same_group_kind = matches!(
+        (&a.kind, &b.kind, &n.kind),
+        (NodeKind::Group { clip: x, .. }, NodeKind::Group { clip: y, .. }, NodeKind::Group { clip: z, .. })
+            if x == y && (!check_slots || x == z)
+    );
+    let kept = same_group_kind
+        && if check_slots {
+            // A structural edit stays local. A prior deletion can leave fewer slots on one side.
+            a.children().zip(b.children()).is_some_and(|(a, b)| a.iter().map(|c| c.id).eq(b.iter().map(|c| c.id)))
+        } else {
+            [b, &m, &*n].iter().all(|x| x.children().map(Vec::len) == len)
+        };
+    if check_slots && !kept {
+        if give_node {
+            changed.apply_properties(&m, n);
+        }
+        return false;
+    }
     if kept {
         if let (Some(ac), Some(bc), Some(mc), Some(nc)) = (a.children(), b.children(), m.children(), n.children_mut()) {
             for (((p, q), mq), t) in ac.iter().zip(bc).zip(mc).zip(nc.iter_mut()) {
                 if !std::sync::Arc::ptr_eq(p, q) && t.visible && !t.locked && !ctx.mesh_effect.has_direct_placement(ctx.before, t.id) {
-                    give(p, q, (**mq).clone(), std::sync::Arc::make_mut(t), ctx);
+                    let target = std::sync::Arc::make_mut(t);
+                    if give(p, q, (**mq).clone(), target, ctx, check_slots) && check_slots {
+                        super::object::keep_pixel_aligned(target, Scaling::default());
+                    }
                 }
             }
         }
-        if a.bbox_angle != b.bbox_angle {
+        if give_node && a.bbox_angle != b.bbox_angle {
             n.bbox_angle = m.bbox_angle;
         }
-        changed.outline = false;
-    } else if expanded_here(a, ctx.session_id) && expanded_here(b, ctx.session_id) && n.children().map(Vec::len) != len {
-        // There are no corresponding pieces at this level to receive an edit to the model's art.
         changed.outline = false;
     } else if changed.outline {
         let own: Vec<NodeId> = n.children().map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default();
@@ -1035,7 +1121,10 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
             renumber(ch, &own, ctx.doc);
         }
     }
-    changed.apply(m, n);
+    if give_node {
+        changed.apply(m, n);
+    }
+    !check_slots
 }
 
 struct GiveContext<'a> {
@@ -1050,7 +1139,20 @@ struct GiveContext<'a> {
 type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
 
 fn expanded_here(n: &Node, session_id: u64) -> bool {
-    n.extras().expanded_mesh_session == Some(session_id) && matches!(n.kind, NodeKind::Group { .. })
+    n.extras().expanded_mesh_session.is_some_and(|(session, _, _)| session == session_id) && matches!(n.kind, NodeKind::Group { .. })
+}
+
+fn expansion_model(n: &Node, session_id: u64) -> Option<NodeId> {
+    let (session, model, owner) = n.extras().expanded_mesh_session?;
+    (session == session_id && owner == n.id && matches!(n.kind, NodeKind::Group { .. })).then_some(model)
+}
+
+fn contains_expanded(n: &Node, session_id: u64) -> bool {
+    expanded_here(n, session_id) || n.children().is_some_and(|children| children.iter().any(|c| contains_expanded(c, session_id)))
+}
+
+fn group_holds_expanded(n: &Node, session_id: u64) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && contains_expanded(n, session_id)
 }
 
 /// The mesh-specific part of an edit. Affine commands supply their transform so the
@@ -1073,28 +1175,42 @@ impl MeshEffect<'_> {
             _ => false,
         }
     }
+
+    fn transform(self, before: &Document, id: NodeId) -> Option<(Affine, Scaling)> {
+        match self {
+            Self::Transform(transform) | Self::RecordedTransforms(transform) => transform(before, id),
+            _ => None,
+        }
+    }
 }
 
 impl GiveContext<'_> {
-    fn give_mesh_change(&mut self, a: &Node, b: &Node, placed: &Node, peer: &mut Node, changed: &mut Changed) -> bool {
-        if (changed.outline && self.apply_mesh_effect(a, b, peer)) || self.give_expanded_transform(a, b, placed, peer) {
-            return true;
+    fn ordinary_group_pair(&self, a: &Node, b: &Node) -> bool {
+        matches!((&a.kind, &b.kind), (NodeKind::Group { clip: a, .. }, NodeKind::Group { clip: b, .. }) if a == b)
+            && [a, b].into_iter().all(|n| plain_group(n) && !expanded_here(n, self.session_id) && n.extras().mask.is_none())
+    }
+
+    fn corresponding_child(&self, before: &Node, peer: &Node, depth: usize) -> bool {
+        let expanded = expanded_here(before, self.session_id);
+        if expanded != expanded_here(peer, self.session_id) {
+            return false;
         }
-        let involves_mesh = matches!(a.kind, NodeKind::Mesh(_)) || matches!(peer.kind, NodeKind::Mesh(_));
-        if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) && (involves_mesh || expanded_here(a, self.session_id)) {
-            // A baked replacement consumes appearance along with geometry. A peer
-            // that keeps its own artwork must keep the appearance that paints it.
-            return true;
+        if expanded {
+            let model = expansion_model(before, self.session_id);
+            return model.is_some() && model == expansion_model(peer, self.session_id);
         }
-        if changed.outline && involves_mesh {
-            give_mesh(a, b, placed, peer, self);
-            changed.outline = false;
+        if before.extras().mask.is_some() || peer.extras().mask.is_some() {
+            return false;
         }
-        if expanded_here(a, self.session_id) != expanded_here(peer, self.session_id) {
-            changed.apply_properties(placed, peer);
-            return true;
+        match (&before.kind, &peer.kind) {
+            (NodeKind::Mesh(_), NodeKind::Mesh(_)) => true,
+            (NodeKind::Group { children: a, .. }, NodeKind::Group { children: b, .. })
+                if self.ordinary_group_pair(before, peer) && depth < vectorcraft_doc::MAX_DEPTH =>
+            {
+                !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.corresponding_child(a, b, depth + 1))
+            }
+            _ => Form::at_depth(before, depth).zip(Form::at_depth(peer, depth)).is_some_and(|(a, n)| a.matches_at(&n, self.placement)),
         }
-        false
     }
 
     fn peer_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
@@ -1103,10 +1219,7 @@ impl GiveContext<'_> {
     }
 
     fn recorded_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
-        match self.mesh_effect {
-            MeshEffect::Transform(transform) | MeshEffect::RecordedTransforms(transform) => transform(self.before, id),
-            _ => None,
-        }
+        self.mesh_effect.transform(self.before, id)
     }
 
     fn transform_in_peer_frame(&self, xf: Affine) -> Affine {
@@ -1117,14 +1230,21 @@ impl GiveContext<'_> {
         self.before.node(n.id).is_some_and(|before| before.kind != n.kind || before.bbox_angle != n.bbox_angle)
     }
 
-    fn give_expanded_transform(&self, before: &Node, after: &Node, placed: &Node, peer: &mut Node) -> bool {
-        if ![before, after, &*peer].into_iter().all(|node| expanded_here(node, self.session_id)) {
-            return false;
-        }
+    fn keep_direct_edit(&self, n: &Node) -> bool {
+        self.mesh_effect.has_direct_placement(self.before, n.id)
+            || self.before.node(n.id).is_some_and(|before| {
+                !std::ptr::eq(before, n)
+                    && (self.recorded_transform(n.id).is_some()
+                        || (n.children().is_none() && (before.kind != n.kind || before.bbox_angle != n.bbox_angle)))
+            })
+    }
+
+    fn give_group_transform(&mut self, before: &Node, after: &Node, placed: &Node, peer: &mut Node) -> bool {
         let Some((xf, scaling)) = self.recorded_transform(before.id) else { return false };
-        if self.recorded_transform(peer.id).is_some() || self.geometry_was_edited(peer) {
+        if self.recorded_transform(peer.id).is_some() {
             return true;
         }
+        let original = peer.clone();
         peer.transform(self.transform_in_peer_frame(xf), scaling);
         // Scaling already applies to the peer's own appearance. Pass on any
         // additional edits, such as Make Pixel Perfect rounding the stroke width.
@@ -1135,22 +1255,33 @@ impl GiveContext<'_> {
             changed.appearance = (transformed.appearance != after.appearance).then(|| [transformed.appearance, after.appearance.clone()]);
         }
         changed.apply_properties(placed, peer);
+        super::object::keep_pixel_aligned(peer, Scaling::default());
+        keep_protected_children(&original, peer, self, true, true);
         true
     }
 
-    fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> bool {
+    /// Replay a mesh command and report whether its result needs to snap to the pixel grid.
+    fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> Option<bool> {
         match self.mesh_effect {
             MeshEffect::Create { settings, .. } if !matches!(before.kind, NodeKind::Mesh(_)) && matches!(after.kind, NodeKind::Mesh(_)) => {
                 self.convert_mesh_peer(settings, after, peer);
-                true
+                Some(true)
             }
-            MeshEffect::Expand
-                if matches!((&before.kind, &after.kind, &peer.kind), (NodeKind::Mesh(_), NodeKind::Group { .. }, NodeKind::Mesh(_))) =>
-            {
-                *peer = super::live::expand_mesh(self.doc, peer, Some(self.session_id));
-                true
+            MeshEffect::Expand if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
+                if matches!(peer.kind, NodeKind::Mesh(_)) {
+                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)));
+                    Some(true)
+                } else if expansion_model(peer, self.session_id) == Some(peer.id)
+                    && self.before.node(peer.id).is_some_and(|p| matches!(p.kind, NodeKind::Mesh(_)))
+                {
+                    // This peer was already expanded by the same command. Keep its pieces.
+                    peer.extras_mut().expanded_mesh_session = Some((self.session_id, after.id, peer.id));
+                    Some(false)
+                } else {
+                    None
+                }
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -1228,19 +1359,18 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<
     }
 }
 
-/// Preserve protected pieces of expanded meshes after transforming and snapping a peer.
-/// The expanded mesh can be the peer itself or a descendant of a matched group.
-fn keep_protected_pieces(before: &Node, peer: &mut Node, session_id: u64, in_expanded_mesh: bool) {
-    let in_expanded_mesh = in_expanded_mesh || (expanded_here(before, session_id) && expanded_here(peer, session_id));
+/// Restore descendants from the command's result after Global Edit replay and pixel snapping.
+fn keep_protected_children(before: &Node, peer: &mut Node, ctx: &GiveContext<'_>, replayed: bool, protected: bool) {
+    let protected = protected || (expanded_here(before, ctx.session_id) && expanded_here(peer, ctx.session_id));
     let (Some(was), Some(now)) = (before.children(), peer.children_mut()) else { return };
     for (original, piece) in was.iter().zip(now) {
         if original.id != piece.id || std::sync::Arc::ptr_eq(original, piece) {
             continue;
         }
-        if in_expanded_mesh && (!original.visible || original.locked) {
+        if (protected && (!original.visible || original.locked)) || (replayed && ctx.keep_direct_edit(original)) {
             *piece = original.clone();
         } else if original.children().is_some() {
-            keep_protected_pieces(original, std::sync::Arc::make_mut(piece), session_id, in_expanded_mesh);
+            keep_protected_children(original, std::sync::Arc::make_mut(piece), ctx, replayed, protected);
         }
     }
 }
@@ -1261,17 +1391,33 @@ pub(crate) struct Propagation {
 /// [`Session::edit`] checks stay within the canvas,
 /// as it checks the selection), and why any mesh conversions were refused.
 pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, selected: [&[NodeId]; 2], mesh_effect: MeshEffect<'_>) -> Propagation {
-    let model = ge.members.iter().find_map(|(id, xf)| {
+    let mut models = ge.members.iter().filter_map(|(id, xf)| {
         let (a, b) = (before.node(*id)?, d.node(*id)?);
         if std::ptr::eq(a, b) || !Changed::between(a, b).any() || !selected.iter().any(|s| holds(a, s) || holds(b, s)) {
             return None;
         }
-        Some((*id, *xf, a, b.clone()))
+        Some((*id, *xf, a, b))
     });
     let mut result = Propagation::default();
-    let Some((model_id, model_xf, was, model)) = model else { return result };
-    let back = model_xf.inverse();
+    let Some(first) = models.next() else { return result };
     let replay_affine = matches!(mesh_effect, MeshEffect::Transform(_) | MeshEffect::RecordedTransforms(_));
+    let holds_expanded = |a, b| group_holds_expanded(a, ge.id) || group_holds_expanded(b, ge.id);
+    // A directly moved descendant can make its group the first changed member.
+    // Prefer the whole-group transform so it can still reach that member's other artwork.
+    let (model_id, model_xf, was, model) =
+        if replay_affine && matches!(first.2.kind, NodeKind::Group { .. }) && mesh_effect.transform(before, first.0).is_none() {
+            models
+                .find(|&(id, _, a, b)| {
+                    matches!(a.kind, NodeKind::Group { .. })
+                        && mesh_effect.transform(before, id).is_some()
+                        && (holds_expanded(first.2, first.3) || holds_expanded(a, b))
+                })
+                .unwrap_or(first)
+        } else {
+            first
+        };
+    let model = model.clone();
+    let back = model_xf.inverse();
     for (id, xf) in &ge.members {
         if *id == model_id || mesh_effect.has_direct_placement(before, *id) || !editable(d, *id) {
             continue;
@@ -1280,14 +1426,18 @@ pub(crate) fn propagate(before: &Document, d: &mut Document, ge: &GlobalEdit, se
         let placement = *xf * back;
         let mut ctx = GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result };
         let original = (replay_affine && n.children().is_some()).then(|| n.clone());
-        if !ctx.apply_mesh_effect(was, &model, &mut n) {
+        let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n) {
+            snap
+        } else {
             let mut placed = model.clone();
             placed.transform(placement, Scaling::default());
-            give(was, &model, placed, &mut n, &mut ctx);
-        }
-        super::object::keep_pixel_aligned(&mut n, Scaling::default());
-        if let Some(original) = &original {
-            keep_protected_pieces(original, &mut n, ge.id, false);
+            give(was, &model, placed, &mut n, &mut ctx, false)
+        };
+        if snap {
+            super::object::keep_pixel_aligned(&mut n, Scaling::default());
+            if let Some(original) = &original {
+                keep_protected_children(original, &mut n, &ctx, false, false);
+            }
         }
         if let Some(slot) = d.node_mut(*id) {
             *slot = n;

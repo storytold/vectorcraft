@@ -2,7 +2,7 @@ use super::attributes::ObjectAttributes;
 use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
-use super::{Node, PathData};
+use super::{Node, NodeId, PathData};
 use craft_geom::{Affine, Point};
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
@@ -18,9 +18,9 @@ pub struct NodeExtras {
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
-    /// The Global Edit session that expanded this mesh. Undo snapshots keep the token
-    /// so that session can preserve independently expanded artwork. Files omit it.
-    pub expanded_mesh_session: Option<u64>,
+    /// The Global Edit session, its expansion model, and this expanded group's own ID.
+    /// Undo snapshots keep this identity through piece edits. Files omit it.
+    pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace

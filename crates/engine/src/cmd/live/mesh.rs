@@ -5,7 +5,7 @@ use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
 use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{LineCap, StrokeAlign, StrokeLayer};
-use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, is_closed, stroke_pieces};
+use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
@@ -56,8 +56,11 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                     settings.place_lines(m)
                 })
             } else {
-                let Some(path) = outline_of(&n) else { continue };
-                settings.path_mesh(d, &n, path, Affine::IDENTITY)
+                match mesh_outline(d, &n) {
+                    Ok(Some(path)) => settings.path_mesh(d, &n, path, Affine::IDENTITY),
+                    Ok(None) => continue,
+                    Err(reason) => Err(reason),
+                }
             };
             let (m, point) = match made {
                 Ok(m) => m,
@@ -135,7 +138,7 @@ impl MeshCreate {
     /// Use the peer's outline and paint. Build in the model's frame so rotated peers
     /// have corresponding rows and columns, then map the click into the peer's frame.
     pub(crate) fn peer(self, d: &Document, n: &Node, placement: Affine) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
-        let path = outline_of(n).ok_or(NO_MESH_OUTLINE)?;
+        let path = mesh_outline(d, n)?.ok_or(NO_MESH_OUTLINE)?;
         self.path_mesh(d, n, path, placement)
     }
 
@@ -146,7 +149,6 @@ impl MeshCreate {
         mut path: PathData,
         placement: Affine,
     ) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
-        check_mesh_target(d, n.id)?;
         check_mesh_path(n, &path)?;
         let bounds = path.drawn_bounds(false);
         // The mesh builder can fall back to the outline's bounds. Keep lone anchors
@@ -177,6 +179,12 @@ impl MeshCreate {
         let index = self.at.map(|p| mesh.add_lines_at(p, self.tol).ok_or("point is outside the object")).transpose()?;
         Ok((mesh, index))
     }
+}
+
+fn mesh_outline(d: &Document, n: &Node) -> std::result::Result<Option<PathData>, &'static str> {
+    // A protected descendant can be a kind that ordinarily has no mesh outline.
+    check_mesh_target(d, n.id)?;
+    Ok(outline_of(n))
 }
 
 fn check_mesh_target(d: &Document, id: NodeId) -> std::result::Result<(), &'static str> {
@@ -335,7 +343,8 @@ impl DotLook {
 
 fn dot_pattern(bp: &BezPath, st: &StrokeLayer) -> DotPattern {
     let Some(d) = &st.dash else { return DotPattern::Solid };
-    if dash(&stroke_pieces(bp, st).line, d).is_none() {
+    // Walk the entire trimmed stroke for the solid fallback without emitting dashes or dots.
+    if dash_kept(&stroke_pieces(bp, st).line, d, &|_| false).is_none() {
         return DotPattern::Solid;
     }
     // The pattern restarts on every subpath, so only dashes on a lone anchor can
@@ -1203,7 +1212,7 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
         let mut out = vec![];
         for m in &meshes {
             let Some(n) = d.node(*m).cloned() else { continue };
-            let expanded = expand_mesh(d, &n, session_id);
+            let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)));
             out.extend(replace_with(d, *m, vec![expanded])?);
         }
         sel.set(out.iter().copied());
@@ -1212,13 +1221,13 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session_id: Option<u64>) -> Node {
+pub(crate) fn expand_mesh(d: &mut Document, n: &Node, expansion: Option<(u64, NodeId)>) -> Node {
     let mut expanded = live::expanded_group(n, None);
     expanded.extras.clone_from(&n.extras);
     {
         let mut e = expanded.extras_mut();
         e.mesh_grid = None;
-        e.expanded_mesh_session = session_id;
+        e.expanded_mesh_session = expansion.map(|(session, model)| (session, model, n.id));
         e.graphic_style = None;
     }
     fix_ids(d, &mut expanded);

@@ -1737,6 +1737,29 @@ fn mesh_create_skips_generated_dimension_art() {
 }
 
 #[test]
+fn mesh_create_reports_dimension_labels_and_ignores_plain_text() {
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let edge = json!({"kind": "segment", "edge": {"node": source.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": edge})).unwrap());
+    let group = node(&s, dimension);
+    let label = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 120, "y": 40, "text": "Plain text"})).unwrap());
+    let shape = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let refusal = s.execute("object.mesh.create", &json!({"ids": [label.id.0]})).unwrap_err().to_string();
+    assert!(refusal.contains("inside a live dimension"), "{refusal}");
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [label.id.0, text.0, shape.0]})).unwrap();
+    assert_eq!(result["ids"], json!([shape.0]));
+    assert_eq!(result["skipped"], json!([{"id": label.id.0, "reason": refusal}]));
+    assert_eq!(result["warning"], refusal);
+    assert_eq!(node(&s, label.id), **label);
+    assert!(matches!(node(&s, text).kind, NodeKind::Text(_)));
+}
+
+#[test]
 fn mesh_create_skips_nested_dimension_art_during_redraw() {
     let mut s = session();
     let shape = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
@@ -2411,6 +2434,22 @@ fn mesh_global_edit_preserves_peer_blur_when_model_appearance_expands() {
 }
 
 #[test]
+fn mesh_global_edit_preserves_peer_blur_when_expanded_mesh_appearance_bakes() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 4}, "item": null});
+    s.execute("effect.apply", &blur).unwrap();
+    let peer = node(&s, b);
+    assert!(peer.children().is_some() && !peer.appearance.effects.is_empty());
+
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Image(_)));
+    assert_eq!(node(&s, b), peer);
+}
+
+#[test]
 fn mesh_global_edit_snaps_expanded_strokes_and_preserves_peer_pieces() {
     let mut s = session();
     let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
@@ -2487,6 +2526,588 @@ fn mesh_global_edit_moves_the_peers_own_expanded_pieces() {
     sel(&mut s, &[piece]);
     s.execute("object.move", &json!({"dx": 3, "dy": 4})).unwrap();
     assert_eq!(node(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_keeps_edits_to_equal_piece_counts_local() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    fill(&mut s, b, "#1122ff");
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 25, "y": 0})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": b.0, "x": 200, "y": 25})).unwrap();
+    let (model, peer) = (mesh_of(&s, a), mesh_of(&s, b));
+    assert_eq!(model.rows, peer.cols);
+    assert_eq!(model.cols, peer.rows);
+    assert_ne!(model.rows, model.cols);
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let mut expected = node(&s, b);
+    let model = node(&s, a);
+    let children = model.children().unwrap();
+    assert_eq!(children.len(), expected.children().unwrap().len());
+    let piece = &children[2];
+    sel(&mut s, &[piece.id]);
+    s.execute("object.move", &json!({"dx": 6, "dy": 4})).unwrap();
+    assert_ne!(node(&s, piece.id).kind, piece.kind);
+    assert_eq!(node(&s, b), expected);
+
+    sel(&mut s, &[a]);
+    s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    expected.transform(craft_geom::Affine::translate((10.0, 5.0)), false);
+    assert_eq!(node(&s, b), expected);
+}
+
+#[test]
+fn mesh_global_edit_preserves_expanded_peer_when_a_piece_is_deleted() {
+    let mut s = session();
+    let (a, b) = mesh_global_edit_pair(&mut s, 0.0);
+    fill(&mut s, b, "#1122ff");
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let model = node(&s, a);
+    let children = model.children().unwrap();
+    let peer = node(&s, b);
+    assert!(children.len() > 1);
+    assert_eq!(children.len(), peer.children().unwrap().len());
+    let id = children[0].id;
+    sel(&mut s, &[id]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).is_none());
+    assert_eq!(node(&s, b), peer);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, a), model);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).is_none());
+    assert_eq!(node(&s, b), peer);
+}
+
+fn mesh_global_edit_matching_groups(s: &mut Session) -> [(NodeId, [NodeId; 3]); 2] {
+    [(0.0, "#ff0000"), (200.0, "#1122ff")].map(|(x, color)| {
+        let path = rect(s, x, 0.0, 100.0, 100.0);
+        let first = rect(s, x, 120.0, 60.0, 40.0);
+        let last = rect(s, x + 15.0, 180.0, 30.0, 20.0);
+        fill(s, path, color);
+        sel(s, &[path, first, last]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        (group, [path, first, last])
+    })
+}
+
+fn mesh_global_edit_nested_meshes(s: &mut Session) -> [(NodeId, [NodeId; 3]); 2] {
+    let groups = mesh_global_edit_matching_groups(s);
+    sel(s, &[groups[0].0]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    sel(s, &[groups[0].1[0]]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    groups
+}
+
+fn mesh_global_edit_nested_groups(s: &mut Session) -> [(NodeId, [NodeId; 3]); 2] {
+    let groups = mesh_global_edit_nested_meshes(s);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(node(s, groups[1].1[0]).children().is_some());
+    groups
+}
+
+#[test]
+fn mesh_global_edit_expands_after_an_unrelated_expansion_and_shared_deletion() {
+    let mut s = session();
+    let [(_, [mesh, _, sibling]), (_, [peer_mesh, _, peer_sibling])] = mesh_global_edit_nested_meshes(&mut s);
+    let unrelated = rect(&mut s, 400.0, 0.0, 75.0, 65.0);
+    sel(&mut s, &[unrelated]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    sel(&mut s, &[sibling]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(peer_sibling).is_none());
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(node(&s, peer_mesh).children().is_some());
+}
+
+#[test]
+fn mesh_global_edit_expands_a_second_mesh_in_the_same_slot() {
+    let mut s = session();
+    let [(_, [mesh, second, _]), (_, [peer_mesh, peer_second, _])] = mesh_global_edit_nested_meshes(&mut s);
+    sel(&mut s, &[second]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(node(&s, peer_mesh).children().is_some());
+
+    let before = mesh_of(&s, peer_second);
+    s.execute("object.mesh.addLine", &json!({"id": peer_second.0, "x": 215, "y": 130})).unwrap();
+    assert!(mesh_of(&s, peer_second).points.len() > before.points.len());
+    let expected = vectorcraft_doc::live::expanded_group(&node(&s, peer_second), None);
+    sel(&mut s, &[second]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let peer = node(&s, peer_second);
+    let actual = peer.children().expect("the second peer mesh expanded");
+    let expected = expected.children().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!((&actual.kind, &actual.appearance), (&expected.kind, &expected.appearance));
+    }
+}
+
+fn mesh_global_edit_independent_nested_meshes(s: &mut Session) -> (NodeId, NodeId) {
+    let [(_, [mesh, live, _]), (_, [_, peer, _])] = mesh_global_edit_nested_meshes(s);
+    sel(s, &[live]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    sel(s, &[mesh]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    let before = mesh_of(s, peer);
+    sel(s, &[live]);
+    s.execute("object.mesh.addLine", &json!({"id": live.0, "x": 15, "y": 130})).unwrap();
+    assert!(mesh_of(s, live).points.len() > before.points.len());
+    let corner = mesh_of(s, live).points[0].p;
+    s.execute("object.mesh.movePoints", &json!({"id": live.0, "points": [0], "dx": 3, "dy": 2})).unwrap();
+    assert_ne!(mesh_of(s, live).points[0].p, corner);
+    assert_eq!(mesh_of(s, peer), before);
+    (live, peer)
+}
+
+#[test]
+fn mesh_global_edit_moves_a_nested_mesh_after_an_independent_corner_edit() {
+    let mut s = session();
+    let (live, peer) = mesh_global_edit_independent_nested_meshes(&mut s);
+    let mut expected = mesh_of(&s, peer);
+    sel(&mut s, &[live]);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)));
+    assert_eq!(mesh_of(&s, peer), expected);
+}
+
+#[test]
+fn mesh_global_edit_expands_a_nested_mesh_after_an_independent_corner_edit() {
+    let mut s = session();
+    let (live, peer) = mesh_global_edit_independent_nested_meshes(&mut s);
+    let expected = vectorcraft_doc::live::expanded_group(&node(&s, peer), None);
+    sel(&mut s, &[live]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let peer = node(&s, peer);
+    let actual = peer.children().expect("the independent peer mesh expanded");
+    let expected = expected.children().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!((&actual.kind, &actual.appearance), (&expected.kind, &expected.appearance));
+    }
+}
+
+#[test]
+fn mesh_global_edit_keeps_nested_subgroup_moves_local_after_a_deletion() {
+    let mut s = session();
+    let groups = mesh_global_edit_matching_groups(&mut s).map(|(subgroup, [mesh, middle, _])| {
+        let x = node(&s, mesh).geometric_bounds().unwrap().x0;
+        let sibling = rect(&mut s, x, 240.0, 16.0, 16.0);
+        sel(&mut s, &[subgroup, sibling]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        (group, subgroup, mesh, middle)
+    });
+    let [(model, subgroup, mesh, middle), (_, peer_subgroup, _, _)] = groups;
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    let expected = node(&s, peer_subgroup);
+    sel(&mut s, &[middle]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(middle).is_none());
+    assert_eq!(node(&s, peer_subgroup), expected);
+
+    let before = node(&s, subgroup).geometric_bounds().unwrap().center();
+    sel(&mut s, &[subgroup]);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    let after = node(&s, subgroup).geometric_bounds().unwrap().center();
+    assert_eq!(after - before, craft_geom::Vec2::new(11.0, 7.0));
+    assert_eq!(node(&s, peer_subgroup), expected);
+}
+
+#[test]
+fn mesh_global_edit_shares_expanded_group_properties_after_adding_a_local_mask() {
+    for mask_model in [false, true] {
+        let mut s = session();
+        let [(_, [mesh, ..]), (_, [peer, ..])] = mesh_global_edit_nested_groups(&mut s);
+        let masked = if mask_model { mesh } else { peer };
+        let unmasked = if mask_model { peer } else { mesh };
+        let mask_art = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0, mask_art.0]})).unwrap();
+        let mask = node(&s, masked).extras().mask.clone();
+        assert!(mask.is_some());
+
+        let mut expected = node(&s, peer);
+        sel(&mut s, &[mesh]);
+        s.execute("transparency.set", &json!({"opacity": 50, "blend": "multiply"})).unwrap();
+        expected.opacity = node(&s, mesh).opacity;
+        expected.blend = node(&s, mesh).blend;
+        assert_eq!(node(&s, peer), expected);
+        assert_eq!(node(&s, masked).extras().mask, mask);
+        assert!(node(&s, unmasked).extras().mask.is_none());
+    }
+}
+
+#[test]
+fn mesh_global_edit_shares_grids_after_batch_conversion_beside_expanded_meshes() {
+    let mut s = session();
+    let [(_, [_, path, _]), (_, [_, peer, _])] = mesh_global_edit_nested_groups(&mut s);
+    sel(&mut s, &[path, peer]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    let before = mesh_of(&s, peer);
+
+    sel(&mut s, &[path]);
+    s.execute("object.mesh.movePoints", &json!({"id": path.0, "points": [0], "dx": 3, "dy": 2})).unwrap();
+    assert_eq!(mesh_of(&s, peer).points[0].p - before.points[0].p, craft_geom::Vec2::new(3.0, 2.0));
+}
+
+#[test]
+fn mesh_global_edit_replays_nested_expanded_group_edits_after_piece_deletion() {
+    let mut s = session();
+    let [(_, [mesh, ..]), (_, [peer, ..])] = mesh_global_edit_nested_groups(&mut s);
+    let piece = node(&s, mesh).children().unwrap()[0].id;
+    let mut expected = node(&s, peer);
+    sel(&mut s, &[piece]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(node(&s, peer), expected);
+
+    sel(&mut s, &[mesh]);
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    expected.opacity = 0.5;
+    assert_eq!(node(&s, peer).opacity, expected.opacity);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+    assert_eq!(node(&s, peer), expected);
+}
+
+#[test]
+fn mesh_global_edit_keeps_batch_expansions_paired_by_slot() {
+    let mut s = session();
+    let [(_, [mesh, second, _]), (_, [peer, peer_second, _])] = mesh_global_edit_nested_meshes(&mut s);
+    sel(&mut s, &[second]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    sel(&mut s, &[mesh, peer, second, peer_second]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let expected_second = node(&s, peer_second);
+    let piece = node(&s, mesh).children().unwrap()[0].id;
+    sel(&mut s, &[piece]);
+    s.execute("edit.clear", &json!({})).unwrap();
+
+    sel(&mut s, &[mesh]);
+    s.execute("layer.move", &json!({"id": mesh.0, "target": second.0, "place": "above"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [mesh.0], "opacity": 50})).unwrap();
+    assert_eq!(node(&s, peer_second), expected_second);
+
+    s.execute("layer.move", &json!({"id": mesh.0, "target": second.0, "place": "below"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [mesh.0], "opacity": 25})).unwrap();
+    assert_eq!(node(&s, peer).opacity, node(&s, mesh).opacity);
+    assert_eq!(node(&s, peer_second), expected_second);
+}
+
+#[test]
+fn mesh_global_edit_replays_surviving_slots_inside_a_divergent_subgroup() {
+    let mut s = session();
+    let [(model, mesh, [first, middle, last]), (peer, _, [peer_first, ..])] = [0.0, 200.0].map(|x| {
+        let mesh = rect(&mut s, x, 0.0, 100.0, 100.0);
+        let first = rect(&mut s, x, 120.0, 60.0, 40.0);
+        let middle = rect(&mut s, x, 180.0, 30.0, 20.0);
+        let last = rect(&mut s, x, 220.0, 20.0, 30.0);
+        sel(&mut s, &[first, middle, last]);
+        let subgroup = id_of(&s.execute("object.group", &json!({})).unwrap());
+        sel(&mut s, &[mesh, subgroup]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        (group, mesh, [first, middle, last])
+    });
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    let expected = node(&s, peer);
+    sel(&mut s, &[middle]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(middle).is_none());
+    sel(&mut s, &[last]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    assert_eq!(node(&s, peer), expected);
+
+    let mut expected = node(&s, peer_first);
+    sel(&mut s, &[first]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    expected.transform(craft_geom::Affine::translate((3.0, 2.0)), false);
+    assert_eq!(node(&s, peer_first), expected);
+}
+
+#[test]
+fn mesh_global_edit_does_not_replay_expanded_mesh_opacity_to_a_reordered_subgroup() {
+    let mut s = session();
+    let groups = mesh_global_edit_matching_groups(&mut s);
+    let [subgroup, peer_subgroup] = groups.map(|(_, [_, first, _])| {
+        sel(&mut s, &[first]);
+        id_of(&s.execute("object.group", &json!({})).unwrap())
+    });
+    let [(model, [mesh, ..]), (peer, [peer_mesh, ..])] = groups;
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    s.execute("layer.move", &json!({"id": mesh.0, "target": subgroup.0, "place": "above"})).unwrap();
+    let expected = node(&s, peer);
+    s.execute("transparency.set", &json!({"ids": [mesh.0], "opacity": 50})).unwrap();
+    assert_eq!(node(&s, mesh).opacity, 0.5);
+    assert_eq!(node(&s, peer), expected);
+
+    s.execute("layer.move", &json!({"id": mesh.0, "target": subgroup.0, "place": "below"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [mesh.0], "opacity": 25})).unwrap();
+    assert_eq!(node(&s, peer_mesh).opacity, 0.25);
+    assert_eq!(node(&s, peer_subgroup).opacity, 1.0);
+}
+
+#[test]
+fn mesh_global_edit_replays_live_mesh_points_inside_a_subgroup() {
+    let mut s = session();
+    let groups = mesh_global_edit_matching_groups(&mut s);
+    for (_, [_, first, _]) in groups {
+        sel(&mut s, &[first]);
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    let [(model, [mesh, live, _]), (_, [_, peer_live, _])] = groups;
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    for id in [live, mesh] {
+        sel(&mut s, &[id]);
+        s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    }
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+
+    let before = mesh_of(&s, peer_live);
+    sel(&mut s, &[live]);
+    s.execute("object.mesh.movePoints", &json!({"id": live.0, "points": [0], "dx": 3, "dy": 2})).unwrap();
+    assert_eq!(mesh_of(&s, peer_live).points[0].p - before.points[0].p, craft_geom::Vec2::new(3.0, 2.0));
+}
+
+#[test]
+fn mesh_global_edit_replays_surviving_mesh_points_after_a_local_deletion() {
+    let mut s = session();
+    let [(_, [mesh, live, last]), (_, [_, peer_live, peer_last])] = mesh_global_edit_nested_meshes(&mut s);
+    sel(&mut s, &[live]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    sel(&mut s, &[last]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(last).is_none());
+    let expected = node(&s, peer_last);
+    let before = mesh_of(&s, peer_live);
+
+    sel(&mut s, &[live]);
+    s.execute("object.mesh.movePoints", &json!({"id": live.0, "points": [0], "dx": 3, "dy": 2})).unwrap();
+    assert_eq!(mesh_of(&s, peer_live).points[0].p - before.points[0].p, craft_geom::Vec2::new(3.0, 2.0));
+    assert_eq!(node(&s, peer_last), expected);
+}
+
+#[test]
+fn mesh_global_edit_replays_clipping_path_edits_beside_an_expanded_mesh() {
+    let mut s = session();
+    let [(model, mesh, mask), (_, peer_mesh, peer_mask)] = [0.0, 200.0].map(|x| {
+        let mesh = rect(&mut s, x, 0.0, 100.0, 100.0);
+        let mask = rect(&mut s, x + 10.0, 10.0, 80.0, 80.0);
+        sel(&mut s, &[mesh, mask]);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        assert!(matches!(node(&s, mask).kind, NodeKind::Path { clipping: true, .. }));
+        (group, mesh, mask)
+    });
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+    sel(&mut s, &[mesh]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    let expected_mesh = node(&s, peer_mesh);
+    assert!(expected_mesh.children().is_some());
+
+    sel(&mut s, &[mask]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    let mut expected_mask = node(&s, mask);
+    expected_mask.transform(craft_geom::Affine::translate((200.0, 0.0)), false);
+    assert_eq!(node(&s, peer_mask).kind, expected_mask.kind);
+    assert_eq!(node(&s, peer_mesh), expected_mesh);
+}
+
+#[test]
+fn mesh_global_edit_keeps_nested_mesh_reorders_local() {
+    let mut s = session();
+    let [(model, [path, first, last]), (peer, _)] = mesh_global_edit_nested_groups(&mut s);
+    let expected = node(&s, peer);
+    for (target, place, order) in [(last, "above", [first, last, path]), (first, "below", [path, first, last])] {
+        s.execute("layer.move", &json!({"id": path.0, "target": target.0, "place": place})).unwrap();
+        let actual: Vec<_> = node(&s, model).children().unwrap().iter().map(|child| child.id).collect();
+        assert_eq!(actual, order);
+        assert_eq!(node(&s, peer), expected);
+    }
+}
+
+#[test]
+fn mesh_global_edit_moves_the_peers_own_parent_after_a_local_reorder() {
+    let mut s = session();
+    let [(model, [path, first, last]), (peer, [_, _, peer_last])] = mesh_global_edit_nested_groups(&mut s);
+    let mut expected = node(&s, peer);
+    s.execute("layer.move", &json!({"id": path.0, "target": last.0, "place": "above"})).unwrap();
+
+    sel(&mut s, &[first]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    assert_eq!(node(&s, peer), expected);
+
+    sel(&mut s, &[model]);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+    assert_eq!(node(&s, peer), expected);
+
+    s.execute("layer.move", &json!({"id": path.0, "target": first.0, "place": "below"})).unwrap();
+    sel(&mut s, &[last]);
+    let mut expected_last = node(&s, peer_last);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    expected_last.transform(craft_geom::Affine::translate((3.0, 2.0)), false);
+    assert_eq!(node(&s, peer_last), expected_last);
+}
+
+#[test]
+fn mesh_global_edit_moves_parent_after_a_local_deletion() {
+    let mut s = session();
+    let [(model, [_, first, _]), (peer, [peer_path, _, peer_last])] = mesh_global_edit_nested_groups(&mut s);
+    let locked_piece = node(&s, peer_path).children().unwrap()[0].id;
+    sel(&mut s, &[]);
+    s.edit("Protect peer artwork", |d, _| {
+        d.node_mut(peer_last).unwrap().visible = false;
+        d.node_mut(locked_piece).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let original = node(&s, peer);
+    let mut expected = original.clone();
+    sel(&mut s, &[first]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(first).is_none());
+    assert_eq!(node(&s, peer), expected);
+
+    sel(&mut s, &[model]);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+    let children = expected.children_mut().unwrap();
+    children[2] = original.children().unwrap()[2].clone();
+    std::sync::Arc::make_mut(&mut children[0]).children_mut().unwrap()[0] = original.children().unwrap()[0].children().unwrap()[0].clone();
+    assert_eq!(node(&s, peer), expected);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, peer), original);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(node(&s, peer), expected);
+}
+
+#[test]
+fn mesh_global_edit_keeps_child_edits_local_after_replacement_restores_the_count() {
+    let mut s = session();
+    let [(model, [mesh, first, last]), (peer, _)] = mesh_global_edit_nested_groups(&mut s);
+    let expected = node(&s, peer);
+    sel(&mut s, &[first]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    let new = rect(&mut s, 20.0, 220.0, 45.0, 30.0);
+    s.execute("layer.move", &json!({"id": new.0, "target": model.0, "place": "inside"})).unwrap();
+    let children: Vec<_> = node(&s, model).children().unwrap().iter().map(|child| child.id).collect();
+    assert_eq!(children, [mesh, last, new]);
+    assert_eq!(node(&s, peer), expected);
+
+    let before = node(&s, last);
+    sel(&mut s, &[last]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 2})).unwrap();
+    assert_ne!(node(&s, last), before);
+    assert_eq!(node(&s, peer), expected);
+}
+
+#[test]
+fn mesh_global_edit_moves_parent_when_only_one_group_retains_the_expanded_mesh() {
+    for move_original_model in [true, false] {
+        let mut s = session();
+        let [(model, [mesh, first, _]), (peer, _)] = mesh_global_edit_nested_groups(&mut s);
+        let original_peer = node(&s, peer);
+        sel(&mut s, &[mesh]);
+        s.execute("edit.clear", &json!({})).unwrap();
+        let new = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("layer.move", &json!({"id": new.0, "target": first.0, "place": "below"})).unwrap();
+        assert_eq!(node(&s, model).children().unwrap()[0].id, new);
+        assert_eq!(node(&s, peer), original_peer);
+
+        let (moving, following) = if move_original_model { (model, peer) } else { (peer, model) };
+        let mut expected = node(&s, following);
+        sel(&mut s, &[moving]);
+        s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+        expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+        assert_eq!(node(&s, following), expected);
+    }
+}
+
+#[test]
+fn mesh_global_edit_moves_a_parent_when_one_nested_mesh_could_not_expand() {
+    let mut s = session();
+    let [(model, [mesh, ..]), (peer, [peer_mesh, ..])] = mesh_global_edit_nested_meshes(&mut s);
+    s.edit("Lock peer mesh", |d, _| {
+        d.node_mut(peer_mesh).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(node(&s, mesh).children().is_some());
+    assert!(matches!(node(&s, peer_mesh).kind, NodeKind::Mesh(_)));
+    s.edit("Unlock peer mesh", |d, _| {
+        d.node_mut(peer_mesh).unwrap().locked = false;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut expected = node(&s, peer);
+    sel(&mut s, &[model]);
+    s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+    expected.transform(craft_geom::Affine::translate((11.0, 7.0)), false);
+    assert_eq!(node(&s, peer), expected);
+}
+
+#[test]
+fn mesh_global_edit_moves_unselected_peer_art_alongside_a_directly_moved_child() {
+    for reverse in [false, true] {
+        let mut s = session();
+        let mut groups = mesh_global_edit_nested_groups(&mut s);
+        if reverse {
+            groups.reverse();
+        }
+        let [(model, [_, first, _]), (peer, [peer_mesh, peer_first, _])] = groups;
+        let mut expected = node(&s, peer);
+        let peer_piece = node(&s, peer_mesh).children().unwrap()[1].id;
+        let translation = craft_geom::Affine::translate((11.0, 7.0));
+        for (child, remove_sibling) in [(peer_piece, false), (peer_first, true), (peer_piece, false), (peer, false)] {
+            if remove_sibling {
+                sel(&mut s, &[first]);
+                s.execute("edit.clear", &json!({})).unwrap();
+            }
+            sel(&mut s, &[model, child]);
+            s.execute("object.move", &json!({"dx": 11, "dy": 7})).unwrap();
+            expected.transform(translation, false);
+            assert_eq!(node(&s, peer), expected);
+        }
+
+        let original_center = node(&s, model).geometric_bounds().unwrap().center();
+        let pinned = expected.children().unwrap()[1].clone();
+        sel(&mut s, &[model, peer_first]);
+        assert_eq!(s.execute("addon.arrange.offset", &json!({"gap": 15, "reverse": !reverse})).unwrap()["count"], 2);
+        let offset = node(&s, model).geometric_bounds().unwrap().center() - original_center;
+        assert!(offset.x.abs() > 0.0);
+        expected.transform(craft_geom::Affine::translate(offset), false);
+        expected.children_mut().unwrap()[1] = pinned;
+        assert_eq!(node(&s, peer), expected);
+    }
 }
 
 #[test]

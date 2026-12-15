@@ -3154,13 +3154,21 @@ appears in `skipped`. Later point edits reach peers with corresponding grids. A 
 or handle move uses the current grid frames and keeps the peer's colors and opacity. A singular or nonlinear transform
 ends that correspondence. Adding or removing a line makes that mesh's grid independent, even if later edits restore
 its dimensions. Whole-object transforms, including the move to the first cell in
-Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint. Affine transforms
-of expanded meshes act on each peer's visible, unlocked pieces in the Global Edit session that expanded them. Make Pixel
-Perfect also passes on changes to the group stroke width. A mesh peer keeps its own appearance when
-Expand Appearance bakes the model into an image. Paths that could not convert keep their own geometry after
+Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint after independent point edits.
+
+During the Global Edit session that expanded a mesh, its piece edits stay local. Group property changes still reach
+the corresponding expanded groups after their pieces are edited or deleted, or after a local opacity mask is added.
+Whole-group affine transforms act on each peer's own artwork, preserving hidden, locked, and directly placed descendants.
+In a group containing an expanded mesh, structural changes stay local. Later edits can still reach surviving children in
+matching slots, including inside a subgroup with a local deletion. Moving an ordinary nested subgroup with mismatched slots
+leaves the peer subgroup in place. Clipping paths and other outlines are compared in the group's placement before the edit.
+Point edits to live meshes inside groups still require grid correspondence.
+
+Make Pixel Perfect also passes on changes to the group stroke width. Live and expanded mesh peers keep their own appearance
+when Expand Appearance bakes the model into an image. Paths that could not convert keep their own geometry after
 the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
 
-`skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension, and paths or compound paths with
+`skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension including its label, and paths or compound paths with
 multiple drawable subpaths, an inconclusive dot check, or no outline a mesh can follow. It also lists distorted or linked
 images and images with unreadable pixels or unusable geometry. With `at`, it lists eligible paths, compound paths, and
 images beyond the point's tolerance.
@@ -3171,7 +3179,8 @@ Other object kinds are ignored. Each skipped entry has an `id` and a `reason`. F
 `` the path has no outline a gradient mesh can follow ``, and `` point is outside the object ``.
 `warning` gives the causes for requested skips and refused Global Edit peer conversions once each, joined by `; `.
 Distorted images share one cause with no object IDs. `skipped` lists only requested objects.
-If nothing converts, the command returns an error.
+If nothing converts, the command returns the first refusal in paint order as an error. If there was no refusal,
+it asks for a path, compound path, or embedded image.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -6373,8 +6382,9 @@ is given as it is, and resizing the outline in proportion never scales a match's
 matches are left as they are. A fill or stroke added or removed is added or removed on the matches whose fills and
 strokes lay in the same order; the others, and any other change to the list, take the whole list. In groups, an edit
 made to an object inside one of them (selected on its own) is given by the same rules to the object at its place in
-each of the others, whose hidden or locked objects are left as they are; when the group gains or loses objects, each
-other group takes its objects at that level, keeping its own ids in order. Whenever the document is put back (Undo,
+each of the others, whose hidden or locked objects are left as they are. When the group gains or loses objects, each
+other group takes its objects at that level, keeping its own ids in order. The notes for `object.mesh.create`
+describe how expanded meshes affect this behavior. Whenever the document is put back (Undo,
 Redo, a cancelled drag or scrub), the matches it no longer has leave the Global Edit, which ends when fewer than two
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
 nothing. Nothing of it is saved. Before Global Edit starts, while one object that `select.globalEdit` accepts is
