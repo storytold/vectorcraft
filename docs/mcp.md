@@ -12395,8 +12395,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pen and Curvature tools keep the path selected while drawing so the next click continues it. They restore the prior
   selection when the path is finished (Escape, Enter, closing it, choosing another tool, or, with the Pen, joining
   it to another path). A path they continue stays selected. The type tools keep new type selected while typing and
-  restore the prior selection when editing ends. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools
-  still select what they draw.
+  restore the prior selection when editing ends. If the selection is changed while the path is drawn or the type is
+  edited (another object, an anchor other than the last one the Pen placed, a segment, a guide or a Layers panel
+  target is picked), the prior selection is not restored. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
+  graph tools still select what they draw.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
   `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
   `path.freehand`, `brush.freehand`, `connector.create`, `shape.circleThroughPoints` and `shape.curvatureCircle` select
