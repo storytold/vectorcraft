@@ -1839,6 +1839,7 @@ fn clipboard_svg_keeps_a_millimeter_documents_size() {
 fn clipboard_svg_of_a_points_document_is_sized_in_points() {
     let mut s = session();
     let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
     copy(&mut s, &[r]);
     let svg = s.clipboard_svg().unwrap();
     // Bare numbers would read as CSS pixels, 75% of the size.
@@ -1859,6 +1860,7 @@ fn clipboard_svg_of_a_pixel_document_stays_one_pixel_per_point() {
     let mut s = session();
     s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
     let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
     copy(&mut s, &[r]);
     assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width"), (100.0, ""));
 }
