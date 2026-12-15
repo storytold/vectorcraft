@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use craft_geom::kurbo::{Line, PathSeg};
-use craft_geom::{Affine, BezPath, PathData, Point};
+use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 
 // The minimum tolerance for comparing screen coordinates, in cells.
 const TOLERANCE: f64 = 1e-8;
@@ -22,6 +22,7 @@ struct Side {
     start: f64,
     end: f64,
     tolerance: f64,
+    on_grid_line: bool,
 }
 
 impl Side {
@@ -59,40 +60,55 @@ fn ends(segment: PathSeg) -> (Point, Point) {
     }
 }
 
-/// A grid line and the directed interval of a straight edge along it.
-fn on_side(segment: PathSeg, grid: Affine, edge: usize) -> Option<((bool, i64), Side)> {
+/// Return the boolean sweep tolerance in document units for clipping `path` to `outline`.
+/// The tolerance is 64 times `f64::EPSILON` times the largest absolute coordinate of either path,
+/// with a minimum of 1e-6.
+/// The sweep moves an anchor by less than this tolerance when it levels nearby points.
+pub(super) fn clip_shift(outline: &BezPath, path: &PathData) -> f64 {
+    let reach = |r: Rect| r.x0.abs().max(r.x1.abs()).max(r.y0.abs()).max(r.y1.abs());
+    let magnitude = reach(outline.control_box()).max(path.control_bounds().map_or(0.0, reach));
+    (magnitude * f64::EPSILON * 64.0).max(1e-6)
+}
+
+/// A grid line and the directed interval of a straight edge along it. `slack` (in cells) is how far
+/// clipping may have moved the edge off its grid line.
+fn on_side(segment: PathSeg, grid: Affine, edge: usize, slack: f64) -> Option<((bool, i64), Side)> {
     let (start, end) = ends(segment);
     let (start, end) = (grid * start, grid * end);
     let magnitude = start.x.abs().max(start.y.abs()).max(end.x.abs()).max(end.y.abs());
     // Rotating back to the grid can lose precision from either coordinate.
-    let tolerance = (4.0 * f64::EPSILON * magnitude).clamp(TOLERANCE, 0.125);
-    let (vertical, fixed, from, to) = if (end.x - start.x).abs() <= tolerance {
-        (true, start.x, start.y, end.y)
+    let strict_tolerance = (4.0 * f64::EPSILON * magnitude).clamp(TOLERANCE, 0.125);
+    let tolerance = strict_tolerance.max(slack).min(0.125);
+    let (vertical, fixed_start, fixed_end, from, to) = if (end.x - start.x).abs() <= tolerance {
+        (true, start.x, end.x, start.y, end.y)
     } else if (end.y - start.y).abs() <= tolerance {
-        (false, start.y, start.x, end.x)
+        (false, start.y, end.y, start.x, end.x)
     } else {
         return None;
     };
-    let grid_line = fixed.round();
-    if (fixed - grid_line).abs() > tolerance || (to - from).abs() <= tolerance {
+    let grid_line = fixed_start.round();
+    let start_shift = (fixed_start - grid_line).abs();
+    let end_shift = (fixed_end - grid_line).abs();
+    if start_shift > tolerance || (slack > 0.0 && end_shift > tolerance) || (to - from).abs() <= tolerance {
         return None;
     }
-    let on_line = |p: Point| {
+    let on_line = |p: Point, tolerance: f64| {
         let p = grid * p;
         let (fixed, along) = if vertical { (p.x, p.y) } else { (p.y, p.x) };
         (fixed - grid_line).abs() <= tolerance && (from.min(to)..=from.max(to)).contains(&along)
     };
-    let straight = match segment {
+    let controls_on_line = |tolerance| match segment {
         PathSeg::Line(_) => true,
-        PathSeg::Quad(s) => on_line(s.p1),
-        PathSeg::Cubic(s) => on_line(s.p1) && on_line(s.p2),
+        PathSeg::Quad(s) => on_line(s.p1, tolerance),
+        PathSeg::Cubic(s) => on_line(s.p1, tolerance) && on_line(s.p2, tolerance),
     };
-    straight.then_some(((vertical, grid_line as i64), Side { edge, start: from, end: to, tolerance }))
+    let on_grid_line = start_shift <= strict_tolerance && end_shift <= strict_tolerance && controls_on_line(strict_tolerance);
+    controls_on_line(tolerance).then_some(((vertical, grid_line as i64), Side { edge, start: from, end: to, tolerance, on_grid_line }))
 }
 
 /// Compare each forward side with the reverse sides on the same grid line. A shorter side can
 /// cover part of a longer one, for example where clipping cuts one of the two cells.
-fn pair_sides(forward: &mut [Side], reverse: &mut [Side], mut pair: impl FnMut(Side, Side, f64, f64)) -> usize {
+fn pair_sides(forward: &mut [Side], reverse: &mut [Side], slack: f64, mut pair: impl FnMut(Side, Side, f64, f64)) -> usize {
     for sides in [&mut *forward, &mut *reverse] {
         sides.sort_unstable_by(|a, b| a.range().0.total_cmp(&b.range().0));
         // Adjacent cells partition each side. If clipping left overlapping contours
@@ -108,7 +124,7 @@ fn pair_sides(forward: &mut [Side], reverse: &mut [Side], mut pair: impl FnMut(S
         let (bl, bh) = b.range();
         let (lo, hi) = (al.max(bl), ah.min(bh));
         let tolerance = a.tolerance.max(b.tolerance);
-        if hi - lo > tolerance {
+        if hi - lo > tolerance && (slack == 0.0 || a.on_grid_line || b.on_grid_line) {
             pair(a, b, lo, hi);
         }
         i += usize::from(ah <= bh + tolerance);
@@ -118,9 +134,11 @@ fn pair_sides(forward: &mut [Side], reverse: &mut [Side], mut pair: impl FnMut(S
 }
 
 /// Remove opposite copies of a shared side and link their neighboring edges.
-/// Point-only contact never splices paths, so touching dots keep their own contours.
-pub(super) fn join(path: PathData, cell: f64, angle: f64) -> PathData {
+/// Point-only contact never splices paths, so touching dots keep their own contours. A side within
+/// `slack` (in document units, [`clip_shift`]) of a grid line can pair with a side on that line.
+pub(super) fn join(path: PathData, cell: f64, angle: f64, slack: f64) -> PathData {
     let grid = Affine::scale(cell.recip()) * Affine::rotate(-angle.to_radians());
+    let slack = slack / cell;
     let mut originals = Vec::new();
     let mut sides: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
     for contour in &path.subpaths {
@@ -130,7 +148,7 @@ pub(super) fn join(path: PathData, cell: f64, angle: f64) -> PathData {
             let segment = if contour.segment_is_line(i) { PathSeg::Line(Line::new(curve.p0, curve.p3)) } else { PathSeg::Cubic(curve) };
             let edge = originals.len();
             originals.push(Edge { segment, next: edge + 1, twin: NONE });
-            if let Some((line, side)) = on_side(segment, grid, edge) {
+            if let Some((line, side)) = on_side(segment, grid, edge, slack) {
                 let (forward, reverse) = sides.entry(line).or_default();
                 let target = if side.start < side.end { forward } else { reverse };
                 target.push(side);
@@ -144,7 +162,7 @@ pub(super) fn join(path: PathData, cell: f64, angle: f64) -> PathData {
     let mut cuts: Vec<Vec<Portion>> = vec![vec![]; originals.len()];
     let mut pair_count = 0;
     for (mut forward, mut reverse) in sides.into_values() {
-        pair_sides(&mut forward, &mut reverse, |a, b, lo, hi| {
+        pair_sides(&mut forward, &mut reverse, slack, |a, b, lo, hi| {
             cuts[a.edge].push(a.portion(lo, hi, pair_count));
             cuts[b.edge].push(b.portion(lo, hi, pair_count));
             pair_count += 1;
@@ -230,12 +248,31 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
 
     #[test]
+    fn shifted_sides_preserve_a_gap_across_the_grid_line() {
+        let a = shapes::rectangle(Rect::new(0.0, 0.0, 1.0 - 1.5e-6, 1.0));
+        let b = shapes::rectangle(Rect::new(1.0 + 1.5e-6, 0.0, 2.0, 1.0));
+        let path = PathData::new([a, b].into_iter().flat_map(|p| p.subpaths).collect());
+        let area = path.to_bezpath().area();
+        let joined = join(path, 1.0, 0.0, 2e-6);
+        assert_eq!(joined.subpaths.len(), 2);
+        assert!((joined.to_bezpath().area() - area).abs() < 1e-8);
+    }
+
+    #[test]
+    fn shifted_side_joins_a_side_on_the_grid_line() {
+        let a = shapes::rectangle(Rect::new(0.0, 0.0, 1.0 - 5e-7, 1.0));
+        let b = shapes::rectangle(Rect::new(1.0, 0.0, 2.0, 1.0));
+        let path = PathData::new([a, b].into_iter().flat_map(|p| p.subpaths).collect());
+        assert_eq!(join(path, 1.0, 0.0, 1e-6).subpaths.len(), 1);
+    }
+
+    #[test]
     fn partial_shared_side_leaves_the_exposed_edge() {
         let a = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
         let b = shapes::rectangle(Rect::new(1.0, 0.25, 2.0, 0.75));
         let path = PathData::new([a, b].into_iter().flat_map(|p| p.subpaths).collect());
         let area = path.to_bezpath().area();
-        let joined = join(path, 1.0, 0.0);
+        let joined = join(path, 1.0, 0.0, 0.0);
         assert_eq!(joined.subpaths.len(), 1);
         assert!((joined.to_bezpath().area() - area).abs() < 1e-8);
         let side_length = joined
@@ -267,24 +304,27 @@ mod tests {
         let path = PathData::new([a.clone(), b].into_iter().flat_map(|p| p.subpaths).collect());
         let local = Affine::translate(-origin.to_vec2());
         let area = path.transformed(local).to_bezpath().area();
-        let joined = join(path, cell, angle);
+        let joined = join(path, cell, angle, 0.0);
         assert_eq!(joined.subpaths.len(), 1);
         assert!((joined.transformed(local).to_bezpath().area() - area).abs() < 1e-8);
 
         let corner = square(i + 1.0, j + 1.0);
         let path = PathData::new([a, corner].into_iter().flat_map(|p| p.subpaths).collect());
-        assert_eq!(join(path, cell, angle).subpaths.len(), 2);
+        assert_eq!(join(path, cell, angle, 0.0).subpaths.len(), 2);
     }
 
     #[test]
     fn side_pairing_scans_dense_rows_once_after_sorting() {
         let width = 30_000;
-        let mut forward: Vec<_> =
-            (0..width).rev().map(|edge| Side { edge, start: edge as f64, end: edge as f64 + 0.75, tolerance: TOLERANCE }).collect();
-        let mut reverse: Vec<_> =
-            (0..width).map(|edge| Side { edge, start: edge as f64 + 0.5, end: edge as f64 + 0.25, tolerance: TOLERANCE }).collect();
+        let mut forward: Vec<_> = (0..width)
+            .rev()
+            .map(|edge| Side { edge, start: edge as f64, end: edge as f64 + 0.75, tolerance: TOLERANCE, on_grid_line: true })
+            .collect();
+        let mut reverse: Vec<_> = (0..width)
+            .map(|edge| Side { edge, start: edge as f64 + 0.5, end: edge as f64 + 0.25, tolerance: TOLERANCE, on_grid_line: true })
+            .collect();
         let mut paired = 0;
-        let comparisons = pair_sides(&mut forward, &mut reverse, |a, b, _, _| {
+        let comparisons = pair_sides(&mut forward, &mut reverse, 0.0, |a, b, _, _| {
             assert_eq!(a.edge, b.edge);
             paired += 1;
         });

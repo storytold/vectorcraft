@@ -1214,7 +1214,11 @@ impl Halftone {
             count += dots.len();
             let merge = |dots| {
                 let path = merged(dots, outline);
-                if self.shape.holes_on_corners() { seams::join(path, cell, sc.angle) } else { path }
+                if !self.shape.holes_on_corners() {
+                    return path;
+                }
+                let slack = outline.map_or(0.0, |(bp, _)| seams::clip_shift(bp, &path));
+                seams::join(path, cell, sc.angle, slack)
             };
             if self.mono && self.from_art {
                 let rot = Affine::rotate(sc.angle.to_radians());
@@ -2636,6 +2640,39 @@ mod tests {
                     let p = Point::new((f64::from(x) + 0.217) * cell / 4.0, (f64::from(y) + 0.731) * cell / 4.0);
                     assert_eq!(fill_contains(&before, FillRule::NonZero, p), fill_contains(&after, FillRule::NonZero, p), "{shape:?} at {p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_cells_join_their_untouched_neighbors() {
+        use craft_geom::kurbo::ParamCurve;
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
+            let h = spot_screen(shape, 0.0, true);
+            let cell = h.cell();
+            let b = Rect::new(-8.4 * cell, -6.5 * cell, 8.5 * cell, 6.9 * cell);
+            let samples = flat_art(b, 0.9, &h, |p| b.contains(p));
+            // A vertex on the left side just above the grid line between the clipped top row and
+            // the row under it: clipping levels that line's sides with the vertex.
+            let mut clip = BezPath::new();
+            clip.move_to((b.x0, b.y0));
+            clip.line_to((b.x1, b.y0));
+            clip.line_to((b.x1, b.y1));
+            clip.line_to((b.x0, b.y1));
+            clip.line_to((b.x0, -6.0 * cell - 5e-7));
+            clip.close_path();
+            let outline = (clip, FillRule::NonZero);
+            let screen = &h.screens()[0];
+            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline), false);
+            let before = merged(dots.into_iter().map(|d| d.0).collect(), Some(&outline)).to_bezpath();
+            let (layers, _) = h.layers(&samples, b, Some(&outline));
+            let after = layers[0].0.to_bezpath();
+            assert!((before.area() - after.area()).abs() < 1e-5 * cell * cell, "{shape:?} changed the ink area");
+            for segment in after.segments() {
+                let (p, q) = (segment.start(), segment.end());
+                let on_line = [p, q].iter().all(|p| (p.y / cell + 6.0).abs() < 1e-5);
+                let middle = p.midpoint(q).x / cell;
+                assert!(!on_line || p.distance(q) < 1e-6 * cell || !(-7.0..7.0).contains(&middle), "{shape:?} kept a seam at {segment:?}");
             }
         }
     }
