@@ -247,8 +247,18 @@ fn ppd_first_confirmation_normalizes_the_held_size_and_level() {
     pump(&mut app);
     set(&mut app, "ppd.pageSize", json!("Legal"));
     set(&mut app, "ppd.path", json!(path));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "changing the PPD while confirming requires review of the new preview");
+    assert!(picker.requests().is_empty(), "the save picker waits for confirmation of the updated preview");
+    assert!(written.borrow().is_empty());
+    let normalized = fields(&app);
+    assert_eq!(normalized["ppd.pageSize"], "Letter");
+    assert_eq!(normalized["graphics.postscript"], "2");
+
     print_to(&mut app, &picker, "/tmp/held.ps");
     assert!(!is_open(&app));
+    assert_eq!(written.borrow().len(), 1);
     let ps = text(&written.borrow()[0].1);
     assert!(ps.contains("%%LanguageLevel: 2"));
     assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["ppd"]["pageSize"], "Letter");

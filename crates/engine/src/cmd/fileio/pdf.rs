@@ -526,6 +526,7 @@ pub fn encode(cmd: &str, doc: &Document, p: &Value) -> Result<(Vec<u8>, Vec<Note
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
