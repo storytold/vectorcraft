@@ -206,7 +206,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
+            section(
+                "Saving",
+                &[
+                    "backgroundSave",
+                    "backgroundExport",
+                    "exportForScreensExtended",
+                    "useCompression",
+                    "hostSaveInPlace",
+                    "saveToFileAutomatically",
+                    "saveToFileInterval",
+                ],
+            ),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
@@ -237,6 +248,8 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("autosaveInterval", "autosave"),
     ("recoveryFolder", "autosave"),
     ("recoveryOffForComplex", "autosave"),
+    ("saveToFileAutomatically", "autosave"),
+    ("saveToFileInterval", "autosave"),
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("renderThreads", "CPU cores"),
