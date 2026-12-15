@@ -666,6 +666,8 @@ fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
         "a.vcperspective",
         "a.vcexportpresets",
         "a.wasm",
+        "a.js",
+        "a.mjs",
         "a.jsx",
         "a.jsxinc",
         "a.jsxbin",

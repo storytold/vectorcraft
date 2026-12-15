@@ -3,8 +3,8 @@
 //! outside the document, the menu commands it runs, the document-model members it uses, its
 //! directives and includes, and its problems, in the framework's hosted report with its Copy and OK.
 //! `ui.checkScript {path? | data? | dataBase64?, name?}` opens it; a path also checks the files
-//! the script's `#include` lines name. Without a file it asks for one, and File › Open of a `.jsx`,
-//! `.jsxinc` or `.jsxbin` file opens it too.
+//! the script's `#include` lines name. Without a file it asks for one. File › Open also shows the
+//! report for `.js`, `.mjs`, `.jsx`, `.jsxinc` and `.jsxbin` files.
 
 use craft::theme::variant::Tone;
 use craft::ui::patterns::form_dialogs::{HostedReport, ReportGroup, ReportNote};
@@ -16,8 +16,8 @@ use crate::file_asks::{self, Owner};
 use craft::host::PickRequest;
 
 /// `ui.checkScript`: check the script at `path` (and the files it includes) or given as `data` or
-/// `dataBase64`, and show the report; without any of them, ask for a `.jsx`, `.jsxinc` or `.jsxbin`
-/// file and show the report when it is picked.
+/// `dataBase64`, and show the report; without any of them, ask for a script. The picker offers
+/// `.js`, `.mjs`, `.jsx`, `.jsxinc` and `.jsxbin` files.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if ["path", "data", "dataBase64"].iter().any(|k| p.get(k).is_some()) {
         return check(app, p);

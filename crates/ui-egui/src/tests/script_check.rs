@@ -100,6 +100,8 @@ fn each_kind_of_file_draws_its_verdict() {
         ("a.jsx", b"import a from 'a';\n".as_slice(), "module"),
         ("a.jsx", b"\0\0\0".as_slice(), "notText"),
         ("a.jsx", b"".as_slice(), "script"),
+        ("a.js", b"var color = 1;\n".as_slice(), "script"),
+        ("a.MJS", b"export default 1;\n".as_slice(), "module"),
     ] {
         let mut app = app();
         io::open_bytes(&mut app, name, bytes, None).unwrap();
@@ -149,7 +151,7 @@ fn file_open_of_a_script_checks_it_with_what_it_includes() {
     assert_eq!(requests.len(), 1);
     let filters: Vec<(&str, Vec<&str>)> =
         requests[0].filters.iter().map(|f| (f.name.as_str(), f.extensions.iter().map(String::as_str).collect())).collect();
-    assert_eq!(filters, [("Scripts", vec!["jsx", "jsxinc", "jsxbin"])]);
+    assert_eq!(filters, [("Scripts", vec!["js", "mjs", "jsx", "jsxinc", "jsxbin"])]);
     picker.answer(&[&path]);
     let ctx = window(&app);
     poll(&mut app, &ctx);
