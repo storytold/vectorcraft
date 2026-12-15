@@ -64,10 +64,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.",
     ),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
-    (
-        "escapeDeselects",
-        "Escape without modifier keys deselects everything when no tool, drag, mode or full screen mode is using it. A rotated view uses it only with the Rotate View tool.",
-    ),
+    ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),

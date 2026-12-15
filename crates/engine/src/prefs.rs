@@ -137,8 +137,7 @@ pub struct Prefs {
     /// Shortcut Delay, 0.2 to 1.0). VectorCraft's own default, 0.35.
     pub key_hold_delay: f64,
     /// Escape Deselects (VectorCraft's own, off by default): a plain Escape that has nothing else
-    /// to end (a tool's edit, a drag, a mode, a rotated view with the Rotate View tool or a full
-    /// screen mode) deselects.
+    /// to end (a tool's edit, a drag, a mode, a rotated view or a full screen mode) deselects.
     pub escape_deselects: bool,
     /// With View › Show Bounding Box on, the bounding box stays visible while a drag moves the
     /// selection, and the shape tools that show it draw it around the shape being drawn. Off (the

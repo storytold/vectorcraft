@@ -175,7 +175,7 @@ fn pattern_edit_and_global_edit_take_escape_before_full_screen() {
 }
 
 #[test]
-fn escape_exits_full_screen_and_keeps_the_rotation_with_selection_tool() {
+fn escape_exits_full_screen_then_resets_the_rotation_with_selection_tool() {
     for mode in [1, 2] {
         let ctx = crate::testing::ui_context();
         let mut app = in_screen_mode(&ctx, mode);
@@ -184,7 +184,7 @@ fn escape_exits_full_screen_and_keeps_the_rotation_with_selection_tool() {
         assert_eq!(app.ui.screen_mode, 0, "first Escape in mode {mode}");
         assert_eq!(app.view().unwrap().rotation, 30.0);
         frame(&mut app, &ctx, escape());
-        assert_eq!(app.view().unwrap().rotation, 30.0, "the next Escape after mode {mode}");
+        assert_eq!(app.view().unwrap().rotation, 0.0, "the next Escape after mode {mode}");
     }
 }
 
