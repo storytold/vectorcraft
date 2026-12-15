@@ -11063,9 +11063,10 @@ turn apart. Any other `anchors` value is an error (`` `anchors` must be one of s
 is drawn.
 
 The Circle tool draws with this command. Its toolbar button comes right after the Ellipse tool in the Basic toolbar
-and after the group that holds the Ellipse tool in the Advanced toolbar. A drag from one point to another, or a click on each, draws the circle with the two points as the ends of a diameter. A click on a first point,
-then a press on a second point dragged to a third, draws the circle through the three. Shift keeps the second point at
-45° steps from the first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
+and after the group that holds the Ellipse tool in the Advanced toolbar. A drag from one point to another, or a click
+on each, draws the circle with the two points as the ends of a diameter. A click on a first point, then a press on a
+second point dragged to a third, draws the circle through the three. Shift keeps the second point at 45° steps from the
+first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
 to the nearest tick of the rulers at the current zoom, in the General unit (every 5 pt at 100% in points); the three
 points of a circle through three are not rounded. Each point snaps to Smart Guides. Until
 the release, the tool shows the circle as a dashed outline (solid once it is more than 50,000 screen points around)

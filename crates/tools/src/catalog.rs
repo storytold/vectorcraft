@@ -256,6 +256,7 @@ mod tests {
         assert!(is_selection_tool("groupSelection") && !is_selection_tool("pen"));
         assert!(edits_anchors("pen") && !edits_anchors("rectangle"));
     }
+
     #[test]
     fn descriptions_belong_to_tools() {
         for (i, (id, text)) in DESCRIPTIONS.iter().enumerate() {

@@ -160,6 +160,8 @@ fn slot_led_by<'a>(cats: &'a [ToolbarCategory], first: &str) -> Option<&'a [Stri
 /// in every layout and in the list of strips hidden with Tools when either mode split the old
 /// group, Ellipse leads no multi-tool slot in either mode, and Circle leads a multi-tool slot
 /// in at least one mode. Use each mode's upgraded edits or its shipped toolbar if it has no edits.
+/// A layout that already has the Circle strip open keeps it, and the Ellipse entry leaves the
+/// hidden list instead. `split` is what [`sanitize`] returned, Basic first.
 pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]) {
     if !split.contains(&true) {
         return;
@@ -227,7 +229,8 @@ fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
 
 /// Bring older layouts up to date ([`upgrade`]), then keep known tools, each once, and known
 /// category names (a hand-edited preferences file). Return whether the upgrade split an
-/// Ellipse-led group in each mode, Basic first and Advanced second.
+/// Ellipse-led group in each mode, Basic first and Advanced second. Older Basic preferences without
+/// saved edits count as split: the shipped Basic toolbar held the Circle tool in the Ellipse group.
 pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
     let split = [(false, edits.basic.as_deref()), (true, edits.advanced.as_deref())].map(|(advanced, cats)| {
         // In version 0, shipped Basic grouped Circle under Ellipse and shipped Advanced grouped it under Rectangle.
