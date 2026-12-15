@@ -174,12 +174,12 @@ fn half_stroked_box(content: &[Arc<Node>]) -> Option<Rect> {
     fn walk(n: &Arc<Node>, acc: Option<Rect>, blank: bool) -> Option<Rect> {
         let one = std::slice::from_ref(n);
         match &n.kind {
-            NodeKind::Text(t) => {
+            NodeKind::Text(_) => {
                 let Some((_, ink)) = envelope_content_boxes_with(one, Affine::IDENTITY, blank) else { return acc };
                 // The characters' own strokes as the type's bounds with strokes measure them (they
                 // have no miter allowance there, and a transform that stretches the type stretches
                 // them on each axis), and the strokes of its appearance along a side.
-                let (chars, own) = (t.char_stroke_outsets(), along(&n.appearance));
+                let (chars, own) = (n.char_stroke_outsets(), along(&n.appearance));
                 craft_geom::union_opt(acc, Some(grown_xy(ink, chars.x.max(own), chars.y.max(own))))
             }
             NodeKind::Group { children, clip: false } => {

@@ -365,7 +365,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
-        let key = format!("{name}|{:?}", m.as_coeffs());
+        let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
         if let Some(id) = self.patterns.get(&key) {
             return Some(id.clone());
         }
