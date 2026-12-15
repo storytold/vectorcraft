@@ -391,7 +391,7 @@ impl TextObject {
     }
     /// The horizontal and vertical visual margins of the character strokes. The transform maps
     /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
-    pub(crate) fn char_stroke_outsets(&self) -> Vec2 {
+    pub fn char_stroke_outsets(&self) -> Vec2 {
         let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
