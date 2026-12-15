@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
-use vectorcraft_doc::appearance::SharedStack;
+use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
 use vectorcraft_render::effects;
 
 use super::appearance::{
-    ItemTarget, aligned, appearance_targets, design_reference, edit_targets, index_param, item_indices, item_target, item_target_at, reference_of,
-    with_reference,
+    ItemTarget, aligned, aligned_effect_reference, appearance_targets, design_reference, edit_targets, index_param, item_indices, item_target,
+    item_target_at, reference_of, with_reference,
 };
 use super::expand::has_seeded;
 use super::rasterfx;
@@ -80,7 +80,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Effect Options",
             [],
             None,
-            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
+            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
             has_doc,
             set_params
         ),
@@ -309,51 +309,128 @@ fn effect_reply(ids: &[NodeId], anchor: usize, item: Option<usize>, index: Optio
     json!({ "ids": ids, "index": index, "item": item })
 }
 
-/// Each target of an effect edit aimed at `item` and effect `index` (`None` to append): the object, the item whose
-/// effects it edits (`None`: the object's own) and the effect's index there. With `aligned` (see
-/// [`ItemTarget::per_target`]) `item` and `index` are those of one target ([`ItemTarget::effect_anchor`]), and each other
-/// target edits its equal item, or its equal object-level effect, each target matched on its own whatever
-/// the other targets have; in a target without them, `item` and `index` stand for themselves. When that object
-/// is the art of a graph design in a series ([`design_reference`]), which is left out, they are rows of its stack,
-/// and a target without them is left out.
-pub(crate) fn effect_targets(
+/// An object's resolved effect position: the object, the appearance row (None for object
+/// effects), and the position in that list.
+type EffectTarget = (NodeId, Option<usize>, usize);
+
+pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
+    Ok(resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?
+        .into_iter()
+        .filter_map(|t| Some((t.id, t.item, *t.indices.first()?)))
+        .collect())
+}
+
+struct EffectTargetList {
+    id: NodeId,
+    item: Option<usize>,
+    indices: Vec<usize>,
+}
+
+/// Resolve each object's row and its effect alignment once. An empty request resolves the list
+/// for appending. An explicit aligned row must match, while an active row may use the same index.
+/// A multi-index edit passes the error to use if any index has no target.
+fn resolve_effect_targets(
     s: &Session,
     p: &Value,
     item: ItemTarget,
-    index: Option<usize>,
+    indices: &[usize],
     cmd: &str,
-) -> Result<Vec<(NodeId, Option<usize>, usize)>> {
-    let roots = edit_targets(s, p, cmd)?;
-    let of = if index.is_some() { aligned_effect_reference(s, p, &roots, item, cmd)? } else { reference_of(s, p, &roots, item, cmd)? };
+    missing: Option<&str>,
+) -> Result<Vec<EffectTargetList>> {
+    let mut roots = edit_targets(s, p, cmd)?;
+    if missing.is_some() {
+        let mut seen = HashSet::new();
+        roots.retain(|id| seen.insert(*id));
+    }
+    let append = indices.is_empty();
+    let of = if append { reference_of(s, p, &roots, item, cmd)? } else { aligned_effect_reference(s, p, &roots, item, cmd)? };
     let d = &s.doc()?.doc;
     let anchor = of.or_else(|| roots.get(item.effect_anchor(s, p, &roots)).copied()).and_then(|id| d.node(id));
-    let anchor_level = anchor.map(|a| item.effects_item(&a.appearance, cmd)).transpose()?.flatten();
+    let anchor_level = anchor.map(|a| item.effect_anchor_item(&a.appearance, cmd)).transpose()?.flatten();
     let aligned = aligned(p, cmd)?;
-    if aligned && let Some(index) = index {
-        check_effect_index(anchor, anchor_level, index, cmd)?;
+    if aligned {
+        for &index in indices {
+            check_effect_index(anchor, anchor_level, index, cmd)?;
+        }
     }
-    let per = item.per_target_of(s, of, &roots);
+    let requested = if append { &[0][..] } else { indices };
+    let mut covered = vec![false; requested.len()];
     let mut out = Vec::with_capacity(roots.len());
-    for (id, item) in roots.iter().zip(per) {
+    let positional =
+        if of.is_none() && cmd == "effect.setParams" && (anchor_level.is_none() || item.captured_active()) { indices.first().copied() } else { None };
+    for (id, item) in roots.iter().zip(item.each_target_of(s, of, &roots)) {
         let (Some(item), Some(n)) = (item, d.node(*id)) else { continue };
         let at = item.effects_item(&n.appearance, cmd)?;
-        // An object-level effect this target shares with the first is where it is in this target.
-        let index = match (anchor.filter(|_| aligned), index, at, anchor_level) {
-            (Some(f), Some(index), None, None) => match SharedStack::of(&[&*f.appearance, &*n.appearance]).effect_in(index, 1) {
-                Some(i) => i,
-                None if of.is_some() => continue,
-                None => index,
-            },
-            _ => index.unwrap_or_default(),
-        };
-        out.push((*id, at, index));
+        let matches =
+            anchor.filter(|f| aligned && !append && f.id != *id).and_then(|first| effect_index_mapping(first, anchor_level, n, at, positional));
+        let mut first_match = None;
+        let mut positions = Vec::new();
+        for (pos, (&index, covered)) in requested.iter().zip(&mut covered).enumerate() {
+            let mapped = matches.as_ref().map_or(Some(index), |map| map.get(index).copied().flatten());
+            if let Some(index) = mapped {
+                first_match.get_or_insert(pos);
+                *covered = true;
+                positions.push(index);
+            }
+        }
+        if let Some(first) = first_match {
+            out.push((first, EffectTargetList { id: *id, item: at, indices: positions }));
+        }
     }
-    Ok(out)
+    if let Some(none) = missing
+        && covered.contains(&false)
+    {
+        return Err(EngineError::Other(none.into()));
+    }
+    // Preserve reply order: first by the requested effect each object matches, then by root order.
+    out.sort_by_key(|(first, _)| *first);
+    Ok(out.into_iter().map(|(_, target)| target).collect())
 }
 
-/// Resolve the aligned reference for an effect index, including the index of a newly appended effect.
-fn aligned_effect_reference(s: &Session, p: &Value, ids: &[NodeId], item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
-    if item == ItemTarget::Top { design_reference(s, p, ids, cmd) } else { reference_of(s, p, ids, item, cmd) }
+#[cfg(test)]
+thread_local! {
+    static EFFECT_LISTS_MATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn effect_lists_matched() -> u64 {
+    EFFECT_LISTS_MATCHED.get()
+}
+
+/// Match effects in stacking order within the resolved lists. None means the lists use the
+/// same indices because the rows already match. An empty mapping shares no effects.
+fn effect_index_mapping(
+    first: &Node,
+    first_at: Option<usize>,
+    other: &Node,
+    other_at: Option<usize>,
+    positional: Option<usize>,
+) -> Option<Vec<Option<usize>>> {
+    match (first_at, other_at) {
+        (Some(a), Some(b)) if first.appearance.items.get(a) == other.appearance.items.get(b) => return None,
+        (Some(_), None) | (None, Some(_)) => return Some(vec![]),
+        _ => {}
+    }
+    let (Some(first), Some(other)) = (first.appearance.effects_at(first_at), other.appearance.effects_at(other_at)) else {
+        return Some(vec![]);
+    };
+    if first.len() > MAX_ALIGNED || other.len() > MAX_ALIGNED {
+        return Some(vec![]);
+    }
+    #[cfg(test)]
+    EFFECT_LISTS_MATCHED.set(EFFECT_LISTS_MATCHED.get() + 1);
+    let mut matches = align(first, other, PartialEq::eq);
+    // A same-index ID match for a parameter edit must fit between the exact matches.
+    if let Some(index) = positional
+        && first.get(index).zip(other.get(index)).is_some_and(|(a, b)| a.id == b.id)
+        && let Some((before, [at, after @ ..])) = matches.split_at_mut_checked(index)
+        && at.is_none()
+        && before.iter().flatten().next_back().is_none_or(|&at| at < index)
+        && after.iter().flatten().next().is_none_or(|&at| index < at)
+    {
+        *at = Some(index);
+    }
+    Some(matches)
 }
 
 fn check_effect_index(anchor: Option<&Node>, at: Option<usize>, index: usize, cmd: &str) -> Result<()> {
@@ -424,32 +501,14 @@ fn edit_effects_at(
             return Err(EngineError::Other(none.into()));
         }
     }
-    // Each target's list and the positions in it, in the order the targets first come up.
-    let mut targets: Vec<(NodeId, Option<usize>, Vec<usize>)> = vec![];
-    for &index in indices {
-        let found = effect_targets(s, p, item, Some(index), cmd)?;
-        // An aligned effect of a design's art that no other object has is refused, as it is given alone.
-        if found.is_empty() {
-            return Err(EngineError::Other(none.into()));
-        }
-        for (id, at, i) in found {
-            match targets.iter_mut().find(|t| t.0 == id && t.1 == at) {
-                Some(t) => t.2.push(i),
-                None => targets.push((id, at, vec![i])),
-            }
-        }
-    }
-    for t in &mut targets {
-        t.2.sort_unstable();
-        t.2.dedup();
-    }
+    let targets = resolve_effect_targets(s, p, item, indices, cmd, Some(none))?;
     s.edit(label, |d, _| {
         let mut done = vec![];
-        for (id, at, idx) in &targets {
-            let Some(n) = d.node_mut(*id) else { continue };
-            if n.appearance.effects_mut(*at).is_some_and(|fx| f(fx, idx)) {
+        for target in &targets {
+            let Some(n) = d.node_mut(target.id) else { continue };
+            if n.appearance.effects_mut(target.item).is_some_and(|fx| f(fx, &target.indices)) {
                 check_revolve_count(n, cmd)?;
-                done.push(*id);
+                done.push(target.id);
             }
         }
         if done.is_empty() {
@@ -869,8 +928,7 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(C, "preset must be standard, diffuse, topLeft or right"))?;
     let index = index_param(p, "index", C)?;
     let item = item_target(s, p, C)?;
-    // Validate the whole selection before changing any object. An unrelated effect or
-    // a missing index must not leave just some objects with a new lighting rig.
+    // Validate every resolved target before changing any object's lighting rig.
     for (id, slot, index) in effect_targets(s, p, item, Some(index), C)? {
         let n = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(slot).and_then(|fx| fx.get(index));

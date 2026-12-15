@@ -119,7 +119,7 @@ pub fn proxy_specs() -> Vec<CommandSpec> {
             "Invert",
             [],
             None,
-            "{stroke?: bool (default: the active proxy), ids?|id?, defaultsOnly?: bool, item?: appearance item index|null, aligned?: bool (as paint.setFill), target?: \"object\"|\"contents\"} invert the active proxy's colours of the selection (or ids; groups recolour their contents and, except with target \"contents\", their own fills and strokes; a compound path's member stands for its compound path; a Live Paint group recolors its faces' fills or its edges' strokes) keeping each colour's model, as edit.colors.invert does; the Appearance panel's active fill/stroke item (appearance.setActiveItem) is inverted instead when it is of that kind and no ids are given; with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's solid color changes for this instance only, and a gradient or pattern, or type whose characters differ in color, is refused; with nothing selected, or while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, invert the default. On a path directly in a graph series, the graph also stores the new color of the topmost visible fill or stroke, and on a graph label the new color of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md); no undo step when no color changes → {changed}",
+            "{stroke?: bool (default: the active proxy), ids?|id?, defaultsOnly?: bool, item?: appearance item index|null, aligned?: bool (as paint.setFill), target?: \"object\"|\"contents\"} invert the active proxy's colours of the selection (or ids; groups recolour their contents and, except with target \"contents\", their own fills and strokes; a compound member uses its own stack for a Contents edit and its compound's stack otherwise; a Live Paint group recolors its faces' fills or its edges' strokes) keeping each colour's model, as edit.colors.invert does; the Appearance panel's active fill/stroke item (appearance.setActiveItem) is inverted instead when it is of that kind and no ids are given; with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's solid color changes for this instance only, and a gradient or pattern, or type whose characters differ in color, is refused; with nothing selected, or while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given, or `defaultsOnly: true` is given, invert the default. On a path directly in a graph series, the graph also stores the new color of the topmost visible fill or stroke, and on a graph label the new color of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md); no undo step when no color changes → {changed}",
             has_doc,
             |s, p| proxy_recolor(s, p, "paint.invert", "Invert", &super::colorcmds::invert)
         ),
@@ -2321,13 +2321,18 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         }
         return Ok(json!({ "changed": changed }));
     }
+    let contents = super::appearance::targets_contents(p)?;
     let ids = match super::given_objects(s, p, cmd)? {
         Some(ids) => ids,
+        None if contents => super::appearance::appearance_roots(s, p, false)?,
         None => super::edit::selected_roots(s)?,
     };
     // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
     let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
+        if contents && s.doc()?.selection.target.is_some() {
+            return Ok(json!({ "changed": 0 }));
+        }
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
         let shown = def.clone();
@@ -2339,7 +2344,6 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     // no row for) is still an error.
     let targets = super::appearance::drop_design_art_rows(s, item.targets_for(s, p, !stroke)?, item, !stroke, cmd)?;
     let of = super::appearance::reference_of(s, p, &targets, item, cmd)?;
-    let contents = super::appearance::targets_contents(p)?;
     let ids = super::appearance::drop_design_art(&s.doc()?.doc, ids);
     // Only design art was given or selected: nothing changes, the defaults and remembered colors included.
     if ids.is_empty() {
@@ -2367,15 +2371,11 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         }
         // The proxy recolors its paints, including a colorized image's fill, without changing image pixels or pattern tiles.
         // A given group's own fills and strokes change with the objects inside it, except with `target: "contents"`; other
-        // objects change as their paint targets do (a compound path's member stands for the compound path). Design art
-        // inside a given graph or series group is left out.
+        // objects change as their paint targets do. An explicit Contents edit keeps the member's own stack.
+        // Design art inside a given graph or series group is left out.
         ItemTarget::Top => {
-            let mut roots = vec![];
-            for id in &ids {
-                if contents {
-                    roots.extend(super::contents_targets(s, &[*id])?);
-                    continue;
-                }
+            let mut roots = if contents { targets } else { vec![] };
+            for id in ids.iter().filter(|_| !contents) {
                 let d = &s.doc()?.doc;
                 let Some(n) = d.node(*id).map(|n| appearance_owner(d, n)) else { continue };
                 let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
@@ -2419,15 +2419,15 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
             // As the proxy shows a group: its own fill or stroke when the edit changed it, else the first object inside it
             // that is not design art (which keeps its paint). The first object given that has either shows it.
             let d = &s.doc()?.doc;
-            let mut shown_at = None;
-            for id in &ids {
+            let mut shown_at = if contents { roots.first().map(|id| (*id, None)) } else { None };
+            for id in ids.iter().filter(|_| !contents) {
                 if let Some(was) = own_before.get(id)
                     && own(d, *id).as_ref() != Some(was)
                 {
                     shown_at = Some((*id, None));
                     break;
                 }
-                let leaves = if contents { super::contents_targets(s, &[*id])? } else { leaf_targets(s, &[*id])? };
+                let leaves = leaf_targets(s, &[*id])?;
                 let leaves = leaves.into_iter().filter(|leaf| !parts_skipped.contains(leaf)).collect();
                 if let Some(leaf) = super::appearance::drop_design_art(d, leaves).first() {
                     shown_at = Some((*leaf, None));

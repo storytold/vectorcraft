@@ -1572,10 +1572,16 @@ design art is selected or given), `threeD.mapGraphic`,
 `paint.editGradient`, `paint.swap`, `paint.default`, `paint.invert`, `paint.complement` and `stroke.set` also leave
 the paint and stroke weight for new art and the remembered colors as they are. When the first selected object is design art, the commands
 do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
-`ids`, or without `ids` of the first selected object (for a member of a compound path or compound shape, the compound),
+`ids`, the object named by `id`, or the first selected object (for a compound member, the compound),
 which the Appearance panel lists, wherever that object paints. When the listed object only contains targets, as with
 `target: "contents"`, they are those of the first target in it. Without `ids` or `id`, an aligned edit is an error if
-the listed object neither is nor contains a target. An aligned effect index absent from the reference list is an error.
+the listed object neither is nor contains a target. Explicit aligned rows apply only to matching rows on other targets.
+An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
+other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
+but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
+For `effect.setParams` on object-level effects, a target can also use the same index when it holds the same effect ID
+and that position fits between the exact matches. Graph design references still require equal effects.
+An aligned effect index absent from the reference list is an error.
 When that object is design art, they are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
 `transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
 move or remove an effect, `paint.setFill`, `paint.setStroke`, `paint.invert`, `paint.complement`, `paint.lastColor` and
@@ -6292,14 +6298,15 @@ leaves the selection empty. A selected object that is hidden or locked, inside a
 template layer, on a locked artboard while nothing is isolated, or outside the isolated group is passed over. New art,
 such as a symbol instance just placed, is not passed over for being on a locked artboard while it stays selected. When
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
-the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null,
-else the object's first effect, else its topmost fill. While type paths are selected, an item is one of the first type
+the fill or stroke at appearance item `item`. Omit `item` to use the Appearance panel's active item,
+or the object's first effect or topmost fill if no row is active. While type paths are selected, an item is one of the first type
 path's own fills and strokes. In isolation within a compound path, the active item is compared with the appearance
 that draws each member. An explicit `item` and the fallback effect or fill use the members' own stacks.
 In isolation within a compound shape, including a group inside it, both the active item and an explicit `item` use the
 compound shape's stack and match against the appearance that draws each member. A compound path isolated inside a
-compound shape follows the compound path rule for an explicit `item`. An `item` value that is not a whole number of 0
-or more fails with "`item` must be a whole number" and leaves the selection as it was.
+compound shape follows the compound path rule for an explicit `item`. In a direct call, `item` must be a nonnegative
+whole number if given. An explicit null or another invalid value returns "`item` must be a whole number" and leaves
+the selection as it was.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
@@ -8278,8 +8285,8 @@ without Alt the style moves (`graphicStyle.move`). The art of a column or marker
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
-style the Appearance panel's object is linked to. `select.same.graphicStyle` selects an object's fellow users.
-In isolation within a compound shape, members match by the graphic style that draws them.
+style the Appearance panel's object is linked to. `select.same.graphicStyle` selects objects that use the same style.
+Compound members match by the style that draws them, including in isolation within a compound shape.
 In isolation within a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
@@ -8314,7 +8321,12 @@ visible again. In remote mode, `effect.dialog {effect, index, item}` opens an ap
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
-Effect dialogs use the targeted object, group, or layer shown in Appearance. Dialogs with Map Art require a
+Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
+standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row
+or falls back to the same row index. The edit uses the matching effect there, or the same effect ID
+at the original index if it fits between exact matches. The captured edit uses `effect.setParams` with named
+targets, `aligned: true`, and `itemFallback: true`.
+Dialogs with Map Art require a
 selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
 on OK. Cancel restores the original artwork.
@@ -9100,7 +9112,8 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups and layers. In a Live Paint group those are its faces and edges, not its hidden source paths.
+groups and layers. A directly selected or named compound member keeps its own stack for a Contents edit.
+In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A
 fill or stroke command with an `item` and `target: "contents"` (such as `paint.setFill`, `stroke.set`,
@@ -9116,6 +9129,7 @@ shows for the current selection. For example, selecting a member of a compound s
 and double-clicking its Contents row selects the compound's members. In isolation mode, if the displayed object
 contains the isolated object, `displayed: true` selects the isolated object's members instead.
 `displayed` defaults to `false`, must be a boolean, and cannot accompany `ids`, `id` or `target: "contents"`.
+If none of the members can be selected, the command returns an error and preserves the selection.
 SVG and PDF export bake a group's own fills, strokes and geometry effects into paths; its raster effects stay a
 filter on the whole group in SVG and become an image of the whole group in PDF.
 A geometry effect on one of type's own fills or strokes (`effect.apply` with `item`) reshapes the whole outline that

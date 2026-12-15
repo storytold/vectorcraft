@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{ids?|id?, target?: \"object\"|\"contents\", displayed?: bool (default false; cannot accompany `ids`, `id` or `target: \"contents\"`)} \
              select the members of the selected groups and layers (or `ids`). With `displayed: true`, select the members of the objects whose \
-             stacks the Appearance panel shows, scoped to isolation, as when double-clicking its Contents row. Errors when none has members → {ids}",
+             stacks the Appearance panel shows, scoped to isolation, as when double-clicking its Contents row. Errors if no member can be selected → {ids}",
             has_doc,
             target_contents
         ),
@@ -191,34 +191,41 @@ pub(crate) fn selected_appearance_owner<'a>(st: &'a crate::DocState, node: &'a N
     if st.selection.target == Some(node.id) { node } else { super::appearance_owner(&st.doc, node) }
 }
 
-/// The corresponding row in another stack, falling back to the same index as paint edits do.
+/// The corresponding row in another stack, with the same-index fallback used for implicit active rows.
 pub(super) fn aligned_row(first: &Appearance, other: &Appearance, index: usize) -> usize {
     if std::ptr::eq(first, other) { index } else { shared_stack(first, other).item_in(index, 1).unwrap_or(index) }
 }
 
 impl Session {
-    /// The method returns explicit target parameters and the selected appearance effect list.
+    /// Whether the selected object whose stack the panel displays can anchor aligned row edits.
+    pub fn can_edit_aligned_appearance_rows(&self) -> bool {
+        const C: &str = "appearance.setItem";
+        let params = json!({"aligned": true});
+        row_targets(self, &params, C).is_ok_and(|ids| !ids.is_empty() && design_reference(self, &params, &ids, C).is_ok())
+    }
+
+    /// Capture the effect list and target parameters for an edit, including the active row's fallback.
     pub fn appearance_effect_target(&self, params: &Value) -> Option<(Value, &[vectorcraft_doc::Effect])> {
-        let mut ids = drop_design_art(&self.active()?.doc, appearance_targets(self, params).ok()?);
-        let item = item_target(self, params, "effect.apply").ok()?;
+        const C: &str = "effect.setParams";
+        let mut ids = edit_targets(self, params, C).ok()?;
+        let item = item_target(self, params, C).ok()?;
         let anchor = item.effect_anchor(self, params, &ids);
-        // Aligned effects given with a graph design's art first are effects of the art's stack, which stays first; the
-        // Appearance panel's active row is a row of the first selected object's.
-        let of = match item {
-            ItemTarget::Item { explicit: false, .. } => None,
-            _ => design_reference(self, params, &ids, "effect.apply").ok()?,
-        };
+        let of = aligned_effect_reference(self, params, &ids, item, C).ok()?;
         let own = *ids.get(anchor)?;
         let node = self.active()?.doc.node(of.unwrap_or(own))?;
-        let at = item.effects_item(&node.appearance, "effect.apply").ok()?;
+        let at = item.effect_anchor_item(&node.appearance, C).ok()?;
         let effects = node.appearance.effects_at(at)?;
         ids.swap(0, anchor);
         let ids: Vec<u64> = with_reference(of, &ids).into_iter().map(|id| id.0).collect();
         let aligned = match item {
             ItemTarget::Item { aligned, .. } => aligned,
-            ItemTarget::Top => aligned(params, "effect.apply").ok()?,
+            ItemTarget::Top => aligned(params, C).ok()?,
         };
-        Some((json!({"ids": ids, "item": at, "aligned": aligned}), effects.as_slice()))
+        let mut target = json!({"ids": ids, "item": at, "aligned": aligned});
+        if at.is_some() && matches!(item, ItemTarget::Item { explicit: false, .. }) {
+            target["itemFallback"] = json!(true);
+        }
+        Some((target, effects.as_slice()))
     }
 
     /// The object whose Appearance stack is shown for a selected subject. A targeted layer or
@@ -331,7 +338,9 @@ pub(crate) enum ItemTarget {
     /// The topmost fill or stroke (for effects: the object-level effects).
     Top,
     /// Item `index`. `explicit`: named by the `item` param, so it must exist and be of the edited
-    /// kind; otherwise it is the panel's active item, which applies only where it fits. `aligned`:
+    /// kind; otherwise it is the panel's active item, which applies only where it fits. A captured
+    /// active row in an effect dialog keeps the fallback, but takes its anchor from named IDs.
+    /// `aligned`:
     /// `index` is a row of one target's stack ([`ItemTarget::anchor`]), and each other target edits
     /// the item equal to it there ([`ItemTarget::per_target`]): the active item always is, an
     /// explicit one with `aligned: true`. `listed`: that target is the first selected object, whose
@@ -348,13 +357,17 @@ pub(crate) fn item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarge
 /// [`item_target`] read from param `key` (e.g. `fromItem`).
 pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<ItemTarget> {
     let aligned = aligned(p, cmd)?;
+    let fallback = cmd == "effect.setParams" && switch_or(p, "itemFallback", false, cmd)?;
     // Read `target` whatever names the objects, so that a bad one is refused with `ids` or `id` too.
     let contents = targets_contents(p)?;
+    if fallback && (!aligned || !names_objects(p) || p.get(key).and_then(Value::as_u64).is_none()) {
+        return Err(bad(cmd, "`itemFallback` requires aligned targets named by ID and an appearance item index"));
+    }
     match p.get(key) {
         Some(Value::Null) => Ok(ItemTarget::Top),
         Some(v) => v
             .as_u64()
-            .map(|i| ItemTarget::Item { index: index(i), explicit: true, aligned, listed: aligned && !names_objects(p) })
+            .map(|i| ItemTarget::Item { index: index(i), explicit: !fallback, aligned, listed: aligned && !names_objects(p) })
             .ok_or_else(|| bad(cmd, format!("`{key}` must be an appearance item index (paint order) or null"))),
         // The active item is a row of the first selected object's own stack.
         None if p.get("ids").is_some() || p.get("id").is_some() || contents => Ok(ItemTarget::Top),
@@ -401,7 +414,7 @@ pub(crate) fn listed_at(s: &Session, ids: &[NodeId]) -> Option<usize> {
 }
 
 /// Require a target of the first selected object when an aligned index is read from its stack.
-pub(crate) fn check_listed_anchor(s: &Session, ids: &[NodeId], required: bool) -> Result<()> {
+fn check_listed_anchor(s: &Session, ids: &[NodeId], required: bool) -> Result<()> {
     if required && listed_at(s, ids).is_none() && !s.doc()?.selection.subjects().is_empty() {
         return Err(EngineError::Other("the first selected appearance object must be a target or contain a target for an aligned edit".into()));
     }
@@ -421,10 +434,10 @@ impl ItemTarget {
 
     /// Returns the objects a fill or stroke edit changes: their own stacks when an item is
     /// targeted, else the painted leaves ([`paint_targets`]). With `target: "contents"`, plain
-    /// groups and layers expand without promotion to their appearance owners.
+    /// groups and layers expand, and directly selected members retain their own stacks.
     pub(crate) fn targets(self, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
         match self {
-            ItemTarget::Top if targets_contents(p)? => super::contents_targets(s, &super::targets(s, p)?),
+            ItemTarget::Top if targets_contents(p)? => appearance_targets(s, p),
             ItemTarget::Top => paint_targets(s, p),
             ItemTarget::Item { .. } => appearance_targets(s, p),
         }
@@ -444,9 +457,7 @@ impl ItemTarget {
     pub(crate) fn targets_and_skipped(self, s: &Session, p: &Value, fill: bool) -> Result<(Vec<NodeId>, bool)> {
         let mut ids = self.targets(s, p)?;
         // An item edit of the contents of a Live Paint group goes to its parts of the edited kind too.
-        let skipped = if self == ItemTarget::Top && targets_contents(p)? {
-            super::paint::live_paint_contents_skipped(&s.doc()?.doc, &super::targets(s, p)?, fill)
-        } else if self == ItemTarget::Top {
+        let skipped = if self == ItemTarget::Top && !targets_contents(p)? {
             super::paint::live_paint_parts_skipped(&s.doc()?.doc, &super::targets(s, p)?, fill)
         } else {
             contents_skipped(s, p, fill)?
@@ -472,8 +483,8 @@ impl ItemTarget {
     /// target's stack, or for the active item of the first selected object's, see
     /// [`ItemTarget::anchor`]) is, in each other target, the item equal to it there (see
     /// [`SharedStack`]), each target matched against that stack on its own, whatever the other
-    /// targets have. In a target without an equal item, and for any other target, the row stands
-    /// for itself. Every entry is `Some`.
+    /// targets have. An explicit aligned edit skips targets without an equal row. An implicit
+    /// active-row edit falls back to the same index.
     pub(crate) fn per_target(self, s: &Session, ids: &[NodeId]) -> Vec<Option<ItemTarget>> {
         self.each_target(s, ids).collect()
     }
@@ -493,7 +504,7 @@ impl ItemTarget {
             match d.node(*id) {
                 Some(n) if j != k => {
                     let at = shared_stack(&first.appearance, &n.appearance).item_in(index, 1);
-                    Some(at.map_or(self, |index| ItemTarget::Item { index, explicit, aligned: true, listed }))
+                    at.map(|index| ItemTarget::Item { index, explicit, aligned: true, listed }).or((!explicit).then_some(self))
                 }
                 _ => Some(self),
             }
@@ -553,6 +564,21 @@ impl ItemTarget {
                 found => Ok(found),
             },
         }
+    }
+
+    /// An effect dialog captured the active row and its anchor when it opened.
+    pub(super) fn captured_active(self) -> bool {
+        matches!(self, ItemTarget::Item { explicit: false, listed: false, .. })
+    }
+
+    /// Resolve the reference row of an effect edit. A dialog's captured row must still exist.
+    pub(super) fn effect_anchor_item(self, ap: &Appearance, cmd: &str) -> Result<Option<usize>> {
+        if let ItemTarget::Item { index, explicit: false, listed: false, .. } = self
+            && index >= ap.items.len()
+        {
+            return Err(bad(cmd, format!("no appearance item {index}")));
+        }
+        self.effects_item(ap, cmd)
     }
 
     /// The item whose own effects an effect edit changes; `None` = the object-level effects.
@@ -638,6 +664,17 @@ pub(crate) fn design_reference(s: &Session, p: &Value, ids: &[NodeId], cmd: &str
     Ok(of)
 }
 
+/// Resolve a graph design reference for aligned effects, or require the listed object when
+/// alignment was requested for an implicit active row.
+pub(super) fn aligned_effect_reference(s: &Session, p: &Value, ids: &[NodeId], item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
+    if let ItemTarget::Item { explicit: false, listed, .. } = item {
+        check_listed_anchor(s, ids, listed && aligned(p, cmd)?)?;
+        Ok(None)
+    } else {
+        design_reference(s, p, ids, cmd)
+    }
+}
+
 /// The [`design_reference`] of an edit aimed at an explicit `item`.
 pub(crate) fn reference_of(s: &Session, p: &Value, ids: &[NodeId], item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
     match item {
@@ -686,6 +723,7 @@ pub(crate) fn subject_roots(s: &Session) -> Result<Vec<NodeId>> {
 /// or the [`subject_roots`], and dropping an id inside another given one.
 /// With `target: "contents"`, plain groups and layers expand without promotion to their appearance
 /// owners ([`super::contents_targets`]), excluding the hidden source paths of Live Paint groups.
+/// A layer target circle limits Contents edits to its editable artwork.
 pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     targets_from_roots(s, p, true)
 }
@@ -696,16 +734,21 @@ fn targets_from_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Ve
     if !contents {
         return Ok(roots);
     }
-    let (_, _, hidden) = super::paint::live_paint_split(&s.doc()?.doc, &roots);
+    let st = s.doc()?;
+    let (_, _, hidden) = super::paint::live_paint_split(&st.doc, &roots);
     let mut ids = super::contents_targets(s, &roots)?;
     ids.retain(|id| !hidden.contains(id));
+    if !names_objects(p) && targets_layer(st) {
+        let editable = st.doc.editable();
+        ids.retain(|id| editable(*id));
+    }
     Ok(ids)
 }
 
 /// The objects [`appearance_targets`] starts from: non-null `ids`/`id` in the order given, else the [`subject_roots`]
-/// in paint order.
+/// in paint order. Contents edits keep selected layers and compound members as their own roots.
 /// Implicit targets are refused while only type paths are selected.
-fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
+pub(super) fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
     if !names_objects(p) {
         // A selected type path takes a fill and a stroke (the paint and stroke commands), and its
         // type's own appearance stack is not what is selected.
@@ -714,12 +757,22 @@ fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<
                 "the selected type paths take only a fill and a stroke: give `ids`, or select the type to edit its appearance".into(),
             ));
         }
-        let roots = subject_roots(s)?;
+        let st = s.doc()?;
+        let roots = if targets_contents(p)? && (st.selection.target.is_none() || targets_layer(st)) {
+            super::edit::refuse_symbol_part(s)?;
+            outermost(&st.doc, st.selection.in_paint_order(&st.doc))
+        } else {
+            subject_roots(s)?
+        };
         if resolve_owners { appearance_owners(s, &roots) } else { Ok(roots) }
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
     }
+}
+
+fn targets_layer(st: &crate::DocState) -> bool {
+    st.selection.target.and_then(|id| st.doc.node(id)).is_some_and(Node::is_layer)
 }
 
 /// The stacks drawn for these subjects, keeping only one copy of each compound and dropping its contained subjects.
@@ -2092,23 +2145,28 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let roots = targets_from_roots(s, p, displayed)?;
-    let st = s.doc()?;
-    let d = &st.doc;
-    let isolation = st.isolation.filter(|_| displayed);
-    let group_or_layer = |n: &Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let ids: Vec<NodeId> = roots
-        .into_iter()
-        .filter_map(|id| match isolation {
-            Some(iso) if vectorcraft_tools::in_isolation(d, Some(id), iso) => {
-                d.node(iso).filter(|n| (group_or_layer(n) || (iso != id && matches!(n.kind, NodeKind::Compound { .. }))) && d.is_editable(iso))
-            }
-            _ if vectorcraft_tools::in_isolation(d, isolation, id) => d.node(id).filter(|n| group_or_layer(n)),
-            _ => None,
-        })
-        .flat_map(|n| n.children().into_iter().flatten().filter(|c| c.visible && !c.locked && !c.is_ruler_guide()).map(|c| c.id))
-        .collect();
+    let ids: Vec<NodeId> = {
+        let st = s.doc()?;
+        let d = &st.doc;
+        let isolation = st.isolation.filter(|_| displayed);
+        let group_or_layer = |n: &Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let editable = d.editable();
+        roots
+            .into_iter()
+            .filter_map(|id| match isolation {
+                Some(iso) if vectorcraft_tools::in_isolation(d, Some(id), iso) => {
+                    d.node(iso).filter(|n| group_or_layer(n) || (iso != id && matches!(n.kind, NodeKind::Compound { .. })))
+                }
+                _ if vectorcraft_tools::in_isolation(d, isolation, id) => d.node(id).filter(|n| group_or_layer(n)),
+                _ => None,
+            })
+            .flat_map(|n| n.children().into_iter().flatten())
+            .filter(|c| !c.is_ruler_guide() && !(s.menu.guides_locked && c.is_guide()) && editable(c.id))
+            .map(|c| c.id)
+            .collect()
+    };
     if ids.is_empty() {
-        return Err(bad(C, "select a group or layer with visible, unlocked members"));
+        return Err(bad(C, "select a container with selectable members"));
     }
     s.select(|_, sel| sel.set(ids))?;
     Ok(json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))

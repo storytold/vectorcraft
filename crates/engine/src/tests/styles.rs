@@ -594,6 +594,34 @@ fn isolated_compound_shape_select_same_uses_the_displayed_graphic_style() {
     assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
 }
 
+#[test]
+fn select_same_graphic_style_uses_the_compounds_style_from_a_selected_type_path() {
+    for own_style in [false, true] {
+        let mut s = session();
+        let text = NodeId(
+            run(&mut s, "text.create", json!({"x": 10, "y": 10, "size": 12, "area": {"width": 80, "height": 60}, "text": "Hi"}))["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        run(&mut s, "select.set", json!({"ids": [text.0]}));
+        if own_style {
+            run(&mut s, "graphicStyle.new", json!({"name": "Text Look"}));
+        }
+        let path = rect(&mut s, 35.0);
+        run(&mut s, "select.set", json!({"ids": [text.0, path.0]}));
+        let compound = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "graphicStyle.new", json!({"name": "Compound Look"}));
+        assert_eq!(linked(&mut s, "Compound Look"), [compound]);
+        assert_eq!(node(&s, text).extras().graphic_style.is_some(), own_style);
+
+        run(&mut s, "object.isolate", json!({"id": compound}));
+        run(&mut s, "select.typePath", json!({"ids": [text.0]}));
+        assert!(s.doc().unwrap().selection.is_type_paths());
+        assert_eq!(run(&mut s, "select.same.graphicStyle", json!({})), json!({"count": 2}));
+        assert_eq!(s.doc().unwrap().selection.objects, [text, path]);
+    }
+}
+
 /// Select > Same > Graphic Style and Appearance Attribute pass over a hidden object selected first
 /// and compare the other objects with the next one.
 #[test]
@@ -628,4 +656,34 @@ fn document_info_lists_style_names() {
     assert_eq!(i["graphicStyleNames"].as_array().unwrap().len(), 5);
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     assert_eq!(run(&mut s, "document.info", json!({"selectionOnly": true}))["graphicStyleNames"], json!(["S"]));
+}
+
+#[test]
+fn review_select_same_ignores_styles_and_attributes_overridden_by_compounds() {
+    let mut s = session();
+    let plain = rect(&mut s, 10.0);
+    set_fill(&mut s, plain, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    let a = rect(&mut s, 30.0);
+    let b = rect(&mut s, 60.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let red = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let hidden_red = rect(&mut s, 140.0);
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let sibling = rect(&mut s, 170.0);
+    run(&mut s, "select.set", json!({"ids": [hidden_red.0, sibling.0]}));
+    let other = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    set_fill(&mut s, NodeId(other), "#0000ff");
+    assert_eq!(linked(&mut s, "Red"), [plain.0, red, hidden_red.0]);
+
+    for (cmd, params) in [
+        ("select.same.graphicStyle", json!({})),
+        ("select.same.appearanceAttribute", json!({"item": 0})),
+        ("select.same.appearanceAttribute", json!({})),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, cmd, params);
+        assert_eq!(s.doc().unwrap().selection.objects, [plain, NodeId(red)], "{cmd}");
+    }
 }

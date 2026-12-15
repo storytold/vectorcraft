@@ -1019,6 +1019,11 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
     let green = Paint::solid(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
     let (mut s, _, art, mark) = aligned_design_art();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    assert!(!s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert!(s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": []})).unwrap();
     let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
     s.execute("appearance.removeItem", &json!({"ids": [art.0, mark.0], "index": 1, "aligned": true})).unwrap();
     assert_eq!(rows(&s, art), art_was);

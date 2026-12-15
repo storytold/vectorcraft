@@ -917,8 +917,7 @@ pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
 }
 
 /// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
-/// layers in a compound expand to their contents too, and only a direct member of a compound path or
-/// compound shape stands for it.
+/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }
@@ -929,13 +928,7 @@ fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Re
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        let n = if !contents {
-            appearance_owner(d, n)
-        } else if stands_for_contents(n) {
-            n
-        } else {
-            d.parent_of(n.id).and_then(|p| d.node(p)).filter(|p| owns_members_appearance(p)).unwrap_or(n)
-        };
+        let n = if contents { n } else { appearance_owner(d, n) };
         if stands_for_contents(n) {
             n.walk(&mut |c| {
                 if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
@@ -988,6 +981,9 @@ pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<
 
 /// The most presets one presets file imports: each is looked up among the saved ones.
 pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
+
+#[cfg(test)]
+pub(crate) use effectcmd::effect_lists_matched;
 
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.

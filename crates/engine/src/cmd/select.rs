@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} the objects linked to the graphic style the first selected object is linked to, a compound shape for its member (compound paths as select.same.fillColor). In isolation within a compound shape, members match by the graphic style that draws them.",
+            "{} select objects that share the first selected object's graphic style. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
             has_selection,
             same_graphic_style
         ),
@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Attribute",
             ["Select", "Same"],
             None,
-            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke at the chosen item, else its first effect, else its topmost fill. In isolation within a compound path, the active item matches the appearance that draws each member, and an explicit `item` matches the member's own stack. In isolation within a compound shape, both kinds of item match the appearance that draws each member. Outside isolation, compound paths match as in select.same.fillColor",
+            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke at the chosen item, else its first effect, else its topmost fill. In isolation within a compound path, the active item matches the appearance that draws each member, and an explicit `item` matches the member's own stack. Ordinary object selections match the appearance that draws compound members, including within isolated compound shapes. Selected type paths supply their own fill or stroke",
             has_selection,
             same_attribute
         ),
@@ -1419,21 +1419,15 @@ fn paint_reported(n: &Node, parent: Option<&Node>) -> bool {
 
 /// The object Select > Same compares the others with, and whether isolation mode is inside a
 /// compound path. The object is the first selected one that [`is_selectable`] accepts (none that is
-/// hidden, locked, on a hidden, locked or template layer, or outside the isolated group), or its
-/// compound path when it is a member of one; in isolation mode inside a compound path it is the
-/// member path itself.
+/// hidden, locked, on a hidden, locked or template layer, or outside the isolated group).
 fn same_reference<'a>(st: &'a DocState, cmd: &str) -> Result<(&'a Node, bool)> {
     let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. });
     let members = st.isolation.and_then(|i| st.doc.ancestry(i)).is_some_and(|a| a.iter().any(|i| st.doc.node(*i).is_some_and(compound)));
     let first = first_selectable(st).ok_or_else(|| bad(cmd, "nothing selected"))?;
-    let refn = match st.doc.parent_of(first.id).and_then(|p| st.doc.node(p)) {
-        Some(p) if !members && compound(p) => p,
-        _ => first,
-    };
-    Ok((refn, members))
+    Ok((first, members))
 }
 
-/// Select > Same: the objects `eq` matches with the object [`same_reference`] returns, among those
+/// Select > Same: the objects `eq` matches with the first selectable object, among those
 /// [`paint_reported`] accepts. A compound path matches as a whole. In isolation mode inside a
 /// compound path, its member paths are matched instead.
 fn same(s: &mut Session, cmd: &str, eq: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
@@ -1451,6 +1445,10 @@ fn same_fill(s: &mut Session, cmd: &str, eq: impl Fn(&Node, &Node) -> bool) -> R
 fn same_in(s: &mut Session, cmd: &str, live_paint: bool, eq: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
+    let refn = match st.doc.parent_of(refn.id).and_then(|p| st.doc.node(p)) {
+        Some(p) if !members && matches!(p.kind, NodeKind::Compound { .. }) => p,
+        _ => refn,
+    };
     let group = live_paint_group(st.doc.parent_of(refn.id).and_then(|p| st.doc.node(p)));
     let refn = refn.clone();
     select_where(s, cmd, &json!({}), |_, n, parent| same_candidate(n, parent, live_paint, group, members) && eq(n, &refn))
@@ -1497,21 +1495,18 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
     ids
 }
 
-/// When isolation is at or inside the object that draws the reference, that owner also draws
-/// every candidate in the walk, so each candidate shares the owner's style and attributes.
-fn candidates_share_appearance_owner(st: &DocState, reference: NodeId, owner: NodeId) -> bool {
-    owner != reference && st.isolation.and_then(|id| st.doc.ancestry(id)).is_some_and(|a| a.contains(&owner))
-}
-
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
-    // A member of a compound shape shows the shape's style, as a member of a compound path shows its path's.
+    // Graphic styles follow the drawing owner even when a member's type path is selected.
     let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
-    let match_owner = candidates_share_appearance_owner(st, refn.id, owner.id);
     let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
-    select_where(s, cmd, &json!({}), |d, n, _| match_owner || (n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()))
+    let target = st.selection.target;
+    select_where(s, cmd, &json!({}), |d, n, _| {
+        let n = if members || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()
+    })
 }
 
 /// An appearance attribute Select > Same > Appearance Attribute matches.
@@ -1530,12 +1525,12 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let (refn, members) = same_reference(st, cmd)?;
     // A row, given or active, comes from the stack the Appearance panel lists, including a selected type path's own stack.
     // Inside an isolated compound path, a given row is the member's own.
-    let listed = if item.is_some() && (!members || explicit.is_none()) { s.appearance_subject(refn.id).unwrap_or(refn) } else { refn };
+    let own_stack = members && (explicit.is_some() || item.is_none());
+    let listed = if own_stack { refn } else { s.appearance_subject(refn.id).unwrap_or(refn) };
     let row = item.and_then(|i| match &listed.kind {
         NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
         _ => listed.appearance.items.get(i),
     });
-    let match_owner = row.is_some() && candidates_share_appearance_owner(st, refn.id, listed.id);
     let ap = if members { &refn.appearance } else { &listed.appearance };
     let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),
@@ -1544,10 +1539,14 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
             Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
         }
     };
-    select_where(s, cmd, p, |_, n, _| match &attr {
-        Attribute::Item(_) if match_owner => true,
-        Attribute::Item(it) => n.appearance.items.contains(it),
-        Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
+    let own_stack = own_stack || st.selection.is_type_paths() || (members && row.is_none());
+    let target = st.selection.target;
+    select_where(s, cmd, p, |d, n, _| {
+        let n = if own_stack || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        match &attr {
+            Attribute::Item(it) => n.appearance.items.contains(it),
+            Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
+        }
     })
 }
 

@@ -814,7 +814,7 @@ fn fresh_summary(app: &mut VectorcraftApp) -> Arc<Summary> {
     let s = summary(app).unwrap();
     assert!(app.canvas.appearance_summary.as_ref().is_some_and(|held| Arc::ptr_eq(held, &s)), "the cache holds it");
     assert_eq!(s.label, object_label(app), "the kind label");
-    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ);
+    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ, m.edit_rows);
     assert_eq!(s.mixed(app).map(parts), mixed(app).as_ref().map(parts), "the mixed summary");
     s
 }
@@ -1458,4 +1458,67 @@ fn type_path_review_thumbnail_refuses_character_appearance_drag() {
     let from = thumbnail(&panel, "Path");
     panel.drag_hold_between(from, from + egui::vec2(90.0, 90.0));
     assert!(drag::active::<PanelDrag>(panel.ctx()).is_none());
+}
+
+#[test]
+fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id.0;
+    let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [child, sibling]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("appearance.addFill", json!({"id": group})).unwrap();
+    app.run("appearance.setItem", json!({"id": group, "index": 0, "color": "#ffffff"})).unwrap();
+    let eye_enabled = |app: &VectorcraftApp| {
+        let node = node(app);
+        let mix = mixed(app);
+        let rows = panel_rows(app, Some(&node), &app.session.new_art(), mix.as_ref(), mix.as_ref().is_none_or(|m| m.edit_rows));
+        let fill = rows.keys().iter().position(|row| *row == RowKey::Item(0)).expect("shared fill");
+        rows.toggle_enabled(fill, &EYE)
+    };
+    app.run("select.set", json!({"ids": [child, group]})).unwrap();
+    assert!(app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).is_err());
+    assert!(!eye_enabled(&app));
+    assert!(node(&app).appearance.items[0].visible());
+    app.run("select.set", json!({"ids": [group, child]})).unwrap();
+    assert!(eye_enabled(&app));
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    assert!(!node(&app).appearance.items[0].visible());
+}
+
+#[test]
+fn review_appearance_summary_follows_the_target_circle_with_the_same_subject() {
+    let mut app = app_with_a_selected_rectangle();
+    let member = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [member, other]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let ordinary = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, compound);
+    // Keep the revision and subject ID fixed to check the cache's selection key.
+    app.session.active_mut().unwrap().selection.target = Some(NodeId(member));
+    let targeted = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, member);
+    assert_ne!(targeted.label, ordinary.label);
+    assert!(Arc::ptr_eq(&targeted, &fresh_summary(&mut app)));
+    app.session.active_mut().unwrap().selection.target = None;
+    assert_eq!(fresh_summary(&mut app).label, ordinary.label);
+}
+
+#[test]
+fn review_type_path_eyes_use_frame_rows_when_the_text_stacks_differ() {
+    let mut app = app_with_a_selected_rectangle();
+    let ids =
+        [0, 50].map(|x| app.run("text.create", json!({"x": x, "y": 25, "text": "Hi", "area": {"width": 40, "height": 60}})).unwrap()["id"].clone());
+    app.run("appearance.addFill", json!({"id": ids[1]})).unwrap();
+    app.run("select.typePath", json!({"ids": ids})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    assert!(stacks_differ(&app));
+    assert!(can_edit_rows(&app));
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    for id in ids {
+        app.run("select.typePath", json!({"ids": [id]})).unwrap();
+        assert!(!node(&app).appearance.items[0].visible());
+    }
 }

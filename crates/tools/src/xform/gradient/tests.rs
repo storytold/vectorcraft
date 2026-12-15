@@ -872,3 +872,13 @@ fn review6_frame_annotator_resolves_selection_wide_rows() {
     context.appearance_item = Some(99);
     assert_eq!(super::paint_item(&context), None);
 }
+
+#[test]
+fn review_explicit_gradient_member_target_does_not_accept_its_sibling() {
+    let (d, mut s, owner, _) = compound_with_gradient_member();
+    let p = paint();
+    let sibling_at = Point::new(270.0, 150.0);
+    assert_eq!(selected_paint_at(&cx(&d, &s, &p), sibling_at).map(|n| n.id), Some(owner));
+    s.target = s.objects.first().copied();
+    assert!(selected_paint_at(&cx(&d, &s, &p), sibling_at).is_none());
+}

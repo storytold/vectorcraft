@@ -379,8 +379,8 @@ fn active_target<'a>(cx: &ToolContext<'a>) -> Option<&'a NodeId> {
 }
 
 /// The object whose paint a click at `p` changes when it hits selected art: the targeted object or layer whose own
-/// row is active, which any art in the selected objects stands for, else the appearance owner of the art hit. A
-/// compound counts as selected with any of its members.
+/// row is active, which any art in the selected objects stands for, else the appearance owner of the art hit.
+/// An ordinary member selection also selects the compound's paint for this purpose.
 pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Cow<'a, Node>> {
     let hit = hit_test(cx.doc, p, cx.hit_options())?;
     let objects = &cx.selection.objects;
@@ -389,8 +389,7 @@ pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Co
     // A selected type path has a paint of its own, also in a compound.
     let owner = if cx.selection.target == Some(n.id) || cx.selection.is_type_paths() { n } else { cx.doc.appearance_owner(n) };
     let selected = objects.contains(&owner.id)
-        || (vectorcraft_doc::owns_members_appearance(owner)
-            && objects.iter().filter_map(|id| cx.doc.node(*id)).any(|o| cx.doc.appearance_owner(o).id == owner.id))
+        || (vectorcraft_doc::owns_members_appearance(owner) && objects.iter().any(|id| paint_node(cx, *id).is_some_and(|o| o.id == owner.id)))
         || (target.is_some() && cx.doc.ancestry(n.id)?.iter().any(|id| objects.contains(id)));
     if !selected {
         return None;
