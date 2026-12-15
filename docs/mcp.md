@@ -6637,9 +6637,9 @@ The Properties panel keeps its Quick Actions for each kind of selection: `multip
 (a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
 A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
-and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, each command
-once. The
-Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions.
+and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. Each
+command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
+stand before the Quick Actions.
 The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
 the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
@@ -6653,7 +6653,7 @@ automation refuses them.
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
   leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
-  such as Expand Shape for a path that is not a live shape, is an error. Adding `select.globalEdit` is an error because
+  such as Make Clipping Mask with a raster image in front, is an error. Adding `select.globalEdit` is an error because
   the Global Edit control already runs it. This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
@@ -6670,11 +6670,12 @@ automation refuses them.
   `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
   Artboard tool, while the panel shows the artboard controls instead.
 
-`add`, `remove` and `move` answer `{kind, changed, actions}`. Each of them is an error and changes nothing with nothing
-selected, for an unknown command, a command already shown or run by the Image Trace button (`add`) or not shown
-(`remove`, `move`), a `by` other than -1 or 1, a move past either end, or more than 64 commands for one kind. A
-default Quick Action shows only while the selection offers it, also after the user moved it. The changes are kept in
-the preferences, and a kind whose list is back to the default one is not kept.
+`add`, `remove` and `move` answer `{kind, changed, actions}`. Errors leave the Quick Actions arrangement unchanged.
+All three require a selection and a known command. `add` refuses a command already shown or run by the Image Trace
+button, and a 65th command for one kind. `remove` and `move` require a shown button. `move` also requires `by` to
+be -1 or 1 and a shown neighbor in that direction. A default Quick Action shows only while the selection offers it,
+also after the user moved it. The changes are kept in the preferences, and a kind whose list is back to the default
+one is not kept.
 
 ```json
 {"name":"invoke_menu","arguments":{"command":"ui.quickActions.add","params":{"command":"object.hide"}}}

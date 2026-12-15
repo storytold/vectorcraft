@@ -350,8 +350,7 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
     IconButton::command(IconId::new("ellipsis"), CommandRef::with_params("window.panel", json!({ "panel": panel }))).label(tip).show(ui);
 }
 
-/// The Quick Actions the selection offers, in order. Lock and Isolate Group are left out while their commands are
-/// off (in isolation mode, while an opacity mask is edited).
+/// The Quick Actions the selection offers, in order.
 #[cfg(test)]
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     default_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
@@ -400,25 +399,34 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(is_image, tl!("Mask"), "object.maskImage");
     // Remove Background at once with its defaults.
     add(is_image, tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND);
-    // Object › Path's Offset Path and Simplify take paths: type alone could only fail, and offsets live through the
-    // Appearance panel's Effect › Path › Offset Path (#2238).
-    let (has_type, type_only) = app.session.active().map_or((false, false), |st| {
-        let is_text = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-        let objects = &st.selection.objects;
-        (objects.iter().any(is_text), !objects.is_empty() && objects.iter().all(is_text))
-    });
+    let has_type = app
+        .session
+        .active()
+        .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))));
     // A type selection's own Quick Actions: Create Outlines, Retype and Find and Replace…
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
     let retype = has_type && (crate::menus::enabled(app, "ui.retype") || crate::menus::enabled(app, "type.retype"));
     add(has_type, tl!("Create Outlines"), "type.createOutlines");
     add(retype, tl!("Retype"), "ui.retype");
     add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");
-    add(!type_only, tl!("Offset Path"), "object.path.offsetPath");
-    add(!type_only, tl!("Simplify"), "object.path.simplify");
+    add(n_sel > 0, tl!("Offset Path"), "object.path.offsetPath");
+    add(n_sel > 0, tl!("Simplify"), "object.path.simplify");
     add(true, tl!("Arrange: Bring to Front"), "object.arrange.bringToFront");
     add(true, tl!("Lock"), "object.lock");
     for (a, on) in &mut actions {
-        if *on && matches!(a.command, "object.lock" | "object.isolate") {
+        if *on
+            && matches!(
+                a.command,
+                "object.lock"
+                    | "object.isolate"
+                    | "object.clippingMask.make"
+                    | "object.path.offsetPath"
+                    | "object.path.simplify"
+                    | "object.arrange.bringToFront"
+                    | "object.group"
+                    | "object.ungroup"
+            )
+        {
             *on = crate::menus::enabled(app, a.command);
         }
     }

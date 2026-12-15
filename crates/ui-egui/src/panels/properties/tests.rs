@@ -149,6 +149,7 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
+/// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
 #[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
@@ -158,6 +159,7 @@ fn two_groups_offer_ungroup_without_isolate_group() {
 
     let mut panel = Panel::new(app, quick_action_buttons);
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"));
+    assert!(panel.shows("Make Clipping Mask"), "a plain group of paths can clip");
     assert!(!panel.shows("Unite"), "groups are not a vector selection");
     // A path selected ahead of a group that itself holds a group.
     let inner = group_at(&mut panel.app(), 300.0);
@@ -168,8 +170,14 @@ fn two_groups_offer_ungroup_without_isolate_group() {
     panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
     panel.frame();
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"), "path then nested group");
-    assert!(panel.shows("Group") && panel.shows("Make Clipping Mask"));
+    assert!(panel.shows("Group"));
+    assert!(panel.shows("Make Clipping Mask"), "the front path can clip the nested group");
     assert!(!panel.shows("Unite"), "a group in the selection");
+
+    panel.app().run("object.arrange.bringToFront", json!({"ids": [outer]})).unwrap();
+    panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Make Clipping Mask"), "the front group contains a nested group");
 }
 
 /// One selected group offers Ungroup and Isolate Group, including a group that holds another group.

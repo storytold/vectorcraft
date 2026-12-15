@@ -241,12 +241,26 @@ pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Res
 
 /// Turn path, compound path or text `c` into a clipping path (its paint goes).
 pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
-    if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
-        return Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()));
-    }
+    check_clipping_path(c)?;
+    mark_clipping_path(c);
+    Ok(())
+}
+
+fn mark_clipping_path(c: &mut Node) {
     unpaint(c);
     c.set_clipping_path(true);
-    Ok(())
+}
+
+fn is_clipping_path_kind(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
+}
+
+fn check_clipping_path(n: &Node) -> Result<()> {
+    if is_clipping_path_kind(n) {
+        Ok(())
+    } else {
+        Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()))
+    }
 }
 
 /// Take away the paint of path, compound path or text `c`: its fills and strokes, and its
@@ -260,29 +274,34 @@ fn unpaint(c: &mut Node) {
     }
 }
 
-/// Turn plain group `g` into the clipping path of a new clip group: it clips to where its visible
-/// members overlap ([`vectorcraft_doc::NodeExtras::clip_intersect`]), and its members lose their
-/// paint. Each member must be a path, compound path or text object, and at least one must be
-/// visible. Other groups, such as compound shapes, graphs and clip groups, are refused.
-fn as_clipping_group(g: &mut Node) -> Result<()> {
+/// A group mask needs eligible members and at least one visible member.
+fn check_clipping_group(g: &Node) -> Result<()> {
     let e = g.extras();
     let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || e.clip_pieces;
-    let plain = matches!(g.kind, NodeKind::Group { clip: false, .. }) && !special;
-    let Some(children) = g.children_mut().filter(|_| plain) else {
-        return Err(EngineError::Other("the top object must be a path, compound path, text object or plain group to use as a clipping mask".into()));
+    let children = match &g.kind {
+        NodeKind::Group { children, clip: false } if !special => children,
+        _ => {
+            return Err(EngineError::Other(
+                "the top object must be a path, compound path, text object or plain group to use as a clipping mask".into(),
+            ));
+        }
     };
-    if !children.iter().all(|c| matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))) {
+    if !children.iter().all(|c| is_clipping_path_kind(c)) {
         return Err(EngineError::Other("a group used as a clipping mask may hold only paths, compound paths and text objects".into()));
     }
     if !children.iter().any(|c| c.visible) {
         return Err(EngineError::Other("a group used as a clipping mask needs a visible path, compound path or text object".into()));
     }
-    for c in children.iter_mut() {
+    Ok(())
+}
+
+/// Clip to the overlap of the group's visible members, taking away the members' paint.
+fn as_clipping_group(g: &mut Node) {
+    for c in g.children_mut().into_iter().flatten() {
         unpaint(Arc::make_mut(c));
     }
     g.extras_mut().clip_intersect = true;
     g.set_clipping_path(true);
-    Ok(())
 }
 
 /// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint. The
@@ -301,15 +320,33 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     }
 }
 
-pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
+fn clipping_selection(s: &Session) -> Result<(Vec<NodeId>, NodeId)> {
     let ids = selected_roots(s)?;
-    let Some(&top) = ids.last() else { return Err(EngineError::Other("nothing selected".into())) };
+    let [.., _, top] = ids.as_slice() else { return Err(EngineError::Other("select at least two objects".into())) };
+    let top = *top;
+    let doc = &s.doc()?.doc;
+    let node = doc.node(top).ok_or(EngineError::NoNode(top))?;
+    if matches!(node.kind, NodeKind::Group { .. }) {
+        check_clipping_group(node)?;
+    } else {
+        check_clipping_path(node)?;
+    }
+    Ok((ids, top))
+}
+
+/// Whether the selected roots supply both a clipping mask and artwork for it to clip.
+pub(super) fn can_make_clip(s: &Session) -> std::result::Result<(), String> {
+    clipping_selection(s).map(|_| ()).map_err(|err| err.to_string())
+}
+
+pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
+    let (ids, top) = clipping_selection(s)?;
     let gid = s.edit("Make Clipping Mask", |d, sel| {
         let n = d.node_mut(top).ok_or(EngineError::NoNode(top))?;
         if matches!(n.kind, NodeKind::Group { .. }) {
-            as_clipping_group(n)?;
+            as_clipping_group(n);
         } else {
-            as_clipping_path(n)?;
+            mark_clipping_path(n);
         }
         let gid = d.alloc_id();
         // The topmost object, the clipping path, goes first, and the others follow in paint order.

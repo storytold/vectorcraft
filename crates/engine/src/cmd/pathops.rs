@@ -146,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             None,
             "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals)",
-            has_selection,
+            can_offset_path,
             offset_path
         ),
         cmd!(
@@ -353,15 +353,19 @@ pub(crate) fn leaves(n: &Node, out: &mut Vec<Node>) {
 
 /// Calls `f` with each leaf shape of [`leaves`], in its order.
 fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    any_leaf(n, &mut |leaf| {
+        f(leaf);
+        false
+    });
+}
+
+/// Visits the same leaves as [`each_leaf`], stopping when a visitor finds a match.
+fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => f(n),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children {
-                each_leaf(c, f);
-            }
-        }
-        _ => {}
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => visit(n),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| any_leaf(c, visit)),
+        _ => false,
     }
 }
 
@@ -1440,6 +1444,17 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Offset Path ----------
 
+fn offset_leaf(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
+fn can_offset_path(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let roots = selected_roots(s).map_err(|err| err.to_string())?;
+    let doc = &s.doc().map_err(|err| err.to_string())?.doc;
+    if roots.into_iter().filter_map(|id| doc.node(id)).any(|n| any_leaf(n, &mut offset_leaf)) { Ok(()) } else { Err("select paths".into()) }
+}
+
 fn join_param(p: &Value, key: &str, cmd: &str) -> Result<po::Join> {
     match text_param(p, key, cmd)?.map(str::to_ascii_lowercase).as_deref() {
         None | Some("miter") => Ok(po::Join::Miter),
@@ -1466,7 +1481,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(n) = d.node(*id) else { continue };
             let mut styles = vec![];
             each_leaf(n, &mut |l| {
-                if !matches!(l.kind, NodeKind::Text(_))
+                if offset_leaf(l)
                     && let Some((path, rule)) = node_path(l)
                 {
                     styles.push(Style::of(l));

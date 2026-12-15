@@ -72,17 +72,120 @@ fn the_more_menu_lists_the_selections_commands_and_runs_one() {
     assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["shown"] == false), "{more:?}");
     assert!(!more.iter().any(|m| m["command"] == "object.unlockAll"), "Unlock All does not act on the selection: {more:?}");
     assert!(more.iter().any(|m| m["command"] == "object.lock" && m["shown"] == true), "Lock is shown already: {more:?}");
-    let before = top_paint_order(&app);
-    let pos = |order: &[u64], id: &Value| order.iter().position(|n| Some(*n) == id.as_u64());
-    assert!(pos(&before, &front) > pos(&before, &back), "{before:?}");
+    let (back_id, front_id) = (back.as_u64().unwrap(), front.as_u64().unwrap());
+    assert_eq!(top_paint_order(&app), [back_id, front_id]);
     let mut panel = Panel::new(app, super::super::quick_action_buttons);
     panel.click("More Quick Actions");
     for row in ["Object", "Arrange", "Send to Back"] {
         panel.click_menu_item(row);
         panel.frame();
     }
-    let after = top_paint_order(&panel.app());
-    assert!(pos(&after, &front) < pos(&after, &back), "the row ran Send to Back: {after:?}");
+    assert_eq!(top_paint_order(&panel.app()), [front_id, back_id]);
+}
+
+/// Make Clipping Mask is offered only when the front selected root can clip the artwork behind it.
+#[test]
+fn clipping_mask_quick_action_needs_a_valid_front_object() {
+    let mask = "object.clippingMask.make";
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    app.run(REMOVE, json!({"command": mask})).unwrap();
+    assert_eq!(listed_of(&mut app, [mask]), [mask]);
+
+    app.run("select.set", json!({"ids": [front]})).unwrap();
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    let raster = crate::panels::first_selected(&app).unwrap().id.0;
+    // Selection order does not determine which object is in front.
+    app.run("select.set", json!({"ids": [raster, back]})).unwrap();
+    assert!(listed_of(&mut app, [mask]).is_empty());
+    let saved = app.ui.quick_actions.clone();
+    assert!(app.run(ADD, json!({"command": mask})).is_err());
+    assert_eq!(app.ui.quick_actions, saved);
+
+    app.run(SEND_TO_BACK, json!({"ids": [raster]})).unwrap();
+    app.run("select.set", json!({"ids": [raster, back]})).unwrap();
+    assert_eq!(listed_of(&mut app, [mask]), [mask]);
+    app.run(ADD, json!({"command": mask})).unwrap();
+    assert!(ids(&mut app).iter().any(|id| id == mask));
+    let clipped = app.run(mask, json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let group = st.doc.node(vectorcraft_doc::NodeId(clipped["id"].as_u64().unwrap())).unwrap();
+    assert_eq!(group.children().unwrap()[0].id.0, back.as_u64().unwrap());
+}
+
+/// A front group can mask art only if it contains eligible art and another selected root is outside it.
+#[test]
+fn clipping_mask_quick_action_checks_group_members_and_selected_roots() {
+    let mask = "object.clippingMask.make";
+    let mut app = new_app();
+    let art = rect(&mut app, 0.0);
+    let a = rect(&mut app, 20.0);
+    let b = rect(&mut app, 40.0);
+    let group = app.run("object.group", json!({"ids": [a, b]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [group, b]})).unwrap();
+    assert!(!crate::menus::enabled(&app, mask));
+    assert!(!ids(&mut app).iter().any(|id| id == mask));
+    app.run("select.set", json!({"ids": [art, group]})).unwrap();
+    assert!(ids(&mut app).iter().any(|id| id == mask));
+    let result = app.run(mask, json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let clip = st.doc.node(vectorcraft_doc::NodeId(result["id"].as_u64().unwrap())).unwrap();
+    assert!(clip.children().unwrap()[0].extras().clip_intersect);
+
+    let outside = rect(&mut app, 80.0);
+    app.run(SEND_TO_BACK, json!({"ids": [outside]})).unwrap();
+    app.run("select.set", json!({"ids": [outside, result["id"]]})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == mask));
+    let err = app.run(mask, json!({})).unwrap_err();
+    assert!(err.contains("or plain group"), "{err}");
+
+    let photo = rect(&mut app, 100.0);
+    app.run("select.set", json!({"ids": [photo]})).unwrap();
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    let raster = crate::panels::first_selected(&app).unwrap().id.0;
+    let path = rect(&mut app, 120.0);
+    let mixed = app.run("object.group", json!({"ids": [raster, path]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [outside, mixed]})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == mask));
+    let err = app.run(mask, json!({})).unwrap_err();
+    assert!(err.contains("may hold only paths, compound paths and text"), "{err}");
+    let empty = app.run("object.newGroup", json!({})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [outside, empty]})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == mask));
+    let err = app.run(mask, json!({})).unwrap_err();
+    assert!(err.contains("needs a visible path"), "{err}");
+}
+
+/// Path actions can be re-added for a group containing a path, but cannot be added for a raster image.
+#[test]
+fn path_quick_actions_need_a_path() {
+    let commands = ["object.path.offsetPath", "object.path.simplify"];
+    let mut app = new_app();
+    let (_, path) = front_rect(&mut app);
+    let group = app.run("object.group", json!({"ids": [path]})).unwrap()["id"].clone();
+    for command in commands {
+        app.run(REMOVE, json!({"command": command})).unwrap();
+    }
+    assert_eq!(listed_of(&mut app, commands), commands);
+
+    let raster_source = rect(&mut app, 85.0);
+    app.run("select.set", json!({"ids": [raster_source]})).unwrap();
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| commands.contains(&id.as_str())));
+    assert!(listed_of(&mut app, commands).is_empty());
+    let saved = app.ui.quick_actions.clone();
+    for command in commands {
+        assert!(app.run(ADD, json!({"command": command})).is_err());
+    }
+    assert_eq!(app.ui.quick_actions, saved);
+
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    for command in commands {
+        app.run(ADD, json!({"command": command})).unwrap();
+        assert!(app.run(command, json!({})).is_ok(), "{command} runs with a group containing a path");
+        app.run("select.set", json!({"ids": [group]})).unwrap();
+    }
 }
 
 /// The More Quick Actions menu leaves out Delete All Slices even when the document contains a slice.
@@ -162,6 +265,10 @@ fn whole_object_actions_leave_out_dynamic_symbol_parts() {
     ];
 
     app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let arrange = ["object.arrange.bringToFront", SEND_TO_BACK, "object.group", "object.ungroup"];
+    assert!(listed_of(&mut app, arrange).is_empty());
+    assert!(!ids(&mut app).iter().any(|id| arrange.contains(&id.as_str())));
+    assert!(app.run(ADD, json!({"command": arrange[0]})).is_err());
     assert!(listed_of(&mut app, commands).is_empty());
     assert!(listed_of(&mut app, added_rows).is_empty());
     for id in added_rows.into_iter().chain(
@@ -180,6 +287,8 @@ fn whole_object_actions_leave_out_dynamic_symbol_parts() {
         assert!(!added(&app, id, crate::i18n::current()).unwrap().enabled, "{id}");
     }
     app.run("select.set", json!({"ids": [plain]})).unwrap();
+    assert!(ids(&mut app).iter().any(|id| id == arrange[0]));
+    assert_eq!(listed_of(&mut app, [SEND_TO_BACK]), [SEND_TO_BACK]);
     assert_eq!(listed_of(&mut app, commands), commands);
     assert_eq!(listed_of(&mut app, added_rows), added_rows);
 }
@@ -426,7 +535,7 @@ fn a_pinned_trace_button_needs_a_trace_target() {
 }
 
 /// Object › Image Trace › Make is listed only for an object it can trace. For a raster image it counts as shown, since
-/// the Image Trace button runs it, and adding it there is an error that changes nothing.
+/// the Image Trace button runs it, and adding it there leaves the arrangement unchanged.
 #[test]
 fn image_trace_make_is_listed_only_for_an_image_and_counts_as_the_trace_button() {
     let mut app = new_app();
@@ -514,7 +623,7 @@ fn a_removed_default_stays_removed_until_reset() {
 }
 
 /// Move Left and Move Right swap a button with the one shown beside it; a move past either end, a bad `by` and a
-/// command not shown are errors that change nothing.
+/// command not shown are errors that leave the arrangement unchanged.
 #[test]
 fn moves_swap_a_button_with_its_shown_neighbor() {
     let mut app = new_app();
@@ -574,8 +683,7 @@ fn a_move_skips_quick_actions_the_selection_does_not_offer() {
     assert!(app.ui.quick_actions["path"].iter().any(|id| id == group));
 }
 
-/// Bad calls are errors and change nothing: nothing selected, an unknown or missing command, a command shown already,
-/// a command not shown, and an unknown kind.
+/// Calls with an empty selection, invalid input or a duplicate button leave the arrangement unchanged.
 #[test]
 fn bad_calls_change_nothing() {
     let mut app = new_app();
@@ -662,7 +770,7 @@ fn the_more_menu_leaves_out_view_settings() {
 }
 
 /// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
-/// an error that changes nothing.
+/// an error that leaves the arrangement unchanged.
 #[test]
 fn a_full_kind_offers_nothing_to_add() {
     let mut app = new_app();

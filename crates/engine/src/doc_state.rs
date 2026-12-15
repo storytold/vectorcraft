@@ -1093,34 +1093,42 @@ impl DocState {
     /// on. The selection and the document get the new art; the document's changes in place, so a
     /// selection change doesn't replace the document.
     pub(crate) fn protect_locked_artboards(&mut self, was: &[NodeId], old: &std::collections::HashSet<NodeId>, before: Option<&Document>) {
-        let new_art: std::collections::HashSet<NodeId> = {
-            let (doc, locks) = (&self.doc, self.doc.locked_artboards());
-            if locks.is_empty() {
-                Default::default()
-            } else {
-                // `was` and `old` name the objects of the document they were selected in.
-                let then = before.unwrap_or(doc);
-                let was: std::collections::HashSet<NodeId> =
-                    was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
-                let selected: Vec<(NodeId, &vectorcraft_doc::Node)> =
-                    self.selection.objects.iter().filter_map(|o| doc.layer_object(*o).map(|n| (*o, n))).collect();
-                // One walk of the document before the edit finds where the selected objects were;
-                // the objects the edit made aren't in it.
-                let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
-                let new = |o: NodeId, object: NodeId| {
-                    was.contains(&object)
-                        || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
-                            !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
-                        })
-                };
-                selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
-            }
-        };
+        let new_art = self.new_art_on_locked_artboards(&self.doc.locked_artboards(), &self.selection.objects, was, old, before);
         if new_art != *self.selection.new_art {
             self.selection.new_art = Arc::new(new_art);
         }
         self.sync_new_art();
         self.selection.deselect_on_locked_artboards(&self.doc);
+    }
+
+    /// The layer objects that stay editable as new art in `selected`, without changing the
+    /// selection or the document. The caller can reuse `locks` to filter the other objects.
+    pub(crate) fn new_art_on_locked_artboards(
+        &self,
+        locks: &vectorcraft_doc::LockedArtboards<'_>,
+        selected: &[NodeId],
+        was: &[NodeId],
+        old: &std::collections::HashSet<NodeId>,
+        before: Option<&Document>,
+    ) -> std::collections::HashSet<NodeId> {
+        if locks.is_empty() || (before.is_none() && old.is_empty()) {
+            return Default::default();
+        }
+        // `was` and `old` name the objects of the document they were selected in.
+        let then = before.unwrap_or(&self.doc);
+        let was: std::collections::HashSet<NodeId> =
+            was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
+        let selected: Vec<(NodeId, &vectorcraft_doc::Node)> = selected.iter().filter_map(|o| self.doc.layer_object(*o).map(|n| (*o, n))).collect();
+        // One walk of the document before the edit finds where the selected objects were;
+        // the objects the edit made aren't in it.
+        let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
+        let new = |o: NodeId, object: NodeId| {
+            was.contains(&object)
+                || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
+                    !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
+                })
+        };
+        selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
     }
     /// Give the document the selection's new art ([`Selection::new_art`]), less the objects the
     /// selection no longer holds: after Undo, Redo or a failed batch brings back a document and

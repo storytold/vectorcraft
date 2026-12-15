@@ -1,13 +1,20 @@
 use super::align::{align, can_distribute, distribute, distribute_spacing};
 use super::arrange::{Arrange, arrange, exit_isolation, group, hide, isolate, lock, new_group, send_to_current_layer, show_all, ungroup, unlock_all};
 use super::bounds::set_bounds;
-use super::compound::{clip_edit, clip_make, clip_release, compound_make, compound_release};
+use super::compound::{can_make_clip, clip_edit, clip_make, clip_release, compound_make, compound_release};
 use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
 use super::transform::{move_cmd, nudge, reflect, rotate, scale, shear, transform, transform_again};
-use super::{CommandSpec, cmd, has_doc, has_multi, has_selection, has_selection_or_guides};
+use super::{CommandSpec, cmd, has_doc, has_selection, has_selection_or_guides};
+use crate::Session;
+use crate::cmd::edit::no_symbol_part;
 use crate::cmd::has_selected_member_or_guide;
+
+fn has_object_selection(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    no_symbol_part(s)
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -89,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Front)
         ),
         cmd!(
@@ -98,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Forward)
         ),
         cmd!(
@@ -107,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Backward)
         ),
         cmd!(
@@ -116,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Back)
         ),
         cmd!(
@@ -125,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             None,
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             send_to_current_layer
         ),
         cmd!(
@@ -134,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+G"),
             "{ids?: [id…] (selected first; default: the selection)} → {id}",
-            has_selection,
+            has_object_selection,
             group
         ),
         cmd!(
@@ -152,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+Shift+G"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             ungroup
         ),
         cmd!(
@@ -215,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Clipping Mask"],
             Some("Cmd+7"),
             "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
-            has_multi,
+            can_make_clip,
             clip_make
         ),
         cmd!(
