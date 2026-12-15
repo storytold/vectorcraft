@@ -740,6 +740,29 @@ fn a_scripted_scale_replaces_an_unfocused_wheel_proposal_at_the_same_display_pre
     assert_eq!(scale(&panel), json!([1.0, 8.0]), "the next wheel edit steps from the script's number");
 }
 
+/// Hiding and reopening the scale fields during a wheel edit preserves the scripted ratio.
+#[test]
+fn reopening_custom_during_a_wheel_edit_keeps_the_scripted_scale() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    let real_world = "Real World:";
+    panel.click_role(real_world, Role::SPIN_BUTTON);
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.wheel_on(real_world, 1);
+    assert!(!panel.focused_role(real_world, Role::SPIN_BUTTON));
+    assert_eq!(scale(&panel), json!([1.0, 2.0]), "the wheel proposes a new scale");
+
+    set(&mut panel.app(), "scale", json!([1, 1])).unwrap();
+    panel.frame();
+    assert_eq!(shown_scale(&panel), named("1:1"));
+
+    set(&mut panel.app(), "scale", json!([1, 3])).unwrap();
+    panel.frame();
+    assert!(shown_scale(&panel).1.is_some());
+    panel.end_wheel();
+    assert_eq!(scale(&panel), json!([1.0, 3.0]), "the lost wheel edit leaves the script's scale");
+}
+
 /// A scale write during a wheel edit leaves the typing in Gridline every cancelable, including while its Edit menu is open.
 #[test]
 fn a_scripted_scale_during_a_wheel_edit_keeps_gridline_typing_cancelable() {

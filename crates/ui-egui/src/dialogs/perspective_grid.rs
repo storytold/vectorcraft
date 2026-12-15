@@ -151,7 +151,7 @@ enum ScaleRow {
     AtOtherRatios,
     /// At any ratio: Custom was chosen, or the fields showed or set a ratio of their own.
     AtAnyRatio,
-    /// Shows Custom after a scripted write while the fields are held or an edit is pending, and becomes
+    /// Keeps Custom visible at a scripted named ratio while the fields are held or an edit is pending, and becomes
     /// [`Self::AtAnyRatio`] when a different ratio commits.
     WhileFocused([f64; 2]),
 }
@@ -366,7 +366,7 @@ impl GridDialog {
         if field == "scale" {
             self.draft.write = self.draft.write.saturating_add(1);
             self.draft.writes = [self.draft.write; 2];
-            self.draft.scale_row = if self.scale_fields.held || self.scale_fields.has_focus(ctx) {
+            self.draft.scale_row = if (self.scale_fields.held || self.scale_fields.has_focus(ctx)) && self.draft.ratio_entry().is_some() {
                 ScaleRow::WhileFocused(self.draft.def.scale)
             } else {
                 ScaleRow::AtOtherRatios
@@ -466,6 +466,7 @@ impl Pass<'_> {
             };
         });
         let shown = draft.named_scale().is_none();
+        let was_hidden = self.scale_fields.shown == Some(false);
         if live {
             self.scale_fields.ids = [None; 2];
             self.scale_fields.proposing = false;
@@ -494,7 +495,8 @@ impl Pass<'_> {
                         self.scale_fields.ids[i] = Some(edit.response.id);
                         self.scale_fields.proposing |= proposing;
                     }
-                    if let Some(ScalePart { number: Some(v), write }) = edit.events.landed().copied() {
+                    // Ignore the value a reopened field reports from before an edit it lost while hidden.
+                    if !was_hidden && let Some(ScalePart { number: Some(v), write }) = edit.events.landed().copied() {
                         draft.def.scale[i] = v;
                         draft.writes[i] = write;
                     }
