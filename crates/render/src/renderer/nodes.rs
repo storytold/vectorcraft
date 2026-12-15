@@ -402,7 +402,7 @@ impl Renderer {
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
-            self.clips.retain(|(node, _)| !holds_plugin_effect(node));
+            self.clips.retain(|(node, ..)| !holds_plugin_effect(node));
         }
     }
 
@@ -410,14 +410,17 @@ impl Renderer {
     /// outlining text and uniting shapes is too slow to repeat every frame.
     pub(crate) fn clip_of(&mut self, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, region)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
+            if *fallback {
+                effects::stroke::note_lobe_fallback();
+            }
             return region.clone();
         }
-        let region = effects::clip_outline(a).map(Arc::new);
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline(a).map(Arc::new));
         let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
-        self.clips.insert(key, (a.clone(), region.clone()), bytes, self.stamp);
+        self.clips.insert(key, (a.clone(), region.clone(), fallback), bytes, self.stamp);
         region
     }
 

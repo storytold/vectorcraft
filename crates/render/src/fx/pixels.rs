@@ -10,6 +10,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
+use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 
 /// The content to filter. An inner glow's output has an enclosing clip, while a shadow can spread beyond its content.
 pub(super) enum FilterReach {
@@ -141,9 +142,14 @@ impl Renderer {
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still, lobe_fallback)) =
+            content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::pattern::note_still_in_draft(showed_still);
             crate::paint::add_decode_failures(failed);
+            if lobe_fallback {
+                note_lobe_fallback();
+            }
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -296,6 +302,9 @@ impl Renderer {
             self.stats.moved += usize::from(e.moved);
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
             crate::paint::add_decode_failures(e.failed);
+            if e.lobe_fallback {
+                note_lobe_fallback();
+            }
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -328,31 +337,34 @@ impl Renderer {
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
-        // A Rasterize first in the chain draws the content on its image's own grid instead, unless
-        // that image is too large.
-        let mut rasterized = match chain.first() {
-            Some(RasterFx::Rasterize(r)) => {
-                let rect = r.image(content.bounds.unwrap_or(content.reach), line);
-                let image = self.rasterize_kept_image(f, content, r, rect, paint);
-                image.map(|image| (image, rect))
-            }
-            _ => None,
-        };
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
         let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_edged(&chain, px);
-        if rasterized.is_none() {
-            #[cfg(test)]
-            if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
-                RASTERIZED.with(|n| n.set(n.get() + 1));
+        let (mut rasterized, lobe_fallback) = with_lobe_fallback(|| {
+            // A Rasterize first in the chain draws the content on its image's own grid instead, unless
+            // that image is too large.
+            let rasterized = match chain.first() {
+                Some(RasterFx::Rasterize(r)) => {
+                    let rect = r.image(content.bounds.unwrap_or(content.reach), line);
+                    let image = self.rasterize_kept_image(f, content, r, rect, paint);
+                    image.map(|image| (image, rect))
+                }
+                _ => None,
+            };
+            if rasterized.is_none() {
+                #[cfg(test)]
+                if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
+                    RASTERIZED.with(|n| n.set(n.get() + 1));
+                }
+                let mut off = f.offscreen_context(wu, hu);
+                if hard_edged(&chain, px) {
+                    off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
+                }
+                self.inside_layer(|r| paint(r, &mut off, &frame));
+                off.flush();
+                off.render(&mut pm, &mut self.resources);
             }
-            let mut off = f.offscreen_context(wu, hu);
-            if hard_edged(&chain, px) {
-                off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
-            }
-            self.inside_layer(|r| paint(r, &mut off, &frame));
-            off.flush();
-            off.render(&mut pm, &mut self.resources);
-        }
+            rasterized
+        });
         let failed = crate::paint::decode_failures() - decoded;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -456,6 +468,7 @@ impl Renderer {
                 inputs,
                 moved,
                 failed,
+                lobe_fallback,
                 image_left_out,
                 stamp,
             };
@@ -467,7 +480,7 @@ impl Renderer {
         match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still));
+                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still, lobe_fallback));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
@@ -529,8 +542,12 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback)) = content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::paint::add_decode_failures(failed);
+            if lobe_fallback {
+                note_lobe_fallback();
+            }
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -541,12 +558,13 @@ impl Renderer {
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
-        let image = self.rasterize_image(f, r, rect, paint).map(std::rc::Rc::new);
+        let (image, lobe_fallback) = with_lobe_fallback(|| self.rasterize_image(f, r, rect, paint).map(std::rc::Rc::new));
         let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
-            *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), crate::paint::decode_failures() - failures, left_out, showed_still));
+            let failed = crate::paint::decode_failures() - failures;
+            *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), failed, left_out, showed_still, lobe_fallback));
         }
         image
     }
@@ -1128,11 +1146,16 @@ impl Renderer {
             // The item's own geometry effects on `g`, from the cache when there is one.
             let slot = cache.as_deref_mut().and_then(|c| c.get_mut(j));
             let made = || {
-                let (ig, carry) = apply_carrying(item_effects(item), g, &gctx.item(item));
-                (Arc::new(ig), Arc::new(carry))
+                let ((ig, carry), fallback) = with_lobe_fallback(|| apply_carrying(item_effects(item), g, &gctx.item(item)));
+                (Arc::new(ig), Arc::new(carry), fallback)
             };
-            let (ig, carry): ItemGeom = match slot {
-                Some(Some(e)) => e.clone(),
+            let (ig, carry, _): ItemGeom = match slot {
+                Some(Some(e)) => {
+                    if e.2 {
+                        note_lobe_fallback();
+                    }
+                    e.clone()
+                }
                 Some(s) => s.insert(made()).clone(),
                 None => made(),
             };

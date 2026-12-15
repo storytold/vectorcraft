@@ -92,8 +92,9 @@ pub(crate) struct GeomEntry {
     pub(crate) stamp: u64,
 }
 
-/// A clipping path (kept alive so its address can't be reused) and the region it clips to.
-pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>);
+/// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
+/// a trimmed stroke fell back to keeping its lobes.
+pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
 
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
@@ -101,8 +102,8 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]).
-pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>);
+/// ([`live::Found`]). The last field records a stroke lobe fallback.
+pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, bool);
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
 /// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
@@ -142,6 +143,8 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) shift: kurbo::Vec2,
     /// The output pixel at the image's top-left corner.
     pub(crate) origin: (f64, f64),
+    /// Whether a trimmed stroke fell back to keeping its lobes while drawing these pixels.
+    pub(crate) lobe_fallback: bool,
     pub(crate) image: Arc<Pixmap>,
 }
 

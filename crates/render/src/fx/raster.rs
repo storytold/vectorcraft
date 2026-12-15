@@ -159,6 +159,8 @@ pub(crate) struct PixelEntry {
     /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
     /// again ([`crate::paint::add_decode_failures`]).
     pub(super) failed: u64,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
+    pub(super) lobe_fallback: bool,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,

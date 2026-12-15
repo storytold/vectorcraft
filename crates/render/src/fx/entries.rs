@@ -57,12 +57,12 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
+    /// The remaining values record omitted images, draft fallback pixels and a stroke lobe fallback.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
+    /// document space. The remaining values record decode failures, omitted images, draft fallback pixels and a stroke lobe fallback.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -89,6 +89,8 @@ pub(crate) struct ShadowEntry {
     /// How many images in the silhouette failed to decode while the raster was made, as
     /// [`PixelEntry::failed`].
     pub(super) failed: u64,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
+    pub(super) lobe_fallback: bool,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
@@ -456,6 +458,8 @@ pub(super) fn raster_bytes(pm: &vello_cpu::Pixmap) -> usize {
 pub(crate) struct FxGeom {
     pub(crate) node: Arc<Node>,
     pub(super) g: Arc<BezPath>,
+    /// Whether a trimmed stroke fell back to keeping its lobes in the object-level geometry.
+    pub(super) lobe_fallback: bool,
     /// The node with its gradients moved along with its effects, when they move.
     pub(super) carried: Option<Arc<Node>>,
     pub(super) items: Vec<Option<ItemGeom>>,
@@ -464,5 +468,6 @@ pub(crate) struct FxGeom {
     pub(crate) stamp: u64,
 }
 
-/// One appearance item's own effected geometry, and how its gradient follows those effects.
-pub(super) type ItemGeom = (Arc<BezPath>, Arc<effects::Carry>);
+/// One appearance item's own effected geometry, how its gradient follows those effects, and
+/// whether a trimmed stroke fell back to keeping its lobes.
+pub(super) type ItemGeom = (Arc<BezPath>, Arc<effects::Carry>, bool);

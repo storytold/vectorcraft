@@ -230,6 +230,11 @@ pub fn draws_geometry(symbols: &SymbolBoxes, n: &Node) -> bool {
     Drawn::new(symbols).needs_drawn_art(n, false)
 }
 
+/// Whether a resize with Use Preview Bounds must measure the art at each trial scale.
+pub fn draws_geometry_for_resize(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).needs_drawn_art(n, true)
+}
+
 /// The checks cached for each symbol during a measurement.
 enum SymbolCheck {
     /// Whether the placed art needs evaluation on its own.
@@ -304,8 +309,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(art)
     }
 
-    /// See [`draws_geometry`]. In symbol source art, a curved stroke can lose lobes after placement.
-    fn needs_drawn_art(&self, n: &Node, symbol_source: bool) -> bool {
+    /// See [`draws_geometry`]. Before a resize or symbol placement, any curved stroke can lose lobes.
+    fn needs_drawn_art(&self, n: &Node, before_scaling: bool) -> bool {
         let mut found = false;
         n.walk(&mut |c| {
             found = found
@@ -315,7 +320,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     _ => {
                         let trims_leaf = || {
                             let trimmable = |n: &Node| {
-                                if symbol_source {
+                                if before_scaling {
                                     n.appearance.items.iter().any(trimmable_stroke) && has_curve(n)
                                 } else {
                                     lobe_strokes(n).next().is_some()
