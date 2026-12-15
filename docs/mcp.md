@@ -8425,8 +8425,8 @@ values), `resolution` (`null` for Document Raster Effects Settings › Resolutio
 `background` (`"transparent"`, the default, or `"white"`) and `colorModel` (`"document"`, the default, for RGB
 pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for an image with two
 pixel values). The color model applies after the background. Grayscale leaves each pixel's transparency as it is.
-Bitmap makes each pixel black or white with `"white"`, and black or transparent with `"transparent"`, where a dark
-pixel at least half covered is black and every other pixel is transparent. In a CMYK document the `"document"` image
+Bitmap makes each pixel black or white with `"white"`. With `"transparent"`, a dark pixel with at least 50% alpha
+becomes opaque black and every other pixel becomes transparent. In a CMYK document the `"document"` image
 is made in RGB and is converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap
 images are stored as 8-bit gray PNGs, with an 8-bit alpha channel unless every pixel is opaque. A quality whose
 samples would pass 16,777,216 pixels
@@ -13989,16 +13989,19 @@ paths; `create: true` makes the folder first. `applyTemplate`'s `name` takes eit
 
 ## Document Raster Effects Settings
 
-`document.rasterEffectsSettings` holds how raster effects (shadows, glows, blurs, feathers) become images when PDF
-export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New Document's `rasterEffectsPpi`; a
-file's value outside that range opens as the nearer end), `colorModel`
-(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`), `background` (`white` makes the images opaque), `antiAlias`
-(off: hard edges), `clippingMask` (the white stays under the art only), `addAround` (0 to 1,000 points of room
-around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (below). They are
-also the defaults of `object.rasterize`, whose params override them (its
-`clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
-them; any of them changes them
-in one undo step.
+`document.rasterEffectsSettings` controls how PDF export, SVG export and Expand Appearance finish images of raster
+effects such as shadows, glows, blurs and feathers. The settings are `resolution` (1 to 2,400 ppi, also New Document's
+`rasterEffectsPpi`; a file's value outside that range opens as the nearer end), `colorModel`
+(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`),
+`background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
+the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
+nearer end) and `preserveSpotColors` (below). When the document's `bitmap` model is applied to an effect image,
+pixels drawn on white become black or white. On a transparent background, dark pixels with at least 50% alpha
+become opaque black and the rest become transparent. The description of Effect › Rasterize below explains when
+its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
+whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
+clip group with the art's outline. With no params, `document.rasterEffectsSettings` reports the settings. Changes
+take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
 inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
@@ -14043,13 +14046,48 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 `none`), `clippingMask` and `addAround` (points). The image covers the object's bounds and the room around them,
 its first pixel at their top-left corner. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
-are part of the image, and the shadows and glows below it are cast by the image. The canvas draws an image of up to
-8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
-screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
-(lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn.
-When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
-images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
-options otherwise. SVG export and `object.rasterize` always make process-color images.
+are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
+JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the
+view's zoom or the export's resolution: an image pixel wider than a screen or export pixel shows as one flat square,
+and smaller ones are averaged. A larger image is made from the art drawn at the resolution of the canvas or export.
+The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
+Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
+model. Where the Bitmap grid is finer than the drawing grid, dark pixels keep their alpha on a transparent
+background, so a larger image can show partly transparent art.
+Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black only when
+its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
+fully covered black pixel at 40% opacity becomes transparent.
+Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
+only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
+32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
+those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
+so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
+object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
+40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
+and the rectangle is a 40%-opaque child, that same pixel becomes transparent
+where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
+on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
+finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
+dark pixels before the document's color model and background are applied.
+On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
+making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
+the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
+per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
+raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
+Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
+If another visible raster effect stays on the parent or the grid exceeds either limit, PDF and SVG also finish
+the image with Document Raster Effects Settings and fill the gap with white.
+PDF settings can also flatten transparency or resample images.
+When a CMYK document is drawn in ink planes, the outermost transparent `bitmap` effect reads its content blended
+in inks. Earlier effects in the same stack and effects nested inside it read screen colors.
+Where a pattern fills art that is blended in inks, the outermost transparent `bitmap` effects in the pattern's tile
+also read their content blended in inks.
+With Separations Preview on, all of them read the preview's colors.
+When Expand Appearance and PDF export use the Rasterize effect's own options, they make spot-ink images when the
+preservation rules above apply, or the process-color image `object.rasterize` makes with those options. SVG export
+and `object.rasterize` always make process-color images.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"rasterize","params":{"useDocumentResolution":false,"resolution":150,"background":"white"}}}}
