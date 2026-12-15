@@ -2277,7 +2277,7 @@ impl Session {
                     let uid = st.uid;
                     selection.prune(&st.doc);
                     selection.deselect_uneditable(&st.doc);
-                    self.restore_tool_selection(uid, selection)?;
+                    self.restore_tool_selection(uid, *selection)?;
                 }
                 Action::Notify(what) => {
                     let view = self.last_view;

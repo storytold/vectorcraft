@@ -529,7 +529,7 @@ impl DrawingSelection {
                 Self::clear_path_picks(&mut selection, id);
             }
         }
-        Action::Reselect(selection)
+        Action::Reselect(Box::new(selection))
     }
 }
 

@@ -1088,7 +1088,7 @@ impl TypeTool {
             out.iter()
                 .rev()
                 .find_map(|a| match a {
-                    Action::Reselect(selection) => Some(selection.clone()),
+                    Action::Reselect(selection) => Some(selection.as_ref().clone()),
                     _ => None,
                 })
                 .unwrap_or_else(|| {

@@ -285,5 +285,5 @@ pub enum Action {
     /// Select again a selection the document had: anchors, segments and the key included, without
     /// the objects that are gone since (e.g. what was selected before the Pen started a new path,
     /// once the path is finished while Select Newly Drawn Objects is off). It records no undo step.
-    Reselect(vectorcraft_doc::Selection),
+    Reselect(Box<vectorcraft_doc::Selection>),
 }
