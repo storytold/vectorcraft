@@ -113,8 +113,7 @@ fn signed_seam_u(start: f64, closed: bool, u: f64) -> (bool, f64) {
 }
 
 fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
-    let (bl, br) = profile.around(1.0).0;
-    let (al, ar) = profile.around(0.0).1;
+    let ((bl, br), (al, ar)) = profile.seam_limits();
     (bl.max(al), br.max(ar))
 }
 
@@ -134,10 +133,7 @@ fn join_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (
     if at_seam {
         return seam_join_width(profile);
     }
-    let pts = &profile.points;
-    let i = pts.partition_point(|q| q.0 < s - 1e-12);
-    let step_at_s = (i..pts.len().saturating_sub(1)).take_while(|&k| pts[k].0 <= s + 1e-12).any(|k| (pts[k + 1].0 - pts[k].0).abs() <= 1e-9);
-    if step_at_s {
+    if profile.has_step_at(s) {
         let ((bl, br), (al, ar)) = profile.around(s);
         (bl.max(al), br.max(ar))
     } else {
@@ -1394,8 +1390,7 @@ fn for_each_profile_step(
     mut visit: impl FnMut(f64, (f64, f64), (f64, f64)) -> bool,
 ) -> bool {
     if closed && ps > 0.0 && ps >= f_lo - 1e-12 && ps <= f_hi + 1e-12 {
-        let (bl, br) = pr.around(1.0).0;
-        let (al, ar) = pr.around(0.0).1;
+        let ((bl, br), (al, ar)) = pr.seam_limits();
         if ((bl - al).abs() > 1e-12 || (br - ar).abs() > 1e-12) && visit(ps, (bl, br), (al, ar)) {
             return true;
         }

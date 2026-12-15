@@ -207,6 +207,33 @@ impl WidthProfile {
             (points[i].1, points[i].2) = joined;
         }
     }
+    /// The (left, right) limits at a closed path's seam: `(incoming_to_1, outgoing_from_0)`.
+    /// Unlike [`Self::around`], an interior step near `0` or `1` (within `1e-7`) is not treated
+    /// as a seam step: only knots actually at the boundary (`<= 1e-12` or `>= 1.0 - 1e-12`) can
+    /// step at the seam.
+    pub fn seam_limits(&self) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let Some(first) = p.first() else { return ((1.0, 1.0), (1.0, 1.0)) };
+        let i1 = p.partition_point(|q| q.0 < 1.0 - 1e-12).min(p.len() - 1);
+        let k0 = p.partition_point(|q| q.0 <= 1e-12);
+        let o0 = if k0 > 0 { p[k0 - 1] } else { *first };
+        ((p[i1].1, p[i1].2), (o0.1, o0.2))
+    }
+    /// Whether this profile has a step pair (adjacent knots within `1e-9`) covering `u`
+    /// (within `1e-12`), in `O(log N)` using sorted knot positions.
+    pub fn has_step_at(&self, u: f64) -> bool {
+        let pts = &self.points;
+        let i = pts.partition_point(|q| q.0 < u - 1e-9 - 1e-12);
+        for k in i..pts.len().saturating_sub(1) {
+            if pts[k].0 > u + 1e-12 {
+                break;
+            }
+            if pts[k + 1].0 >= u - 1e-12 && (pts[k + 1].0 - pts[k].0).abs() <= 1e-9 {
+                return true;
+            }
+        }
+        false
+    }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).
     pub fn around(&self, t: f64) -> ((f64, f64), (f64, f64)) {
@@ -631,5 +658,18 @@ mod tests {
             let (l, r) = p.at(k as f64 / 10.0);
             assert!(!l.is_nan() && r.is_finite(), "{l} {r}");
         }
+    }
+
+    #[test]
+    fn seam_limits_ignore_nearby_interior_steps_and_has_step_at_matches_straddling_pairs() {
+        let interior_start = WidthProfile { points: vec![(5e-8, 1.0, 1.0), (5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_start.seam_limits(), ((0.0, 0.0), (1.0, 1.0)));
+
+        let interior_end = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0 - 5e-8, 1.0, 1.0), (1.0 - 5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_end.seam_limits(), ((0.0, 0.0), (0.0, 0.0)));
+
+        let straddle = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert!(straddle.has_step_at(0.5));
+        assert!(!straddle.has_step_at(0.25));
     }
 }

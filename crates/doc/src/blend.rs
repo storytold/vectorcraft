@@ -395,12 +395,13 @@ impl PreparedProfile {
         let (x, y) = (x.unwrap_or(&uniform), y.unwrap_or(&uniform));
         let mut at: Vec<f64> = x.points.iter().chain(&y.points).map(|p| p.0).filter(|p| p.is_finite()).collect();
         at.sort_by(f64::total_cmp);
-        // Within the distance `around` reads a discontinuous point at, so a point near one keeps it.
-        at.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
+        // Merge only truly coincident positions (same step), keeping nearby shifted steps (e.g.
+        // offsets differing by ~3e-8) at their own distinct positions.
+        at.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
         // Each profile is a smooth curve through its own points: samples between the positions keep
         // both curves' shapes where the other profile's points and steps change the tangents. Two
         // profiles with points at the same positions need none (so a preset on both keys stays it).
-        let same_positions = x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-7);
+        let same_positions = x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-12);
         if let Some(limit) = max_points
             && !same_positions
             && at.len() > limit
@@ -411,11 +412,13 @@ impl PreparedProfile {
         let per_span = if same_positions { 1 } else { (span_budget / at.len().max(1)).clamp(1, 8) };
         let mut samples = Vec::with_capacity(at.len() * per_span + 2);
         for (k, &p) in at.iter().enumerate() {
-            let ((xb, xa), (yb, ya)) = (x.around(p), y.around(p));
+            let xs = exact_step_around(x, p);
+            let ys = exact_step_around(y, p);
+            let (xb, yb) = (xs.map_or_else(|| x.at(p), |s| s.0), ys.map_or_else(|| y.at(p), |s| s.0));
             samples.push(ProfileSample { p, a: xb, b: yb });
             // A discontinuous point ends the curve on each side even where both widths match.
-            if steps_at(x, p) || steps_at(y, p) {
-                samples.push(ProfileSample { p, a: xa, b: ya });
+            if xs.is_some() || ys.is_some() {
+                samples.push(ProfileSample { p, a: xs.map_or(xb, |s| s.1), b: ys.map_or(yb, |s| s.1) });
             }
             if let Some(&q) = at.get(k + 1) {
                 for j in 1..per_span {
@@ -442,11 +445,22 @@ fn lerp_profile(x: Option<&WidthProfile>, y: Option<&WidthProfile>, t: f64) -> O
     Some(PreparedProfile::new(x, y, None).at(t))
 }
 
-/// Whether width profile `w` has a discontinuous point at `p` (two points there, within `1e-7`,
-/// as [`WidthProfile::around`] reads them).
+/// If width profile `w` has two or more knots coincident at `p` (within `1e-12`), return its
+/// `(before, after)` factors there. Nearby interior steps further than `1e-12` away do not
+/// trigger a step at `p`.
+fn exact_step_around(w: &WidthProfile, p: f64) -> Option<((f64, f64), (f64, f64))> {
+    let i = w.points.partition_point(|q| q.0 < p - 1e-12);
+    let j = w.points[i..].partition_point(|q| q.0 <= p + 1e-12);
+    (j > 1).then(|| {
+        let a = w.points[i];
+        let b = w.points[i + j - 1];
+        ((a.1, a.2), (b.1, b.2))
+    })
+}
+
+/// Whether width profile `w` has a discontinuous step right at `p` (within `1e-12`).
 fn steps_at(w: &WidthProfile, p: f64) -> bool {
-    let i = w.points.partition_point(|q| q.0 < p - 1e-7);
-    w.points.get(i..).unwrap_or_default().iter().take_while(|q| q.0 <= p + 1e-7).count() > 1
+    exact_step_around(w, p).is_some()
 }
 
 /// The positions along the stroke where either of two pen recordings has a sample, in order.
@@ -3361,6 +3375,79 @@ fn fit_steps(want: &[usize], each: &[usize], keys: usize) -> Vec<usize> {
     want.iter().map(|&n| usize::try_from(n as u128 * room / demand).unwrap_or(0)).collect()
 }
 
+/// Step weight charged for retained width-profile tuples beyond `2 * MAX_BLEND_PROFILE_POINTS`,
+/// so blends between keys with thousands of mandatory steps stay bounded without discarding steps.
+fn profile_tuple_weight(tuples: usize) -> usize {
+    tuples.saturating_sub(2 * MAX_BLEND_PROFILE_POINTS) / 32
+}
+
+/// Mandatory step-knot tuple count for `p` when shifted/thinned (at most `2 * points.len()`).
+fn profile_step_tuples(p: &WidthProfile) -> usize {
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < p.points.len() {
+        let t = p.points[i].0;
+        let mut j = i + 1;
+        while j < p.points.len() && (p.points[j].0 - t).abs() <= 1e-12 {
+            j += 1;
+        }
+        if j - i > 1 {
+            n += 2;
+        }
+        i = j;
+    }
+    n
+}
+
+fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> usize {
+    let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
+        let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
+        let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
+        let sum = nx.saturating_add(ny);
+        if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
+            return 0;
+        }
+        let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
+        let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
+        let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
+        let est = if !thinned {
+            // Unshifted/mixed path keeps input positions plus step duplicates.
+            sum.saturating_mul(2)
+        } else {
+            let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
+            mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).min(sum.saturating_mul(2))
+        };
+        profile_tuple_weight(est)
+    };
+    if appearance_stacks_match(a, b) {
+        a.items
+            .iter()
+            .zip(&b.items)
+            .map(|(x, y)| match (x, y) {
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => stroke_cost(x, y),
+                _ => 0,
+            })
+            .sum()
+    } else if let (Some(x), Some(y)) = (a.stroke(), b.stroke()) {
+        stroke_cost(x, y)
+    } else {
+        0
+    }
+}
+
+fn node_profile_weight(n: &Node) -> usize {
+    let tuples: usize = n
+        .appearance
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            AppearanceItem::Stroke(s) => s.profile.as_ref().map(|p| p.points.len()),
+            _ => None,
+        })
+        .sum();
+    profile_tuple_weight(tuples)
+}
+
 /// Counts the steps blends make in all ([`MAX_BLEND_STEPS`]), each object counted once by its
 /// address while the count runs.
 #[derive(Default)]
@@ -3383,7 +3470,10 @@ impl StepCount {
             NodeKind::Blend { children, spec } => self.blend(children, spec, Rail::new(children, spec).as_ref()).1,
             // Each instance draws the source again.
             NodeKind::Repeat(r) => r.instances(None).saturating_mul(self.nodes(&r.source, copy)),
-            _ => self.nodes(n.children().map_or(&[], Vec::as_slice), copy),
+            _ => {
+                let inner = self.nodes(n.children().map_or(&[], Vec::as_slice), copy);
+                if copy && n.children().is_none() { inner.saturating_add(node_profile_weight(n)) } else { inner }
+            }
         };
         self.known.insert(at, count);
         count
@@ -3408,7 +3498,14 @@ impl StepCount {
                     })
                     .fold(0, usize::saturating_add)
             }
-            _ => self.node(a, true).max(self.node(b, true)),
+            _ => {
+                let prof = if a.children().is_none() && b.children().is_none() {
+                    appearance_profile_weight(&a.appearance, &b.appearance, (StrokeClosure::of(a), StrokeClosure::of(b)))
+                } else {
+                    0
+                };
+                self.node(a, true).max(self.node(b, true)).max(prof)
+            }
         };
         inner.saturating_add(1)
     }
@@ -7061,5 +7158,52 @@ mod tests {
         let st_eps = half_eps.appearance.stroke().unwrap();
         let dot_w = st_eps.profile_width_at(st_eps.profile.as_ref().unwrap(), 0.0, true);
         assert!((dot_w.0 - 0.5).abs() < 1e-4 && (dot_w.1 - 0.5).abs() < 1e-4, "5e-10 offset blends to ~0.5 dot factor: {dot_w:?}");
+
+        // Distinct shifted seams 2^-25 apart (~2.98e-8) keep their own step positions (~0.5 halfway).
+        let sq2 = PathData::single(SubPath::polyline(
+            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+            true,
+        ));
+        let step_prof = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)] };
+        let make_shifted = |id: u64, start: f64| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+            let st = ap.stroke_mut().unwrap();
+            st.profile = Some(step_prof.clone());
+            st.profile_start = start;
+            Arc::new(Node::path(NodeId(id), sq2.clone(), ap))
+        };
+        let off_a = 0.125;
+        let off_b = 0.125 + f64::exp2(-25.0);
+        let mid_sliver = Lerp::new(&make_shifted(18, off_a), &make_shifted(19, off_b), (None, None)).at(0.5);
+        let mid_st = mid_sliver.appearance.stroke().unwrap();
+        let mid_w = mid_st.profile_width_at(mid_st.profile.as_ref().unwrap(), (off_a + off_b) * 0.5, true);
+        assert!((mid_w.0 - 0.5).abs() < 1e-3 && (mid_w.1 - 0.5).abs() < 1e-3, "distinct 2^-25 shifted seams blend to ~0.5: {mid_w:?}");
+
+        // Many mandatory steps (4096 per key) keep total expanded blend steps/memory bounded without discarding steps.
+        let mut many_pts = Vec::with_capacity(8192);
+        for k in 0..4096 {
+            let t = k as f64 / 4096.0;
+            let w0 = if k % 2 == 0 { 0.25 } else { 1.0 };
+            let w1 = if k % 2 == 0 { 1.0 } else { 0.25 };
+            many_pts.push((t, w0, w0));
+            many_pts.push((t, w1, w1));
+        }
+        many_pts.push((1.0, 0.25, 0.25));
+        let many_prof = WidthProfile { points: many_pts };
+        let make_many = |id: u64, start: f64| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+            let st = ap.stroke_mut().unwrap();
+            st.profile = Some(many_prof.clone());
+            st.profile_start = start;
+            Arc::new(Node::path(NodeId(id), sq2.clone(), ap))
+        };
+        let many_keys = [make_many(20, 0.0), make_many(21, 0.25)];
+        let spec_many = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+        let steps_many = blend_steps(&many_keys, &spec_many);
+        assert!(steps_many[0] < 1000 && steps_many[0] >= 10, "4096-step blend throttles step count to bound retained tuples: {steps_many:?}");
+        let expanded_many = blend_expand(&many_keys, &spec_many);
+        assert_eq!(expanded_many.len(), steps_many[0] + 2);
+        let first_step_pts = expanded_many[1].appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!(first_step_pts > 8192, "authored steps preserved on kept blend steps: {first_step_pts}");
     }
 }

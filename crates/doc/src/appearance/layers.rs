@@ -295,7 +295,7 @@ impl StrokeLayer {
             let raw = path_t - start;
             let signed = raw - raw.round();
             if signed.abs() <= 1e-12 {
-                let ((bl, br), (al, ar)) = (profile.around(1.0).0, profile.around(0.0).1);
+                let ((bl, br), (al, ar)) = profile.seam_limits();
                 return (bl.max(al), br.max(ar));
             }
             let u = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };

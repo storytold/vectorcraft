@@ -109,7 +109,7 @@ impl Lay<'_> {
         } else {
             t
         };
-        if closed && u == 0.0 { (p.around(1.0).0, p.around(0.0).1) } else { p.around(u) }
+        if closed && u == 0.0 { p.seam_limits() } else { p.around(u) }
     }
 
     /// How far the stroke reaches either side of the path at fraction `t` of a subpath: its wider
@@ -160,7 +160,8 @@ impl Lay<'_> {
         let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
         let (at_seam, u) = Self::signed_profile_pos(ps, t, closed);
         if at_seam {
-            if outgoing { p.around(0.0).1 } else { p.around(1.0).0 }
+            let (b, a) = p.seam_limits();
+            if outgoing { a } else { b }
         } else if super::has_exact_step_at(p, u) {
             let (b, a) = p.around(u);
             if outgoing { a } else { b }
@@ -539,8 +540,12 @@ fn cap_zones_for_subpath(
     };
     if closed {
         for (i, &(_a0, a1)) in spans.iter().enumerate() {
+            let wrap = i + 1 == spans.len();
             let (b0, _) = spans[(i + 1) % spans.len()];
-            let gap = (b0 - a1).rem_euclid(1.0) * span_len;
+            // Coincident consecutive dash boundaries (e.g. from rounding in `[d, 0]`) have zero gap
+            // rather than wrapping around `rem_euclid(1.0)` into a full-subpath gap.
+            let frac = if wrap { (1.0 - a1 + b0).max(0.0) } else { (b0 - a1).max(0.0) }.clamp(0.0, 1.0);
+            let gap = frac * span_len;
             let s_end = s_of(a1);
             split_gap(a1, b0, gap, &mut zones, s_end, s_end + gap);
         }
@@ -612,15 +617,7 @@ fn vertex_bands(lay: &Lay, s: f64, t: f64, closed: bool, side: Option<bool>, zon
 /// The ribs of each subpath of `bp` (filled with `rule`) under stroke `st`, flattened to `tol`,
 /// reaching `margin` past what the stroke paints. Fractions `marks` of each subpath get ribs of
 /// their own, and no two are more than `max_dt` of it apart.
-fn strips(
-    bp: &BezPath,
-    rule: FillRule,
-    st: &StrokeLayer,
-    (tol, margin): (f64, f64),
-    marks: &[f64],
-    max_dt: f64,
-    max_zone_ribs: Option<usize>,
-) -> Vec<Vec<Rib>> {
+fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, (tol, margin): (f64, f64), marks: &[f64], max_dt: f64) -> Vec<Vec<Rib>> {
     let closed_path = is_closed(bp);
     let hw = aligned_width(st, closed_path) / 2.0;
     if !(hw > 0.0 && hw.is_finite()) {
@@ -643,7 +640,6 @@ fn strips(
     let subs = subpaths(bp);
     let count = subs.len();
     let mut dash_sub = 0usize;
-    let mut rem_zone_ribs = max_zone_ribs.unwrap_or(usize::MAX);
     let mut out = vec![];
     for (k, (range, closed)) in subs.into_iter().enumerate() {
         let segs = segments(&bp.elements()[range]);
@@ -676,15 +672,9 @@ fn strips(
                     continue;
                 }
                 let span = if closed { (0.0, total) } else { (trims.0.min(total), (total - trims.1).max(trims.0)) };
-                let mut zones = cur_dash_sub
+                let zones = cur_dash_sub
                     .map(|idx| cap_zones_for_subpath(&lay, dashed.as_ref(), idx, (span.0, span.1, total), closed, side))
                     .unwrap_or_default();
-                let zone_ribs = zones.iter().flat_map(|z| [z.lo, z.hi]).filter(|&s| s > 0.0 && s < total).count();
-                if zone_ribs > rem_zone_ribs {
-                    zones.clear();
-                } else {
-                    rem_zone_ribs -= zone_ribs;
-                }
                 let steps = if max_dt < 1.0 { (1.0 / max_dt).ceil() as usize } else { 1 };
                 let ps = if closed { st.profile_start_norm() } else { 0.0 };
                 let profile = st
@@ -910,7 +900,7 @@ pub fn gradient_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64,
     // A width profile changes the across band along the path: ribs close enough to follow it.
     let max_dt = if across && st.profile.is_some() { PROFILE_STEP } else { 1.0 };
     let mut out = vec![];
-    for ribs in strips(bp, rule, st, (tol, margin), &[], max_dt, None) {
+    for ribs in strips(bp, rule, st, (tol, margin), &[], max_dt) {
         for w in ribs.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             let shape = polygon(&[a.l, b.l, b.c, b.r, a.r, a.c], grow);
@@ -1031,36 +1021,77 @@ fn mesh_marks(g: &Gradient) -> Vec<f64> {
     out
 }
 
+fn collect_across_us(g: &Gradient, mesh_rows: usize) -> Vec<f64> {
+    let mut us: Vec<f64> = (0..=mesh_rows).map(|i| i as f64 / mesh_rows as f64).chain(mesh_marks(g)).collect();
+    us.sort_by(f64::total_cmp);
+    us.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    us
+}
+
+fn build_across_us(g: &Gradient, max_us: usize) -> Vec<f64> {
+    let fitted = g.fitted(MAX_MESH_STOPS);
+    let us = collect_across_us(&fitted, MESH_ROWS);
+    if us.len() <= max_us {
+        return us;
+    }
+    let mesh_rows = MESH_ROWS.min(max_us.saturating_sub(1).max(1));
+    let mut stop_budget = max_us.saturating_sub(mesh_rows + 1).clamp(2, MAX_MESH_STOPS);
+    loop {
+        let fitted = g.fitted(stop_budget);
+        let us = collect_across_us(&fitted, mesh_rows);
+        if us.len() <= max_us {
+            return us;
+        }
+        if stop_budget <= 2 {
+            break;
+        }
+        stop_budget = (stop_budget / 2).max(2);
+    }
+    let mesh_rows = max_us.saturating_sub(1).max(1);
+    (0..=mesh_rows).map(|i| i as f64 / mesh_rows as f64).collect()
+}
+
 /// Outline Stroke of stroke `st` of `bp` (filled with `rule`) whose gradient `g` runs along or
 /// across it: a gradient mesh per subpath over all the stroke can paint there (clip it to the
 /// stroke's outline), coloured as [`gradient_slices`] paint it. The gradient's stops are fitted to
 /// [`MAX_MESH_STOPS`], and a subpath whose mesh would hold more than [`MAX_MESH_POINTS`] points is
 /// split into meshes of fewer ribs ([`rib_pieces`]).
 pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient) -> Vec<GradientMesh> {
-    let fitted = g.fitted(MAX_MESH_STOPS);
     let across = st.gradient_mode == StrokeGradientMode::Across;
     // Along: a column at each stop (colours are linear between columns), close enough to look smooth.
-    let marks: Vec<f64> = if across { vec![] } else { mesh_marks(&fitted) };
+    let fitted_along = (!across).then(|| g.fitted(MAX_MESH_STOPS));
+    let marks: Vec<f64> = fitted_along.as_deref().map(mesh_marks).unwrap_or_default();
     let max_dt = match (across, st.profile.is_some()) {
         (false, _) => MESH_STEP,
         (true, true) => PROFILE_STEP,
         (true, false) => 1.0,
     };
-    // Rows across: the strip's edges, then (across) the band's left edge to its right edge with a row at each stop.
-    let mut us: Vec<f64> = if across { (0..=MESH_ROWS).map(|i| i as f64 / MESH_ROWS as f64).chain(mesh_marks(&fitted)).collect() } else { vec![0.5] };
-    us.sort_by(f64::total_cmp);
-    us.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let raw_strips: Vec<Vec<Rib>> =
+        strips(bp, rule, st, (SLICE_TOL, SLICE_MARGIN), &marks, max_dt).into_iter().filter(|ribs| ribs.len() > 1).collect();
+    // Rows across: keep all cap-band ribs intact and fit across rows/stops to the point budget.
+    let us: Vec<f64> = if across {
+        let total_ribs: usize = raw_strips.iter().map(Vec::len).sum();
+        let max_row_pts = (MAX_MESH_POINTS.saturating_sub(1) / total_ribs.max(1)).max(4);
+        let max_us = max_row_pts.saturating_sub(2).max(2);
+        build_across_us(g, max_us)
+    } else {
+        vec![0.5]
+    };
     let us = &us;
-    let g = &*fitted;
-    let color = |t: f64| g.sample_keep_model(t.clamp(0.0, 1.0) as f32);
+    let sampled_grad;
+    let g_ref: &Gradient = if let Some(f) = &fitted_along {
+        f
+    } else {
+        sampled_grad = g.fitted(MAX_MESH_STOPS);
+        &sampled_grad
+    };
+    let color = |t: f64| g_ref.sample_keep_model(t.clamp(0.0, 1.0) as f32);
     // A mesh is a point for each row (and its two edges) on each rib: a strip with more ribs than
     // that leaves room for is split into meshes of fewer ribs.
     let row_count = us.len() + 2;
     let per_mesh = MAX_MESH_POINTS / row_count;
-    let max_zone_ribs = MAX_MESH_POINTS / 4 / row_count.max(1);
-    strips(bp, rule, st, (SLICE_TOL, SLICE_MARGIN), &marks, max_dt, Some(max_zone_ribs))
+    raw_strips
         .into_iter()
-        .filter(|ribs| ribs.len() > 1)
         .flat_map(|ribs| rib_pieces(ribs.len(), per_mesh).into_iter().map(move |r| ribs.get(r).unwrap_or_default().to_vec()))
         .map(|ribs| {
             let (rows, cols) = (us.len() + 1, ribs.len() - 1);

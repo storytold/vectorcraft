@@ -477,7 +477,10 @@ fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
 /// Outer painted left-side reach at the seam (`t = 0`), respecting discontinuous seam steps and
 /// closed-path stroke alignment against the indexed owner shape.
 fn start_left_reach(st: &StrokeLayer, sp: &SubPath, start: f64, shape: Option<&OwnerFillIndex<'_>>, scratch: &mut BezPath) -> f64 {
-    let seam_left = st.profile.as_ref().map_or(1.0, |pr| pr.around(1.0).0.0.max(pr.around(0.0).1.0).max(0.0));
+    let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
+        let (b, a) = pr.seam_limits();
+        b.0.max(a.0).max(0.0)
+    });
     if st.align == StrokeAlign::Center {
         return seam_left * st.width / 2.0;
     }
@@ -775,7 +778,10 @@ impl WidthTool {
         }
         let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.profile.is_some()) else { return vec![] };
         let start = st.profile_start_norm();
-        let seam_left = st.profile.as_ref().map_or(1.0, |pr| pr.around(1.0).0.0.max(pr.around(0.0).1.0).max(0.0));
+        let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
+            let (b, a) = pr.seam_limits();
+            b.0.max(a.0).max(0.0)
+        });
         let align = match st.align {
             StrokeAlign::Center => 0,
             StrokeAlign::Inside => 1,
@@ -1328,7 +1334,7 @@ impl Tool for WidthTool {
                         }
                         if d.mode == Mode::Move && d.group.is_some() {
                             let unclamped = d.spot.t + d.move_dt;
-                            if !(0.0..=1.0).contains(&unclamped) {
+                            if unclamped <= 0.0 || unclamped >= 1.0 {
                                 let clamped = unclamped.clamp(0.0, 1.0);
                                 let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
                                 if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
@@ -1364,7 +1370,9 @@ impl Tool for WidthTool {
     /// selected again.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
-        self.start_drag = None;
+        if self.start_drag.take().is_some() {
+            self.hover_start = None;
+        }
         if let Some(selected) = self.before_press.take() {
             self.selected = selected;
         }
@@ -1374,6 +1382,7 @@ impl Tool for WidthTool {
         if key == ToolKey::Escape {
             // During a drag: the stroke and the selected width points go back.
             if self.start_drag.take().is_some() {
+                self.hover_start = None;
                 return vec![Action::Cancel];
             }
             if self.drag.take().is_some() {
@@ -2972,5 +2981,52 @@ mod tests {
         let drag_c = t_corner.pointer(&c_corner, &ev(PointerKind::Drag, 310.0, 100.0, Mods::default()));
         let [Action::Preview(_, val_c)] = drag_c.as_slice() else { panic!("expected width preview: {drag_c:?}") };
         assert!((val_c["left"].as_f64().unwrap() - 10.0).abs() < 1e-6, "horizontal drag updates outgoing corner width to 10 pt: {val_c}");
+
+        // Grouped Move landing exactly on t=0.0 updates d.spot.n to outgoing edge normal and Escape/drop_press clear hover_start.
+        let mut t_zero = WidthTool::default();
+        assert!(!t_zero.pointer(&c_corner, &ev(PointerKind::Down, 300.0, 200.0, Mods::default())).is_empty());
+        // Dragging from t=0.25 (300, 200) relative to start=0.25 (300, 100) upward to corner (300, 100) lands at unclamped=0.0.
+        let mut d_g = Document::new(500.0, 500.0);
+        let l_g = d_g.layers[0].id;
+        let id_g = d_g.alloc_id();
+        let mut ap_g = Appearance::default_art();
+        {
+            let st = ap_g.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.25;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.125, 2.0, 2.0), (0.5, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sq_g = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_g.insert(Some(l_g), 0, Node::path(id_g, sq_g, ap_g)).unwrap();
+        let c_g = cx(&d_g, &s, &p);
+        let mut tg = WidthTool { selected: Some((id_g, vec![0.125, 0.5])), ..Default::default() };
+        assert!(!tg.pointer(&c_g, &ev(PointerKind::Down, 300.0, 200.0, Mods::default())).is_empty());
+        // Drag by -0.125 along right edge so selected 0.125 lands at exact 0.0 -> (300, 100), outgoing edge goes down so left_normal is (+1, 0).
+        let _ = tg.pointer(&c_g, &ev(PointerKind::Drag, 300.0, 100.0, Mods::default()));
+        let drag_spot = tg.drag.as_ref().unwrap().spot;
+        assert!((drag_spot.n.x - 1.0).abs() < 1e-6 && drag_spot.n.y.abs() < 1e-6, "exact 0.0 grouped endpoint uses outgoing normal: {:?}", drag_spot);
+
+        // Escape and drop_press clear hover_start when cancelling start_drag.
+        let h_dummy = StartHandle {
+            owner: id_g,
+            id: id_g,
+            sub: 0,
+            start: 0.25,
+            p: Point::new(300.0, 100.0),
+            tan: Vec2::new(0.0, 1.0),
+            n: Vec2::new(1.0, 0.0),
+            left: 5.0,
+        };
+        let mut t_esc =
+            WidthTool { start_drag: Some((h_dummy, Vec2::ZERO)), hover_start: Some((h_dummy, Point::new(300.0, 100.0))), ..Default::default() };
+        assert_eq!(t_esc.key(&c_g, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+        assert!(t_esc.hover_start.is_none());
+        let mut t_drop =
+            WidthTool { start_drag: Some((h_dummy, Vec2::ZERO)), hover_start: Some((h_dummy, Point::new(300.0, 100.0))), ..Default::default() };
+        let _ = t_drop.drop_press(&c_g);
+        assert!(t_drop.hover_start.is_none());
     }
 }

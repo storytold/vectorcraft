@@ -633,5 +633,21 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     let g_256 = Gradient::new(vectorcraft_color::GradientKind::Linear, stops);
     let huge_meshes = gradient_meshes(&huge_line, FillRule::NonZero, &huge_st, &g_256);
     let total_mesh_pts: usize = huge_meshes.iter().map(|m| m.points.len()).sum();
+    let total_cols: usize = huge_meshes.iter().map(|m| m.cols as usize).sum();
     assert!(!huge_meshes.is_empty() && total_mesh_pts < super::gradient::MAX_MESH_POINTS, "bounded total mesh points: {total_mesh_pts}");
+    assert!(total_cols > 10_000, "huge dashed stroke keeps cap-band ribs instead of clearing zones: cols={total_cols}");
+
+    // Coincident closed dash boundaries (e.g. [10.0, 0.0] on 100 pt square) produce zero-length gaps, never wrapping to full subpath.
+    let small_sq = poly(&[(0.0, 0.0), (25.0, 0.0), (25.0, 25.0), (0.0, 25.0)], true);
+    let mut zero_gap = stroke(10.0, StrokeGradientMode::Across);
+    zero_gap.cap = LineCap::Round;
+    zero_gap.profile = Some(WidthProfile::taper_end());
+    zero_gap.dash = Some(Dash { pattern: vec![10.0, 0.0], offset: 0.0, ..Default::default() });
+    let zsl = slices(&small_sq, &zero_gap);
+    let s145 = zsl.iter().rev().find(|s| s.shape.contains(Point::new(14.5, 0.0))).expect("slice at x=14.5");
+    assert!(
+        s145.from.distance(s145.to) < 8.8,
+        "touching [10, 0] closed dashes keep tapered width (~8.55) instead of wrapped cap band (9.0): {:?}",
+        s145
+    );
 }
