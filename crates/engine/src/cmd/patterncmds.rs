@@ -1224,51 +1224,6 @@ pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut Ha
     Ok(())
 }
 
-#[cfg(test)]
-mod expansion_tests {
-    use super::*;
-    use craft_geom::{Affine, shapes};
-    use vectorcraft_color::Color;
-    use vectorcraft_doc::node::OpacityMask;
-    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
-    use vectorcraft_doc::{Appearance, Symbol};
-
-    #[test]
-    fn materialized_symbols_preserve_samples_in_their_art_and_masks() {
-        let mut doc = Document::new(200.0, 200.0);
-        let mut sampled = || {
-            let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
-            let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
-            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
-            grid.backdrop.colorizer = BackdropMode::BackdropContent;
-            grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
-            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
-        };
-        let child = sampled();
-        let mask = sampled();
-        let original = [child.id, mask.id];
-        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
-        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
-        doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
-        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
-        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
-
-        let mut placed = HashSet::new();
-        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
-        let child = instance.children().unwrap()[0].id;
-        let mask = instance.extras().mask.as_ref().unwrap().art.id;
-        assert!(!original.contains(&child) && !original.contains(&mask));
-        assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
-
-        let before = doc.clone();
-        doc.insert(doc.default_layer(), 0, instance).unwrap();
-        let mut doc = Arc::new(doc);
-        let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
-        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap).unwrap();
-        assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
-    }
-}
-
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeat.options";
     let reps = selected_repeats(s);
@@ -1359,4 +1314,49 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::node::OpacityMask;
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    #[test]
+    fn materialized_symbols_preserve_samples_in_their_art_and_masks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut sampled = || {
+            let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+        };
+        let child = sampled();
+        let mask = sampled();
+        let original = [child.id, mask.id];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+
+        let mut placed = HashSet::new();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
+        let child = instance.children().unwrap()[0].id;
+        let mask = instance.extras().mask.as_ref().unwrap().art.id;
+        assert!(!original.contains(&child) && !original.contains(&mask));
+        assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
+
+        let before = doc.clone();
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+        let mut doc = Arc::new(doc);
+        let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap).unwrap();
+        assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
+    }
 }
