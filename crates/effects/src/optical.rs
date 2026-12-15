@@ -322,7 +322,8 @@ pub fn clearance_shift(a: &Silhouette, b: &Silhouette, horizontal: bool, gap: f6
     upper.is_finite().then_some(upper)
 }
 
-fn filled_overlap(a: &Silhouette, b: &Silhouette) -> bool {
+/// Whether the fill regions of two measured silhouettes overlap or touch.
+pub fn filled_overlap(a: &Silhouette, b: &Silhouette) -> bool {
     if a.contours.iter().flatten().any(|&p| filled_contains(b, p)) || b.contours.iter().flatten().any(|&p| filled_contains(a, p)) {
         return true;
     }

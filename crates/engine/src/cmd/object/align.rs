@@ -905,55 +905,122 @@ fn distribute_optical_spacing(s: &mut Session, p: &Value, ids: &[NodeId], horiz:
 }
 
 /// Plans absolute translations against the already placed neighbor. Each right-hand silhouette
-/// starts at its original position; its translation is measured once, then that final silhouette
-/// becomes the reference for the next placement.
+/// approaches from the outside of the ordered sequence. The furthest blocked endpoint across all
+/// placed silhouettes keeps the plan outside disconnected interior pockets.
 fn optical_spacing_shifts(shapes: &mut [effects::optical::Silhouette], horiz: bool, gap: f64, key: Option<usize>) -> Option<Vec<f64>> {
     if shapes.len() < 2 || key.is_some_and(|k| k >= shapes.len()) || !gap.is_finite() || gap < 0.0 {
         return None;
     }
     let mut shifts = vec![0.0; shapes.len()];
+    let mut placed = vec![false; shapes.len()];
     let anchor = key.unwrap_or(0);
-    for i in (0..anchor).rev() {
-        let delta = optical_shift_left_of(&shapes[i], &shapes[i + 1], horiz, gap)?;
+    placed[anchor] = true;
+    let mut geometry_work = 0usize;
+    for i in (anchor + 1)..shapes.len() {
+        let obstacles = placed_silhouettes(shapes, &placed);
+        let delta = optical_place_from_outside(&shapes[i], &obstacles, i - 1, horiz, gap, false, &mut geometry_work)?;
         shifts[i] = delta;
         translate_silhouette(&mut shapes[i], horiz, delta);
+        placed[i] = true;
     }
-    for i in anchor + 1..shapes.len() {
-        let delta = optical_shift_right_of(&shapes[i - 1], &shapes[i], horiz, gap)?;
+    for i in (0..anchor).rev() {
+        let obstacles = placed_silhouettes(shapes, &placed);
+        let delta = -optical_place_from_outside(&shapes[i], &obstacles, i + 1, horiz, gap, true, &mut geometry_work)?;
         shifts[i] = delta;
         translate_silhouette(&mut shapes[i], horiz, delta);
+        placed[i] = true;
     }
     Some(shifts)
 }
 
-/// Places `right` so its axis-aligned extent begins at `left`'s far edge, then uses the existing
-/// contour clearance solver to add only the distance needed for the requested optical gap.
-fn optical_shift_right_of(left: &effects::optical::Silhouette, right: &effects::optical::Silhouette, horiz: bool, gap: f64) -> Option<f64> {
-    let (left_end, right_start) = if horiz { (left.bounds.x1, right.bounds.x0) } else { (left.bounds.y1, right.bounds.y0) };
-    let touch = left_end - right_start;
-    let mut touching = right.clone();
-    translate_silhouette(&mut touching, horiz, touch);
-    Some(touch + effects::optical::clearance_shift(left, &touching, horiz, gap)?)
+const MAX_OPTICAL_GEOMETRY_WORK: usize = 4_000_000;
+const OPTICAL_PLACEMENT_EPSILON: f64 = 1e-9;
+
+fn placed_silhouettes<'a>(shapes: &'a [effects::optical::Silhouette], placed: &[bool]) -> Vec<(usize, &'a effects::optical::Silhouette)> {
+    shapes.iter().zip(placed).enumerate().filter_map(|(index, (shape, placed))| (*placed).then_some((index, shape))).collect()
 }
 
-/// Mirrors the pair across the spacing axis so the same rightward contour solver places a left neighbor.
-fn optical_shift_left_of(left: &effects::optical::Silhouette, right: &effects::optical::Silhouette, horiz: bool, gap: f64) -> Option<f64> {
-    let reflected = |shape: &effects::optical::Silhouette| {
-        let mut shape = shape.clone();
-        for contour in &mut shape.contours {
-            for point in contour {
-                if horiz { point.x = -point.x } else { point.y = -point.y }
+/// Chooses the first right-side placement after every already placed obstacle. The segment
+/// difference solver returns each pair's exterior-most clearance endpoint, so disconnected safe
+/// pockets inside those intervals are not selected. Immediate neighbors get the requested gap;
+/// other objects only forbid filled overlap.
+fn optical_place_from_outside(
+    candidate: &effects::optical::Silhouette,
+    obstacles: &[(usize, &effects::optical::Silhouette)],
+    neighbor: usize,
+    horiz: bool,
+    gap: f64,
+    reverse: bool,
+    geometry_work: &mut usize,
+) -> Option<f64> {
+    if obstacles.is_empty() {
+        return None;
+    }
+    let start = |shape: &effects::optical::Silhouette| match (horiz, reverse) {
+        (true, false) => shape.bounds.x0,
+        (false, false) => shape.bounds.y0,
+        (true, true) => -shape.bounds.x1,
+        (false, true) => -shape.bounds.y1,
+    };
+    let mut delta = obstacles.iter().map(|(_, shape)| start(shape)).max_by(f64::total_cmp)? - start(candidate);
+    for (index, obstacle) in obstacles {
+        let clearance = if *index == neighbor { gap } else { 0.0 };
+        let clearance = clearance.max(OPTICAL_PLACEMENT_EPSILON);
+        charge_optical_geometry_work(obstacle, candidate, *index == neighbor, geometry_work)?;
+        let endpoint = optical_blocked_endpoint(obstacle, candidate, horiz, reverse, clearance)?;
+        delta = delta.max(endpoint);
+    }
+    let mut placed = candidate.clone();
+    translate_silhouette(&mut placed, horiz, if reverse { -delta } else { delta });
+    for (index, obstacle) in obstacles {
+        if effects::optical::filled_overlap(obstacle, &placed) {
+            return None;
+        }
+        if *index == neighbor && effects::optical::contour_distance(obstacle, &placed) + OPTICAL_PLACEMENT_EPSILON < gap {
+            return None;
+        }
+    }
+    Some(delta)
+}
+
+fn optical_blocked_endpoint(
+    obstacle: &effects::optical::Silhouette,
+    candidate: &effects::optical::Silhouette,
+    horiz: bool,
+    reverse: bool,
+    gap: f64,
+) -> Option<f64> {
+    let mut endpoint = f64::NEG_INFINITY;
+    for a in &obstacle.contours {
+        for a_segment in a.windows(2) {
+            for b in &candidate.contours {
+                for b_segment in b.windows(2) {
+                    endpoint = endpoint.max(super::super::stepandrepeat::segment_pair_outward(
+                        a_segment[0],
+                        a_segment[1],
+                        b_segment[0],
+                        b_segment[1],
+                        horiz,
+                        reverse,
+                        gap,
+                    )?);
+                }
             }
         }
-        shape.centroid = if horiz { Point::new(-shape.centroid.x, shape.centroid.y) } else { Point::new(shape.centroid.x, -shape.centroid.y) };
-        shape.bounds = if horiz {
-            Rect::new(-shape.bounds.x1, shape.bounds.y0, -shape.bounds.x0, shape.bounds.y1)
-        } else {
-            Rect::new(shape.bounds.x0, -shape.bounds.y1, shape.bounds.x1, -shape.bounds.y0)
-        };
-        shape
-    };
-    Some(-optical_shift_right_of(&reflected(right), &reflected(left), horiz, gap)?)
+    }
+    Some(endpoint)
+}
+
+fn charge_optical_geometry_work(
+    obstacle: &effects::optical::Silhouette,
+    candidate: &effects::optical::Silhouette,
+    is_neighbor: bool,
+    work: &mut usize,
+) -> Option<()> {
+    let edges = |shape: &effects::optical::Silhouette| shape.contours.iter().map(|contour| contour.len().saturating_sub(1)).sum::<usize>();
+    let pair_work = edges(obstacle).checked_mul(edges(candidate))?.checked_mul(if is_neighbor { 3 } else { 2 })?;
+    *work = (*work).checked_add(pair_work)?;
+    (*work <= MAX_OPTICAL_GEOMETRY_WORK).then_some(())
 }
 
 fn translate_silhouette(shape: &mut effects::optical::Silhouette, horiz: bool, delta: f64) {
@@ -975,17 +1042,22 @@ fn translate_silhouette(shape: &mut effects::optical::Silhouette, horiz: bool, d
 mod optical_spacing_tests {
     use super::{Point, Rect, effects, optical_spacing_shifts};
     use craft_geom::FillRule;
-    use effects::optical::Silhouette;
+    use effects::optical::{Silhouette, contour_distance, filled_overlap};
+
+    fn shape(contours: Vec<Vec<(f64, f64)>>, fill_rule: FillRule) -> Silhouette {
+        let contours: Vec<Vec<_>> = contours.into_iter().map(|contour| contour.into_iter().map(|(x, y)| Point::new(x, y)).collect()).collect();
+        let points: Vec<_> = contours.iter().flatten().copied().collect();
+        let (x0, x1) = (points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
+        let (y0, y1) = (points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
+        Silhouette { contours, fill_rule, area: 1.0, centroid: Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0), bounds: Rect::new(x0, y0, x1, y1) }
+    }
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Silhouette {
+        shape(vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]], FillRule::NonZero)
+    }
 
     fn unit_rect(x: f64) -> Silhouette {
-        let points = [Point::new(x, 0.0), Point::new(x + 1.0, 0.0), Point::new(x + 1.0, 1.0), Point::new(x, 1.0), Point::new(x, 0.0)];
-        Silhouette {
-            contours: vec![points.into_iter().collect()],
-            fill_rule: FillRule::NonZero,
-            area: 1.0,
-            centroid: Point::new(x + 0.5, 0.5),
-            bounds: Rect::new(x, 0.0, x + 1.0, 1.0),
-        }
+        rect(x, 0.0, x + 1.0, 1.0)
     }
 
     #[test]
@@ -1000,5 +1072,42 @@ mod optical_spacing_tests {
         assert_eq!(key_positions, [-0.25, 0.0, -1.75, -4.5]);
         assert_eq!(keyed.iter().map(|shape| shape.bounds.x0).collect::<Vec<_>>(), [-0.25, 1.0, 2.25, 3.5]);
         assert_eq!(selected.iter().map(|shape| shape.bounds.width()).collect::<Vec<_>>(), [1.0; 4]);
+    }
+
+    #[test]
+    fn optical_spacing_places_complementary_triangles_from_contour_edges() {
+        let a = shape(vec![vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (0.0, 0.0)]], FillRule::NonZero);
+        let b = shape(vec![vec![(0.0, 10.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]], FillRule::NonZero);
+        let mut placed = [a, b];
+        let shifts = optical_spacing_shifts(&mut placed, true, 1.0, None).unwrap();
+        assert!((shifts[1] - 2.0_f64.sqrt()).abs() < 1e-8);
+        assert!((contour_distance(&placed[0], &placed[1]) - 1.0).abs() < 1e-8);
+        assert!(!filled_overlap(&placed[0], &placed[1]));
+    }
+
+    #[test]
+    fn optical_spacing_avoids_a_non_neighbor_and_does_not_pack_into_a_hole() {
+        let mut separated = [rect(0.0, 0.0, 4.0, 1.0), rect(2.0, 10.0, 3.0, 11.0), rect(3.0, 0.0, 4.0, 1.0)];
+        let shifts = optical_spacing_shifts(&mut separated, true, 0.25, None).unwrap();
+        assert!((shifts[2] - 1.0).abs() < 1e-8);
+        assert!(!filled_overlap(&separated[0], &separated[2]));
+
+        let mut across_key = [rect(0.0, 0.0, 5.0, 1.0), rect(4.0, 10.0, 5.0, 11.0), rect(5.0, 0.0, 6.0, 1.0)];
+        let shifts = optical_spacing_shifts(&mut across_key, true, 0.25, Some(1)).unwrap();
+        assert!((shifts[0] + 1.0).abs() < 1e-8);
+        assert_eq!(shifts[1], 0.0);
+        assert!(!filled_overlap(&across_key[0], &across_key[2]));
+
+        let ring = shape(
+            vec![
+                vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)],
+                vec![(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0), (2.0, 2.0)],
+            ],
+            FillRule::EvenOdd,
+        );
+        let mut holed = [ring, rect(4.0, 4.0, 5.0, 5.0)];
+        let shifts = optical_spacing_shifts(&mut holed, true, 0.25, None).unwrap();
+        assert!((shifts[1] - 6.25).abs() < 1e-8);
+        assert!(!filled_overlap(&holed[0], &holed[1]));
     }
 }
