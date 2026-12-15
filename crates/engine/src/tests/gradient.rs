@@ -1978,7 +1978,7 @@ fn a_conic_gradient_is_set_edited_transformed_and_saved() {
         assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Conic, "{name}");
     }
     let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
-    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
+    assert!(e.contains("(linear, radial, conic, diamond, freeform, contour)"), "{e}");
     // Placed, an angle turns the vector about the center.
     s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
     s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
@@ -2165,7 +2165,7 @@ fn a_diamond_gradient_is_set_edited_transformed_and_saved() {
     s.execute("paint.editGradient", &json!({"kind": "DIAMOND"})).unwrap();
     assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Diamond);
     let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
-    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
+    assert!(e.contains("(linear, radial, conic, diamond, freeform, contour)"), "{e}");
     // Placed, an angle turns the vector about the center.
     s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
     s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
