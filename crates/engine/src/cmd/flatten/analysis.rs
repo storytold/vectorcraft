@@ -1,7 +1,8 @@
 use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
-    Arc, BTreeSet, Color, Document, Effect, ImageBlob, Knockout, Node, NodeKind, PlacedDocument, Rect, effects, isolated_doc, outline_strokes,
+    Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeKind, PlacedDocument, Rect, effects, isolated_doc,
+    try_outline_strokes,
 };
 
 // ---------- plain art ----------
@@ -11,6 +12,9 @@ pub(super) struct Scratch {
     /// A copy of the document the art comes from (outlining allocates ids in it).
     pub(super) doc: Document,
     pub(super) brushes: Vec<vectorcraft_brush::Brush>,
+    /// The first stroke outline error since this field was last cleared. Planning takes it after
+    /// each root and checks it when that root contributes to a flattened group.
+    pub(super) outline_error: Option<EngineError>,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
     alpha: ImageAlpha,
@@ -72,6 +76,7 @@ impl Scratch {
         SCRATCH_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let mut sc = Self {
             brushes: vectorcraft_brush::library(&doc),
+            outline_error: None,
             doc,
             o,
             alpha: ImageAlpha::default(),
@@ -105,12 +110,14 @@ impl Scratch {
 
     /// Expose resource art without expanding the repeated tiles over their painted areas.
     pub(super) fn prepare_patterns(&mut self) {
+        let outline_error = self.outline_error.take();
         let mut i = 0;
         while i < self.doc.patterns.len() {
             let art = self.doc.patterns[i].art.clone();
             self.doc.patterns[i].art = art.iter().map(|n| Arc::new(self.prepared_art(n, false))).collect();
             i += 1;
         }
+        self.outline_error = outline_error;
     }
 
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
@@ -172,7 +179,22 @@ impl Scratch {
                     .items
                     .iter()
                     .any(|i| matches!(i, super::AppearanceItem::Stroke(s) if s.brush.is_some() && crate::cmd::pathops::outlinable(s)));
-                if self.preserve_strokes || (self.preparing && !brushed) { None } else { outline_strokes(&mut self.doc, &self.brushes, n) }
+                if self.preserve_strokes || (self.preparing && !brushed) {
+                    None
+                } else {
+                    let filtered = crate::cmd::pathops::without_transparent_strokes(n);
+                    match try_outline_strokes(&mut self.doc, &self.brushes, &filtered) {
+                        Ok(Some(outlined)) => Some(outlined),
+                        Ok(None) => match filtered {
+                            std::borrow::Cow::Owned(left) => Some(left),
+                            std::borrow::Cow::Borrowed(_) => None,
+                        },
+                        Err(error) => {
+                            self.outline_error.get_or_insert(error);
+                            None
+                        }
+                    }
+                }
             }
             _ => None,
         };
@@ -306,6 +328,7 @@ impl Scratch {
         if prepare {
             // Resource tiles have their own coordinates regardless of the placement's parent.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
+            let outline_error = self.outline_error.take();
             for source in &read.doc.patterns {
                 let name = format!("{prefix}{}", source.name);
                 let art = self.doc.patterns.iter().find(|p| p.name == name).map(|p| p.art.clone()).unwrap_or_default();
@@ -320,6 +343,7 @@ impl Scratch {
                     pattern.art = art;
                 }
             }
+            self.outline_error = outline_error;
             self.preserve_strokes = preserve_strokes;
         }
         // Inspection counts live effects as transparency; coverage removes opacity before rendering.
@@ -969,6 +993,60 @@ mod tests {
     }
 
     #[test]
+    fn transparent_stroke_rows_are_kept_only_with_visible_effects() {
+        use crate::cmd::pathops::without_transparent_strokes;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::Appearance;
+
+        let mut n = Node::path(
+            super::super::NodeId(1),
+            craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+        assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
+
+        let effect = Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true };
+        n.appearance.stroke_mut().unwrap().effects.push(effect);
+        assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
+
+        n.appearance.stroke_mut().unwrap().effects[0].visible = false;
+        assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
+
+        n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+        assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
+
+        n.appearance.effects[0].visible = false;
+        assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
+    }
+
+    fn add_brushed_stroke(tile: &mut Node) {
+        use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+
+        let paint = tile.appearance.stroke().unwrap().paint.clone();
+        let brushed = StrokeLayer { brush: Some("3 pt. Round".into()), ..StrokeLayer::new(paint, 1.0) };
+        tile.appearance.items.push(AppearanceItem::Stroke(brushed));
+    }
+
+    #[test]
+    fn preparing_local_patterns_does_not_set_outline_error() {
+        use vectorcraft_doc::PatternDef;
+
+        let (s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let mut tile = d.remove(id).unwrap();
+        add_brushed_stroke(Arc::make_mut(&mut tile));
+        d.patterns.push(PatternDef::new("Tile", vec![tile.clone()]));
+        let mut sc = Scratch::new(d, Default::default());
+
+        sc.prepared_art(&tile, false);
+        assert!(sc.outline_error.take().is_some(), "preparing the tile directly records the stroke error");
+        sc.prepare_patterns();
+
+        assert!(sc.outline_error.is_none());
+    }
+
+    #[test]
     fn flatten_placed_patterns_are_prepared_once_in_a_shared_scratch() {
         use crate::tests_links::{Folder, session, write};
         use serde_json::json;
@@ -987,6 +1065,10 @@ mod tests {
         source.symbols.push(vectorcraft_doc::Symbol { name: "Tile art".into(), art: Arc::new(tile), dynamic: false });
         let tile = instance(&mut source, "Tile art");
         source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let (complex, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+        let mut unused = source.reid(complex.doc().unwrap().doc.node(id).unwrap());
+        add_brushed_stroke(&mut unused);
+        source.patterns.push(PatternDef::new("Unused", vec![Arc::new(unused)]));
         let shape = Node::path(
             source.alloc_id(),
             craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
@@ -1007,6 +1089,7 @@ mod tests {
         let n = d.node(id).unwrap().clone();
         let mut sc = Scratch::new(d, Default::default());
         let first = sc.plain(&n);
+        assert!(sc.outline_error.is_none(), "an unused tile's stroke error does not belong to the placement");
         let prepared = sc.doc.patterns.clone();
         assert!(!prepared.is_empty(), "the placed file supplies prepared pattern tiles");
         let patterns = serde_json::to_value(&sc.doc.patterns).unwrap();

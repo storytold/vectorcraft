@@ -4,10 +4,12 @@
 //! Expand's Stroke option and Flatten Transparency's Convert All Strokes to Outlines apply the
 //! object's geometry effects and each stroke's own to the path before outlining that stroke.
 
+use std::sync::Arc;
+
 use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, FillLayer, Node, NodeKind, PatternDef, StrokeLayer};
 
 use crate::*;
 
@@ -180,6 +182,367 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
     let ctx = vectorcraft_render::effects::GeomContext::of(n);
     let g = vectorcraft_render::effects::apply_geometry_with(&n.appearance.effects, n.path_data().unwrap(), Rect::new(0.0, 50.0, 100.0, 50.0), &ctx);
     assert!(close(g.bounds().unwrap(), Rect::new(0.0, 49.0, 100.0, 51.0), 0.01), "{:?}", g.bounds());
+}
+
+/// A 400 pt circle around (300, 300) with no fill and a black 20 pt stroke, selected, after five
+/// passes of the Scallop tool (100 pt brush) along it: thousands of anchors whose curves cross
+/// each other, too many overlapping turns for the stroke's outline to be united in one piece.
+/// Returns the path's id and its spine.
+fn scalloped_ring() -> (Session, NodeId, PathData) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = NodeId(s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 400, "height": 400})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+    let ring: Vec<Value> = (0..=360)
+        .map(|deg| {
+            let (sin, cos) = f64::from(deg).to_radians().sin_cos();
+            json!([300.0 + 200.0 * cos, 300.0 + 200.0 * sin])
+        })
+        .collect();
+    for _ in 0..5 {
+        s.execute("object.liquify", &json!({"tool": "scallop", "points": ring, "diameter": 100, "ids": [id.0]})).unwrap();
+    }
+    let spine = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    (s, id, spine)
+}
+
+/// Outline Stroke and Expand outline a 20 pt stroke along a heavily scalloped ring into a filled
+/// shape that covers the ring's spine and leaves its center open.
+#[test]
+fn a_thick_stroke_on_a_heavily_scalloped_ring_is_outlined_and_expanded() {
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "fill": false, "stroke": true}))] {
+        let (mut s, _, spine) = scalloped_ring();
+        let anchors: usize = spine.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+        assert!(anchors > 4000, "the ring is heavily scalloped: {anchors} anchors");
+        let r = s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let n = s.doc().unwrap().doc.node(id).cloned().unwrap();
+        assert!(
+            matches!(n.appearance.items.as_slice(), [AppearanceItem::Fill(f)] if !f.paint.is_none()),
+            "{command}: the stroke becomes a fill: {:?}",
+            n.appearance.items
+        );
+        let shape = path_of(&n).to_bezpath();
+        for a in spine.subpaths.iter().flat_map(|sp| sp.anchors.iter()).step_by(anchors / 40) {
+            assert!(kurbo::Shape::contains(&shape, a.p), "{command}: the outline covers the spine at {:?}", a.p);
+        }
+        assert!(!kurbo::Shape::contains(&shape, (300.0, 300.0).into()), "{command}: the ring's center stays open");
+    }
+}
+
+/// A filled path with a 20 pt profiled stroke whose outline exceeds the sweep budget.
+pub(crate) fn filled_path_with_complex_stroke() -> (Session, NodeId) {
+    let mut s = session();
+    let id = line(&mut s, json!({"weight": 20, "cap": "butt", "join": "miter"}));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let mut path = kurbo::BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    s.edit("Set the profiled path", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path: data, live, .. } = &mut n.kind else { panic!("expected a path") };
+        *data = PathData::from_bezpath(&path);
+        *live = None;
+        let st = n
+            .appearance
+            .items
+            .iter_mut()
+            .find_map(|i| match i {
+                AppearanceItem::Stroke(st) => Some(st),
+                _ => None,
+            })
+            .unwrap();
+        st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        Ok(())
+    })
+    .unwrap();
+    (s, id)
+}
+
+/// Outline Stroke and Expand report a stroke past the sweep's budget and change nothing: the path
+/// keeps its fill and stroke, and no undo step is added.
+#[test]
+fn a_stroke_too_complex_to_outline_leaves_the_filled_path_and_history_intact() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let before = s.doc().unwrap();
+    let node = before.doc.node(id).unwrap().clone();
+    let history = (before.history.undo.len(), before.history.redo.len());
+    let selected = before.selection.objects.clone();
+
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "fill": false, "stroke": true}))] {
+        let error = s.execute(command, &params).expect_err(command);
+        assert!(error.to_string().contains(crate::cmd::pathops::OUTLINE_TOO_COMPLEX), "{command}: {error}");
+        let after = s.doc().unwrap();
+        assert_eq!(after.doc.node(id), Some(&node), "{command}");
+        assert_eq!((after.history.undo.len(), after.history.redo.len()), history, "{command}");
+        assert_eq!(after.selection.objects, selected, "{command}");
+    }
+}
+
+#[test]
+fn outline_stroke_reports_an_outline_failure_in_a_live_stroke_effect() {
+    for (on_object, end_arrow) in [(false, None), (false, Some(Arrowhead::Triangle)), (true, None)] {
+        let (mut s, id) = filled_path_with_complex_stroke();
+        s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
+        s.edit("Add a live Outline Stroke effect", |d, _| {
+            let appearance = &mut d.node_mut(id).unwrap().appearance;
+            let stroke = appearance.stroke_mut().unwrap();
+            (stroke.end_arrow, stroke.arrow_align) = (end_arrow, ArrowAlign::Extend);
+            let effect = vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap();
+            if on_object {
+                appearance.effects.push(effect);
+            } else {
+                stroke.effects.push(effect);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err();
+
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX, "on_object={on_object}");
+        assert_eq!(s.doc().unwrap().doc, before, "on_object={on_object}");
+    }
+}
+
+#[test]
+fn expand_keeps_redo_when_a_live_shape_expands_before_a_stroke_fails() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [rect], "opacity": 60})).unwrap();
+    let redone = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect, id.0]})).unwrap();
+    let history = &mut s.doc_mut().unwrap().history;
+    history.limit = history.undo.len();
+    let before = s.doc().unwrap();
+    assert!(matches!(before.doc.node(NodeId(rect)).unwrap().kind, NodeKind::Path { live: Some(_), .. }));
+    let doc = before.doc.clone();
+    let selection = before.selection.clone();
+    let history = (before.history.undo.len(), before.history.redo.len(), before.history.bytes());
+    assert!(history.1 > 0);
+
+    let error = s.execute("object.expand", &json!({"fill": false})).unwrap_err();
+
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    let after = s.doc().unwrap();
+    assert_eq!(after.doc, doc);
+    assert_eq!(after.selection, selection);
+    assert_eq!((after.history.undo.len(), after.history.redo.len(), after.history.bytes()), history);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, redone);
+}
+
+fn rectangle_with_complex_pattern(brush: Option<&str>, random_transform: bool) -> (Session, NodeId) {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    let rect = NodeId(rect["id"].as_u64().unwrap());
+    s.edit("Fill the rectangle with a pattern", |d, _| {
+        let mut tile = d.remove(id).unwrap();
+        let appearance = &mut Arc::make_mut(&mut tile).appearance;
+        appearance.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+        if random_transform {
+            let params = json!({"moveH": 4, "random": true});
+            appearance.effects.push(vectorcraft_render::effects::new_effect("distort.transform", &params).unwrap());
+        }
+        let pattern = "Complex stroke";
+        d.patterns.push(PatternDef::new(pattern, vec![tile]));
+        d.node_mut(rect).unwrap().appearance.fill_mut().unwrap().paint =
+            Paint::Pattern { pattern: pattern.into(), xf: craft_geom::Affine::scale_non_uniform(2.0, 1.0) };
+        Ok(())
+    })
+    .unwrap();
+    (s, rect)
+}
+
+#[test]
+fn expand_keeps_a_pattern_fill_when_a_tile_stroke_cannot_be_outlined() {
+    for (brush, random_transform) in [(Some("Missing brush"), false), (None, false), (None, true)] {
+        let (mut s, _) = rectangle_with_complex_pattern(brush, random_transform);
+        let before = s.doc().unwrap().doc.clone();
+
+        assert!(s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn expand_keeps_the_failing_pattern_and_expands_the_fill_above_it() {
+    let (mut s, rect) = rectangle_with_complex_pattern(None, false);
+    s.edit("Add a pattern fill above the complex pattern", |d, _| {
+        let square = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        d.patterns.push(PatternDef::new("Square", vec![Arc::new(square)]));
+        let paint = Paint::Pattern { pattern: "Square".into(), xf: craft_geom::Affine::scale_non_uniform(2.0, 1.0) };
+        d.node_mut(rect).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint)));
+        Ok(())
+    })
+    .unwrap();
+
+    let result = s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap();
+
+    let id = NodeId(result["ids"][0].as_u64().unwrap());
+    let mut patterns = vec![];
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+        for item in &n.appearance.items {
+            if let AppearanceItem::Fill(fill) = item
+                && let Paint::Pattern { pattern, .. } = &fill.paint
+            {
+                patterns.push(pattern.as_str());
+            }
+        }
+    });
+    assert_eq!(patterns, ["Complex stroke"]);
+}
+
+/// Flatten Transparency reports an outline failure and keeps the group, history, and selection intact.
+#[test]
+fn flatten_transparency_leaves_the_group_and_history_intact_when_stroke_outlining_fails() {
+    let (mut s, _) = filled_path_with_complex_stroke();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [group], "strokesToOutlines": false}));
+}
+
+#[test]
+fn flatten_transparency_reports_an_outline_failure_at_zero_balance_without_clipping() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0], "balance": 0, "clipComplexRegions": false}));
+}
+
+/// With the default balance, a translucent path with only a stroke still reports an outline
+/// failure. The failed command leaves the document, history, and selection intact.
+#[test]
+fn flatten_transparency_reports_an_outline_failure_for_a_stroke_only_path() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0], "strokesToOutlines": false}));
+}
+
+#[test]
+fn flatten_transparency_flattens_the_fill_under_a_transparent_complex_stroke() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Make the stroke transparent", |d, _| {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+
+    let result = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "strokesToOutlines": false})).unwrap();
+
+    assert!(result["vector"].as_u64().unwrap() + result["rasterized"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn flatten_transparency_flattens_an_ordinary_fill_the_same_with_a_transparent_stroke() {
+    let flatten = |transparent_stroke| {
+        let mut s = session();
+        let rect = translucent_rectangle(&mut s);
+        if transparent_stroke {
+            s.execute("paint.setStroke", &json!({"ids": [rect], "color": "#000000"})).unwrap();
+            s.edit("Make the stroke transparent", |d, _| {
+                d.node_mut(NodeId(rect)).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let out = s.execute("object.flattenTransparency", &json!({"ids": [rect], "strokesToOutlines": false})).unwrap();
+        assert!(out["vector"].as_u64().unwrap() > 0);
+        render(&s).pixels
+    };
+    assert!(flatten(true) == flatten(false));
+}
+
+fn assert_flatten_reports_outline_failure(s: &mut Session, params: Value) {
+    let before = s.doc().unwrap();
+    let doc = before.doc.clone();
+    let history = (before.history.undo.len(), before.history.redo.len());
+    let selection = before.selection.clone();
+
+    let error = s.execute("object.flattenTransparency", &params).unwrap_err();
+
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    let after = s.doc().unwrap();
+    assert_eq!(after.doc, doc);
+    assert_eq!((after.history.undo.len(), after.history.redo.len()), history);
+    assert_eq!(after.selection, selection);
+}
+
+/// An unstroked translucent rectangle away from the complex path at the origin.
+fn translucent_rectangle(s: &mut Session) -> u64 {
+    let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 50})).unwrap();
+    id
+}
+
+/// Flatten Transparency replaces the translucent rectangle and keeps the disjoint opaque path
+/// with its too-complex stroke intact.
+#[test]
+fn flatten_transparency_keeps_a_disjoint_path_with_a_complex_stroke() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = translucent_rectangle(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0, rect]})).unwrap();
+    let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+
+    let r = s.execute("object.flattenTransparency", &json!({"strokesToOutlines": false})).unwrap();
+
+    assert!(r["vector"].as_u64().unwrap() > 0);
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
+}
+
+#[test]
+fn flatten_transparency_keeps_an_opaque_fill_with_a_transparent_complex_stroke() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Make the stroke transparent", |d, _| {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+    let rect = translucent_rectangle(&mut s);
+    let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [id.0, rect], "strokesToOutlines": true})).unwrap();
+
+    assert!(out["vector"].as_u64().unwrap() > 0);
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
+}
+
+/// Flatten Transparency replaces the translucent rectangle even when an unused pattern tile
+/// contains a path with a stroke too complex to outline.
+#[test]
+fn flatten_transparency_ignores_a_complex_stroke_in_an_unused_pattern() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Add an unused pattern", |d, _| {
+        let mut tile = d.remove(id).unwrap();
+        let paint = tile.appearance.stroke().unwrap().paint.clone();
+        // A brushed stroke makes pattern preparation try to outline the path's strokes.
+        let brushed = StrokeLayer { brush: Some("3 pt. Round".into()), ..StrokeLayer::new(paint, 1.0) };
+        Arc::make_mut(&mut tile).appearance.items.push(AppearanceItem::Stroke(brushed));
+        d.patterns.push(PatternDef::new("Unused", vec![tile]));
+        Ok(())
+    })
+    .unwrap();
+    let rect = translucent_rectangle(&mut s);
+
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [rect], "strokesToOutlines": false})).unwrap();
+
+    assert!(r["vector"].as_u64().unwrap() > 0);
 }
 
 fn render(s: &Session) -> vectorcraft_render::Rendered {

@@ -4,15 +4,15 @@
 //!   limit and a dash array (SVG, PDF) writes so a stroke looks as it does on the canvas: a plain
 //!   stroke where that is exact, else the canvas's filled outlines (arrowheads, width profiles,
 //!   dashes fitted to corners, dots);
-//! - [`outline_region`]: the area a stroke paints as one clean path (Outline Stroke and the live
-//!   Outline Stroke effect).
+//! - [`outline_region`]: the area a stroke paints as one clean path, used by the live Outline
+//!   Stroke effect. The Outline Stroke command uses [`try_outline_region`].
 
-use craft_geom::{FillRule, PathData};
+use craft_geom::{FillRule, PathData, SubPath};
 use craft_pathops::BoolOp;
 use kurbo::{BezPath, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
-use super::{StrokePieces, aligned_width, is_closed, line_outline, outline_by, plain_outline, stroke_pieces};
+use super::{StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, outline_by, plain_outline, stroke_pieces};
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
 pub const OUTLINE_TOL: f64 = 0.01;
@@ -103,40 +103,210 @@ impl Written {
 /// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, as on the
 /// canvas: the line (width profile, dashes, caps, joins) united with the arrowheads, and kept
 /// inside or outside a closed path for inside or outside alignment. Brushes are not drawn.
-/// A body too complex to unite uses kurbo's outline for a constant-width stroke, and only the
-/// arrowheads are united if the body region remains empty.
+/// If cleaning the body or an arrowhead fails, unite the parts that could be cleaned; if uniting
+/// the body with the arrowheads fails, return the body alone. A failed alignment leaves an empty
+/// outline. [`try_outline_region`] reports these failures instead.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    outline(path, rule, st, true).unwrap_or_default()
+}
+
+/// A path operation failed, cleanup erased a nonempty piece of a cut outline, or a union of nonempty regions came back empty.
+/// A whole stroke that cleans to nothing paints no area and yields an empty path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooComplex;
+
+/// The same stroke area as [`outline_region`], with an error if cleanup or a path operation fails and the outline
+/// cannot be completed. A stroke that paints no area returns an empty path.
+pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
+    outline(path, rule, st, false)
+}
+
+/// The outline behind [`outline_region`] (`allow_partial`) and [`try_outline_region`]. A body
+/// without a width profile whose cleanup fails or returns an empty path is tried again as kurbo's compact
+/// outline, then as outlines of short runs ([`line_outline_pieces`], [`united`]).
+/// If the compact outline cleans to nothing and the fallback produces one piece, clean it as a whole outline.
+fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: bool) -> Result<PathData, TooComplex> {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
-        return PathData::default();
+        return Ok(PathData::default());
     }
-    let bp = path.to_bezpath();
-    let closed = is_closed(&bp);
-    let pieces = stroke_pieces(&bp, st);
+    let bez = path.to_bezpath();
+    let closed = is_closed(&bez);
     let width = aligned_width(st, closed);
-    let mut body = [line_outline(&pieces.line, st, width, OUTLINE_TOL)];
-    let has_body = !body[0].elements().is_empty();
-    let mut region = craft_pathops::stroke_region(&body);
-    if region.is_empty() && st.profile.is_none() && has_body {
-        // Tens of thousands of tight turns in one path are more than `stroke_region` takes: it
-        // returns nothing. `plain_outline` gives far fewer points, and leaves out a closed loop's
-        // inner contour when the stroke is wider than the loop.
-        body[0] = outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL);
-        region = craft_pathops::stroke_region(&body);
-    }
-    let heads: Vec<BezPath> = pieces.heads.into_iter().map(|h| h.outline).collect();
-    if !heads.is_empty() {
-        if region.is_empty() {
-            region = craft_pathops::stroke_region(&heads);
-        } else {
-            // The body is already one clean region: unite that with the heads, not its raw outline.
-            let mut parts = vec![region.to_bezpath()];
-            parts.extend(heads);
-            region = craft_pathops::stroke_region(&parts);
+    let pieces = stroke_pieces(&bez, st);
+    let keep = |result: Result<PathData, TooComplex>| if allow_partial { Ok(result.unwrap_or_default()) } else { result };
+    let body = line_outline(&pieces.line, st, width, OUTLINE_TOL);
+    let mut region = clean(&body);
+    let mut recovered_in_pieces = false;
+    if !region.as_ref().is_ok_and(|r| !r.is_empty()) && st.profile.is_none() && !body.elements().is_empty() {
+        // After a failed or empty cleanup, try kurbo's compact outline, then unite outlines of short runs.
+        region = clean(&outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL));
+        if !region.as_ref().is_ok_and(|r| !r.is_empty())
+            && let Some(runs) = line_outline_pieces(&pieces.line, st, width, OUTLINE_TOL, PIECE_SEGMENTS)
+        {
+            region = match runs.as_slice() {
+                [run] if region.is_ok() => clean(run),
+                _ => united(runs),
+            };
+            recovered_in_pieces = region.as_ref().is_ok_and(|r| !r.is_empty());
         }
     }
-    match st.align {
-        StrokeAlign::Inside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Intersect),
-        StrokeAlign::Outside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Difference),
-        _ => region,
+    let region = keep(region)?;
+    let mut parts = Vec::new();
+    for head in &pieces.heads {
+        let head = keep(clean(&head.outline))?;
+        if !head.is_empty() {
+            parts.push(head);
+        }
     }
+    let region = if parts.is_empty() {
+        region
+    } else {
+        let whole = if recovered_in_pieces {
+            // Sweeping the whole recovered body could exceed the budget again.
+            union_clean(parts).and_then(|heads| unite_two(&region, &heads))
+        } else {
+            if !region.is_empty() {
+                parts.push(region.clone());
+            }
+            union_clean(parts)
+        };
+        match whole {
+            Err(TooComplex) if allow_partial => region,
+            whole => whole?,
+        }
+    };
+
+    if !closed || region.is_empty() {
+        return Ok(region);
+    }
+    let op = match st.align {
+        StrokeAlign::Inside => BoolOp::Intersect,
+        StrokeAlign::Outside => BoolOp::Difference,
+        StrokeAlign::Center => return Ok(region),
+    };
+    craft_pathops::try_boolean(&region, FillRule::NonZero, path, rule, op, craft_pathops::DEFAULT_PRECISION).map_err(|_| TooComplex)
+}
+
+/// Clean a single outline, using normalization to distinguish a sliver from a failed sweep.
+fn clean(outline: &BezPath) -> Result<PathData, TooComplex> {
+    if outline.elements().is_empty() {
+        return Ok(PathData::default());
+    }
+    let region = craft_pathops::stroke_region(std::slice::from_ref(outline));
+    if region.is_empty() {
+        craft_pathops::try_normalize(&PathData::from_bezpath(outline), FillRule::NonZero).map_err(|_| TooComplex)?;
+    }
+    Ok(region)
+}
+
+/// Union clean, consistently wound regions in one sweep. Appending their contours into a
+/// single operand ensures that the sweep either includes all of them or fails.
+fn union_clean(mut parts: Vec<PathData>) -> Result<PathData, TooComplex> {
+    if parts.len() <= 1 {
+        return Ok(parts.pop().unwrap_or_default());
+    }
+    let mut all = BezPath::new();
+    for part in parts {
+        all.extend(part.to_bezpath());
+    }
+    let region = clean(&all)?;
+    if region.is_empty() {
+        return Err(TooComplex);
+    }
+    Ok(region)
+}
+
+/// Minimum segments per run when [`outline_region`] falls back to [`line_outline_pieces`].
+const PIECE_SEGMENTS: usize = 2;
+
+/// The union of the filled outlines `pieces` (non-zero rule) as one clean path. Each piece is
+/// cleaned on its own, then neighbors in the list are united in pairs, level by level. Skip outlines
+/// with no elements. Fail if cleanup erases a piece with elements or if any cleanup or union errors.
+pub(super) fn united(pieces: Vec<BezPath>) -> Result<PathData, TooComplex> {
+    let cleaned = each(&pieces, |piece| {
+        let region = clean(piece)?;
+        if region.is_empty() && !piece.elements().is_empty() {
+            return Err(TooComplex);
+        }
+        Ok(region)
+    })?;
+    let mut regions: Vec<PathData> = cleaned.into_iter().filter(|r| !r.is_empty()).collect();
+    while regions.len() > 1 {
+        let pairs: Vec<&[PathData]> = regions.chunks(2).collect();
+        regions = each(&pairs, |pair| match pair {
+            [a, b] => unite_two(a, b),
+            [a] => Ok(a.clone()),
+            _ => Ok(PathData::default()),
+        })?;
+    }
+    Ok(regions.pop().unwrap_or_default())
+}
+
+/// The union of clean regions `a` and `b`. Only the contours of each whose bounds meet the other's
+/// bounds are united; the rest cannot overlap the other region and are kept as they are. A hole
+/// lies inside the bounds of the contour around it, so a hole that is united always goes with that
+/// contour. A union error or an empty union of nonempty contours fails the operation.
+pub(super) fn unite_two(a: &PathData, b: &PathData) -> Result<PathData, TooComplex> {
+    let (Some(ba), Some(bb)) = (bounds(&a.subpaths), bounds(&b.subpaths)) else {
+        return Ok(PathData::new(a.subpaths.iter().chain(&b.subpaths).cloned().collect()));
+    };
+    let meets = |sp: &SubPath, other: Rect| bounds(std::slice::from_ref(sp)).is_some_and(|h| h.overlaps(other));
+    let (near_a, far_a): (Vec<SubPath>, Vec<SubPath>) = a.subpaths.iter().cloned().partition(|sp| meets(sp, bb));
+    let (near_b, far_b): (Vec<SubPath>, Vec<SubPath>) = b.subpaths.iter().cloned().partition(|sp| meets(sp, ba));
+    if near_a.is_empty() || near_b.is_empty() {
+        return Ok(PathData::new(a.subpaths.iter().chain(&b.subpaths).cloned().collect()));
+    }
+    let near = craft_pathops::try_boolean(
+        &PathData::new(near_a),
+        FillRule::NonZero,
+        &PathData::new(near_b),
+        FillRule::NonZero,
+        BoolOp::Union,
+        craft_pathops::DEFAULT_PRECISION,
+    )
+    .map_err(|_| TooComplex)?;
+    if near.is_empty() {
+        return Err(TooComplex);
+    }
+    Ok(PathData::new(near.subpaths.into_iter().chain(far_a).chain(far_b).collect()))
+}
+
+/// The union of the Bézier bounding boxes of subpaths with segments. Returns `None` if every
+/// subpath has no segments.
+pub(super) fn bounds(subpaths: &[SubPath]) -> Option<Rect> {
+    subpaths
+        .iter()
+        .filter(|sp| sp.segment_count() > 0)
+        .map(|sp| PathData::new(vec![sp.clone()]).to_bezpath())
+        .map(|bp| bp.bounding_box())
+        .reduce(|r, b| r.union(b))
+}
+
+/// `f` of each of `items`, in order, spread over the available threads where there are threads.
+fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U, TooComplex> + Sync) -> Result<Vec<U>, TooComplex> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        if threads > 1 && items.len() > 1 {
+            let f = &f;
+            let per = items.len().div_ceil(threads);
+            return std::thread::scope(|s| {
+                // A run whose thread does not start is done on this thread.
+                let runs: Vec<_> = items
+                    .chunks(per)
+                    .map(|run| (run, std::thread::Builder::new().spawn_scoped(s, move || run.iter().map(f).collect::<Result<Vec<U>, _>>()).ok()))
+                    .collect();
+                // Join every started thread even when an earlier run failed.
+                let results: Vec<_> = runs
+                    .into_iter()
+                    .map(|(run, thread)| match thread {
+                        Some(t) => t.join().map_err(|_| TooComplex)?,
+                        None => run.iter().map(f).collect(),
+                    })
+                    .collect();
+                Ok(results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+            });
+        }
+    }
+    items.iter().map(f).collect()
 }

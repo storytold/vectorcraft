@@ -142,8 +142,12 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let mut d = full.into_owned();
-        if expand_appearances(&mut d) {
+        let raster = expand_appearances(&mut d);
+        if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
+        }
+        if raster.strokes_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
         }
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
@@ -177,9 +181,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     Ok(enc)
 }
 
-/// Expand Appearance of every layer's art whose appearance the format can't hold. Returns whether
-/// objects kept raster effects whose images would go past Expand Appearance's limits.
-fn expand_appearances(d: &mut Document) -> bool {
+/// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// The budget counts objects left as they are.
+fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut out = vec![];
@@ -187,7 +191,7 @@ fn expand_appearances(d: &mut Document) -> bool {
     for id in layers {
         super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
     }
-    raster.left > 0
+    raster
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,

@@ -1,10 +1,10 @@
 //! A stroke paints the union of its parts: where a path turns back on a piece shorter than the
 //! stroke is wide, the bands of the pieces, the joins and the caps add up and never cancel.
 
-use craft_geom::{FillRule, PathData};
+use craft_geom::{FillRule, PathData, SubPath};
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, ParamCurveDeriv, PathSeg, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 use super::*;
 
@@ -316,6 +316,388 @@ fn a_complex_stroke_with_an_arrowhead_keeps_its_body() {
     for x in [2.0, 30_000.0, 59_998.0] {
         assert!(region.contains(Point::new(x, 0.0)), "the body paints the path at x = {x}");
     }
+}
+
+/// The outline of an arrowed scallop ring paints the ring and reaches the arrowhead tip.
+#[test]
+fn a_heavily_scalloped_ring_with_an_arrowhead_keeps_its_body() {
+    let path = scallops(DENSE_SCALLOPS, 50.0, false);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    assert_needs_pieces(&path, &st);
+    st.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+    st.arrow_align = vectorcraft_doc::ArrowAlign::Extend;
+    let path_data = PathData::from_bezpath(&path);
+    let path = path_data.to_bezpath();
+    let pieces = stroke_pieces(&path, &st);
+    let head = &pieces.heads[0];
+    // Sample just inside the tip because the tip itself is on the boundary.
+    let near_tip = head.tip - head.dir;
+    let region = outline_region(&path_data, FillRule::NonZero, &st).to_bezpath();
+    assert_scallop_ring_anchors_painted(&path, &region);
+    assert!(region.contains(near_tip), "the outline paints the arrowhead near its tip at {near_tip:?}");
+}
+
+/// A ring of `n` scallops around the origin, `r` in radius: each scallop is a curve to the next
+/// point of the ring that bulges 6 points outward and crosses its neighbors, as heavily scalloped
+/// art does.
+fn scallops(n: u32, r: f64, closed: bool) -> BezPath {
+    let at = |i: u32| {
+        let (s, c) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).sin_cos();
+        (Point::new(r * c, r * s), Vec2::new(c, s), Vec2::new(-s, c))
+    };
+    let mut path = BezPath::new();
+    path.move_to(at(0).0);
+    for i in 0..if closed { n } else { n - 1 } {
+        let ((p, out, along), (q, out2, _)) = (at(i), at((i + 1) % n));
+        path.curve_to(p + out * 6.0 - along * 3.6, q + out2 * 6.0 + along * 3.6, q);
+    }
+    if closed {
+        path.close_path();
+    }
+    path
+}
+
+/// Outline Stroke's region of a 20 point stroke along `path`, a scallop ring of radius 50: it
+/// paints sampled anchors and a point 9 points to either side of each, and nothing at the ring's
+/// center or well outside it.
+fn assert_scallop_ring_outlined(path: &BezPath) {
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    assert_needs_pieces(path, &st);
+    let region = outline_region(&PathData::from_bezpath(path), FillRule::NonZero, &st).to_bezpath();
+    assert!(!region.elements().is_empty(), "the stroke is outlined");
+    assert_scallop_ring_anchors_painted(path, &region);
+    assert!(!region.contains(Point::ZERO), "the ring's center stays open");
+    assert!(!region.contains(Point::new(80.0, 0.0)), "nothing is painted well outside the ring");
+}
+
+/// Scallops in a ring dense enough that neither the whole outline of a 20 point stroke nor kurbo's
+/// compact outline cleans in one sweep.
+const DENSE_SCALLOPS: u32 = 2000;
+
+/// Neither the whole outline of `st` along `path` nor the compact outline cleans in one sweep, so
+/// [`outline_region`] has to unite pieces.
+fn assert_needs_pieces(path: &BezPath, st: &StrokeLayer) {
+    let whole = line_outline(path, st, st.width, OUTLINE_TOL);
+    assert!(craft_pathops::stroke_region(&[whole]).is_empty(), "the whole outline is past one sweep's budget");
+    let compact = outline_by(plain_outline, path, st, st.width, OUTLINE_TOL);
+    assert!(craft_pathops::stroke_region(&[compact]).is_empty(), "the compact outline is past one sweep's budget");
+}
+
+/// Check the stroke at every 25th scallop anchor and 9 points to either side.
+fn assert_scallop_ring_anchors_painted(path: &BezPath, region: &BezPath) {
+    for (i, seg) in path.segments().enumerate().step_by(25) {
+        let p = seg.start();
+        let out = unit(p.to_vec2());
+        for q in [p, p + out * 9.0, p - out * 9.0] {
+            assert!(region.contains(q), "the outline paints {q:?} by anchor {i}");
+        }
+    }
+}
+
+/// A thick stroke along a ring of hundreds of crossing scallops still produces an outline when
+/// the whole outline is too complex to clean in one sweep.
+#[test]
+fn a_thick_stroke_on_a_heavily_scalloped_ring_is_outlined() {
+    assert_scallop_ring_outlined(&scallops(DENSE_SCALLOPS, 50.0, false));
+    assert_scallop_ring_outlined(&scallops(DENSE_SCALLOPS, 50.0, true));
+}
+
+fn outline_difference_area(whole: &PathData, united: &PathData) -> f64 {
+    let rule = FillRule::NonZero;
+    craft_pathops::try_boolean(whole, rule, united, rule, craft_pathops::BoolOp::Xor, craft_pathops::DEFAULT_PRECISION)
+        .expect("the outlines can be compared")
+        .to_bezpath()
+        .area()
+        .abs()
+}
+
+/// The pieces of a line's outline paint what the whole outline paints: the joins at the cuts,
+/// the closing join of a closed path, the caps at the ends of an open one, and the dashes.
+#[test]
+fn outline_pieces_unite_to_the_whole_outline() {
+    let zigzag = |closed: bool| {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        for i in 1..=20 {
+            p.line_to((15.0 * f64::from(i), if i % 2 == 0 { 0.0 } else { 25.0 }));
+        }
+        if closed {
+            p.line_to((150.0, -60.0));
+            p.close_path();
+        }
+        p
+    };
+    let cases = [
+        (false, LineJoin::Miter, LineCap::Round, None),
+        (false, LineJoin::Round, LineCap::Square, None),
+        (true, LineJoin::Miter, LineCap::Butt, None),
+        (false, LineJoin::Bevel, LineCap::Round, Some((12.0, 5.0))),
+        (false, LineJoin::Bevel, LineCap::Round, Some((150.0, 50.0))),
+    ];
+    for (closed, join, cap, intervals) in cases {
+        let path = zigzag(closed);
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+        (st.join, st.cap) = (join, cap);
+        st.dash = intervals.map(|(painted, gap)| Dash { pattern: vec![painted, gap], offset: 0.0, align_corners: false });
+        let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, 8.0, TOL)]);
+        let Some(pieces) = line_outline_pieces(&path, &st, 8.0, TOL, 3) else { panic!("a stroke without a profile has pieces") };
+        match intervals {
+            None => assert!(pieces.len() > 3, "the line is cut, {closed} {join:?} {cap:?}"),
+            Some((painted, _)) if painted >= 150.0 => {
+                let dashes = dash(&path, st.dash.as_ref().unwrap()).unwrap().spans.len();
+                assert!(pieces.len() > dashes, "the long dashes are cut");
+            }
+            Some(_) => {}
+        }
+        let united = super::outline::united(pieces).expect("the pieces unite");
+        let difference = outline_difference_area(&whole, &united);
+        assert!(!whole.is_empty() && difference < 0.5, "closed {closed}, {join:?}, {cap:?}, dash {intervals:?}: difference {difference}");
+    }
+    // Segments that stay at one point, at a corner and at the end, take no cap or join with them,
+    // and a line of many tiny segments is not cut into slivers that cleaning would drop.
+    let mut still = BezPath::new();
+    still.move_to((0.0, 0.0));
+    for i in 1..=12 {
+        let p = (15.0 * f64::from(i), if i % 2 == 0 { 0.0 } else { 25.0 });
+        still.line_to(p);
+        if i % 3 == 0 {
+            still.line_to(p);
+        }
+    }
+    still.line_to((180.0, 0.0));
+    still.line_to((180.0, 0.0));
+    let mut tiny = BezPath::new();
+    tiny.move_to((0.0, 0.0));
+    for i in 1..=1000 {
+        tiny.line_to((f64::from(i) * 1e-3, 0.0));
+    }
+    for (path, cap) in [(still, LineCap::Round), (tiny, LineCap::Butt)] {
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+        st.cap = cap;
+        let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, 8.0, TOL)]);
+        let Some(pieces) = line_outline_pieces(&path, &st, 8.0, TOL, 2) else { panic!("a stroke without a profile has pieces") };
+        let united = super::outline::united(pieces).expect("the pieces unite");
+        let difference = outline_difference_area(&whole, &united);
+        assert!(whole.to_bezpath().area().abs() > 1.0 && difference < 0.5, "{cap:?}: difference {difference}");
+    }
+    // A width profile is measured along the whole line, so it is not cut.
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+    st.profile = one_width();
+    assert!(line_outline_pieces(&zigzag(false), &st, 8.0, TOL, 3).is_none());
+}
+
+#[test]
+fn dotted_outline_pieces_unite_to_the_whole_outline() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.line_to((6000.0, 0.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+    st.cap = LineCap::Round;
+    st.dash = Some(Dash { pattern: vec![0.0, 20.0], offset: 0.0, align_corners: false });
+
+    let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, st.width, TOL)]);
+    let pieces = line_outline_pieces(&path, &st, st.width, TOL, 3).expect("a dotted stroke has pieces");
+    assert!(pieces.len() > 1);
+    let united = super::outline::united(pieces).expect("the pieces unite");
+
+    let difference = outline_difference_area(&whole, &united);
+    assert!(difference < 0.5, "difference {difference}");
+    assert_ne!(united.to_bezpath().winding(Point::new(20.0, 0.0)), 0);
+}
+
+/// Thousands of turns inside one stroke width are cut by the segment cap, and the pieces unite.
+#[test]
+fn a_run_of_tight_turns_is_cut_within_one_stroke_width() {
+    let mut path = BezPath::new();
+    let step = 1.0 / 128.0;
+    let corners = [(0.0, 0.0), (step, 0.0), (step, step), (0.0, step)];
+    path.move_to(corners[0]);
+    let count: usize = 2058;
+    for i in 1..=count {
+        path.line_to(corners[i % corners.len()]);
+    }
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    st.join = LineJoin::Bevel;
+    st.cap = LineCap::Butt;
+    assert!(path.perimeter(OUTLINE_TOL) < st.width);
+
+    let pieces = line_outline_pieces(&path, &st, st.width, OUTLINE_TOL, 2).expect("a stroke without a profile has pieces");
+    assert!(pieces.len() >= count.div_ceil(MAX_RUN_SEGMENTS), "the tail keeps its own run when merging would exceed the cap");
+    // Each line adds two sides, up to three join segments, and one shared line at a cut.
+    let max_outline_segments = 5 * (MAX_RUN_SEGMENTS + 1) + 2;
+    assert!(pieces.iter().all(|p| p.segments().count() <= max_outline_segments));
+    assert!(!super::outline::united(pieces).expect("the pieces unite").is_empty());
+}
+
+/// A stroke with a width profile is not cut into pieces, so one past the budget is an error.
+#[test]
+fn a_profiled_body_past_the_sweep_budget_is_an_error() {
+    let mut path = BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    st.profile = one_width();
+    st.cap = LineCap::Butt;
+    st.join = LineJoin::Miter;
+    let path = PathData::from_bezpath(&path);
+    assert_eq!(try_outline_region(&path, FillRule::NonZero, &st), Err(TooComplex));
+}
+
+#[test]
+fn an_arrowhead_past_the_sweep_budget_leaves_the_drawing_body() {
+    let square = SubPath::polyline(&[Point::new(0.0, -2.0), Point::new(4.0, -2.0), Point::new(4.0, 2.0), Point::new(0.0, 2.0)], true);
+    let head = CustomArrowhead::new("Coincident squares".into(), PathData { subpaths: vec![square; 1024] });
+    assert_eq!(head.path.subpaths.len(), 1024);
+    let path = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0)], false));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    st.end_arrow = Some(Arrowhead::Custom(std::sync::Arc::new(head)));
+
+    assert_eq!(try_outline_region(&path, FillRule::NonZero, &st), Err(TooComplex));
+    assert!(outline_region(&path, FillRule::NonZero, &st).to_bezpath().contains(Point::new(50.0, 0.0)));
+}
+
+/// An inside alignment clip past the sweep budget returns an error from the strict outline.
+/// The drawing outline is empty when the clip fails.
+#[test]
+fn an_alignment_clip_past_the_sweep_budget_is_an_error() {
+    // All the repeated triangle's edge bounds overlap, so the alignment clip exceeds the sweep budget.
+    let triangle = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let path = PathData::single(SubPath::polyline(&triangle.repeat(1024), true));
+    let mut st = stroke(LineJoin::Miter, LineCap::Butt);
+    st.align = StrokeAlign::Inside;
+    // Only the first edge carries a dash. The gap covers the remainder of the closed path.
+    st.dash = Some(Dash { pattern: vec![20.0, 1_000_000.0], ..Default::default() });
+    let rule = FillRule::NonZero;
+
+    let centered = StrokeLayer { width: aligned_width(&st, true), align: StrokeAlign::Center, ..st.clone() };
+    let body = try_outline_region(&path, rule, &centered).expect("the stroke body outlines before alignment");
+    assert!(!body.is_empty());
+    let clip = craft_pathops::try_boolean(&body, rule, &path, rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION);
+    assert_eq!(clip, Err(craft_pathops::PathOpsError::TooComplex));
+
+    assert_eq!(try_outline_region(&path, rule, &st), Err(TooComplex));
+    assert!(outline_region(&path, rule, &st).is_empty());
+}
+
+/// A stroke that paints no area gives an empty outline, not an error.
+#[test]
+fn a_stroke_cleaned_away_as_a_sliver_has_an_empty_outline() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.line_to((100.0, 0.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), craft_pathops::DEFAULT_PRECISION / 10.0);
+    st.cap = LineCap::Butt;
+    let path = PathData::from_bezpath(&path);
+    assert!(try_outline_region(&path, FillRule::NonZero, &st).expect("a sliver is not an error").is_empty());
+}
+
+/// A stroke too thin to cut is kept whole: its pieces paint what the whole outline paints instead
+/// of being cleaned away as slivers.
+#[test]
+fn thin_outline_pieces_keep_the_whole_strokes_area() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 1..=256 {
+        path.line_to((f64::from(i) / 128.0, 0.0));
+    }
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 0.015);
+    st.cap = LineCap::Butt;
+    let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, st.width, OUTLINE_TOL)]).to_bezpath().area().abs();
+    let pieces = line_outline_pieces(&path, &st, st.width, OUTLINE_TOL, 2).expect("a stroke without a profile has pieces");
+    let united = super::outline::united(pieces).expect("the pieces unite").to_bezpath().area().abs();
+    assert!(whole > 0.0 && (united - whole).abs() < whole * 0.01, "whole {whole}, pieces {united}");
+}
+
+/// A stroke a tiny positive width wide is not cut into runs.
+#[test]
+fn a_tiny_positive_stroke_width_keeps_a_dense_subpath_whole() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 0..32 {
+        let x = f64::from(i);
+        path.curve_to((x + 0.25, 0.0), (x + 0.75, 0.0), (x + 1.0, 0.0));
+    }
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1e-300);
+    st.cap = LineCap::Butt;
+    let pieces = line_outline_pieces(&path, &st, st.width, OUTLINE_TOL, 2).expect("a stroke without a profile has pieces");
+    assert_eq!(pieces.len(), 1, "one uncut subpath yields one piece");
+}
+
+/// A piece whose outline is too complex to clean fails the whole union: the pieces that do clean
+/// are not returned as if they were the whole stroke.
+#[test]
+fn a_piece_too_complex_to_clean_fails_the_union() {
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    let dense = line_outline(&scallops(600, 50.0, false), &st, 20.0, OUTLINE_TOL);
+    assert!(craft_pathops::stroke_region(std::slice::from_ref(&dense)).is_empty(), "the dense piece is past one sweep's budget");
+    let square = line_outline(&BezPath::from_vec(Rect::new(200.0, 0.0, 240.0, 40.0).path_elements(0.1).collect()), &st, 20.0, OUTLINE_TOL);
+    assert!(!super::outline::united(vec![square.clone()]).expect("the square cleans").is_empty());
+    assert_eq!(super::outline::united(vec![square, dense]), Err(TooComplex));
+}
+
+#[test]
+fn a_piece_that_cleans_to_nothing_fails_the_union() {
+    let square = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(OUTLINE_TOL);
+    let sliver = Rect::new(100.0, 0.0, 140.0, craft_pathops::DEFAULT_PRECISION / 10.0).to_path(OUTLINE_TOL);
+    assert!(!super::outline::united(vec![square.clone()]).expect("the square cleans").is_empty());
+    assert_eq!(super::outline::united(vec![square, sliver]), Err(TooComplex));
+}
+
+/// A pairwise union whose operand is too complex to clean fails instead of returning only the
+/// other operand.
+#[test]
+fn an_operand_too_complex_to_clean_fails_the_pairwise_union() {
+    let mut strip = BezPath::new();
+    strip.move_to((-4096.0, -4096.0));
+    strip.line_to((4096.0, 4096.0));
+    strip.line_to((4096.0, 4097.0));
+    strip.line_to((-4096.0, -4095.0));
+    strip.close_path();
+    let strip = craft_pathops::stroke_region(&[strip]);
+    // The translated strips are disjoint, but their long edges have overlapping bounds.
+    let a = PathData::new((-1024..1024).flat_map(|i| strip.transformed(Affine::translate((0.0, 2.0 * f64::from(i)))).subpaths).collect());
+    assert!(craft_pathops::try_normalize(&a, FillRule::NonZero).is_err(), "the combined strips exceed one sweep's budget");
+
+    // The square overlaps the center strip and meets the bounds of every strip.
+    let b = PathData::from_bezpath(&Rect::new(-2.0, -2.0, 2.0, 2.0).to_path(OUTLINE_TOL));
+    assert_eq!(super::outline::unite_two(&a, &b), Err(TooComplex));
+}
+
+/// Uniting two overlapping rings keeps the open parts of their holes and the contours away from the overlap.
+#[test]
+fn pairwise_union_preserves_open_holes_and_far_contours_of_overlapping_rings() {
+    let contour = |coords: [(f64, f64); 4]| SubPath::polyline(&coords.map(Point::from), true);
+    let ring = |x: f64, far: f64| {
+        PathData::new(vec![
+            contour([(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]),
+            contour([(x + 2.0, 2.0), (x + 2.0, 8.0), (x + 8.0, 8.0), (x + 8.0, 2.0)]),
+            contour([(far, 0.0), (far + 2.0, 0.0), (far + 2.0, 10.0), (far, 10.0)]),
+        ])
+    };
+    let union = super::outline::unite_two(&ring(0.0, -20.0), &ring(6.0, 30.0)).unwrap().to_bezpath();
+
+    assert!(!union.contains(Point::new(3.0, 5.0)), "the left hole stays open");
+    assert!(!union.contains(Point::new(13.0, 5.0)), "the right hole stays open");
+    assert!(union.contains(Point::new(7.0, 5.0)), "the right ring fills part of the left hole");
+    assert!(union.contains(Point::new(-19.0, 5.0)), "the far left contour remains");
+    assert!(union.contains(Point::new(31.0, 5.0)), "the far right contour remains");
+}
+
+/// The bounds that decide which contours are united hold a contour's curve, not its handles: a
+/// hole whose handles reach past the contour around it is not united without that contour.
+#[test]
+fn union_bounds_leave_out_handles_past_the_curve() {
+    let mut p = BezPath::new();
+    p.move_to((-1.0, 0.0));
+    p.curve_to((-1.0, 60.0), (1.0, -60.0), (1.0, 0.0));
+    p.close_path();
+    let Some(b) = super::outline::bounds(&PathData::from_bezpath(&p).subpaths) else { panic!("the curve has bounds") };
+    assert!(b.y1 < 20.0 && b.y0 > -20.0, "the box holds the curve only: {b:?}");
+    assert!(b.y1 > 10.0 && b.y0 < -10.0, "the box holds the whole curve: {b:?}");
+    assert!(super::outline::bounds(&[]).is_none());
 }
 
 /// Many closed loops narrower than their stroke still paint their centers.

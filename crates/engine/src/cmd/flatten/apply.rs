@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 
+use crate::cmd::pathops::{try_outline_strokes, without_transparent_strokes};
+
 use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
-    outline_strokes, planes_cmyk, po, separate, shape_node, shapes, unique_key,
+    planes_cmyk, po, separate, shape_node, shapes, unique_key,
 };
 
 // ---------- plan ----------
@@ -107,7 +109,8 @@ struct Raster {
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
-/// they go). Fails on cancellation or when an image can't be encoded.
+/// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined,
+/// or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
@@ -121,7 +124,13 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     resources.swatch_groups = src.swatch_groups.clone();
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
-    let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
+        .iter()
+        .map(|n| {
+            let plain = sc.plain(n);
+            (plain, sc.outline_error.take())
+        })
+        .unzip();
     sc.prepare_patterns();
     sc.refresh_image_alpha();
     let o = &sc.o;
@@ -198,6 +207,9 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             // it is removed.
             let hides = |i: usize| see_through[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
             let (hidden, left): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| hides(i));
+            if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
+                return Err(error);
+            }
             if !hidden.is_empty() {
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
                 out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None });
@@ -205,6 +217,9 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
         };
+        if let Some(error) = composited.iter().find_map(|&i| outline_errors[i].take()) {
+            return Err(error);
+        }
         let raster = match area.as_ref().filter(|_| render) {
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
@@ -1641,7 +1656,11 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                if let Some(new) = outline_strokes(d, brushes, l) {
+                let outlined = try_outline_strokes(d, brushes, l).or_else(|error| match without_transparent_strokes(l) {
+                    std::borrow::Cow::Owned(filtered) => try_outline_strokes(d, brushes, &filtered),
+                    std::borrow::Cow::Borrowed(_) => Err(error),
+                })?;
+                if let Some(new) = outlined {
                     put(d, l.id, new, &mut root)?;
                 }
             }
