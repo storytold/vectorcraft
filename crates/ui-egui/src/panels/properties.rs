@@ -127,7 +127,8 @@ pub(crate) struct QuickAction {
 
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool; with no art or ruler guide selected, the document's, after the active tool's Tool
-/// Options when no slice is selected either).
+/// Options when no slice is selected either and the tool's options are a dialog
+/// ([`crate::toolbar::has_options_dialog`])).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
