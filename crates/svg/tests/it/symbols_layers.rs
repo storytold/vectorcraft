@@ -102,7 +102,7 @@ fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
         d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
         held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
     }
-    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { unreachable!() };
+    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
     instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
     let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
     d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
