@@ -167,8 +167,9 @@ fn connecting_tries_each_address_in_turn() {
     let nobody = refused.local_addr().unwrap();
     drop(refused);
     // The first address takes no connection; the second does.
-    assert!(connect(&[nobody, listener.local_addr().unwrap()]).is_ok());
-    assert!(connect(&[nobody]).is_err());
+    let live = listener.local_addr().unwrap();
+    assert!(open_network(CONNECT_TIMEOUT, move || Ok(vec![nobody, live])).is_ok());
+    assert!(open_network(CONNECT_TIMEOUT, move || Ok(vec![nobody])).is_err());
 }
 
 #[test]
@@ -249,6 +250,51 @@ fn a_file_stays_taken_while_its_port_or_a_timed_out_write_holds_it() {
     end.recv().unwrap();
     assert_eq!(open(), Ok(()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn opening_a_network_cutter_times_out_during_address_resolution() {
+    let (release, held) = mpsc::channel::<()>();
+    let result = open_network(Duration::from_millis(10), move || {
+        // A lookup that cannot finish within the connection budget. The fallback prevents a
+        // broken deadline from hanging the test.
+        let _ = held.recv_timeout(Duration::from_secs(2));
+        Err(io::Error::other("lookup returned after the deadline"))
+    });
+    drop(release);
+    assert_eq!(result.map(drop).unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn opening_a_network_cutter_gives_later_addresses_time_to_connect() {
+    let addresses = [one("127.0.0.1:4000"), one("[::1]:4000")];
+    let mut attempts = Vec::new();
+    let remaining = Duration::from_secs(3);
+    let mut budgets = [CONNECT_TIMEOUT, remaining].into_iter();
+    let connection = connect(
+        &addresses,
+        || budgets.next().unwrap(),
+        |address, timeout| {
+            attempts.push((*address, timeout));
+            if *address == addresses[0] { Err(io::ErrorKind::TimedOut.into()) } else { Ok(*address) }
+        },
+    );
+    assert_eq!(connection.unwrap(), addresses[1]);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], (addresses[0], CONNECT_TIMEOUT / 2));
+    assert_eq!(attempts[1], (addresses[1], remaining));
+}
+
+#[test]
+fn opening_a_network_cutter_does_not_dial_after_the_deadline() {
+    let error = connect(
+        &[one("127.0.0.1:4000")],
+        || Duration::ZERO,
+        |_, _| -> io::Result<()> {
+            panic!("a TCP attempt would run after the full connection budget was spent");
+        },
+    );
+    assert_eq!(error.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]

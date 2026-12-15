@@ -8,7 +8,7 @@ pub use crate::font_opentype::{Features, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, Document, MAX_COORD, Node};
+use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, Document, MAX_COORD, Node, NodeKind};
 
 pub const KEY: &str = "vectorcraftFontDesign";
 pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
@@ -152,7 +152,18 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     let mut chars = p.get("character").and_then(Value::as_str).unwrap_or_default().chars();
     let ch =
         chars.next().filter(|&ch| supported_glyph(ch) && chars.next().is_none()).ok_or_else(|| bad(CMD, "Enter one supported glyph character."))?;
-    let doc = &session.doc()?.doc;
+    let params = plan_glyph_artboard(&session.doc()?.doc, ch, &[])?;
+    crate::cmd::layer::artboard_new(session, &params)
+}
+
+/// Plan placement for the font editor, where the new board must also clear visible artwork bounds.
+pub fn glyph_artboard_parameters(doc: &Document, ch: char) -> Result<Value, String> {
+    let doc = doc.without_edit_modes();
+    plan_glyph_artboard(&doc, ch, &glyph_artwork_bounds(&doc)).map_err(|error| error.to_string())
+}
+
+fn plan_glyph_artboard(doc: &Document, ch: char, artwork_bounds: &[Rect]) -> crate::Result<Value> {
+    const CMD: &str = "document.addGlyphArtboard";
     require_saved_artboard_name_mapping(doc).map_err(|error| bad(CMD, error))?;
     let mapped = glyph_artboards(doc, "").map_err(|error| bad(CMD, error))?;
     if mapped.binary_search_by_key(&ch, |&(glyph, _)| glyph).is_ok() {
@@ -163,13 +174,13 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     }
     let index = mapped.first().map_or(0, |&(_, index)| index);
     let source = doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect);
-    let rect = glyph_artboard_room(doc, source)?;
-    let width = glyph_copy_width(doc, source, rect);
+    let rect = glyph_artboard_room(doc, source, artwork_bounds)?;
+    let width = glyph_copy_width(doc, source, rect, artwork_bounds);
     let name = format!("U+{:04X}", u32::from(ch));
-    crate::cmd::layer::artboard_new(session, &json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
+    Ok(json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
 }
 
-fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect) -> f64 {
+fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[Rect]) -> f64 {
     let source_width = source.width();
     let target = rounded_advance(source_width, source.height());
     let stored = rounded_advance(rect.width(), rect.height());
@@ -186,6 +197,7 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect) -> f64 {
     }
     if adjusted.x1 > rect.x1
         && (doc.artboards.iter().any(|board| adjusted.intersect(board.rect).size().min_side() > 0.)
+            || artwork_bounds.iter().any(|&bounds| adjusted.intersect(bounds).size().min_side() > 0.)
             || outline_sources(&doc.without_edit_modes()).any(|source| adjusted.contains(source.center)))
     {
         return source_width;
@@ -193,7 +205,26 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect) -> f64 {
     width
 }
 
-fn glyph_artboard_room(doc: &Document, source: Rect) -> crate::Result<Rect> {
+fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
+    let mut obstacles = Vec::new();
+    let symbols = doc.symbol_boxes();
+    let mut nodes: Vec<_> = doc.layers.iter().collect();
+    while let Some(node) = nodes.pop() {
+        if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            nodes.extend(node.drawn_children());
+        } else if let Some(bounds) = node.geometric_bounds_with(&symbols).filter(Rect::is_finite) {
+            // A line can have a zero-area geometric box and still supply artwork to the glyph.
+            let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
+            obstacles.push(bounds);
+        }
+    }
+    obstacles
+}
+
+fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
     let (width, height) = (source.width(), source.height());
     if !side_in_range(width) || !side_in_range(height) {
         return Err(side_error("artboard.new", doc.units));
@@ -205,6 +236,7 @@ fn glyph_artboard_room(doc: &Document, source: Rect) -> crate::Result<Rect> {
     // half-open rectangle containing it, so the same scan can avoid artboards and artwork.
     // An artboard already blocks any center inside it, so checking containment here is redundant.
     let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    obstacles.extend_from_slice(artwork_bounds);
     obstacles.extend(
         outline_sources(&doc).map(|source| source.center).filter(|&p| canvas.contains(p)).map(|p| Rect::new(p.x, p.y, p.x.next_up(), p.y.next_up())),
     );
@@ -216,8 +248,8 @@ fn glyph_artboard_room(doc: &Document, source: Rect) -> crate::Result<Rect> {
     if usable(preferred) && obstacles.iter().all(|r| !(preferred.x0 < r.x1 && preferred.x1 > r.x0 && preferred.y0 < r.y1 && preferred.y1 > r.y0)) {
         return Ok(preferred);
     }
-    let neighbors = doc.artboards.iter().flat_map(|board| {
-        let r = board.rect;
+    let pasteboard = if doc.artboards.is_empty() { artwork_bounds.iter().copied().reduce(|a, b| a.union(b)) } else { None };
+    let neighbors = doc.artboards.iter().map(|board| board.rect).chain(pasteboard).flat_map(|r| {
         ArtboardSide::ALL.into_iter().map(move |side| match side {
             ArtboardSide::Bottom => at(r.x0, r.y1 + ARTBOARD_GAP),
             ArtboardSide::Left => at(r.x0 - width - ARTBOARD_GAP, r.y0),
@@ -1172,6 +1204,33 @@ mod tests {
     }
 
     #[test]
+    fn glyph_artboard_uses_a_gap_narrower_than_regular_spacing() {
+        use vectorcraft_doc::{Artboard, MAX_COORD};
+
+        let mut doc = Document::new(275., 275.);
+        let template = doc.artboards[0].clone();
+        let edges = [
+            Rect::new(-MAX_COORD, -MAX_COORD, -144., -144.),
+            Rect::new(144., -MAX_COORD, MAX_COORD, -144.),
+            Rect::new(-MAX_COORD, 144., -144., MAX_COORD),
+            Rect::new(144., 144., MAX_COORD, MAX_COORD),
+            Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 275., -MAX_COORD + 275.),
+        ];
+        doc.artboards = edges.into_iter().enumerate().map(|(index, rect)| Artboard { id: index as u32 + 1, rect, ..template.clone() }).collect();
+        let placed = glyph_artboard_room(&doc, doc.artboards[4].rect, &[]).expect("the 288 point strip fits this glyph artboard");
+        assert_eq!((placed.width(), placed.height()), (275., 275.));
+        assert!([placed.x0, placed.y0, placed.x1, placed.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD));
+        assert!(doc.artboards.iter().all(|board| board.rect.intersect(placed).area() <= 0.));
+        let too_wide = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
+        assert!(glyph_artboard_room(&doc, too_wide, &[]).is_err());
+        doc.artboards[4].name = "A".into();
+        let expected = serde_json::json!({"name": "U+0042", "x": placed.x0, "y": placed.y0, "width": 275., "height": 275.});
+        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap(), expected);
+        doc.artboards[4].rect = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
+        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap_err(), "There is no room on the canvas for the glyph artboard.");
+    }
+
+    #[test]
     fn glyph_artboard_neighbors_keep_priority_and_allow_edge_contact() {
         let blocked = Rect::new(20., 10., 30., 20.);
         let first_free = Rect::new(20., 20., 30., 30.);
@@ -1215,7 +1274,7 @@ mod tests {
             .collect();
         *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = artwork;
 
-        let rect = glyph_artboard_room(&doc, source.rect).unwrap();
+        let rect = glyph_artboard_room(&doc, source.rect, &[]).unwrap();
         assert_eq!(rect.x1, right);
         assert_eq!(rect.y0, size + gap);
     }
@@ -1239,7 +1298,7 @@ mod tests {
 
         OUTLINE_PATH_BUILDS.set(0);
         let board = doc.artboards[0].rect;
-        let rect = glyph_artboard_room(&doc, board).unwrap();
+        let rect = glyph_artboard_room(&doc, board, &[]).unwrap();
         assert!(!rect.contains(Point::new(135., 20.)));
         assert_eq!(OUTLINE_PATH_BUILDS.get(), 0, "placement only needs bounds centers");
         let letters = collect(&doc, "", 800).unwrap();
@@ -1298,7 +1357,7 @@ mod tests {
         assert!(fallback.intersect(obstacle).area() <= 0.);
         assert!(first_free_artboard_rect(&[], area, width, height).is_some());
         assert!(first_free_artboard_rect(&[], Rect::new(-1_000_000., -1_000_000., -900_000., -900_000.), width, height).is_none());
-        assert!(glyph_artboard_room(doc, Rect::new(0., 0., 0., height)).is_err());
+        assert!(glyph_artboard_room(doc, Rect::new(0., 0., 0., height), &[]).is_err());
     }
 
     #[test]
@@ -1393,7 +1452,7 @@ mod tests {
             doc.insert(Some(layer), 0, node).unwrap();
         }
 
-        let rect = glyph_artboard_room(&doc, source).unwrap();
+        let rect = glyph_artboard_room(&doc, source, &[]).unwrap();
         assert!((rect.center() - source.center()).hypot() < offset * 2., "{rect:?}");
         assert!(rect.intersect(source).area() <= 0.);
         assert!(centers.iter().all(|&center| !rect.contains(center)));
@@ -1424,7 +1483,7 @@ mod tests {
             .collect();
         *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = artwork;
 
-        let rect = glyph_artboard_room(&doc, source.rect).unwrap();
+        let rect = glyph_artboard_room(&doc, source.rect, &[]).unwrap();
         assert_eq!(rect.x0 - doc.artboards.last().unwrap().rect.x1, ARTBOARD_GAP);
         assert_eq!(rect.y0, source.rect.y0);
     }
