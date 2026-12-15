@@ -4373,6 +4373,32 @@ fn a_worker_frame_of_other_color_settings() {
 }
 
 #[test]
+fn a_worker_frame_of_the_other_stroke_trimming_setting_is_not_shown() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        app.canvas.worker_started = true;
+        let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker = Some(worker);
+        let ctx = crate::testing::ui_context();
+        let done = with_trim_inner_lobes(true, || {
+            shapes(&mut app, &ctx);
+            let job = jobs.try_recv().expect("the first frame goes to the worker");
+            assert!(job.key.trim_inner_stroke_lobes);
+            crate::render_worker::render(&mut vectorcraft_render::Renderer::new(), &mut None, job)
+        });
+        let key_doc = done.key.doc;
+        with_trim_inner_lobes(false, || {
+            done_tx.send(done).unwrap();
+            ctx.run_ui(egui::RawInput::default(), |ui| poll_worker(&mut app, ui, key_doc)).textures_delta.clear();
+            assert!(app.canvas.key.is_none(), "the frame drawn with trimming enabled is not shown");
+        });
+    });
+}
+
+#[test]
 fn top_bounding_box_handle_scales_a_default_mirror_repeat() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();

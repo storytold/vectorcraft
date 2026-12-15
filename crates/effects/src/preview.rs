@@ -554,15 +554,23 @@ fn has_stroke_override(n: &Node) -> bool {
     n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none()))
 }
 
-/// Whether a group's or layer's own stroke can trim a curve in its members. Live objects can
-/// produce curves from straight sources. Check the stroke paths built by [`evaluate_container`]
-/// for actual trimming in [`Drawn::drawn_own_art`], sharing that evaluation with measurement.
+/// Whether a group's or layer's own stroke can trim a curve in its members. Text supplies glyph
+/// outlines, and live objects can produce curves from straight sources. Check the stroke paths
+/// built by [`evaluate_container`] for actual trimming in [`Drawn::drawn_own_art`], sharing that
+/// evaluation with measurement.
 fn container_stroke_can_trim(n: &Node) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
 
     has_own_paint(n)
         && n.appearance.items.iter().any(trimmable_stroke)
-        && n.try_walk(&mut |c| if has_curve(c) || (c.visible && vectorcraft_doc::live::is_live(c)) { Break(()) } else { Continue(()) }).is_break()
+        && n.try_walk(&mut |c| {
+            if has_curve(c) || (c.visible && (matches!(c.kind, NodeKind::Text(_)) || vectorcraft_doc::live::is_live(c))) {
+                Break(())
+            } else {
+                Continue(())
+            }
+        })
+        .is_break()
 }
 
 /// Indices and layers of the painted, brushless strokes that lose an inner lobe.
@@ -828,6 +836,32 @@ mod tests {
             assert!(trimmed.x0 > untrimmed.x0);
             assert!(trimmed.x0 > evaluated_untrimmed.x0);
             assert_eq!(Some(trimmed), visual_bounds(&symbols, &evaluated));
+        });
+    }
+
+    /// A container's own stroke can trim around the curves of a glyph outline.
+    #[test]
+    fn preview_bounds_trim_a_group_stroke_around_text() {
+        use craft_geom::Point;
+        use vectorcraft_doc::{CharStyle, TextObject, color::Color};
+
+        // Load the default face even when the text crate is built without bundled fonts.
+        vectorcraft_text::FontDb::global().add_font(include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf").to_vec());
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let text = TextObject::point(Point::new(100.0, 100.0), "O", style);
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(NodeId(2), vec![Arc::new(text)]);
+        group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0).into();
+
+        let doc = Document::new(400.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let untrimmed = stroke::with_trim_inner_lobes(false, || visual_bounds(&symbols, &group).unwrap());
+        stroke::with_trim_inner_lobes(true, || {
+            let evaluated = evaluate_container(Some(&doc), &group).unwrap();
+            let trimmed = visual_bounds(&symbols, &group).unwrap();
+            assert_eq!(Some(trimmed), visual_bounds(&symbols, &evaluated));
+            assert_eq!(trimmed.union(untrimmed), untrimmed);
+            assert_ne!(trimmed, untrimmed);
         });
     }
 

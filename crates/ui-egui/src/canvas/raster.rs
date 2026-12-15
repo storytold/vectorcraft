@@ -788,10 +788,15 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
 /// command bursts) while ensuring obsolete out-of-order frames are dropped. A frame whose color key
 /// ([`CacheKey::color`]) is not the current one is dropped too: the worker converted its colors
 /// with the settings in force while it rendered, which may not be the ones in its key, and the next
-/// frame renders again with the current ones.
+/// frame renders again with the current ones. A frame drawn with a different stroke trimming
+/// setting ([`CacheKey::trim_inner_stroke_lobes`]) is also dropped.
 fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, key_doc: usize) {
     let not_older = app.canvas.key.as_ref().filter(|k| k.doc == done.key.doc).is_none_or(|k| done.key.revision >= k.revision);
-    if done.key.doc != key_doc || !not_older || done.key.color != color_key() {
+    if done.key.doc != key_doc
+        || !not_older
+        || done.key.color != color_key()
+        || done.key.trim_inner_stroke_lobes != vectorcraft_render::effects::stroke::trims_inner_lobes()
+    {
         return;
     }
     upload(app, ctx, done.img, done.key.pixel.is_some());
