@@ -1,9 +1,9 @@
 //! The undo history's memory (#1244): steps keep no lookup tables, unchanged selections are
 //! shared between steps, and past a memory budget the oldest steps go (never the last few).
 
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Node, NodeId};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -526,6 +526,19 @@ fn only_steps_an_effect_records_keep_the_effect() {
     s.preview("command.batch", &json!({"commands": [{"command": "effect.apply", "params": {"effect": "stylize.feather"}}]})).unwrap();
     s.commit_interaction().unwrap();
     assert_eq!(last(&s), Some(("Feather".into(), None)), "a batch the preview ran");
+}
+
+/// A Pathfinder panel operation's step keeps the Pathfinder effect of the same name. Unite keeps
+/// none: its effect is named Add.
+#[test]
+fn a_pathfinder_step_keeps_the_effect_of_its_name() {
+    for (op, want) in [("outline", ("Outline", Some("pathfinder.outline"))), ("unite", ("Unite", None))] {
+        let mut s = session_with_rects(2);
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap();
+        let last = s.doc().unwrap().history.undo.last().unwrap();
+        assert_eq!((last.label.as_str(), last.effect()), want);
+    }
 }
 
 /// An `effect.setParams` step keeps the effect it edited only when every target has that effect at

@@ -932,6 +932,97 @@ fn a_plugin_command_given_other_params_opens_no_dialog() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// One control request to the app `h` draws, answered once its frames have run it.
+fn control(h: &mut Window, tx: &std::sync::mpsc::Sender<craft::automation::ControlRequest>, method: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let (req, reply) = craft::automation::ControlRequest::new(method, params);
+    tx.send(req).unwrap();
+    for _ in 0..8 {
+        h.state_mut().run_control(&ctx);
+        step(h);
+        if let Ok(r) = reply.try_recv() {
+            return r;
+        }
+    }
+    reply.try_recv().unwrap()
+}
+
+/// `ui.menu.invoke` on a plug-in command with parameters opens its dialog, as a click on its menu
+/// item does, and so does `ui.paramDialog` given no params: the manifest's rows at their defaults,
+/// and OK runs the command as one undo step. `engine.execute` runs it at once.
+#[test]
+fn control_requests_open_a_plugin_commands_dialog() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = window(app().with_control(rx));
+    let id = "test.ui.cmds.control";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&commands_plugin(id))})).unwrap();
+    let undos = |h: &Window| h.state().session.doc().unwrap().history.undo.len();
+    let requests = [
+        ("ui.menu.invoke", json!({"command": size, "params": {}})),
+        ("ui.menu.invoke", json!({"command": size, "params": {"ids": null}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {}}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {"ids": null}}})),
+    ];
+    for (method, params) in requests {
+        let undo = undos(&h);
+        let r = control(&mut h, &tx, method, params);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+        assert!(h.state().plugin_dialog.is_some(), "{method} opens the command's own dialog");
+        assert_eq!(dialog_runs(h.state()), Some((size.clone(), None)));
+        assert_eq!(fields(h.state())["by"], json!(2.0), "{method}: the manifest's row at its default");
+        assert_eq!(undos(&h), undo, "{method}: nothing runs before OK");
+        answer(&mut h, true);
+        let st = h.state().session.doc().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Size"), "{method}");
+    }
+    let undo = undos(&h);
+    let r = control(&mut h, &tx, "engine.execute", json!({"command": size, "params": {}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.state().plugin_dialog.is_none(), "engine.execute opens no dialog");
+    assert_eq!(undos(&h), undo + 1, "engine.execute runs the command");
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+#[test]
+fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = window(app().with_control(rx));
+    let id = "test.ui.cmds.control.failure";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Retry","kind":"filter","commands":[{{"id":"size","label":"Size","params":{{"by":{{"type":"number","min":0,"max":10,"default":2}}}}}}]}}"#
+    );
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+    let wasm =
+        wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""by":2"#, r#"{"error":"Choose another size"}"#, triangle)).unwrap();
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    red_rect(h.state_mut());
+    for (method, params) in [
+        ("ui.menu.invoke", json!({"command": size, "params": {}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "params": {}}})),
+    ] {
+        let undo = h.state().session.doc().unwrap().history.undo.len();
+        assert_eq!(control(&mut h, &tx, method, params)["ok"], true);
+        let dialog = top(h.state()).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        assert!(r.to_string().contains("Choose another size"), "{r}");
+        assert_eq!(top(h.state()), Some(dialog));
+        assert_eq!(fields(h.state())["by"], json!(2.0));
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo);
+        set_field(&mut h, "by", json!(3)).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{r}");
+        answer(&mut h, true);
+        assert!(top(h.state()).is_none());
+        assert!(!h.state().session.in_interaction());
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+    }
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The `grant` and `allowHeavy` that `ui.installPlugin` is given approve nothing: it asks all the
 /// same, and what OK would approve comes from the manifest. A module with nothing to approve
 /// installs without either.

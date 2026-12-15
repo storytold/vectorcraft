@@ -67,11 +67,11 @@ fn add_pattern(s: &mut Session, name: &str, color: &str) {
     s.edit("Pattern", |d, _| {
         let dot = vectorcraft_doc::Node::path(
             d.alloc_id(),
-            vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
+            craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(color), vectorcraft_color::Paint::None, 0.0),
         );
         let def = vectorcraft_doc::PatternDef {
-            tile: vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile: craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
             ..vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(dot)])
         };
         d.swatches.push(vectorcraft_color::Swatch {
@@ -222,7 +222,7 @@ fn every_builtin_library_brush_has_its_kind_and_draws() {
         for b in &lib.brushes {
             let kind = if ["Brush Pen", "Round Flow", "Chisel Flow"].contains(&b.name.as_str()) { "calligraphic" } else { kind };
             assert_eq!(b.kind.type_id(), kind, "{}", b.name);
-            let mut line = vectorcraft_geom::BezPath::new();
+            let mut line = craft_geom::BezPath::new();
             line.move_to((0.0, 0.0));
             line.curve_to((60.0, -40.0), (140.0, 40.0), (200.0, 0.0));
             let stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
@@ -400,8 +400,8 @@ fn inks(s: &Session) -> std::sync::Arc<cmd::brushlib::BrushLibrary> {
 }
 
 /// A straight line from the origin to (`x`, 0).
-fn line_to(x: f64) -> vectorcraft_geom::BezPath {
-    let mut line = vectorcraft_geom::BezPath::new();
+fn line_to(x: f64) -> craft_geom::BezPath {
+    let mut line = craft_geom::BezPath::new();
     line.move_to((0.0, 0.0));
     line.line_to((x, 0.0));
     line
@@ -571,7 +571,7 @@ fn the_tech_circuit_library_constructs_adds_and_applies_each_brush() {
         p.curve_to((60.0, -40.0), (140.0, 40.0), (200.0, 0.0));
         p
     };
-    let corner = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 80.0, 60.0)).to_bezpath();
+    let corner = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 80.0, 60.0)).to_bezpath();
     for b in &lib.brushes {
         let mut sanitized = b.clone();
         sanitized.sanitize();
@@ -601,7 +601,7 @@ fn the_tech_circuit_library_constructs_adds_and_applies_each_brush() {
             if b.name == "Terminal Nodes" {
                 let mut rings = 0;
                 p.side.walk(&mut |n| {
-                    if matches!(n.kind, NodeKind::Compound { rule: vectorcraft_geom::FillRule::EvenOdd, .. }) {
+                    if matches!(n.kind, NodeKind::Compound { rule: craft_geom::FillRule::EvenOdd, .. }) {
                         rings += 1;
                     }
                 });
@@ -716,7 +716,7 @@ fn the_filigree_arrow_shaft_meets_its_head() {
     });
     for y in [-0.6, 0.0, 0.6] {
         for i in 0..=930 {
-            let p = vectorcraft_geom::Point::new(4.05 + 0.1 * f64::from(i), y);
+            let p = craft_geom::Point::new(4.05 + 0.1 * f64::from(i), y);
             assert!(parts.iter().any(|inside| inside(p)), "gap at {p:?}");
         }
     }
@@ -848,16 +848,16 @@ fn the_ink_and_wash_library_has_tapered_ink_a_brush_pen_and_two_washes() {
 #[test]
 fn ink_and_wash_brushes_draw_along_straight_curved_short_and_tight_paths() {
     let inks = inks(&Session::new());
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((0.0, 0.0));
     curve.curve_to((60.0, -40.0), (140.0, 40.0), (200.0, 0.0));
-    let tight = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 6.0, 6.0)).to_bezpath();
+    let tight = craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0)).to_bezpath();
     let paths = [line_to(200.0), line_to(3.0), curve, tight];
     for b in &inks.brushes {
         for line in &paths {
             let pieces = vectorcraft_brush::stroke_pieces(&inks.doc, b, line, &black_stroke());
-            assert!(!pieces.is_empty(), "{} draws nothing", b.name);
             let bounds: Vec<_> = pieces.iter().map(|p| p.geometric_bounds()).collect();
+            assert!(!bounds.is_empty(), "{} draws nothing", b.name);
             assert!(bounds.iter().all(|r| r.is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))), "{}", b.name);
         }
     }
@@ -919,7 +919,7 @@ fn ink_and_wash_brushes_add_apply_undo_and_survive_a_saved_document() {
 }
 
 /// Whether `p` lies inside the polygon through `pts` (even-odd ray cast).
-fn inside(p: vectorcraft_geom::Point, pts: &[vectorcraft_geom::Point]) -> bool {
+fn inside(p: craft_geom::Point, pts: &[craft_geom::Point]) -> bool {
     let mut odd = false;
     for (i, a) in pts.iter().enumerate() {
         let b = pts[(i + 1) % pts.len()];
@@ -931,7 +931,7 @@ fn inside(p: vectorcraft_geom::Point, pts: &[vectorcraft_geom::Point]) -> bool {
 }
 
 /// Every anchor of the paths in `nodes` and their descendants.
-fn anchors(nodes: &[&vectorcraft_doc::Node]) -> Vec<vectorcraft_geom::Point> {
+fn anchors(nodes: &[&vectorcraft_doc::Node]) -> Vec<craft_geom::Point> {
     let mut out = vec![];
     for n in nodes {
         n.walk(&mut |c| out.extend(c.path_data().into_iter().flat_map(|p| p.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)))));
@@ -946,8 +946,8 @@ fn anchors(nodes: &[&vectorcraft_doc::Node]) -> Vec<vectorcraft_geom::Point> {
 /// undo step, once, applied, and through a saved library unchanged.
 #[test]
 fn the_dry_media_library_holds_grainy_art_brushes_with_bounded_art() {
+    use craft_geom::FillRule;
     use vectorcraft_brush::{ArtScale, Colorization};
-    use vectorcraft_geom::FillRule;
     let mut s = session();
     let (info, lib) = cmd::brushlib::library(&s, "dry-media").unwrap();
     assert_eq!((info.name.as_str(), info.category, lib.name.as_str()), ("Dry Media", "builtIn", "Dry Media"));
@@ -967,7 +967,7 @@ fn the_dry_media_library_holds_grainy_art_brushes_with_bounded_art() {
                 assert_eq!(*rule, FillRule::EvenOdd, "{}", b.name);
                 // The gaps lie inside the band and apart from each other, so each one is a hole.
                 let body = anchors(&[&*children[0]]);
-                let boxes: Vec<vectorcraft_geom::Rect> = children[1..].iter().map(|c| c.path_data().unwrap().bounds().unwrap()).collect();
+                let boxes: Vec<craft_geom::Rect> = children[1..].iter().map(|c| c.path_data().unwrap().bounds().unwrap()).collect();
                 for (i, c) in children[1..].iter().enumerate() {
                     assert!(anchors(&[&**c]).iter().all(|p| inside(*p, &body)), "{}: gap {i} leaves the band", b.name);
                     let r = boxes[i];
@@ -982,14 +982,14 @@ fn the_dry_media_library_holds_grainy_art_brushes_with_bounded_art() {
         assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
         assert!(paths <= 80 && pts.len() <= 500, "{}: {paths} paths, {} anchors", b.name, pts.len());
         assert_eq!(holes > 0, gaps, "{}: {holes} gaps", b.name);
-        let r = vectorcraft_geom::Rect::from_points(pts[0], pts[0]);
+        let r = craft_geom::Rect::from_points(pts[0], pts[0]);
         let r = pts.iter().fold(r, |r, p| r.union_pt(*p));
         assert!(r.x0 >= 0.0 && r.x0 < 0.5 && r.x1 <= 100.0 && r.x1 > 99.5, "{}: {r:?}", b.name);
         assert!((r.height() - height).abs() <= height * 0.25 && r.y0 < 0.0 && r.y1 > 0.0, "{}: {r:?}", b.name);
         total += pts.len();
         // Finite art on a curve and on a 2 pt path.
         for (line, width) in [(vec![(0.0, 0.0), (60.0, -40.0), (140.0, 40.0), (200.0, 0.0)], 1.0), (vec![(0.0, 0.0), (2.0, 0.0)], 3.0)] {
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to(line[0]);
             if line.len() == 4 {
                 bp.curve_to(line[1], line[2], line[3]);

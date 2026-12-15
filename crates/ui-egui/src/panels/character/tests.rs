@@ -650,6 +650,35 @@ fn an_unfinished_character_value_is_dropped_by_undo() {
     assert_eq!(run_values(&p.app(), b, |s| s.tracking), [("Cd".to_string(), 1.0)], "Undo drops the unfinished value");
 }
 
+/// Canceling a preview that made text frees its id without a history restore, and drops the value,
+/// though the text made and selected after it has the same id and tracking.
+#[test]
+fn an_unfinished_character_value_does_not_reach_text_that_takes_a_canceled_previews_id() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let params = json!({"x": 20, "y": 40, "text": "Ab", "size": 12});
+    app.session.begin_interaction("Type").unwrap();
+    let first = app.session.preview("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(first)], "the previewed text is selected");
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    {
+        let mut app = p.app();
+        let st = app.session.active().unwrap();
+        let (rollbacks, restores) = (st.rollbacks, st.history_restores);
+        app.session.cancel_interaction().unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        assert_eq!(st.history_restores, restores, "canceling the preview leaves the history restore count unchanged");
+    }
+    let second = p.app().run("text.create", params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(second, first, "the new text takes the canceled preview's id");
+    p.app().run("select.set", json!({"ids": [second]})).unwrap();
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), second, |s| s.tracking), [("Ab".to_string(), 1.0)], "the new text takes 1, not 3+1");
+}
+
 /// With Real-time Drawing off, a Type tool range that reaches into typing not applied yet is
 /// another range than the applied text it starts in.
 #[test]
@@ -755,6 +784,101 @@ fn variable_fonts_get_a_slider_per_axis() {
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(Some(500.0)));
     app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(None), "only the selected range changed");
+}
+
+/// The number fields of the Variable Font popover keep a value typed and not yet committed while the
+/// text it was typed for stays selected, and drop it when other text with the same settings is
+/// selected.
+#[test]
+fn an_unfinished_axis_value_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    // (field, axis tag, typed before the selection changes, typed after it, the value of both typed together,
+    // a value typed whole afterward)
+    for (name, tag, first, rest, joined, whole) in [("Weight", "wght", "5", "50", 550.0, 600.0), ("Width", "wdth", "8", "0", 80.0, 90.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.create", json!({"x": 20, "y": 140, "text": "Cd", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let axis = |app: &VectorcraftApp, id: u64| story_frame(app, id).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        let type_first = |p: &mut Panel| {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(first);
+        };
+        let finish = |p: &mut Panel| {
+            p.frame();
+            p.type_text(rest);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        type_first(&mut p);
+        finish(&mut p);
+        assert_eq!(axis(&p.app(), a), [Some(joined)], "{name}: an unchanged selection keeps {first}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(axis(&p.app(), a), [None], "{name}: undone");
+
+        type_first(&mut p);
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        finish(&mut p);
+        {
+            let app = p.app();
+            assert_eq!(axis(&app, a), [None], "{name}: a is untouched");
+            assert!(axis(&app, b) != [Some(joined)], "{name}: b took {first}{rest}, the value begun for a: {:?}", axis(&app, b));
+        }
+        // The popover stays open and the field keeps the focus: a value typed now goes to b.
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(axis(&p.app(), b), [Some(whole)], "{name}: the field still takes typing for b");
+
+        // Enter alone after the selection changes commits nothing to the newly selected text.
+        let c = p.app().run("text.create", json!({"x": 20, "y": 240, "text": "Ef", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        p.app().run("select.set", json!({"ids": [a]})).unwrap();
+        p.frame();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.app().run("select.set", json!({"ids": [c]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let app = p.app();
+        assert_eq!((axis(&app, a), axis(&app, c)), (vec![None], vec![None]), "{name}: Enter after the change commits nothing");
+    }
+}
+
+/// Discard Empty Type drops a value typed and not yet committed in the Variable Font popover when it
+/// takes back the step that made the empty text, though the text made and selected after it has the
+/// same id and the same settings.
+#[test]
+fn an_unfinished_axis_value_is_dropped_by_discard_empty_type() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    for (name, tag, typed) in [("Weight", "wght", "600"), ("Width", "wdth", "90")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(typed);
+        p.app().run("text.discardEmpty", json!({"id": a})).unwrap();
+        let b = p.app().run("text.create", json!({"x": 20, "y": 140, "text": "Gh", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(b, a, "{name}: the new text has the discarded text's id");
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let axis = story_frame(&p.app(), b).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        assert_eq!(axis, [None], "{name}: Discard Empty Type drops the unfinished {typed}");
+    }
 }
 
 /// Bold and Italic pick the family's own faces by name, and toggle back (#724).
@@ -1770,6 +1894,82 @@ const BARS: [(&str, Draw); 2] = [
     ("Contextual Task Bar", task_bar),
 ];
 
+const STYLE_PANELS: [(&str, Draw); 2] = [("Character", show), ("Properties", |app, ui| controls(app, ui, CharacterRows::PROPERTIES))];
+
+fn style_chooser_text(family: &str, style: &str, preview: bool) -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("prefs.set", json!({"key": "fontPreview", "value": preview})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 90, "text": "Ab", "font": family, "style": style})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    (app, id)
+}
+
+fn style_chooser_state(panel: &crate::tests::panel_harness::Panel, id: u64) -> (Vec<String>, usize) {
+    let app = panel.app();
+    let styles = distinct(block_text(&app, NodeId(id)).runs.iter().map(|run| run.style.font_style.clone()));
+    (styles, app.session.doc().unwrap().history.undo.len())
+}
+
+#[test]
+fn style_navigation_waits_for_acceptance_with_or_without_hover_preview() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let family = "Source Sans 3";
+    let styles = vectorcraft_text::FontDb::global().styles(family);
+    assert!(styles.len() >= 2, "{styles:?}");
+    for (name, draw) in STYLE_PANELS {
+        for preview in [false, true] {
+            let (app, id) = style_chooser_text(family, &styles[0], preview);
+            let mut panel = Panel::new(app, draw);
+            let before = style_chooser_state(&panel, id);
+            panel.click_role(tl!("Style"), Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            assert_eq!(style_chooser_state(&panel, id), before, "{name}, preview {preview}: navigation is not an edit");
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(style_chooser_state(&panel, id), (vec![styles[1].clone()], before.1 + 1), "{name}, preview {preview}");
+        }
+    }
+}
+
+#[test]
+fn the_checked_style_previews_only_the_change_its_picker_can_commit() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let family = "Source Sans 3";
+    let styles = vectorcraft_text::FontDb::global().styles(family);
+    assert!(styles.len() >= 2, "{styles:?}");
+    let surfaces = [
+        (true, STYLE_PANELS[0]),
+        (true, STYLE_PANELS[1]),
+        (false, ("Control and Contextual Task bar fields", crate::font_menu::font_fields as Draw)),
+    ];
+    for (commits_checked_style, (name, draw)) in surfaces {
+        let (mut app, id) = style_chooser_text(family, &styles[0], true);
+        app.run("text.setRangeStyle", json!({"id": id, "start": 1, "end": 2, "font": family, "style": styles[1]})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        let before = style_chooser_state(&panel, id);
+        assert_eq!(before.0, styles[..2], "{name}: both original styles are present");
+        let checked = if commits_checked_style { (vec![styles[0].clone()], before.1) } else { before.clone() };
+        panel.click_role(tl!("Style"), Role::COMBO_BOX);
+        panel.hover(&styles[0]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), checked, "{name}: preview the checked style only if it can be applied");
+        panel.hover(&styles[1]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), (vec![styles[1].clone()], before.1), "{name}: the other style still previews");
+        panel.hover(&styles[0]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), checked, "{name}: returning to the checked style replaces the other preview");
+        panel.click_role(&styles[0], Role::LIST_BOX_OPTION);
+        let after = (checked.0, before.1 + usize::from(commits_checked_style));
+        assert_eq!(style_chooser_state(&panel, id), after, "{name}: picking the checked style agrees with its preview");
+    }
+}
+
 /// Types `3+` into the bar's Font Size field without committing it.
 fn unfinished_size(p: &mut crate::tests::panel_harness::Panel) {
     p.focus(tl!("Font Size"));
@@ -1782,6 +1982,88 @@ fn finish_size(p: &mut crate::tests::panel_harness::Panel) {
     p.frame();
     p.type_text("1");
     p.key(egui::Key::Enter, egui::Modifiers::NONE);
+}
+
+/// The bars' Font Size field shows a size with the type unit's decimals, three in points and four in millimeters, and
+/// takes a typed change that small.
+#[test]
+fn the_bars_font_size_shows_the_type_units_decimals() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, _) = two_texts();
+        app.run("text.setStyle", json!({"ids": [a], "size": 10.125})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let size = |p: &Panel| p.value(tl!("Font Size"));
+        let type_size = |p: &mut Panel, text: &str| {
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(text);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        assert_eq!(size(&p), Some("10.125 pt".to_owned()), "{bar}: points show three decimals");
+        type_size(&mut p, "10.126");
+        assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 10.126)], "{bar}: a typed size of three decimals");
+
+        p.app().run("text.setStyle", json!({"ids": [a], "size": 100})).unwrap();
+        p.app().run("prefs.set", json!({"key": "unitsType", "value": "millimeters"})).unwrap();
+        p.frame();
+        assert_eq!(size(&p), Some("35.2778 mm".to_owned()), "{bar}: millimeters show four decimals");
+        type_size(&mut p, "35.2788");
+        let typed = run_sizes(&p.app(), a)[0].1;
+        assert!((typed - 35.2788 * 72.0 / 25.4).abs() < 1e-6, "{bar}: a 0.001 mm change sets the size: {typed}");
+    }
+}
+
+/// A preset picked from the bars' Font Size list sets that size, in points and in another type unit.
+#[test]
+fn a_bars_font_size_preset_sets_its_size_in_any_type_unit() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    for (unit, label) in [("points", "72"), ("millimeters", "25.4")] {
+        for (bar, draw) in BARS {
+            let (mut app, a, _) = two_texts();
+            app.run("prefs.set", json!({"key": "unitsType", "value": unit})).unwrap();
+            app.run("select.set", json!({"ids": [a]})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+            p.frame();
+            p.click_role(label, Role::LIST_BOX_OPTION);
+            assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 72.0)], "{bar}: {unit}");
+        }
+    }
+}
+
+#[test]
+fn a_bars_font_size_previews_the_selected_text_before_the_pick() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (_, draw) = BARS[0];
+    let (mut app, selected, other) = two_texts();
+    app.run("prefs.set", json!({"key": "unitsType", "value": "millimeters"})).unwrap();
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    let mut panel = Panel::new(app, draw);
+    let depth = |panel: &Panel| panel.app().session.doc().unwrap().history.undo.len();
+    let undo_before = depth(&panel);
+    let open = |panel: &mut Panel| {
+        panel.focus(tl!("Font Size"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.frame();
+    };
+    open(&mut panel);
+    panel.hover("25.4");
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 72.0)], "the hovered preset changes the selected text's preview");
+    assert_eq!(run_sizes(&panel.app(), other), [("Cd".to_string(), 12.0)], "the other text keeps its size");
+    assert_eq!(depth(&panel), undo_before, "hover adds no undo step");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 12.0)], "Escape restores the committed size");
+    open(&mut panel);
+    panel.hover("25.4");
+    panel.click_role("25.4", Role::LIST_BOX_OPTION);
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 72.0)], "the picked size remains after closing the popup");
+    assert_eq!(depth(&panel), undo_before + 1, "the pick adds one undo step");
 }
 
 /// Each run of the text `id` with its size.

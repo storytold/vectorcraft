@@ -1,9 +1,9 @@
 //! Colour bitmap glyphs (emoji): drawn as their images, which the type's fill doesn't paint.
 
+use craft_geom::Point;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_family, colour_bitmap_font};
 
 use crate::*;
@@ -91,11 +91,21 @@ fn rasters_of_type_follow_image_smoothing() {
         let opts = RenderOptions { smooth_images, ..Default::default() };
         let f = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            unseparated: None,
+            brush_plate: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            blending_editor_marks: false,
             doc: &d,
             symbols: &symbols,
             view: Affine::IDENTITY,
-            visible: vectorcraft_geom::Rect::new(0.0, 0.0, 160.0, 160.0),
+            visible: craft_geom::Rect::new(0.0, 0.0, 160.0, 160.0),
             px: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),

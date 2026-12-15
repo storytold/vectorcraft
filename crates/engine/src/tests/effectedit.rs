@@ -77,7 +77,7 @@ fn invalid_effect_move_flags_leave_the_effects_alone() {
     run(&mut s, "effect.apply", json!({"effect": "distort.twist"}));
     let before_undo = s.doc().unwrap().history.undo.len();
     let to_fill = json!({"from": 0, "fromItem": null, "to": 0, "toItem": 0});
-    for (key, value) in [("copy", json!("true")), ("copy", json!(1)), ("aligned", json!("false"))] {
+    for (key, value) in [("copy", json!("true")), ("copy", json!(1)), ("aligned", json!("false")), ("copy", Value::Null), ("aligned", Value::Null)] {
         let mut params = to_fill.clone();
         params[key] = value;
         assert!(s.execute("effect.move", &params).is_err(), "accepted {params}");
@@ -85,11 +85,8 @@ fn invalid_effect_move_flags_leave_the_effects_alone() {
         assert!(fx(&s, id, Some(0)).is_empty(), "copied the effect for {params}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "recorded undo for {params}");
     }
-    // Null, as for every command, is the same as leaving the flag out: a move.
-    let mut params = to_fill;
-    params["copy"] = Value::Null;
-    params["aligned"] = Value::Null;
-    run(&mut s, "effect.move", params);
+    // Leaving the flags out is a move.
+    run(&mut s, "effect.move", to_fill);
     assert!(fx(&s, id, None).is_empty());
     assert_eq!(fx(&s, id, Some(0)), ["distort.twist"]);
 }
@@ -419,9 +416,9 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
         });
         assert_eq!(images.len(), 1, "{what}");
         run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
-        let mut faces: Option<vectorcraft_geom::Rect> = None;
+        let mut faces: Option<craft_geom::Rect> = None;
         drawn(&s).walk(&mut |n| {
-            if let Some(b) = n.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+            if let Some(b) = n.path_data().and_then(craft_geom::PathData::bounds) {
                 faces = Some(faces.map_or(b, |f| f.union(b)));
             }
         });
@@ -434,8 +431,7 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
 
 /// The page bounds, in whole points, of the pixels the canvas covers in session `s`.
 fn covered(s: &Session) -> (Vec<u8>, [u32; 4]) {
-    let img =
-        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
     let mut b = [u32::MAX, u32::MAX, 0, 0];
     for (i, p) in img.pixels.chunks(4).enumerate() {
         if p[3] > 8 {

@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
-use vectorcraft_geom::Affine;
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;

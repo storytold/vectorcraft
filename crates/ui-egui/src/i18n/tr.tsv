@@ -2340,6 +2340,9 @@ font-technology	Variable	Değişken
 	No document open	Hiçbir belge açık değil
 	No document open.	Hiçbir belge açık değil.
 	No filter plug-ins installed	Filtre eklentisi yüklü değil
+	No panel plug-ins installed	Panel eklentisi yüklü değil
+	This plug-in is no longer installed.	Bu eklenti artık yüklü değil.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Dosya 4 MiB'den büyük; bir eklenti paneline en fazla bu kadar verilir.
 	No fonts are available.	Hiçbir yazı tipi mevcut değil.
 	No gradient swatches	Degrade renk örneği yok
 	No graphic styles	Grafik stili yok
@@ -2662,6 +2665,8 @@ shape	Open	Açık
 	Append adds the default set after the current sets instead.	Ekle bunun yerine varsayılan seti geçerli setlerin sonuna ekler.
 	Append	Ekle
 	Plug-in Info	Eklenti Bilgisi
+	Plug-in Panel	Eklenti Paneli
+	Plug-in Panel Event	Eklenti Paneli Etkinliği
 	Plug-ins	Eklentiler
 	Plug-in…	Eklenti…
 	Point Sample	Nokta Örneği
@@ -6725,6 +6730,8 @@ arrowhead	Feather	Tüy
 	⚠ {chord} was already used by {names} — it has been removed there.	⚠ {chord} zaten {names} tarafından kullanılmıştı — oradan kaldırıldı.
 @id	file.close	Kapat
 @id	pathfinder.add	Birleşim
+@id	object.pathfinder.outline	Kontur
+@id	pathfinder.outline	Kontur
 @msg	give corners of the path: anchors between two straight sides	yolun köşelerini verin: iki düz kenar arasındaki çapalar
 @msg	this kind of brush has no options dialog yet	bu tür bir fırçanın henüz seçenekler iletişim kutusu yok
 @plural	{n} PR|{n} PRs	{n} PR|{n} PR
@@ -9688,7 +9695,7 @@ axis	Y Axis	Y ekseni
 	Polar Grid Tool Options	Yuvarlak Izgara Aracı Seçenekleri
 	Fill Line	Çizgiyi doldur
 	Pathfinder Options	Yol Bulucu Seçenekleri
-	Divide and Outline Will Remove Unpainted Artwork	Böl ve Taslak boyanmamış çizimi kaldırır
+	Divide and Outline Will Remove Unpainted Artwork	Böl ve Kontur boyanmamış çizimi kaldırır
 @msg	precision must be from 0.001 to 10 pt	precision 0,001 ile 10 pt arasında olmalıdır
 @msg	`pathfinder` must be an object	`pathfinder` bir nesne olmalıdır
 	Add to Brushes	Fırçalara Ekle

@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 fn fill(paint: Paint) -> FillLayer {
@@ -145,8 +145,8 @@ fn compound_hit_uses_visible_fill_stack() {
 
 #[test]
 fn hit_respects_open_stroke_caps_with_hidden_fill() {
+    use craft_geom::{BezPath, PathData};
     use vectorcraft_doc::{LineCap, LineJoin};
-    use vectorcraft_geom::{BezPath, PathData};
 
     let mut observed = Vec::new();
     let mut expected = Vec::new();
@@ -200,8 +200,8 @@ fn hit_respects_open_stroke_caps_with_hidden_fill() {
 
 #[test]
 fn hit_respects_hidden_fill_stroke_joins() {
+    use craft_geom::{BezPath, PathData};
     use vectorcraft_doc::{LineCap, LineJoin};
-    use vectorcraft_geom::{BezPath, PathData};
 
     let mut observed = Vec::new();
     let mut expected = Vec::new();

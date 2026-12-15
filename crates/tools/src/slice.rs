@@ -9,9 +9,9 @@
 //! the proportions and Alt resizes about the center), opens Slice Options on a double click and
 //! deletes the selected slices with Delete. Hidden or locked slices (View menu) can't be picked.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, OrientedBox, SliceSource};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag};
 use crate::guides::{DrawSnap, PointSnap, Targets};
@@ -62,7 +62,9 @@ fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point
     let nearest = |vertical: bool, v: f64| {
         guides
             .iter()
-            .filter(|g| g.vertical == vertical && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol))
+            .filter(|g| {
+                g.vertical == vertical && g.slant().is_none() && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol)
+            })
             .min_by(|a, b| (a.pos - v).abs().total_cmp(&(b.pos - v).abs()))
     };
     if let Some(g) = nearest(true, p.x) {

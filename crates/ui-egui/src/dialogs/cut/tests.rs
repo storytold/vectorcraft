@@ -1,0 +1,1556 @@
+//! Tests for File › Cut…: opened from the menu, driven through the dialog host by field key.
+
+use craft::ui::dialog::DialogHost;
+use vectorcraft_engine::Session;
+
+use super::*;
+
+fn app() -> VectorcraftApp {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app
+}
+
+/// One app frame: the pumps run and the dialogs draw.
+fn frame(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::testing::app_frame(app, &ctx, egui::RawInput::default());
+}
+
+fn with<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
+    app.dialogs().unwrap().with(f)
+}
+
+fn fields(app: &VectorcraftApp) -> DialogFields {
+    fields_of(app).expect("Cut is open")
+}
+
+fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
+    put(app, key, value);
+    frame(app);
+}
+
+/// Sets `key` without a frame, so the pump has not seen it.
+fn put(app: &mut VectorcraftApp, key: &str, value: Value) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(app, |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+}
+
+fn confirm(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(app, |h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+    frame(app);
+    frame(app);
+}
+
+fn reply(app: &VectorcraftApp, key: &str) -> Value {
+    match fields(app).get(key) {
+        Some(FieldValue::Json(v)) => v.clone(),
+        other => panic!("{key} is {other:?}"),
+    }
+}
+
+/// A document with a 72 pt (25.4 mm) square selected, and Cut opened from the File menu.
+fn opened() -> VectorcraftApp {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    app
+}
+
+#[test]
+fn the_preview_follows_the_fields_and_the_selection() {
+    let mut app = opened();
+    assert!(is_open(&app));
+    let first = reply(&app, PREVIEW);
+    assert_eq!(first["pathCount"], 1);
+    // More copies: more paths cut, further along the media.
+    set(&mut app, "copies", json!(3));
+    let copies = reply(&app, PREVIEW);
+    assert_eq!(copies["pathCount"], 3);
+    assert!(copies["bounds"][2].as_f64().unwrap() > first["bounds"][2].as_f64().unwrap(), "{copies}");
+    // A new object, selected in place of the square: the preview cuts it alone.
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 36, "height": 36})).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 3);
+    // A change of the selection alone makes the preview again.
+    app.run("select.all", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 6);
+}
+
+#[test]
+fn the_cut_preview_reports_a_media_length_without_a_width() {
+    let mut app = opened();
+    set(&mut app, "mediaLength", json!(100.0));
+    let preview = reply(&app, PREVIEW);
+
+    assert!(preview["mediaWidth"].is_null(), "{preview}");
+    assert_eq!(preview["mediaLength"], 100.0);
+    assert_eq!(media_summary(&preview), "Media: 100 mm long.");
+}
+
+#[test]
+fn a_refused_setting_shows_why_and_ok_keeps_the_dialog_open() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-refused");
+    let file = dir.join("never.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    // Left of the media's corner.
+    set(&mut app, "positionX", json!(-50.0));
+    assert!(fields(&app).text(ERROR).is_some_and(|e| e.contains("left of")), "{:?}", fields(&app).text(ERROR));
+    assert!(fields(&app).get(PREVIEW).is_none());
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert!(!file.exists());
+    // Back on the media, the reason goes and the preview returns.
+    set(&mut app, "positionX", json!(5.0));
+    assert!(fields(&app).text(ERROR).is_none());
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
+}
+
+#[test]
+fn ok_writes_the_cut_file_and_remembers_the_settings() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-export");
+    let file = dir.join("square.gpgl");
+    set(&mut app, "machine", json!("generic-gpgl"));
+    set(&mut app, "toolSpeed", json!(4));
+    set(&mut app, "copies", json!(2));
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let written = std::fs::read(&file).unwrap();
+    // GP-GL with the speed set, two copies of the square.
+    assert!(written.starts_with(b"!4\x03"), "{:?}", String::from_utf8_lossy(&written));
+    assert_eq!(written.iter().filter(|&&b| b == b'M').count(), 3, "two squares and the park");
+    // Opened again: the machine, its speed and the copies are back.
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    let f = fields(&app);
+    assert_eq!(f.text("machine"), Some("generic-gpgl"));
+    assert_eq!(f.int("toolSpeed"), Some(4));
+    assert_eq!(f.int("copies"), Some(2));
+    assert!(f.get(PATH).is_none());
+}
+
+#[test]
+fn an_encoding_warning_reaches_the_status_line() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-warning");
+    let file = dir.join("far.plt");
+    // HP-GL measures y up from the bottom of 1,000 mm of media: past what older devices read.
+    set(&mut app, "mediaLength", json!(1000.0));
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(file.exists());
+    assert!(app.ui.status.contains("older HP-GL devices"), "{}", app.ui.status);
+}
+
+#[test]
+fn choosing_a_machine_loads_its_tool_settings() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    let f = fields(&app);
+    // The machine's own language and first tool.
+    assert_eq!(f.text("language"), Some("silhouetteCameo4"));
+    assert_eq!(f.text("tool"), Some("autoblade"));
+    set(&mut app, "toolForce", json!(12));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX12,1"), "{dry}");
+    assert_eq!(reply(&app, TRANSCRIPT)["lines"], dry["lines"]);
+    // Another machine brings its own settings; the force it does not take goes.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    let f = fields(&app);
+    assert_eq!(f.text("language"), Some("hpgl"));
+    assert!(f.get("toolForce").is_none());
+    assert!(f.get(TRANSCRIPT).is_none(), "the program shown was for the other settings");
+    // Back on the first machine, the force its Dry Run remembered returns.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    assert_eq!(fields(&app).int("toolForce"), Some(12));
+    // A program made for another selection is not shown.
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("graphtec-ce8000-60"));
+    set(&mut app, "language", json!("gpgl"));
+    for (key, value) in [("toolCondition", 4), ("toolSpeed", 25), ("toolForce", 15), ("toolAcceleration", 2)] {
+        set(&mut app, key, json!(value));
+    }
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J4"), json!("!125,4"), json!("*2,15,4")], "{dry}");
+    assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], 4);
+    // HP-GL leaves the GP-GL condition and acceleration out of its job.
+    set(&mut app, "language", json!("hpgl"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(dry["transcript"][0], "IN;", "{dry}");
+    for command in ["VS25;", "FS15;"] {
+        assert!(dry["transcript"].as_array().unwrap().contains(&json!(command)), "{dry}");
+    }
+    assert!(!dry["transcript"].as_array().unwrap().iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("AS"))), "{dry}");
+}
+
+#[test]
+fn fractional_values_for_whole_number_cut_settings_are_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-fractional-tool");
+    for key in ["toolCondition", "toolAcceleration", "toolForce", "toolSpeed", "toolDepth", "columns"] {
+        let mut app = opened();
+        if key == "toolDepth" {
+            set(&mut app, "machine", json!("silhouette-cameo-4"));
+            set(&mut app, "toolDepth", json!(6));
+        } else {
+            set(&mut app, "machine", json!("graphtec-ce8000-60"));
+            set(&mut app, "language", json!("gpgl"));
+            set(&mut app, "toolForce", json!(15));
+            set(&mut app, "toolAcceleration", json!(2));
+            set(&mut app, "toolCondition", json!(4));
+        }
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        let file = dir.join(format!("{key}.gpgl"));
+        set(&mut app, PATH, json!(file.to_string_lossy()));
+        set(&mut app, key, json!(2.5));
+        let error = app.run("ui.cutDryRun", json!({})).unwrap_err();
+        assert!(error.contains(key) && error.contains("whole number"), "{error}");
+        assert!(fields(&app).text(ERROR).is_some_and(|e| e.contains(key) && e.contains("whole number")), "{:?}", fields(&app).text(ERROR));
+        assert!(fields(&app).get(PREVIEW).is_none());
+        confirm(&mut app);
+        assert!(is_open(&app));
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn the_blade_depth_goes_out_only_for_a_blade_the_machine_adjusts() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "toolDepth", json!(6));
+    let sends_depth = |app: &mut VectorcraftApp| {
+        let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+        dry["transcript"].as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.starts_with("TF")))
+    };
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "TF6,1"), "{dry}");
+    // A ratchet blade is set by hand: the depth the field still holds is not sent.
+    set(&mut app, "tool", json!("ratchet"));
+    assert!(!sends_depth(&mut app));
+    assert!(fields(&app).text(ERROR).is_none());
+    // The older dialect sets no depth either.
+    set(&mut app, "machine", json!("silhouette-cameo-2"));
+    assert!(!sends_depth(&mut app));
+}
+
+#[test]
+fn a_machine_with_no_program_shows_why() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-curio-2"));
+    assert!(
+        fields(&app).text(ERROR).is_some_and(|e| e.contains("no program is written for the Silhouette Curio 2")),
+        "{:?}",
+        fields(&app).text(ERROR)
+    );
+    assert!(fields(&app).get(PREVIEW).is_none());
+}
+
+#[test]
+fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "toolForce", json!(12));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    set(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    set(&mut app, "toolForce", json!(3));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    assert_eq!(fields(&app).int("toolForce"), Some(12));
+    // Another machine chosen and Dry Run before the next frame: the program and the remembered force are that machine's.
+    put(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX3,1"), "{dry}");
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4-plus"]["toolForce"], 3);
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4"]["toolForce"], 12);
+}
+
+#[test]
+fn a_machine_chosen_before_the_first_frame_loads_its_tool_settings() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    put(&mut app, "machine", json!("generic-gpgl"));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(fields(&app).int("passes"), Some(3));
+    assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["passes"], 3);
+}
+
+#[test]
+fn a_tool_setting_given_with_a_machine_is_kept_at_the_value_it_had() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine and the passes the dialog already holds, in one request: the passes given win.
+    put(&mut app, "machine", json!("generic-gpgl"));
+    put(&mut app, "passes", json!(2));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine alone, in a later request, brings its own passes.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(fields(&app).int("passes"), Some(3));
+}
+
+#[test]
+fn a_tool_setting_from_an_earlier_request_does_not_hold_the_next_machine_s_value() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let request = |app: &mut VectorcraftApp, key: &str, value: Value| {
+        let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": key, "value": value}]}));
+        let craft::automation::Reply::Done(reply) = crate::control::handle(app, &ctx, &req) else { panic!("expected an immediate reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    // Two requests before the next frame: the passes the dialog already holds, then the machine alone.
+    request(&mut app, "passes", json!(2));
+    request(&mut app, "machine", json!("generic-gpgl"));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(3));
+}
+
+#[test]
+fn ok_with_a_machine_chosen_in_the_same_request_uses_that_machine_s_tool_settings() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-machine-ok");
+    for (speed, want) in [(None, &b"!4\x03"[..]), (Some(6), &b"!6\x03"[..])] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-gpgl": {"toolSpeed": 4}}});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        let file = dir.join(format!("square-{speed:?}.gpgl"));
+        // The machine, a speed given with it or not, and OK, before a frame runs.
+        put(&mut app, "machine", json!("generic-gpgl"));
+        if let Some(speed) = speed {
+            put(&mut app, "toolSpeed", json!(speed));
+        }
+        put(&mut app, PATH, json!(file.to_string_lossy()));
+        confirm(&mut app);
+        let written = std::fs::read(&file).unwrap();
+        assert!(written.starts_with(want), "{speed:?}: {:?}", String::from_utf8_lossy(&written));
+        assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["toolSpeed"], speed.unwrap_or(4));
+        assert!(app.ui.cut["presets"]["generic-hpgl"].get("toolSpeed").is_none(), "{}", app.ui.cut);
+    }
+}
+
+#[test]
+fn a_speed_set_with_a_machine_is_kept_even_when_it_equals_the_speed_before() {
+    for (speed, want) in [(Some(4), 4), (None, 6)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-gpgl", "presets": {
+            "generic-gpgl": {"toolSpeed": 4},
+            "graphtec-ce8000-60": {"toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        // One request chooses the CE8000-60 and, or not, gives the speed the field already holds.
+        let mut list = vec![json!({"field": "machine", "value": "graphtec-ce8000-60"})];
+        if let Some(speed) = speed {
+            list.push(json!({"field": "toolSpeed", "value": speed}));
+        }
+        let ctx = app.ui_ctx.clone().unwrap();
+        let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+        let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+        assert_eq!(r["ok"], true, "{r}");
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolSpeed"), Some(want), "{speed:?}");
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], want, "{speed:?}");
+    }
+}
+
+#[test]
+fn a_speed_set_in_an_earlier_request_holds_only_while_the_machine_stays_the_same() {
+    let ce = json!({"field": "machine", "value": "graphtec-ce8000-60"});
+    let speed = json!({"field": "toolSpeed", "value": 4});
+    // The first request gives the speed the field holds or another, alone or with the CE8000-60; the
+    // second, with no frame between, only chooses the CE8000-60. The speed holds only when the second
+    // request chooses the machine the first one did.
+    let other = json!({"field": "toolSpeed", "value": 5});
+    for (first, want) in [(json!([speed]), 6), (json!([other]), 6), (json!([ce, speed]), 4)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-gpgl", "presets": {
+            "generic-gpgl": {"toolSpeed": 4},
+            "graphtec-ce8000-60": {"toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        let ctx = app.ui_ctx.clone().unwrap();
+        for list in [first.clone(), json!([ce])] {
+            let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+            let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolSpeed"), Some(want), "{first}");
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], want, "{first}");
+    }
+}
+
+#[test]
+fn switching_away_and_back_between_frames_reloads_the_final_machine_preset() {
+    for condition in [None, Some(3), Some(6)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "graphtec-ce8000-60", "presets": {
+            "graphtec-ce8000-60": {"language": "gpgl", "toolCondition": 4, "toolSpeed": 4},
+            "graphtec-ce8000-130": {"language": "gpgl", "toolCondition": 2, "toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolCondition"), Some(4));
+        let mut last = vec![json!({"field": "machine", "value": "graphtec-ce8000-60"})];
+        if let Some(condition) = condition {
+            last.push(json!({"field": "toolCondition", "value": condition}));
+        }
+        let first = json!([
+            {"field": "machine", "value": "graphtec-ce8000-130"},
+            {"field": "toolCondition", "value": 6},
+            {"field": "toolSpeed", "value": 25},
+        ]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        for list in [first, json!(last)] {
+            let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+            let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        frame(&mut app);
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolCondition"), Some(condition.unwrap_or(4)), "{condition:?}");
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], condition.unwrap_or(4));
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], 4);
+    }
+}
+
+#[test]
+fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
+    let failed = json!({"ok": false, "message": "the cutter stopped answering", "sent": 512, "total": 2048});
+    assert_eq!(
+        partial_text(&failed).as_deref(),
+        Some("At least 512 of 2048 bytes had gone out before the send failed; the cutter may still cut what it received.")
+    );
+    assert_eq!(partial_text(&json!({"ok": false, "message": "refused", "sent": 0, "total": 2048})), None);
+}
+
+#[test]
+fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, send};
+
+    struct FailedWrite {
+        drain: bool,
+        delivered: usize,
+    }
+    impl Port for &mut FailedWrite {
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.delivered += if self.drain { bytes.len() } else { 1 };
+            Err(io::Error::other(if self.drain { "drain failed" } else { "write failed after one byte" }))
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for (cancel_during_open, drain) in [(true, false), (false, false), (false, true)] {
+        let mut app = opened();
+        let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+        let p = params(&catalog, &fields(&app));
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
+        let control = Arc::new(Control::default());
+        let mut port = FailedWrite { drain, delivered: 0 };
+        let result = send(
+            || {
+                if cancel_during_open {
+                    control.cancel();
+                }
+                Ok(&mut port)
+            },
+            plan.language,
+            &program,
+            &control,
+        )
+        .map_err(|e| e.to_string());
+        assert!(result.is_err());
+        assert_eq!(port.delivered > 0, !cancel_during_open);
+        assert_eq!(control.progress().0, 0);
+        let (tell, done) = mpsc::channel();
+        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
+        let closing = closed_while_sending(&sending);
+        assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
+        tell.send(result).unwrap();
+        app.cut_dialog.as_mut().unwrap().sending = Some(sending);
+        show_sending(&mut app);
+        let failed = reply(&app, SENT);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["sent"], 0);
+        let warning = partial_text(&failed);
+        if cancel_during_open {
+            assert_eq!(failed["message"], "sending was canceled");
+            assert_eq!(warning, None, "no program bytes were written: {failed}");
+        } else {
+            assert!(warning.is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        }
+    }
+    assert_eq!(partial_text(&json!({"ok": false, "stage": "opening", "sent": 0, "total": 2048})), None);
+}
+
+#[test]
+fn a_machine_chosen_before_the_first_frame_loads_its_own_settings() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "silhouette-cameo-4", "presets": {
+        "silhouette-cameo-4": {"toolForce": 12},
+        "silhouette-cameo-4-plus": {"toolForce": 3},
+    }});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    // Cut opened on the CAMEO 4 with force 12; the Plus is chosen before any frame.
+    put(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX3,1"), "{dry}");
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4-plus"]["toolForce"], 3);
+}
+
+#[test]
+fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
+    let mut app = opened();
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).get(PREVIEW).is_some());
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).get(PREVIEW).is_none());
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn closing_the_last_document_clears_its_preview_error() {
+    let mut app = opened();
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_some_and(|error| error.contains("nothing to cut")));
+
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_none(), "the error belonged to the drawing that closed");
+    assert!(app.run("ui.cutDryRun", json!({})).unwrap_err().contains("no document"));
+}
+
+#[test]
+fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
+    let mut app = opened();
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
+    // Dry Run for two copies, then one copy again before the next frame: the preview shown is still
+    // the current one, and the two-copy program goes.
+    put(&mut app, "copies", json!(2));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+    put(&mut app, "copies", json!(1));
+    frame(&mut app);
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn ok_does_not_write_over_the_file_a_lossy_open_read() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    // As if reading the file had left out text it can't read yet.
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    set(&mut app, PATH, json!(path));
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    // Another file is written.
+    let other = dir.join("copy.plt");
+    set(&mut app, PATH, json!(other.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(other.exists());
+}
+
+#[test]
+fn ok_asks_before_the_save_panel_s_pick_writes_over_the_file_a_lossy_open_read() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-pick");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    let picked = path.clone();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let open = with(&app, |h| h.open_dialogs());
+    assert!(open.iter().any(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND)), "the replace question is asked");
+}
+
+#[test]
+fn an_encoding_warning_reaches_the_status_line_when_the_replace_question_allows_the_write() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-warning");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    // HP-GL measures y up from the bottom of 1,000 mm of media: past what older devices read.
+    set(&mut app, "mediaLength", json!(1000.0));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(path.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    let question = with(&app, |h| h.open_dialogs())
+        .into_iter()
+        .find(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))
+        .expect("the replace question is asked")
+        .id;
+    app.ui.status.clear();
+    crate::tests_picks::answer_dialog(&mut app, question, &[], true);
+    assert_ne!(std::fs::read(&file).unwrap(), b"original", "OK wrote the cut file");
+    assert!(app.ui.status.contains("older HP-GL devices"), "{}", app.ui.status);
+}
+
+/// A document read from `source.plt` with losses, and the bytes OK would write for it now.
+fn lossy_source(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, Vec<u8>) {
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(file.to_string_lossy().to_string());
+    st.import_losses = vec!["hidden type".into()];
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let p = params(&catalog, &fields(app));
+    let exported = app.run("cut.export", p).unwrap();
+    (file, vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap())
+}
+
+/// The open replace question.
+fn question(app: &VectorcraftApp) -> craft::ui::dialog::DialogId {
+    with(app, |h| h.open_dialogs())
+        .into_iter()
+        .find(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))
+        .expect("the replace question is asked")
+        .id
+}
+
+#[test]
+fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_changed() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-selection");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    let picked = file.to_string_lossy().to_string();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    let asked = question(&app);
+    // Another object becomes the selection while the question is open.
+    app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 30, "height": 20})).unwrap();
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[test]
+fn the_replace_question_checks_the_document_the_program_was_made_from() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-other-document");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    // Picked without its extension, which the save adds: the file is there, so the save asks
+    // whether to replace it first.
+    let picked = dir.join("source").to_string_lossy().to_string();
+    let there = file.to_string_lossy().to_string();
+    app.services.exists = Some(Arc::new(move |p: &str| p == there));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
+    // Another document, read without losses, is active when that question is answered.
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    crate::tests_picks::answer_replace(&mut app, true);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let asked = question(&app);
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[test]
+fn the_replace_question_still_asks_after_the_document_the_program_was_made_from_closes() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-closed-document");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    let picked = dir.join("source").to_string_lossy().to_string();
+    let there = file.to_string_lossy().to_string();
+    app.services.exists = Some(Arc::new(move |p: &str| p == there));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
+    // The document the program was made from closes while that question is open.
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    crate::tests_picks::answer_replace(&mut app, true);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let asked = question(&app);
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_or_device_name_is_sent_to_as_typed() {
+    let mut f = DialogFields::from_pairs([("connection", "file"), ("devicePath", "job.plt ")]);
+    assert_eq!(connection(&Catalog::default(), &f), Ok(vectorcraft_cut::device::Connection::File { path: "job.plt ".into() }));
+    f.set("devicePath", "  ");
+    assert_eq!(connection(&Catalog::default(), &f), Err("enter the file or device to send the job to".to_string()));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn send_with_no_usb_cutter_chosen_goes_to_the_cutter_of_the_machine() {
+    use vectorcraft_cut::device::Connection;
+    let catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    let usb = |machine: Option<&str>| Connection::Usb { location: None, machine: machine.map(str::to_string) };
+    let mut f = DialogFields::from_pairs([("connection", "usb"), ("usbDevice", "first"), ("machine", "roland-gx-24")]);
+    assert_eq!(connection(&catalog, &f), Ok(usb(Some("roland-gx-24"))));
+    // With no machine chosen, the job is written for the first machine, and Send looks for its cutter.
+    f.remove("machine");
+    assert_eq!(connection(&catalog, &f), Ok(usb(Some("generic-hpgl"))));
+    // A chosen cutter is sent to as it is.
+    f.set("usbDevice", "1-7");
+    assert_eq!(connection(&catalog, &f), Ok(Connection::Usb { location: Some("1-7".to_string()), machine: Some("generic-hpgl".to_string()) }));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
+    let usb = vectorcraft_cut::device::USB;
+    assert_eq!(usb, cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")));
+    let default = if usb { "usb" } else { "serial" };
+    let none = DialogFields::from_pairs([("devicePath", "job.plt")]);
+    assert_eq!(connection_kind(&none), default);
+    // A saved choice of USB is kept, and refused by a build without USB until another is chosen.
+    let saved = DialogFields::from_pairs([("connection", "usb")]);
+    assert_eq!(connection_kind(&saved), "usb");
+    let sent = if usb {
+        Ok(vectorcraft_cut::device::Connection::Usb { location: None, machine: None })
+    } else {
+        Err("USB cutters are not available on this system: choose another connection".to_string())
+    };
+    assert_eq!(connection(&Catalog::default(), &saved), sent);
+    let network = DialogFields::from_pairs([("connection", "network")]);
+    assert_eq!(connection_kind(&network), "network");
+    let rows = connection_rows(&Catalog::default(), &none);
+    let kinds = rows.iter().find(|r| r.key == "connection").map(|r| match &r.kind {
+        ParamKind::Choice { options, .. } => options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        other => panic!("the connection row is not a choice: {other:?}"),
+    });
+    let expected: &[&str] = if usb { &["usb", "serial", "network", "file"] } else { &["serial", "network", "file"] };
+    assert_eq!(kinds.as_deref(), Some(expected));
+    let rows = connection_rows(&Catalog::default(), &saved);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    let label = options.iter().find(|(id, _)| id == "usb").map(|(_, label)| label.as_str());
+    assert_eq!(label, Some(if usb { "USB" } else { "USB (unavailable)" }));
+    let rows = connection_rows(&Catalog::default(), &network);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    assert_eq!(options.iter().any(|(id, _)| id == "usb"), usb);
+}
+
+#[test]
+fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-picked");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(file.to_string_lossy().to_string());
+    st.import_losses = vec!["hidden type".into()];
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::answering([craft::host::Picked::Saved { path: file.clone(), file_type: None }]));
+    crate::tests_picks::install_files(&mut app, files);
+    // No path: OK asks for one in the save panel, which picks the file the document was read from.
+    confirm(&mut app);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+}
+
+#[test]
+fn the_cut_order_is_listed_as_text_by_start_point() {
+    assert_eq!(cut_order(&json!({"mediaPaths": []})), None);
+    let two = json!({"mediaPaths": [[[5.0, 0.4], [9.0, 0.4]], [[0.0, 12.5], [3.0, 12.5]]]});
+    assert_eq!(cut_order(&two).as_deref(), Some("Cut order, by start point in mm: 1 (5, 0.4); 2 (0, 12.5)."));
+    let many: Vec<Value> = (0..ORDER_SHOWN + 3).map(|i| json!([[i, 0], [i, 1]])).collect();
+    let text = cut_order(&json!({ "mediaPaths": many })).unwrap();
+    assert!(text.contains(&format!("; {ORDER_SHOWN} ({}, 0).", ORDER_SHOWN - 1)), "{text}");
+    assert!(text.ends_with(" 3 more paths follow."), "{text}");
+}
+
+/// Cut opened over a 72 pt square in a fixture, so that footer buttons can be clicked.
+fn clickable() -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::testing::Fixture) {
+    use craft::ui::testing::Fixture;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let app = Rc::new(RefCell::new(app()));
+    let shown = Rc::clone(&app);
+    let mut fixture = Fixture::new(move |ui| {
+        let mut app = shown.borrow_mut();
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.run(ui));
+        pump(&mut app, ui.ctx());
+    });
+    fixture.room(egui::vec2(1000.0, 1200.0));
+    let ctx = fixture.ctx().clone();
+    {
+        let mut app = app.borrow_mut();
+        app.ui_ctx = Some(ctx);
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    }
+    fixture.settle();
+    (app, fixture)
+}
+
+/// Clicks the footer button labeled `label`.
+fn click(fixture: &mut craft::ui::testing::Fixture, label: &str) {
+    let at = fixture.by_label(label).unwrap_or_else(|| panic!("the {label} button")).center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]).frame(vec![button(false)]);
+}
+
+/// The connection the running send makes to `listener`. A send that ends without connecting fails
+/// the test with its result instead of leaving it waiting.
+fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let accept = || match listener.accept() {
+        Ok((cutter, _)) => {
+            cutter.set_nonblocking(false).unwrap();
+            Some(cutter)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => panic!("{e}"),
+    };
+    loop {
+        if let Some(cutter) = accept() {
+            return cutter;
+        }
+        // A send the dialog shows as ended, or whose thread has returned, may have connected just
+        // before it ended.
+        let sending = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref());
+        if sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished)) {
+            return accept().unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())));
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn cancel_send_is_disabled_only_while_closing_the_connection() {
+    let mut fields = DialogFields::new();
+    assert!(send_button(&fields).is_enabled());
+    for stage in ["opening", "waiting", "findingMarks", "sending", CLOSING] {
+        fields.set(SENDING, FieldValue::Json(json!({"stage": stage, "sent": 0, "total": 20})));
+        assert_eq!(send_button(&fields).is_enabled(), stage != CLOSING, "{stage}");
+    }
+}
+
+#[test]
+fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
+    use std::io::Read as _;
+
+    let (app, mut fixture) = clickable();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("machine", json!("generic-gpgl"));
+    set("connection", json!("network"));
+    set("address", json!(listener.local_addr().unwrap().to_string()));
+    fixture.settle();
+    let expected = {
+        let mut app = app.borrow_mut();
+        let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+        let p = params(&catalog, &fields(&app));
+        let exported = app.run("cut.export", p).unwrap();
+        vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap()
+    };
+    click(&mut fixture, "Send");
+    let mut cutter = accept_send(&app.borrow(), &listener);
+    let mut got = Vec::new();
+    // The read ends once the port is closed, which is what runs the job on some machines.
+    cutter.read_to_end(&mut got).unwrap();
+    assert_eq!(got, expected);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let f = fields(&app.borrow());
+    assert!(f.get(SENDING).is_none());
+    assert_eq!(f.get(SENT), Some(&FieldValue::Json(json!({"ok": true, "bytes": expected.len(), "warnings": []}))));
+    assert!(fixture.by_label("Send").is_some(), "the button is Send again once the job is sent");
+    // The connection is remembered with the other settings.
+    assert_eq!(app.borrow().ui.cut["connection"], "network");
+}
+
+#[test]
+fn send_reports_a_missing_value_or_a_connection_that_fails() {
+    let (app, mut fixture) = clickable();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    let sent = |app: &VectorcraftApp| match fields(app).get(SENT) {
+        Some(FieldValue::Json(v)) => v.clone(),
+        other => panic!("{other:?}"),
+    };
+    set("connection", json!("file"));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    fixture.settle();
+    let missing = sent(&app.borrow());
+    assert_eq!(missing["ok"], false);
+    assert!(missing["message"].as_str().is_some_and(|m| m.contains("file or device")), "{missing}");
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    // A port nothing listens on refuses the connection.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    set("connection", json!("network"));
+    set("address", json!(address));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let refused = sent(&app.borrow());
+    assert_eq!(refused["ok"], false);
+    assert!(refused["message"].as_str().is_some_and(|m| m.contains("could not open the connection")), "{refused}");
+    // The failure keeps how far the send got: nothing went out.
+    assert_eq!(refused["sent"], 0, "{refused}");
+    assert!(refused["total"].as_u64().is_some(), "{refused}");
+    assert_eq!(partial_text(&refused), None);
+    // The file the document was read from, when reading it left things out, is not written over.
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-lossy-source");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    {
+        let mut app = app.borrow_mut();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden text".into()];
+    }
+    set("connection", json!("file"));
+    set("devicePath", json!(source.to_string_lossy()));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    fixture.settle();
+    let lossy = sent(&app.borrow());
+    assert_eq!(lossy["ok"], false);
+    assert!(lossy["message"].as_str().is_some_and(|m| m.contains("read from")), "{lossy}");
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
+}
+
+#[test]
+fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
+    use vectorcraft_engine::file_access;
+
+    let mut app = opened();
+    let (inside, outside) = (vectorcraft_testkit::TempDir::new("cut-send-root-in"), vectorcraft_testkit::TempDir::new("cut-send-root-out"));
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let target = outside.join("job.plt");
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(target.to_string_lossy()));
+    let started = file_access::confine(roots.as_ref(), || start_send(&mut app));
+    wait_for_send(&mut app);
+    assert!(started.is_err(), "the send started");
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert!(!target.exists());
+}
+
+#[test]
+fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_file() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-by-person");
+    let target = dir.join("job.plt");
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(target.to_string_lossy()));
+    // As while a control or MCP request is answered.
+    app.ui.answering_control = true;
+    send_pressed(&mut app);
+    app.ui.answering_control = false;
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert_eq!(reply(&app, SENT)["message"], SEND_BY_PERSON);
+    assert!(!target.exists());
+    send_pressed(&mut app);
+    wait_for_send(&mut app);
+    frame(&mut app);
+    let sent = reply(&app, SENT);
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert!(!std::fs::read(&target).unwrap().is_empty());
+    // A file or device is not reported as the cutter.
+    assert_eq!(sent["file"], json!(target.to_string_lossy()));
+    assert_eq!(sent_text(&sent), format!("Wrote {} bytes to {}.", sent["bytes"], target.to_string_lossy()));
+    assert_eq!(sent_text(&json!({"ok": true, "bytes": 12})), "Sent 12 bytes to the cutter.");
+}
+
+#[test]
+fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
+    use std::io::Read as _;
+
+    let mut app = opened();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A Silhouette machine is asked for its status, which this cutter never answers.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
+    send_pressed(&mut app);
+    // The handshake: the send has connected and initialized the machine. A send that stops closes
+    // the connection, which ends the read.
+    let mut cutter = accept_send(&app, &listener);
+    let mut init = [0u8; 2];
+    cutter.read_exact(&mut init).expect("the send initialized the machine");
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-sending");
+    let file = dir.join("job.studio");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused while the send runs");
+    assert!(!file.exists());
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_some(), "the send still runs");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+    assert!(!app.ui.status.contains("may still cut"), "{}", app.ui.status);
+}
+
+#[test]
+fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-panel-pending");
+    let file = dir.join("job.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "export waits for the cutter panel request");
+    assert!(!file.exists());
+    assert!(!control.canceled(), "the pending panel request is kept");
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL)["ok"], true);
+
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "the file is written once the request completes");
+}
+
+#[test]
+fn opening_cut_again_while_a_send_runs_keeps_the_send() {
+    use std::io::Read as _;
+
+    let mut app = opened();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A Silhouette machine is asked for its status, which this cutter never answers.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
+    send_pressed(&mut app);
+    let mut cutter = accept_send(&app, &listener);
+    let mut init = [0u8; 2];
+    cutter.read_exact(&mut init).expect("the send initialized the machine");
+    let control = Arc::clone(&app.cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control);
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_some(), "the send still runs");
+    assert!(!control.canceled());
+    assert!(fields(&app).get(SENDING).is_some(), "the dialog still shows the send");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    frame(&mut app);
+    assert!(control.canceled());
+}
+
+#[test]
+fn the_cut_preview_rejects_rounding_past_the_media_edge() {
+    use craft::ui::testing::Fixture;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let app = Rc::new(RefCell::new(app()));
+    let shown = Rc::clone(&app);
+    let mut fixture = Fixture::new(move |ui| {
+        let mut app = shown.borrow_mut();
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.run(ui));
+        pump(&mut app, ui.ctx());
+    });
+    fixture.room(egui::vec2(1000.0, 900.0));
+    let ctx = fixture.ctx().clone();
+    {
+        let mut app = app.borrow_mut();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    }
+    fixture.settle();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    // The 25.4 mm square ends 25.42 mm across, on the media's edge: HP-GL writes 1,017 units (25.425 mm), past it.
+    set("mediaWidth", json!(25.45));
+    set("positionX", json!(0.02));
+    fixture.settle();
+    assert!(fields(&app.borrow()).text(ERROR).is_none(), "{:?}", fields(&app.borrow()).text(ERROR));
+    assert!(fields(&app.borrow()).get(PREVIEW).is_some());
+    set("mediaWidth", json!(25.42));
+    fixture.settle();
+    let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
+    assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
+
+    set("mediaWidth", json!(25.45));
+    fixture.settle();
+    assert!(fields(&app.borrow()).text(ERROR).is_none());
+    assert!(fields(&app.borrow()).get(PREVIEW).is_some());
+    // Changing the width and clicking Dry Run in the same frame leaves the refusal visible.
+    let at = fixture.by_label("Dry Run").expect("the Dry Run button").center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
+    set("mediaWidth", json!(25.42));
+    fixture.frame(vec![button(false)]).settle();
+    let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
+    assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
+    assert!(fields(&app.borrow()).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn a_marked_preview_is_drawn_and_listed_where_it_lies_on_the_paper() {
+    // A cut 50 mm across and 60 mm down the paper, measured from the first mark 10 mm in from its corner; the
+    // Silhouette travel starts at the mark.
+    let preview = json!({
+        "mediaPaths": [[[40.0, 50.0], [50.0, 50.0]]],
+        "mediaTravel": [[[0.0, 0.0], [40.0, 50.0]]],
+        "bounds": [40.0, 50.0, 50.0, 60.0],
+        "mediaWidth": 300.0,
+        "mediaLength": 1000.0,
+        "registration": {"system": "silhouette", "origin": [10.0, 10.0], "width": 190.0, "length": 200.0},
+    });
+    let (paths, travel) = on_paper(&preview);
+    assert_eq!(paths[0][0], (50.0, 60.0));
+    assert_eq!(travel[0], [(10.0, 10.0), (50.0, 60.0)]);
+    // The paper reaches past the cut's bottom edge on the paper.
+    let (_, length) = media_extent_mm(&preview, &travel);
+    assert!(length > 70.0, "{length}");
+    assert_eq!(cut_order(&preview).as_deref(), Some("Cut order, by start point in mm: 1 (50, 60)."));
+    // Without marks the reply already measures from the paper's corner.
+    let plain = json!({"mediaPaths": [[[40.0, 50.0], [50.0, 50.0]]], "mediaTravel": [], "bounds": [40.0, 50.0, 50.0, 60.0]});
+    assert_eq!(on_paper(&plain).0[0][0], (40.0, 50.0));
+}
+
+#[test]
+fn the_preview_media_reaches_the_travel_from_hp_gl_s_origin() {
+    // A 25 mm cut near the top of 1,000 mm media: HP-GL's travel starts at the media's bottom.
+    let preview = json!({"bounds": [0.0, 0.0, 25.0, 25.0], "mediaWidth": 300.0, "mediaLength": 1000.0});
+    let travel = [[(0.0, 1000.0), (0.0, 0.0)]];
+    assert_eq!(media_extent_mm(&preview, &travel), (300.0, 1000.0));
+    // Without travel past the cut, the media ends a margin below it.
+    let (_, length) = media_extent_mm(&preview, &[]);
+    assert!((length - 27.5).abs() < 1e-9, "{length}");
+}
+
+/// Reads one query, up to its CR LF, from a fake cutter's side of the connection.
+fn query(cutter: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut got = Vec::new();
+    let mut byte = [0u8];
+    while !got.ends_with(b"\r\n") {
+        if cutter.read(&mut byte).unwrap() == 0 {
+            break;
+        }
+        got.push(byte[0]);
+    }
+    got
+}
+
+/// Cut over a GCC machine, set to send to `listener`.
+fn gcc_over_network(listener: &std::net::TcpListener) -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::testing::Fixture) {
+    let (app, mut fixture) = clickable();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("machine", json!("gcc-jaguar-v-61"));
+    set("connection", json!("network"));
+    set("address", json!(listener.local_addr().unwrap().to_string()));
+    fixture.settle();
+    (app, fixture)
+}
+
+#[test]
+fn the_cutter_panel_rows_show_for_a_gcc_machine_only() {
+    let (app, mut fixture) = clickable();
+    assert!(fixture.by_label("Read Panel Settings").is_none(), "the first machine is not a GCC one");
+    let ctx = fixture.ctx().clone();
+    with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), "machine", json!("gcc-rx-ii-61"))).unwrap();
+    fixture.settle();
+    assert!(fixture.by_label("Read Panel Settings").is_some());
+    assert!(fixture.by_label("Write Panel Settings").is_some());
+}
+
+#[test]
+fn read_panel_settings_fills_the_rows_with_what_the_cutter_reports() {
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut asked = Vec::new();
+        for reply in [&b"0,1,Jaguar V 61\r\n"[..], b"1,30,120,500,3,1,0,0\r\n", b"0,0,40000,24400\r\n"] {
+            asked.push(query(&mut cutter));
+            cutter.write_all(reply).unwrap();
+        }
+        asked
+    });
+    click(&mut fixture, "Read Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let asked = cutter.join().unwrap();
+    assert_eq!(asked, [b"\x1b.R4:\r\n".to_vec(), b"\x1b.R1:\r\n".to_vec(), b"OH;\r\n".to_vec()]);
+    let f = fields(&app.borrow());
+    assert_eq!(f.text("panelBladeOffset"), Some("500"));
+    assert_eq!(f.number("panelForce"), Some(120.0));
+    assert_eq!((f.number("panelQuality"), f.number("panelSmoothing"), f.number("panelAutoUnroll")), (Some(3.0), Some(1.0), Some(0.0)));
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Read the panel settings of the Jaguar V 61. Media loaded: 610 × 1000 mm.");
+    assert!(fixture.by_label("Read Panel Settings").is_some(), "the buttons are back once the read ends");
+}
+
+#[test]
+fn a_finished_panel_read_does_not_fill_rows_for_a_new_connection() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let old = vectorcraft_cut::device::Connection::Network { address: "127.0.0.1:4321".into() };
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel =
+        Some(PanelJob { action: PANEL_READ, target: ("gcc-jaguar-v-61".into(), old), control: Arc::default(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    frame(&mut app);
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "the old request has finished");
+    assert!(fields(&app).number("panelForce").is_none(), "the previous cutter reported 120 g");
+    assert!(fields(&app).get(PANEL).is_none(), "the previous cutter's result is no longer shown");
+}
+
+#[test]
+fn write_panel_settings_sends_the_rows_and_they_are_not_remembered() {
+    use std::io::Read as _;
+    use vectorcraft_cut::gcc::{BladeOffset, PanelSettings, Series, panel_settings};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("panelBladeOffset", json!("250"));
+    set("panelForce", json!(150));
+    set("panelSmoothing", json!(1));
+    fixture.settle();
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        got
+    });
+    click(&mut fixture, "Write Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let expected = PanelSettings { blade_offset: Some(BladeOffset::Mm0_25), force_g: Some(150), smoothing: Some(1), ..PanelSettings::default() };
+    assert_eq!(cutter.join().unwrap(), panel_settings(Series::JaguarV, &expected).unwrap());
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Wrote the panel settings to the cutter.");
+    // A Dry Run remembers the settings; the panel's are left out.
+    click(&mut fixture, "Dry Run");
+    fixture.settle();
+    let saved = app.borrow().ui.cut.to_string();
+    assert!(!saved.contains("panel"), "{saved}");
+}
+
+#[test]
+fn a_panel_request_is_refused_before_anything_is_opened() {
+    let mut app = opened();
+    let refused = |app: &mut VectorcraftApp, action| {
+        panel_pressed(app, action);
+        assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "nothing was started");
+        reply(app, PANEL)["message"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(refused(&mut app, PANEL_READ).contains("GCC machine"));
+    set(&mut app, "machine", json!("gcc-expert-ii-24"));
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!("unused.plt"));
+    assert!(refused(&mut app, PANEL_READ).contains("not a file"));
+    // Nothing set is nothing to write, and 400 g is past the Expert II's 350 g.
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1"));
+    assert_eq!(refused(&mut app, PANEL_WRITE), "no panel setting to write");
+    // Inject out-of-range form state to exercise the request validation beyond the widget's range check.
+    set_field(&app, "panelForce", Some(FieldValue::Number(400.0)));
+    assert!(refused(&mut app, PANEL_WRITE).contains("400 g"));
+    set_field(&app, "panelForce", Some(FieldValue::Number(12.5)));
+    assert!(refused(&mut app, PANEL_WRITE).contains("whole number"));
+    // As while a control or MCP request is answered.
+    set(&mut app, "panelForce", json!(100));
+    app.ui.answering_control = true;
+    assert_eq!(refused(&mut app, PANEL_WRITE), PANEL_BY_PERSON);
+    app.ui.answering_control = false;
+}
+
+#[test]
+fn send_waits_while_the_panel_is_being_read() {
+    use std::sync::mpsc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let (asked, release) = (mpsc::channel(), mpsc::channel::<()>());
+    let (tell_asked, hold) = (asked.0, release.1);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        tell_asked.send(query(&mut cutter)).unwrap();
+        // Held until the test has pressed Send; closing then ends the read with no answer.
+        let _ = hold.recv();
+    });
+    click(&mut fixture, "Read Panel Settings");
+    // The handshake: the read has connected and asked its first question.
+    assert_eq!(asked.1.recv().unwrap(), b"\x1b.R4:\r\n");
+    send_pressed(&mut app.borrow_mut());
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "no send was started");
+    assert_eq!(reply(&app.borrow(), SENT)["message"], SEND_WHILE_PANEL);
+    drop(release.0);
+    cutter.join().unwrap();
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], false, "{state}");
+    assert_eq!(state["message"], "the cutter did not answer the model name query");
+}
+
+/// Supplies a completed read without a physical connection.
+fn completed_panel_read(app: &mut VectorcraftApp) {
+    let f = fields(app);
+    let target = (f.text("machine").unwrap().to_string(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &f).unwrap());
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::default(), done, thread: None });
+    show_panel(app);
+    assert_eq!(fields(app).number("panelForce"), Some(120.0));
+}
+
+#[test]
+fn changing_the_panel_target_clears_completed_values_before_write() {
+    for (key, value) in [
+        ("machine", json!("gcc-rx-ii-61")),
+        ("machine", json!("generic-hpgl")),
+        ("address", json!("127.0.0.1:4321")),
+        ("address", json!("")),
+        ("connection", json!("serial")),
+        ("serialPort", json!("/dev/other")),
+        ("baud", json!(19200)),
+        ("usbDevice", json!("other")),
+        ("devicePath", json!("other.plt")),
+    ] {
+        let mut app = opened();
+        set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+        set(&mut app, "connection", json!("network"));
+        set(&mut app, "address", json!("127.0.0.1:1234"));
+        completed_panel_read(&mut app);
+        // Unrelated edits and another frame preserve values for the same target.
+        set(&mut app, "copies", json!(2));
+        assert_eq!(fields(&app).number("panelForce"), Some(120.0));
+        if matches!(key, "serialPort" | "baud" | "usbDevice" | "devicePath") {
+            // Seed inactive connection fields directly; their rows reject input while hidden.
+            let value = match value.as_str() {
+                Some(text) => FieldValue::Text(text.to_string()),
+                None => FieldValue::Number(value.as_f64().unwrap()),
+            };
+            set_field(&app, key, Some(value));
+        } else {
+            put(&mut app, key, value);
+        }
+        // A button action may arrive before the next frame.
+        assert!(start_panel(&mut app, PANEL_WRITE).is_err(), "{key}: stale settings must not start a write");
+        for panel_key in PANEL_KEYS {
+            assert!(fields(&app).get(panel_key).is_none(), "{key}: {panel_key}");
+        }
+        assert!(fields(&app).get(PANEL).is_none(), "{key}: old result");
+    }
+}
+
+#[test]
+fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(!control.canceled(), "reopening Cut keeps the pending panel request");
+    assert_eq!(reply(&app, PANEL)["running"], PANEL_WRITE);
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL), json!({"ok": true, "action": PANEL_WRITE}));
+}
+
+#[test]
+fn reconnecting_a_cutter_waits_for_the_canceled_panel_worker() {
+    let mut app = opened();
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let replacement = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(first.local_addr().unwrap().to_string()));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (release, hold) = mpsc::channel();
+    let (_reply, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+    });
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::clone(&control), done, thread: Some(worker) });
+
+    set(&mut app, "address", json!(replacement.local_addr().unwrap().to_string()));
+    assert!(control.canceled(), "changing the address still cancels the old request");
+    assert!(start_panel(&mut app, PANEL_READ).is_err(), "the previous worker still holds its connection");
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    set(&mut app, "address", json!(""));
+    assert!(control.canceled());
+    assert!(send.send(Err("old request failed".into())).is_err(), "old reply receiver was dropped");
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    assert!(fields(&app).get(PANEL).is_none());
+    assert!(fields(&app).number("panelForce").is_none());
+}
+
+#[test]
+fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-reopen-canceled-send");
+    let file = dir.join("job.plt");
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let (release, hold) = mpsc::channel();
+    let (reply, done) = mpsc::channel();
+    // Represent a transport operation that is waiting for the device even after Cancel.
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+        let _ = reply.send(Err("canceled".into()));
+    });
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending {
+        control: Arc::clone(&control),
+        done,
+        thread: Some(worker),
+        warnings: vec![],
+        file: Some(file.to_string_lossy().into_owned()),
+    });
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(control.canceled(), "closing still requests cancellation");
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app), "Cut can reopen while the worker drains");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!file.exists(), "export reached a destination still owned by the canceled send");
+    assert!(is_open(&app));
+
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(file.to_string_lossy()));
+    assert!(start_send(&mut app).is_err(), "a second send reached a destination still owned by the canceled send");
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
+    release.send(()).unwrap();
+    while app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        std::thread::yield_now();
+    }
+    confirm(&mut app);
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "export proceeds after the canceled worker finishes");
+}

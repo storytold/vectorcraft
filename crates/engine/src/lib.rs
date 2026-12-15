@@ -10,6 +10,11 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_design;
+pub mod font_export;
+mod font_formats;
+mod font_opentype;
+mod font_spacing;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -20,22 +25,23 @@ pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
+pub mod swatch_state;
 mod tooling;
 pub mod units;
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Affine;
 use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::constrain_click;
+pub use cmd::create::{constrain_click, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
-pub use cmd::gradient::{GradientEditPaints, StopOwner};
+pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
@@ -45,6 +51,7 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
 pub use tooling::{UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
@@ -52,7 +59,6 @@ pub use tooling::{UiRequest, ViewInfo};
 pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
-pub use vectorcraft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use vectorcraft_tools as tools;
 
 /// Coordinates beyond this (points) are rejected: ~1,400 m, far past Illustrator's large canvas.
@@ -65,15 +71,24 @@ pub struct ArtboardDeletionGuard {
     pub message: String,
 }
 
-/// The maximum number of newest swatch renames a session keeps until they are taken.
+/// The maximum retained compatibility renames.
 pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+/// The maximum retained identity notifications between frontend drains.
+pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
+    preview_count: u64,
     pub prefs: Prefs,
+    /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
+    /// the UI sets them when a workspace becomes current. Never saved with the preferences.
+    pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
+    /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
+    pub caps_lock_set: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -85,6 +100,9 @@ pub struct Session {
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
     pub(crate) clipboard_copied: bool,
+    /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
+    /// EMF of the copied objects besides its other formats. Off by default.
+    pub clipboard_metafile: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -127,6 +145,9 @@ pub struct Session {
     /// event or drew its overlays: when they differ at the next one, the tool is told first
     /// ([`vectorcraft_tools::Tool::history_moved`]). None until the first.
     pub(crate) tool_step: Option<(u64, (u64, u64))>,
+    /// How many times Undo or Redo has stepped through a document's history, on their own or as
+    /// steps of a batch ([`Session::unrecorded_gesture`]).
+    pub(crate) history_steps: u64,
     /// The selection of the active document (its uid) as Cmd lent `tool`: what the lent tool's
     /// gesture found, so that one that leaves it as it was picks nothing.
     pub(crate) selection_at_lend: Option<(u64, vectorcraft_doc::Selection)>,
@@ -138,6 +159,8 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
+    pub(crate) lent_selection_override: Option<&'static str>,
     /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
     /// Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
@@ -187,6 +210,15 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectStop` commands on any gradient, including the same index or none.
+    pub(crate) gradient_stop_writes: u64,
+    /// Live watches for successful gradient stop and midpoint selection commands, keyed by gradient owner.
+    pub(crate) gradient_selections: Vec<(StopOwner, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectMidpoint` commands on any gradient, including the same index or none.
+    pub(crate) gradient_midpoint_writes: u64,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -275,6 +307,11 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
     /// The modules a load in another place checked, with the manifest it read
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,
@@ -326,9 +363,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
-    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
-    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
-    pub(crate) swatch_renames: Vec<(u64, String, String)>,
+    /// Bounded identity notifications for subscribed frontends and the compatibility rename record.
+    /// Contains names and tokens only, without retaining document or collection snapshots.
+    pub(crate) swatch_renames: swatch_state::Notifications,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,
@@ -487,7 +524,8 @@ pub struct Session {
     /// The engine saves the selection and active layer before a Type press and restores them if it drops.
     pub(crate) press_type_selection: Option<(Selection, Option<NodeId>)>,
     /// The freeform gradient point selected once the tool took the press under way, which a
-    /// dropped press selects again ([`Session::drop_tool_press`]).
+    /// dropped press selects again, with changes made by outside commands during the press
+    /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
@@ -516,6 +554,10 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// Result of the last desktop DCS plate content check.
+    pub(crate) plate_scan: Option<link_watch::PlateScan>,
+    /// The Links panel asks for plate content checks while it is being shown.
+    pub(crate) plate_scan_requested: bool,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,

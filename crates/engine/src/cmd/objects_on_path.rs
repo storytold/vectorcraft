@@ -28,10 +28,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
-use vectorcraft_geom::Rect;
 
 use super::edit::{roots_of, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};

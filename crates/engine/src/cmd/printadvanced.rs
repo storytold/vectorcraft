@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 

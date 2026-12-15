@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{BezPath, PathEl, Point, Rect};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -55,12 +55,14 @@ fn definitions(doc: &Document) -> impl Iterator<Item = (&str, &Arc<Node>)> {
 pub(crate) struct BrushCache {
     /// The document value the library was parsed from (`None` = defaults).
     src: Option<Option<vectorcraft_brush::serde_json::Value>>,
-    /// A hash of that value (0 for the defaults), which rasters drawing brushed strokes record
+    /// A hash of the local library and mounted reads, recorded by rasters with brushed strokes
     /// ([`crate::fx::Inputs`]).
     key: u64,
+    mounted_src: Option<vectorcraft_doc::placed_document::PlacedBrushIdentity>,
     /// (frame stamp, document address) the library was last validated for.
     checked: (u64, usize),
     lib: HashMap<String, Arc<Brush>>,
+    mounted: HashMap<String, HashMap<String, Arc<Brush>>>,
     /// Whether brush art or an opacity mask there has a visible plug-in effect.
     plugins: bool,
     /// Whether brush art or an opacity mask there holds a placed document, whose art can have
@@ -81,8 +83,10 @@ impl Default for BrushCache {
         Self {
             src: None,
             key: 0,
+            mounted_src: None,
             checked: (0, 0),
             lib: HashMap::new(),
+            mounted: HashMap::new(),
             plugins: false,
             placed: false,
             definitions: Vec::new(),
@@ -91,6 +95,15 @@ impl Default for BrushCache {
             made: 0,
         }
     }
+}
+
+// As in the writer, the first entry of a given name takes precedence.
+fn index_brushes(brushes: Vec<Brush>) -> HashMap<String, Arc<Brush>> {
+    let mut library = HashMap::new();
+    for brush in brushes {
+        library.entry(brush.name.clone()).or_insert_with(|| Arc::new(brush));
+    }
+    library
 }
 
 impl BrushCache {
@@ -105,23 +118,33 @@ impl BrushCache {
             self.entries.retain(|e| !e.definitions);
         }
         let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
-        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) {
+        let mounted = doc.mounted_brush_identity();
+        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted {
             return;
         }
         self.src = Some(cur.cloned());
-        self.key = cur.map_or(0, |v| {
-            let mut h = DefaultHasher::new();
-            vectorcraft_brush::serde_json::to_string(v).unwrap_or_default().hash(&mut h);
-            h.finish()
-        });
-        // Of two brushes with one name, a stroke that names it draws with the first, as
-        // `vectorcraft_brush::find` and the exports take it.
-        self.lib.clear();
-        for b in vectorcraft_brush::library(doc) {
-            self.lib.entry(b.name.clone()).or_insert_with(|| Arc::new(b));
-        }
-        self.plugins = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
-        self.placed = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_placed_document));
+        self.mounted_src = mounted;
+        let mut hash = DefaultHasher::new();
+        cur.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default()).hash(&mut hash);
+        self.mounted_src.hash(&mut hash);
+        self.key = hash.finish();
+
+        self.lib = index_brushes(vectorcraft_brush::library(doc));
+        self.mounted = vectorcraft_brush::mounted_libraries(doc)
+            .map(|(key, brushes)| (key.to_owned(), brushes.into_iter().map(|(name, brush)| (name, Arc::new(brush))).collect()))
+            .collect();
+        let brushes = || self.lib.values().chain(self.mounted.values().flat_map(HashMap::values));
+        self.plugins = brushes().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
+        self.placed = brushes().any(|b| b.art().into_iter().any(crate::holds_placed_document));
+    }
+
+    fn stroke(&self, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
+        let name = stroke.brush.as_deref()?;
+        let library = match &stroke.brush_placement {
+            Some(key) => self.mounted.get(key.as_ref())?,
+            None => &self.lib,
+        };
+        library.get(name).cloned()
     }
 
     /// [`Self::key`] for the brush library `doc` holds (checked once a frame, `stamp`).
@@ -215,31 +238,39 @@ impl Renderer {
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
     /// unknown (the caller then draws a plain stroke).
     pub(crate) fn draw_brush(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer) -> bool {
-        let Some(name) = st.brush.as_deref() else { return false };
+        if st.brush.is_none() {
+            return false;
+        }
         self.brushes.library(f.doc, self.stamp);
-        let Some(brush) = self.brushes.lib.get(name).cloned() else { return false };
+        let Some(brush) = self.brushes.stroke(st) else { return false };
         let idx = n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(s) if std::ptr::eq(s, st))).unwrap_or(usize::MAX);
         let key = (n.id.0, idx, path_key(bp));
         let stamp = self.stamp;
-        let (pieces, kept) = match self.brushes.entries.get(&key, stamp) {
-            Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true),
-            _ => {
-                #[cfg(test)]
-                {
-                    self.brushes.made += 1;
+        let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
+            let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
+            (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
+        } else {
+            match self.brushes.entries.get(&key, stamp) {
+                Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true, st.blend),
+                _ => {
+                    #[cfg(test)]
+                    {
+                        self.brushes.made += 1;
+                    }
+                    let pieces: Arc<Vec<Arc<Node>>> =
+                        Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+                    let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+                    let definitions = shows_definitions(&brush, st);
+                    let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+                    let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
+                    (pieces, kept, st.blend)
                 }
-                let pieces: Arc<Vec<Arc<Node>>> =
-                    Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-                let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-                let definitions = shows_definitions(&brush, st);
-                let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
-                let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
-                (pieces, kept)
             }
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
-        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
-            self.group(ctx, f, crate::group::Composite { blend: st.blend, opacity: st.opacity, ..Default::default() }, &mut draw);
+        if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
+            let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
+            self.group(ctx, f, crate::group::Composite { blend, opacity: st.opacity, blends, ..Default::default() }, &mut draw);
         } else {
             draw(self, ctx, f);
         }
@@ -271,9 +302,9 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     use crate::{RenderOptions, Rendered, Renderer};
 
@@ -294,6 +325,60 @@ mod tests {
 
     fn dark(p: [u8; 4]) -> bool {
         (p[0] as u32 + p[1] as u32 + p[2] as u32) < 200
+    }
+
+    #[test]
+    fn brush_cache_tracks_mounts_and_reuses_unchanged_reads() {
+        use super::{Arc, BrushCache, StrokeLayer};
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let p = PlacedDocument {
+            link: LinkInfo::new("brush-cache.vectorcraft"),
+            key: "brush-cache-test".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(20.0, 20.0);
+        let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        st.brush = Some("3 pt. Round".into());
+        st.brush_placement = Some(Arc::from(p.key.as_str()));
+        let mut cache = BrushCache::default();
+        let ordinary = cache.library_key(&doc, 1);
+        assert!(cache.stroke(&st).is_none());
+        vectorcraft_brush::scope_placed_brushes(&mut doc);
+        let empty = cache.library_key(&doc, 2);
+        assert_ne!(ordinary, empty);
+        assert!(cache.stroke(&st).is_none());
+
+        let blob = ImageBlob::new("application/json", b"brush-cache".to_vec());
+        prime(&p, blob.bytes.clone(), (Document::new(20.0, 20.0), Node::group(NodeId(0), vec![]), frame));
+        doc.images.insert(p.key.clone(), blob);
+        doc.mount_placed_resources([p.clone()]);
+        let mounted = cache.library_key(&doc, 3);
+        assert_ne!(empty, mounted);
+        let brush = cache.stroke(&st).unwrap();
+        assert_eq!(mounted, cache.library_key(&doc.clone(), 4));
+        assert!(Arc::ptr_eq(&brush, &cache.stroke(&st).unwrap()));
+        doc.mount_placed_resources([p.clone()]);
+        assert_eq!(mounted, cache.library_key(&doc, 5), "mounting the same read retains the library");
+        assert!(Arc::ptr_eq(&brush, &cache.stroke(&st).unwrap()));
+
+        let blob = ImageBlob::new("application/json", b"brush-cache-updated".to_vec());
+        let mut updated = Document::new(20.0, 20.0);
+        vectorcraft_brush::store(&mut updated, &[]);
+        prime(&p, blob.bytes.clone(), (updated, Node::group(NodeId(0), vec![]), frame));
+        doc.images.insert(p.key.clone(), blob);
+        doc.mount_placed_resources([p]);
+        assert_ne!(mounted, cache.library_key(&doc, 6), "a replacement read drops stale brushes");
+        assert!(cache.stroke(&st).is_none());
+        doc.drop_placed_resources();
+        assert_eq!(ordinary, cache.library_key(&doc, 7));
+        assert!(cache.stroke(&st).is_none());
     }
 
     #[test]

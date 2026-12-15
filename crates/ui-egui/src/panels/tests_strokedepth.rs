@@ -154,8 +154,8 @@ fn the_active_stroke_row_decides_whether_the_dropdown_is_dimmed() {
     assert!(!dimmed(&panel));
 }
 
-/// A selected group with a brushed stroke of its own dims the select, though the panel shows its
-/// first member's plain stroke: the list edits the group's stroke.
+/// A selected group with a brushed stroke of its own dims the select: the panel shows the group's
+/// stroke, which the list edits, not its members' plain strokes.
 #[test]
 fn a_groups_own_brushed_stroke_dims_the_dropdown() {
     let mut panel = panel();
@@ -173,7 +173,7 @@ fn a_groups_own_brushed_stroke_dims_the_dropdown() {
         })
         .unwrap();
     run(&mut panel.app(), "select.set", json!({"ids": [g]}));
-    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_none()), "the panel shows a member's plain stroke");
+    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_some()), "the panel shows the group's own stroke");
     assert!(dimmed(&panel));
     assert_eq!(listed(&mut panel), Vec::<&str>::new());
 }
@@ -270,7 +270,7 @@ fn every_arrowhead_preview_draws_its_head() {
     // Rendered on transparent: the head adds ink to its half of the preview.
     let ink = |a: Option<Arrowhead>, start: bool| {
         let d = stroke::arrow_doc(a, start, 56.0, 22.0).unwrap();
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
         let xs = if start { 0..56 } else { 56..112 };
         xs.flat_map(|x| (0..44).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).count()
     };
@@ -280,8 +280,8 @@ fn every_arrowhead_preview_draws_its_head() {
         assert!(ink(Some(a.clone()), true) > plain.1 + 20, "{a:?} at the start");
     }
     // So does a custom head: a 4 × 4 square behind its tip.
-    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let square = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let square = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let custom = Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Square".into(), square)));
     assert!(ink(Some(custom.clone()), false) > plain.0 + 20);
     assert!(ink(Some(custom), true) > plain.1 + 20);
@@ -291,16 +291,16 @@ fn every_arrowhead_preview_draws_its_head() {
 fn a_long_custom_arrowhead_preview_fits_in_its_box() {
     use vectorcraft_doc::Arrowhead;
     // 40 units long and 4 wide, reaching 4 units past its tip.
-    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let bar = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let bar = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     // 120 units across: smaller than the smallest head weight can draw it.
-    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let wall = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let wall = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let heads = [bar, wall].map(|p| Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Bar".into(), p))));
     for (head, start) in heads.iter().flat_map(|h| [(h, false), (h, true)]) {
         let d = stroke::arrow_doc(Some(head.clone()), start, 56.0, 22.0).unwrap();
         // Rendered well beyond the 56 × 22 pt box, at 1 pixel a point: all the ink is inside it.
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
         let ink: Vec<(u32, u32)> = (0..256).flat_map(|x| (0..122).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).collect();
         assert!(ink.len() > 40, "start {start}: the line and head draw");
         let outside: Vec<&(u32, u32)> = ink.iter().filter(|&&(x, y)| !(100..156).contains(&x) || !(50..72).contains(&y)).collect();

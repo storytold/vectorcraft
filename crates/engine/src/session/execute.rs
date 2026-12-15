@@ -86,7 +86,15 @@ impl Session {
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
-        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        // A document measured before the fonts changed (in another session, or brought back by a
+        // canceled preview) is laid out in the fonts now before the command reads it.
+        self.poll_fonts();
+        // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
+        // anything else that gives null where a value is optional is refused.
+        let r = self.revealing(|s| {
+            let saved = s.replaying;
+            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params))
+        });
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -141,6 +149,7 @@ impl Session {
         if self.depth == 0 && waits_for_tool_edit(id) {
             self.finish_tool_edit_later()?;
         }
+        let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
@@ -158,6 +167,11 @@ impl Session {
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
+        }
+        if r.is_ok()
+            && let Some(gesture) = gesture
+        {
+            self.drop_gesture_after_history(gesture);
         }
         if self.depth == 0 {
             self.plugin_events_after_command();
@@ -322,12 +336,49 @@ impl Session {
             // Type is drawn in the composite fonts of the documents open now, an undone or opened
             // document's included.
             cmd::compositefonts::sync(self);
+            // A document the command brought back measured in other fonts (Undo, Redo, leaving
+            // symbol editing, New Document from State) is laid out in the fonts now, in those
+            // composite fonts, also where no frame polls for it (the automation interface), and
+            // before the active tool hears of the command below. The Type tool keeps its caret within
+            // the text that flowed; Undo and Redo place it by the text as it ends.
+            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+                self.notify_text_tool("text.relayoutAfterCommand");
+            }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        let typing = cmd::typing_in_progress(self);
+        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        // Selecting the typed text must leave its pending preview intact. Every other journaled
+        // command is recorded, including commands that only change defaults or preferences.
+        if journaled
+            && !unchanged_settings
+            && self.depth == 0
+            && !(id == "select.all" && self.tool_wants_text() && typing)
+            && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
+        {
+            // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+            let ran_defaults_only = self.defaults_only_ran.is_some();
+            // Refreshing fonts changes shared font state and measured bounds, not artwork. It
+            // survives preview cancellation and must not turn layout cache changes into an undo step.
+            // Commands that leave typing active are already accepted independently of its
+            // replaceable text preview. Journal them now without consuming that preview.
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
+                // Commands run directly in a panel's preview change its shown document. Keep them
+                // with the preview for replay; replacing or canceling the preview discards them too.
+                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
+                if it.preview_queued {
+                    it.preview = None;
+                    it.preview_queued = false;
+                }
+                // Cancellation must preserve the baseline defaults even when the restored selection
+                // would otherwise replace them through appearance inheritance.
+                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(&p);
+                it.preview_commands.push((id.to_string(), p));
+            } else {
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
@@ -379,7 +430,10 @@ impl Session {
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
-    /// was recorded still plays (#1442). Everything else is checked as `execute` checks it.
+    /// was recorded still plays (#1442). An explicit null for an optional value that the shared
+    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
+    /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
@@ -439,6 +493,40 @@ impl Session {
             .collect()
     }
 
+    /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
+    /// [`Session::execute`] (a save or an export through a save panel, an options dialog or a
+    /// background write), so an action that records around it writes the file again when it plays.
+    /// The entry goes in the open undo groups as [`Session::execute`] puts it there, and the undo
+    /// history is left as it is. Only a command that [`Session::execute`] journals is journaled, and
+    /// not while a command runs → whether it was journaled.
+    pub fn journal_written(&mut self, id: &str, params: &Value) -> bool {
+        if self.depth != 0 || !find_command(id).is_some_and(|c| c.journal) {
+            return false;
+        }
+        let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        self.journal.push((id.to_string(), params.clone()));
+        self.journal_in_undo_groups(doc, &grouped, from);
+        true
+    }
+
+    /// Takes back the last journal entry when it is number `at` or later and command `id` journaled
+    /// it: a frontend that ran `id` for its bytes, before it knows the file they go to, journals it
+    /// with that file once written ([`Session::journal_written`]). Entries the command journaled
+    /// before its own (a pending tool edit it committed first) stay. The open undo groups forget the
+    /// entry too → the params it was journaled with, None when it was not taken back.
+    pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
+        let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
+        self.journal.get(last).filter(|(entry, _)| entry == id)?;
+        let (_, params) = self.journal.pop_provisional()?;
+        for st in &mut self.docs {
+            if let Some(g) = &mut st.undo_group {
+                g.journal.retain(|&(n, _)| n < last);
+                g.steps.retain(|&(n, _)| n < last);
+            }
+        }
+        Some(params)
+    }
+
     /// `params` with the noted values added (see [`Session::note_journal`]).
     pub(super) fn noted(&mut self, params: &Value) -> Value {
         let mut note = std::mem::take(&mut self.journal_note);
@@ -488,9 +576,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {
@@ -544,5 +634,20 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
+    }
+
+    /// The last journal entry is taken back when its command made it, also after entries the
+    /// command journaled before it (a pending tool edit it committed first), which stay; an entry
+    /// before `at` or of another command is not.
+    #[test]
+    fn take_back_journaled_takes_the_last_entry_after_earlier_ones() {
+        let mut s = super::Session::new();
+        let at = s.journal.len();
+        s.journal.push(("object.group".into(), json!({})));
+        s.journal.push(("document.exportPdf".into(), json!({"preset": "a"})));
+        assert_eq!(s.take_back_journaled(at, "document.export"), None);
+        assert_eq!(s.take_back_journaled(at, "document.exportPdf"), Some(json!({"preset": "a"})));
+        assert_eq!(s.journal.since(at), [("object.group".to_string(), json!({}))]);
+        assert_eq!(s.take_back_journaled(at + 1, "object.group"), None, "an entry before at stays");
     }
 }

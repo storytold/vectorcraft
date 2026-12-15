@@ -433,7 +433,7 @@ fn native_composite_import_is_independent_of_unrelated_lent_font_names() {
     assert_eq!(*db.composite_font(part).unwrap(), foreign, "the caller's loan remains intact");
 }
 
-fn outline_paths(session: &Session, reply: &Value) -> Vec<vectorcraft_geom::PathData> {
+fn outline_paths(session: &Session, reply: &Value) -> Vec<craft_geom::PathData> {
     let mut paths = Vec::new();
     for id in reply["ids"].as_array().unwrap() {
         document(session).node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |node| {
@@ -794,7 +794,7 @@ fn nested_native_source(path: &std::path::Path, incoming: &CompositeFont, depend
             appearance.stroke_mut().unwrap().brush = Some(brush_name.into());
             appearance
         };
-        let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+        let rectangle = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
         std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(rectangle));
         doc.fix_next_id();
         builder = Session::new();
@@ -930,7 +930,7 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
 
 #[test]
 fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
     let _context = FontContext::hold();
@@ -1244,9 +1244,9 @@ fn placed_family_undefined_in_its_source_keeps_its_measured_size_beside_a_destin
 }
 
 fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize, classic: bool, mixed: bool) -> (Session, Document) {
+    use craft_geom::{Affine, Rect};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Effect};
-    use vectorcraft_geom::{Affine, Rect};
 
     let (builder, mut source) = nested_native_source(path, incoming, 0);
     let outer = only_symbol_name(&source.layers[0]);
@@ -1273,7 +1273,7 @@ fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize,
     };
     let mut carrier = Node::path(
         source.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
+        craft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
         Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0),
     );
     match location {
@@ -1488,9 +1488,9 @@ fn assert_override_native_roundtrip(source: &Document, path: &Path, incoming: &C
 
 #[test]
 fn native_symbol_override_patterns_keep_incoming_font_meaning() {
+    use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, SymbolOverride};
-    use vectorcraft_geom::Affine;
 
     let _context = FontContext::hold();
     let dir = TempDir::new("native-override-font");

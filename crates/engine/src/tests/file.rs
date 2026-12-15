@@ -62,7 +62,7 @@ fn serialize_and_reopen() {
 }
 
 #[test]
-fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn export_params_of_the_wrong_type_are_refused() {
     let mut s = session();
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hello"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 80, "height": 40})).unwrap();
@@ -77,6 +77,8 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         ("document.exportForOffice", json!({"ppi": "300"}), "`ppi` must be a number"),
         ("document.exportForOffice", json!({"transparent": "true"}), "`transparent` must be true or false"),
         ("document.exportForOffice", json!({"path": 5}), "`path` must be a string"),
+        ("document.serialize", json!({"format": null}), "`format` must be a string"),
+        ("document.exportForOffice", json!({"transparent": null}), "`transparent` must be true or false"),
     ] {
         let e = match s.execute(cmd, &p) {
             Ok(r) => panic!("{cmd} {p} gave {r}"),
@@ -84,10 +86,6 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         };
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
-    let r = s.execute("document.serialize", &json!({"format": null, "selectedOnly": null})).unwrap();
-    assert_eq!(r, s.execute("document.serialize", &json!({})).unwrap());
-    let r = s.execute("document.exportForOffice", &json!({"ppi": null, "transparent": null, "path": null})).unwrap();
-    assert_eq!(r, s.execute("document.exportForOffice", &json!({})).unwrap());
 }
 
 #[test]
@@ -145,7 +143,7 @@ fn draw_behind_and_inside() {
 /// outer half of the stroke was cut off and the new art covered the inner half.
 #[test]
 fn draw_inside_keeps_the_objects_stroke_whole_and_over_the_new_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     use vectorcraft_render::{RenderOptions, Renderer};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 240, "height": 240})).unwrap();
@@ -258,7 +256,8 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     // the same clip group.
     s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
     let t = s.execute("text.create", &json!({"x": 100, "y": 250, "text": "Type", "size": 40})).unwrap()["id"].as_u64().unwrap();
-    let look = s.doc().unwrap().doc.node(NodeId(t)).unwrap().clone();
+    let mut look = s.doc().unwrap().doc.node(NodeId(t)).unwrap().clone();
+    look.set_clipping_path(true);
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
     s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
     s.execute("shape.ellipse", &json!({"x": 100, "y": 220, "width": 30, "height": 30})).unwrap();
@@ -266,7 +265,7 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     let d = &s.doc().unwrap().doc;
     let g = d.node(d.parent_of(NodeId(t)).unwrap()).unwrap();
     assert_eq!((g.kind_label(), g.children().unwrap().len()), ("Clip Group", 3));
-    assert_eq!(**g.children().unwrap().first().unwrap(), look, "the type is the clipping path, as it was");
+    assert_eq!(**g.children().unwrap().first().unwrap(), look, "only the clipping mark changes");
     // An artboard alone on the clipboard: Paste on All Artboards adds nothing inside the object.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();
@@ -342,7 +341,7 @@ fn pasting_in_draw_inside_puts_the_copies_inside_the_object() {
 /// group is gone.
 #[test]
 fn drawing_inside_an_isolated_object_keeps_the_new_art_in_isolation_mode() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     use vectorcraft_render::{RenderOptions, Renderer};
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();

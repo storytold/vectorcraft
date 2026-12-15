@@ -157,6 +157,7 @@ impl Node {
     /// Whether any fill or stroke of this subtree overprints (characters' aside).
     pub fn has_overprint(&self) -> bool {
         self.appearance.items.iter().any(|i| i.overprint())
+            || matches!(&self.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(|i| i.overprint())))
             || self.colorize_overprints()
             || self.children().is_some_and(|c| c.iter().any(|c| c.has_overprint()))
     }
@@ -166,6 +167,14 @@ impl Node {
     pub fn colorize_overprints(&self) -> bool {
         let e = self.extras();
         matches!(self.kind, NodeKind::Image(_)) && e.colorize_overprint && e.colorize.as_deref().is_some_and(|p| !p.is_none())
+    }
+
+    /// Whether this is an image colorized with a color ([`crate::NodeExtras::colorize`]) that is
+    /// opaque ([`crate::NodeExtras::colorize_opaque`]): its white pixels knock out instead of
+    /// being clear.
+    pub fn colorize_opaque(&self) -> bool {
+        let e = self.extras();
+        matches!(self.kind, NodeKind::Image(_)) && e.colorize_opaque && e.colorize.as_deref().is_some_and(|p| !p.is_none())
     }
 }
 
@@ -242,16 +251,24 @@ pub fn refuses_colorize(n: &Node, images: &BTreeMap<String, ImageBlob>) -> bool 
 /// overprints that way too. A colorized image's color is not a fill row, so the whole node
 /// overprints or none of it does.
 pub fn image_overprints_whole(n: &Node, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) -> bool {
-    let row = |i: &crate::AppearanceItem| match i {
-        crate::AppearanceItem::Fill(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
-        crate::AppearanceItem::Stroke(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
-    };
     let paints_past = n.appearance.effects.iter().any(|e| e.visible && !reshapes_only(&e.id));
     n.colorize_overprints()
         && n.extras().colorize.as_deref().is_some_and(|p| darkens(true, n.blend, p, discard_white))
         && !paints_past
-        && n.appearance.items.iter().filter(|i| image_row_draws(i)).all(row)
+        && image_rows_overprint(n, discard_white)
         && !refuses_colorize(n, images)
+}
+
+/// Whether each fill and stroke row of image `n` that draws ([`image_row_draws`]) overprints with
+/// the Normal blend and is not a white `discard_white` knocks out. One that knocks out keeps the
+/// whole image from overprinting ([`image_overprints_whole`]), also after the rows become paths of
+/// their own.
+pub fn image_rows_overprint(n: &Node, discard_white: &DiscardWhite) -> bool {
+    let row = |i: &crate::AppearanceItem| match i {
+        crate::AppearanceItem::Fill(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
+        crate::AppearanceItem::Stroke(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
+    };
+    n.appearance.items.iter().filter(|i| image_row_draws(i)).all(row)
 }
 
 /// Draw the overprinting fills and strokes of `a`'s subtree with Darken (those with a blend
@@ -262,15 +279,31 @@ pub fn image_overprints_whole(n: &Node, discard_white: &DiscardWhite, images: &B
 /// (Document Setup → Discard White Overprint) knocks out do so instead. A colorized image
 /// darkens as a whole ([`image_overprints_whole`], with the document's `images`).
 pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) {
+    darken_overprints_except(a, discard_white, images, &|_| false);
+}
+
+/// Apply [`darken_overprints`] while leaving deferred strokes' blends for the drawing stage.
+pub fn darken_overprints_except(
+    a: &mut Arc<Node>,
+    discard_white: &DiscardWhite,
+    images: &BTreeMap<String, ImageBlob>,
+    defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
+) {
     if !a.has_overprint() {
         return;
     }
     let n = Arc::make_mut(a);
     let whole = image_overprints_whole(n, discard_white, images);
-    for it in &mut n.appearance.items {
+    let frame = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
         match it {
             crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
-            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
+            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {
+                l.blend = BlendMode::Darken;
+            }
             _ => {}
         }
     }
@@ -278,7 +311,7 @@ pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images
         n.blend = BlendMode::Darken;
     }
     for c in n.children_mut().into_iter().flatten() {
-        darken_overprints(c, discard_white, images);
+        darken_overprints_except(c, discard_white, images, defer_stroke);
     }
 }
 
@@ -415,7 +448,7 @@ fn clear(a: &mut Arc<Node>, images: bool) {
 mod tests {
     use super::*;
     use crate::{Appearance, CharStyle, TextObject};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     fn cmyk(c: f32, m: f32, y: f32, k: f32) -> Paint {
         Paint::solid(Color::cmyk(c, m, y, k))
@@ -585,7 +618,7 @@ mod tests {
             key: "pic".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,

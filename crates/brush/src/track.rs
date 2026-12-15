@@ -5,7 +5,7 @@
 //! art bends smoothly; along a line of the path it stays on the line. At real corners the tangent
 //! stays discontinuous, so art folds there.
 
-use vectorcraft_geom::{BezPath, PathEl, Point, Vec2};
+use craft_geom::{BezPath, PathEl, Point, Vec2};
 
 /// Turn angle (degrees) above which a vertex is a corner.
 pub const CORNER_DEG: f64 = 30.0;
@@ -17,6 +17,8 @@ pub struct Track {
     /// Cumulative arc length at each vertex.
     pub cum: Vec<f64>,
     pub closed: bool,
+    /// Source-frame origin removed from the path by a writer.
+    pub(crate) source_origin: Vec2,
     /// Unit direction of each segment.
     pub dirs: Vec<Vec2>,
     /// Smoothed unit tangent at each vertex.
@@ -71,7 +73,7 @@ pub fn normal(t: Vec2) -> Vec2 {
 impl Track {
     /// `raw` pairs each vertex with the tolerance the segment ending at it was flattened with
     /// when it comes from a curve, and `None` when it is a line of the path.
-    fn new(raw: Vec<(Point, Option<f64>)>, closed: bool) -> Option<Track> {
+    fn new(raw: Vec<(Point, Option<f64>)>, closed: bool, source_origin: Vec2) -> Option<Track> {
         let mut pts: Vec<Point> = Vec::with_capacity(raw.len());
         // `ends_curve[k]`: the flattening tolerance of the segment ending at vertex `k`, when it
         // comes from a curve.
@@ -179,7 +181,7 @@ impl Track {
             }
             *t = held_within(*t, sides.map(|j| j.map(|j| (dirs[j], turn[j]))));
         }
-        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, curved, turn })
+        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, curved, turn, source_origin })
     }
 
     pub fn len(&self) -> f64 {
@@ -342,11 +344,15 @@ const MAX_FLATTENED: usize = 4_000_000;
 
 /// Flatten `bp` into tracks (one per subpath) with `tol` accuracy.
 pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
+    tracks_at(bp, tol, Vec2::ZERO)
+}
+
+pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Track> {
     let tol = tol.max(1e-4);
     let mut out = vec![];
     let mut cur: Vec<(Point, Option<f64>)> = vec![];
     let flush = |cur: &mut Vec<(Point, Option<f64>)>, closed: bool, out: &mut Vec<Track>| {
-        if let Some(t) = Track::new(std::mem::take(cur), closed) {
+        if let Some(t) = Track::new(std::mem::take(cur), closed, source_origin) {
             out.push(t);
         }
     };
@@ -361,7 +367,7 @@ pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
     let mut els = vec![];
     // When the element being flattened is a curve, the tolerance `flatten` uses for it: `flatten`
     // pulls each element before it reports that element's lines, and raises the tolerance of a
-    // long curve as `vectorcraft_geom::flatten` describes.
+    // long curve as `craft_geom::flatten` describes.
     let in_curve = std::cell::Cell::new(None);
     let (last, start) = (std::cell::Cell::new(Point::ZERO), std::cell::Cell::new(Point::ZERO));
     let source = bp.iter().inspect(|el| {
@@ -377,11 +383,11 @@ pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
             PathEl::ClosePath => (None, start.get()),
         };
         last.set(to);
-        let per = vectorcraft_geom::MAX_FLATTEN_PER_CURVE * vectorcraft_geom::MAX_FLATTEN_PER_CURVE;
+        let per = craft_geom::MAX_FLATTEN_PER_CURVE * craft_geom::MAX_FLATTEN_PER_CURVE;
         in_curve.set(curve.map(|length| if length.is_finite() { tol.max(length / per) } else { f64::INFINITY }));
     });
     // Guarded: kurbo works out every subdivision of a curve even when the callback drops them.
-    vectorcraft_geom::flatten(source, tol, |el| {
+    craft_geom::flatten(source, tol, |el| {
         if els.len() < MAX_FLATTENED {
             els.push((el, in_curve.get()));
         }
@@ -429,7 +435,7 @@ impl Rng {
 }
 
 /// A stable seed for a path (FNV-1a over its coordinates' bits, quantised to 1/64 pt).
-pub fn seed_of(bp: &BezPath, salt: &str) -> u64 {
+pub fn seed_of(bp: &BezPath, salt: &str, origin: Vec2) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |v: u64| {
         h ^= v;
@@ -446,8 +452,8 @@ pub fn seed_of(bp: &BezPath, salt: &str) -> u64 {
             PathEl::ClosePath => vec![],
         };
         for p in pts {
-            eat((p.x * 64.0).round() as i64 as u64);
-            eat((p.y * 64.0).round() as i64 as u64);
+            eat(((p.x + origin.x) * 64.0).round() as i64 as u64);
+            eat(((p.y + origin.y) * 64.0).round() as i64 as u64);
         }
     }
     h

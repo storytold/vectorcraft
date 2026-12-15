@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::{Appearance, CharStyle, Document, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use super::super::super::{CommandSpec, bad, clock_date, cmd, date_param, has_doc, index_opt, switch_or, text_param};
 use crate::{DocState, Result, Session};
@@ -267,7 +267,7 @@ fn owner(n: &Node) -> Option<u32> {
 
 /// Each marks group on the marks layer of `d`, with the id of the artboard it belongs to.
 pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, u32> {
-    marks_layer(d).and_then(|l| l.children()).into_iter().flatten().filter_map(|k| Some((k.id, owner(k)?))).collect()
+    d.screen_print_marks_owners()
 }
 
 /// The id of the marks layer of `d`, when it has one.

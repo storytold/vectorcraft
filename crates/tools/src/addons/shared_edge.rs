@@ -6,15 +6,15 @@
 //! near anchors meet half way, and an anchor one path lacks is added to match. Shift+Alt asks for
 //! an end inside a stretch that could merge.
 
+use craft_geom::{BezPath, Point};
+use craft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, Point};
-use vectorcraft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 
 use crate::builder::HIGHLIGHT_RED;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
-pub use vectorcraft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
+pub use craft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
 
 /// The tool's id.
 pub const ID: &str = "sharedEdge";
@@ -60,9 +60,10 @@ impl Default for SharedEdgeTool {
     }
 }
 
-/// The editable paths the brush touches, nearest first: (paint order, id).
+/// The editable paths (in isolation mode, those in the isolated object) the brush touches, nearest
+/// first: (paint order, id).
 fn paths_under(cx: &ToolContext, at: Point, radius: f64) -> Vec<(usize, NodeId)> {
-    let editable = cx.doc.editable();
+    let editable = cx.editable_in_isolation();
     let mut order = 0;
     let mut out: Vec<(f64, usize, NodeId)> = vec![];
     cx.doc.walk(|n| {
@@ -230,8 +231,8 @@ impl Tool for SharedEdgeTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Document, Node, Selection};
-    use vectorcraft_geom::{PathData, SubPath};
 
     /// A lower and an upper square sharing the edge x = 100 from y = 0 to y = 100; `gap` pushes the
     /// upper one right. → (the document, the lower one, the upper one).

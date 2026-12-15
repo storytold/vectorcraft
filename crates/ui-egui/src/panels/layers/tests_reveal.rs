@@ -385,6 +385,24 @@ fn isolation_opens_the_isolated_row_and_keeps_drops_inside_it() {
     assert_eq!(listed_ids(&app).len(), 6, "every row again");
 }
 
+/// Rows do not drop into a group inside a locked sublayer, as `layer.move` refuses it; beside a row
+/// of the unlocked layer around that sublayer they still drop.
+#[test]
+fn drops_into_art_of_a_locked_sublayer_are_refused() {
+    let (mut app, [layer, sub, g, _, _, c]) = nested();
+    app.session.execute("layer.setProps", &json!({"ids": [sub.0], "locked": true})).unwrap();
+    let history = undo_len(&app);
+    let into = mv(&[c], g, LayerPosition::Into, false);
+    assert!(!accepts(&app, &into), "the group's sublayer is locked");
+    apply(&mut app, drop_event(into));
+    assert_eq!((parent(&app, c), undo_len(&app)), (Some(layer), history));
+    let beside = mv(&[c], sub, LayerPosition::Before, false);
+    assert!(accepts(&app, &beside), "Layer 1 around the sublayer is unlocked");
+    apply(&mut app, drop_event(beside));
+    assert_eq!(parent(&app, c), Some(layer));
+    assert_eq!(undo_len(&app), history + 1);
+}
+
 /// In isolation mode the rows outside the isolated art are no longer highlighted.
 #[test]
 fn isolation_drops_highlights_outside_the_isolated_art() {
@@ -692,8 +710,8 @@ fn a_repeated_locate_reveals_the_row_it_already_highlighted() {
 /// A layer of `n` groups of one path each, with only the layer open, as a document opens → (app, layer, the paths in
 /// stacking order, so the first is in the bottom row). The path in group `i` is named `Path {i}`.
 fn groups_of_one(n: usize) -> (VectorcraftApp, NodeId, Vec<NodeId>) {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Rect, shapes};
     let mut d = Document::new(1000.0, 1000.0);
     let mut groups = vec![];
     let mut paths = vec![];

@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 mod adjust;
 mod alternate;
@@ -30,12 +30,15 @@ mod memory;
 mod meshwarp;
 mod movedstroke;
 mod objectfx;
+mod outlinetype;
 mod paintedbrush;
 mod paintedlook;
-mod placed_document;
+pub(crate) mod placed_document;
 mod rasterize;
 mod setup;
+mod stackedmasks;
 mod strokegradient;
+mod strokeunion;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
@@ -625,7 +628,7 @@ fn outline_mode_draws_a_distorted_images_frame_through_its_corners() {
         pixels: None,
     };
     let mut n = Node::new(id, NodeKind::Image(Box::new(im)));
-    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
+    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| craft_geom::Point::new(x, y));
     n.set_image_corners(q).unwrap();
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
@@ -1015,8 +1018,8 @@ fn arrowheads_render() {
     assert!(r.pixel(85, 50)[0] > 200, "nothing past the tip");
 }
 
+use craft_geom::Point;
 use vectorcraft_doc::Arrowhead;
-use vectorcraft_geom::Point;
 
 /// A red 10..90 square masked by a white square covering only its left half (10..50),
 /// plus a mid-grey strip (50..70) — rendered both multi- and single-threaded.
@@ -1160,6 +1163,162 @@ fn node_thumbnail_reports_the_size_it_draws() {
         assert_eq!(img.width, size.max(1), "size {size}");
         assert_eq!(img.height, size.max(1), "size {size}");
         assert!(img.pixels.chunks(4).any(|p| p[3] > 0), "size {size}: the art is drawn");
+    }
+}
+
+#[test]
+fn node_thumbnail_inner_glow_skips_an_empty_fill_but_preserves_painted_outlines() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut renderer = Renderer::new();
+    let glow = Effect {
+        id: "stylize.innerGlow".into(),
+        params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": 100, "source": "edge"}),
+        visible: true,
+    };
+    let mut segment = BezPath::new();
+    segment.move_to((20.0, 15.0));
+    segment.line_to((20.000_000_1, 15.000_000_3));
+    let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    fill.fill_mut().unwrap().effects.push(glow.clone());
+    let empty = Node::path(doc.alloc_id(), PathData::from_bezpath(&segment), fill.clone());
+    let thumbnail = renderer.render_node_thumbnail(&doc, &empty, 32, None).expect("the node has thumbnail bounds");
+    assert_eq!((thumbnail.width, thumbnail.height), (32, 32));
+    assert_eq!(thumbnail.pixels, vec![0; 32 * 32 * 4], "a two-point straight fill has no glow or pixels");
+
+    let mut curved = BezPath::new();
+    curved.move_to((10.0, 30.0));
+    curved.curve_to((10.0, 0.0), (50.0, 0.0), (50.0, 30.0));
+    let curved = Node::path(doc.alloc_id(), PathData::from_bezpath(&curved), fill);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    stroked.stroke_mut().unwrap().effects.push(glow);
+    let stroked = Node::path(doc.alloc_id(), PathData::from_bezpath(&BezPath::from_svg("M10 10 L50 30").unwrap()), stroked);
+    for node in [curved, stroked] {
+        let effected = renderer.render_node_thumbnail(&doc, &node, 32, None).unwrap();
+        let mut plain = node;
+        for item in &mut plain.appearance.items {
+            item.effects_mut().clear();
+        }
+        let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).unwrap();
+        assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a filled curve or a straight stroke");
+        assert!(effected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0 && pixel[0] > 0), "Inner Glow adds visible light pixels");
+    }
+}
+
+#[test]
+fn node_thumbnail_inner_glow_preserves_a_tiny_closed_curved_fill() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut curved = BezPath::new();
+    curved.move_to((20.0, 15.0));
+    curved.curve_to((20.0, 15.000_000_3), (20.000_000_4, 15.000_000_3), (20.000_000_4, 15.0));
+    curved.close_path();
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let plain = Node::path(doc.alloc_id(), PathData::from_bezpath(&curved), fill);
+    let mut effected = plain.clone();
+    effected.appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.innerGlow".into(),
+        params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": 100, "source": "edge"}),
+        visible: true,
+    });
+    let mut renderer = Renderer::new();
+    let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).expect("the curved fill has bounds");
+    assert!(plain.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "a tiny closed curve still encloses painted area");
+    let effected = renderer.render_node_thumbnail(&doc, &effected, 32, None).expect("the curved fill has bounds");
+    assert_eq!((effected.width, effected.height), (32, 32));
+    assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a tiny curved fill");
+    assert!(effected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0 && pixel[0] > 0), "the glow remains visible on a tiny curved fill");
+}
+
+/// Synthetic PNG pixels exercise the destination alpha independently of the filtered source.
+/// At tiny document sizes the blur needs a coarse source raster, but the thumbnail still shows
+/// transparent, translucent and opaque image pixels on its full-resolution destination grid.
+#[test]
+fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject};
+
+    let rgba: Vec<u8> = (0..40 * 40)
+        .flat_map(|i| {
+            let alpha = match i % 40 {
+                0..20 => 0,
+                20..30 => 128,
+                _ => 255,
+            };
+            [0, 0, 0, alpha]
+        })
+        .collect();
+    let png = crate::encode::png::encode(&rgba, 40, 40, &Default::default()).unwrap();
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("glow-alpha".into(), ImageBlob::new("image/png", png));
+    let mut renderer = Renderer::new();
+    for scale in [1.0, 1e-8] {
+        let image = ImageObject {
+            key: "glow-alpha".into(),
+            width: 40,
+            height: 40,
+            xf: Affine::translate((20.0, 15.0)) * Affine::scale(scale),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let plain = renderer.render_node_thumbnail(&doc, &node, 32, None).unwrap();
+        let base = plain.pixels.as_chunks::<4>().0;
+        assert!(base.iter().any(|p| p[3] > 0 && p[3] < 255), "the control contains partial alpha");
+        for source in ["edge", "center"] {
+            let mut light = Vec::new();
+            for opacity in [0, 50, 100] {
+                let mut effected = node.clone();
+                effected.appearance.effects.push(Effect {
+                    id: "stylize.innerGlow".into(),
+                    params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": opacity, "source": source}),
+                    visible: true,
+                });
+                let before_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
+                let glow = renderer.render_node_thumbnail(&doc, &effected, 32, None).unwrap();
+                let pixels = glow.pixels.as_chunks::<4>().0;
+                assert_eq!(pixels.len(), base.len(), "the glow preserves the thumbnail's pixel count");
+                for (before, after) in base.iter().zip(pixels) {
+                    if before[3] == 0 {
+                        assert_eq!(after, before, "{scale} {source}: no glow in transparent pixels or outside the image");
+                    } else {
+                        assert!(after[3] >= before[3], "{scale} {source}: masking the glow must not erase the base image");
+                        if before[3] < 200 {
+                            assert!(after[3] < 255, "{scale} {source}: the glow respects partial image alpha");
+                        }
+                    }
+                }
+                if opacity == 0 {
+                    assert_eq!(glow.pixels, plain.pixels, "zero opacity leaves the base image intact");
+                    let after_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
+                    assert_eq!(after_pixels, before_pixels, "{scale} {source}: a zero-opacity glow needs no offscreen raster");
+                }
+                light.push(pixels.iter().map(|p| u64::from(p[0])).sum::<u64>());
+            }
+            assert!(light[0] <= light[1] && light[1] <= light[2], "{scale} {source}: opacity controls the glow's light");
+            // A huge blur of finite center alpha can fall below an 8-bit channel. The edge
+            // source still surrounds the image and lights its full-resolution visible pixels.
+            if source == "edge" || scale == 1.0 {
+                assert!(light[2] > light[1] && light[1] > light[0], "{scale} {source}: the masked glow remains visible");
+            }
+            let mut multiplied = node.clone();
+            multiplied.appearance.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "multiply", "opacity": 100, "source": source}),
+                visible: true,
+            });
+            let multiplied = renderer.render_node_thumbnail(&doc, &multiplied, 32, None).unwrap();
+            assert_eq!(multiplied.pixels.len(), plain.pixels.len(), "the blended glow preserves the thumbnail's pixel count");
+            for (before, after) in base.iter().zip(multiplied.pixels.as_chunks::<4>().0) {
+                if before[3] == 255 {
+                    assert_eq!(after, before, "{scale} {source}: Multiply blends against the opaque black image below the clip");
+                }
+            }
+        }
     }
 }
 
@@ -1629,7 +1788,7 @@ fn invalid_dash_pattern_strokes_solid() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         n.appearance.stroke_mut().unwrap().dash = dash.map(|pattern| vectorcraft_doc::Dash { pattern, ..Default::default() });
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();
@@ -1655,7 +1814,7 @@ fn solid_dashes_draw_dashed_strokes_as_solid_lines() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         let st = n.appearance.stroke_mut().unwrap();
         st.dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
         if shadow {
@@ -2197,13 +2356,13 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     let layer = d.layers[0].id;
     // Two triangles sharing the diagonal of the square (10, 10)–(90, 90).
     for pts in [[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0)], [(10.0, 10.0), (90.0, 90.0), (10.0, 90.0)]] {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(pts[0]);
         b.line_to(pts[1]);
         b.line_to(pts[2]);
         b.close_path();
         let id = d.alloc_id();
-        d.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
+        d.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
     }
     let draw = |supersample: bool| {
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), precise: true, supersample, ..Default::default() };
@@ -2227,14 +2386,14 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
 
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled
 /// one does, instead of a quarter of a pixel: the line down x = 50.5 draws darker than 64 of 255
-/// either way, and no wider than one pixel. So do the outlines of type and a dotted guide along
-/// y = 90.5.
+/// either way, and no wider than one pixel. So does a dotted guide along y = 90.5. Live type,
+/// which Outline view fills, draws its stems as wide either way.
 #[test]
 fn supersampled_outlines_stay_one_pixel_wide() {
     let _fonts = crate::tests_fontchange::fonts_steady();
     let mut d = Document::new(100.0, 100.0);
     let style = vectorcraft_doc::text::CharStyle { size: 30.0, ..Default::default() };
-    let text = vectorcraft_doc::text::TextObject::point(vectorcraft_geom::Point::new(60.0, 80.0), "H", style);
+    let text = vectorcraft_doc::text::TextObject::point(craft_geom::Point::new(60.0, 80.0), "H", style);
     let t = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     d.insert(Some(d.layers[0].id), 0, t).unwrap();
     let n = rect_node(&mut d, Rect::new(20.0, 20.0, 50.5, 80.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -2265,8 +2424,7 @@ fn supersampled_outlines_stay_one_pixel_wide() {
     assert!(guide_darkest(&draw(false)) < 64, "unsupersampled guide: {}", guide_darkest(&draw(false)));
     assert!(guide_darkest(&draw(true)) < 64, "supersampled guide: {}", guide_darkest(&draw(true)));
     // One pixel wide, not wider: across each line, the pixels darker than `dark` are one pixel. The
-    // path lies on pixel centers; the type's stems do not, and the guide's dots are 1.5 pixels
-    // wide, so their edges are softer.
+    // path lies on pixel centers; the guide's dots are 1.5 pixels wide, so their edges are softer.
     let widest = |values: Vec<u8>, dark: u8| {
         let mut runs = vec![0usize];
         for v in values {
@@ -2278,15 +2436,17 @@ fn supersampled_outlines_stay_one_pixel_wide() {
         }
         runs.into_iter().max().unwrap()
     };
+    let mut stems = Vec::new();
     for supersample in [false, true] {
         let r = draw(supersample);
         let row = |y: u32, xs: std::ops::RangeInclusive<u32>| xs.map(|x| r.pixel(x, y)[0]).collect::<Vec<_>>();
         assert_eq!(widest(row(50, 44..=56), 200), 1, "path, supersample {supersample}: {:?}", row(50, 44..=56));
         // Below the H's crossbar, across its two stems.
-        assert_eq!(widest(row(76, 56..=95), 128), 1, "type, supersample {supersample}: {:?}", row(76, 56..=95));
+        stems.push(widest(row(76, 56..=95), 128));
         let guide = (10..=90).map(|x| widest((86..=95).map(|y| r.pixel(x, y)[0]).collect(), 128)).max().unwrap();
         assert_eq!(guide, 1, "guide, supersample {supersample}");
     }
+    assert!(stems[0] > 1 && stems[0].abs_diff(stems[1]) <= 1, "type stems, unsupersampled and supersampled: {stems:?}");
 }
 
 /// #1613: a zero-length subpath (`m` then `L` to the same point, as `.ai` files write dots) is a
@@ -2302,7 +2462,7 @@ fn zero_length_subpaths_draw_dots_with_their_cap() {
             bp.line_to(at);
         }
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
         n.appearance.stroke_mut().unwrap().cap = cap;
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();

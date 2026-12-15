@@ -88,6 +88,63 @@ impl WidthProfile {
         let spans = p.windows(2).map(|w| total(w[0].1.max(w[1].1), w[0].2.max(w[1].2)));
         p.iter().map(|&(_, l, r)| total(l, r)).chain(spans).fold(0.0, f64::max)
     }
+
+    /// Positions `t` in `[lo, hi]` where the derivative `dw/dt` of the `left` (or right) side of
+    /// this profile equals `target_slope`, plus every interior span boundary in `[lo, hi]`.
+    pub(crate) fn slope_roots(&self, left: bool, lo: f64, hi: f64, target_slope: f64) -> Vec<f64> {
+        let p = &self.points;
+        let mut out = vec![lo, hi];
+        if p.len() < 2 || !target_slope.is_finite() {
+            return out;
+        }
+        let v: fn(&(f64, f64, f64)) -> f64 = if left { |q| q.1 } else { |q| q.2 };
+        let start = p.partition_point(|q| q.0 < lo).saturating_sub(1);
+        for j in start..p.len().saturating_sub(1) {
+            let (a, b) = (p[j], p[j + 1]);
+            if a.0 > hi {
+                break;
+            }
+            if b.0 < lo {
+                continue;
+            }
+            if a.0 > lo && a.0 < hi {
+                out.push(a.0);
+            }
+            if b.0 > lo && b.0 < hi {
+                out.push(b.0);
+            }
+            let h = b.0 - a.0;
+            if h <= STEP {
+                continue;
+            }
+            let (y0, y1) = (v(&a), v(&b));
+            let (m0, m1) = (tangent(p, j, v) * h, tangent(p, j + 1, v) * h);
+            let qa = 6.0 * (y0 - y1) + 3.0 * (m0 + m1);
+            let qb = -6.0 * (y0 - y1) - 4.0 * m0 - 2.0 * m1;
+            let qc = m0 - target_slope * h;
+            let push_u = |u: f64, out: &mut Vec<f64>| {
+                if u.is_finite() && (0.0..=1.0).contains(&u) {
+                    let t = a.0 + u * h;
+                    if t >= lo - 1e-12 && t <= hi + 1e-12 {
+                        out.push(t.clamp(lo, hi));
+                    }
+                }
+            };
+            if qa.abs() <= 1e-12 {
+                if qb.abs() > 1e-12 {
+                    push_u(-qc / qb, &mut out);
+                }
+            } else {
+                let disc = qb * qb - 4.0 * qa * qc;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    push_u((-qb - s) / (2.0 * qa), &mut out);
+                    push_u((-qb + s) / (2.0 * qa), &mut out);
+                }
+            }
+        }
+        out
+    }
     /// The built-in profile with this id.
     pub fn preset(id: &str) -> Option<Self> {
         Self::PRESETS.iter().find(|p| p.id == id).map(|p| Self { points: p.points.to_vec() })
@@ -109,6 +166,46 @@ impl WidthProfile {
     }
     pub fn taper_start() -> Self {
         Self::preset("taperStart").unwrap_or_default()
+    }
+    /// The two points at the seam of a closed path: the first point, at 0, and the last, at 1, each
+    /// the only point within `1e-6` of its place. On a closed path both sit where it starts and
+    /// ends. None when the profile has no such pair.
+    pub fn seam(&self) -> Option<(usize, usize)> {
+        seam_of(&self.points)
+    }
+    /// [`Self::seam`] of a profile's points, when it matches: the two points have the same widths,
+    /// so on a closed path they make no step. → those (left, right) factors.
+    pub fn matched_seam(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+        let (a, b) = seam_of(points)?;
+        let (p, q) = (points[a], points[b]);
+        (p.1 == q.1 && p.2 == q.2).then_some((p.1, p.2))
+    }
+    /// Whether the seam pair ([`Self::seam`]) has the stroke's own weight on both sides of both
+    /// points: the points a profile starts with when its first width point is added.
+    pub fn seam_is_weight(&self) -> bool {
+        self.seam().is_some_and(|(a, b)| [self.points[a], self.points[b]].iter().all(|q| q.1 == 1.0 && q.2 == 1.0))
+    }
+    /// Keep a matched seam pair on a closed path at the same width. A direct assignment sets both
+    /// entries to the given factors. Otherwise, combine the adjoining adjustments to both entries
+    /// relative to `before`, the shared factors before the edit. Leave non-finite factors for the
+    /// caller to reject.
+    pub fn rejoin_seam(points: &mut [(f64, f64, f64)], before: (f64, f64), assigned: Option<(f64, f64)>) {
+        let Some((a, b)) = seam_of(points) else { return };
+        let (p, q) = (points[a], points[b]);
+        let both = |x: f64, y: f64, old: f64| {
+            if y == old {
+                return x;
+            }
+            if x == old {
+                return y;
+            }
+            let v = if old > 1e-9 { x * (y / old) } else { x + y - old };
+            if v.is_finite() { v.max(0.0) } else { v }
+        };
+        let joined = assigned.unwrap_or_else(|| (both(p.1, q.1, before.0), both(p.2, q.2, before.1)));
+        for i in [a, b] {
+            (points[i].1, points[i].2) = joined;
+        }
     }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).
@@ -199,7 +296,7 @@ impl AngleProfile {
     /// without any samples.
     pub fn at(&self, t: f64) -> f64 {
         let v = interpolated(&self.points, t).unwrap_or(0.0);
-        if v.is_finite() { vectorcraft_geom::normalize_deg(v) } else { 0.0 }
+        if v.is_finite() { craft_geom::normalize_deg(v) } else { 0.0 }
     }
 
     /// The angle at `t` (0..1) as [`Self::at`] reads it, but in the samples' own running degrees,
@@ -218,7 +315,7 @@ impl AngleProfile {
             .into_iter()
             .filter(|(t, a)| t.is_finite() && a.is_finite())
             .map(|(t, a)| {
-                let a = prev.map_or(vectorcraft_geom::normalize_deg(a), |p| p + vectorcraft_geom::normalize_deg(a - p));
+                let a = prev.map_or(craft_geom::normalize_deg(a), |p| p + craft_geom::normalize_deg(a - p));
                 prev = Some(a);
                 (t.clamp(0.0, 1.0), a)
             })
@@ -234,7 +331,7 @@ impl AngleProfile {
         let end = old.map_or(Some(0.0), |o| o.points.last().map(|p| p.1));
         let added = added.map(|a| {
             let shift = match (end, a.points.first()) {
-                (Some(end), Some(&(_, start))) => end + vectorcraft_geom::normalize_deg(start - end) - start,
+                (Some(end), Some(&(_, start))) => end + craft_geom::normalize_deg(start - end) - start,
                 _ => 0.0,
             };
             Self { points: a.points.iter().map(|&(t, v)| (t, v + shift)).collect() }
@@ -257,6 +354,14 @@ impl AngleProfile {
     pub fn sample() -> Self {
         Self { points: vec![(0.0, -179.0), (1.0, 179.0)] }
     }
+}
+
+/// [`WidthProfile::seam`] of a profile's points.
+fn seam_of(p: &[(f64, f64, f64)]) -> Option<(usize, usize)> {
+    const NEAR: f64 = 1e-6;
+    let last = p.len().checked_sub(1).filter(|l| *l > 0)?;
+    let alone_at = |i: usize, t: f64| (p[i].0 - t).abs() <= NEAR && !p.iter().enumerate().any(|(j, q)| j != i && (q.0 - p[i].0).abs() <= NEAR);
+    (alone_at(0, 0.0) && alone_at(last, 1.0)).then_some((0, last))
 }
 
 /// How close two width points' positions are to make a step ([`WidthProfile::around`]).
@@ -408,6 +513,17 @@ pub struct SavedProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step near either end prevents a seam even if only one half is within tolerance of the end.
+    #[test]
+    fn a_step_near_an_endpoint_is_not_a_seam() {
+        let near_start = 0.00000099;
+        let step = 0.00000101;
+        let mut profile = WidthProfile { points: vec![(near_start, 1.0, 1.0), (step, 2.0, 2.0), (1.0, 1.0, 1.0)] };
+        assert_eq!(profile.seam(), None);
+        profile.points = vec![(0.0, 1.0, 1.0), (1.0 - step, 2.0, 2.0), (1.0 - near_start, 1.0, 1.0)];
+        assert_eq!(profile.seam(), None);
+    }
 
     /// Widths and steps are found by search, at the ends, between points and at a step.
     #[test]

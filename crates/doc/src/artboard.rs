@@ -90,6 +90,14 @@ impl Artboard {
 }
 
 impl super::Document {
+    /// The usual rectangle for a new artboard, to the right of the last one.
+    /// Without artboards, the placement uses a US Letter artboard at the origin as its reference.
+    pub fn default_new_artboard_rect(&self) -> Rect {
+        let reference = self.artboards.last().map(|artboard| artboard.rect).unwrap_or(Rect::new(0., 0., 612., 792.));
+        let x = reference.x1 + ARTBOARD_GAP;
+        Rect::new(x, reference.y0, x + reference.width(), reference.y1)
+    }
+
     /// A copy for output with the background colors ([`Artboard::color`]) of the artboards at
     /// `indices` drawn behind all the art: each a rectangle of its artboard filled with its color
     /// (in the color's own model), on a layer of their own (Artboard Fill) below the
@@ -111,7 +119,7 @@ impl super::Document {
             .into_iter()
             .map(|(r, c)| {
                 let look = super::Appearance::basic(vectorcraft_color::Paint::solid(c), vectorcraft_color::Paint::None, 0.0);
-                Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+                Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
             })
             .collect();
         *layer.children_mut()? = paths;
@@ -163,13 +171,13 @@ impl ArtboardSide {
     }
 
     /// How far a copy of `r` moves to sit on this side of it, [`ARTBOARD_GAP`] away (y down).
-    pub fn offset(self, r: Rect) -> vectorcraft_geom::Vec2 {
+    pub fn offset(self, r: Rect) -> craft_geom::Vec2 {
         let (w, h) = (r.width() + ARTBOARD_GAP, r.height() + ARTBOARD_GAP);
         match self {
-            Self::Left => vectorcraft_geom::Vec2::new(-w, 0.0),
-            Self::Right => vectorcraft_geom::Vec2::new(w, 0.0),
-            Self::Top => vectorcraft_geom::Vec2::new(0.0, -h),
-            Self::Bottom => vectorcraft_geom::Vec2::new(0.0, h),
+            Self::Left => craft_geom::Vec2::new(-w, 0.0),
+            Self::Right => craft_geom::Vec2::new(w, 0.0),
+            Self::Top => craft_geom::Vec2::new(0.0, -h),
+            Self::Bottom => craft_geom::Vec2::new(0.0, h),
         }
     }
 }

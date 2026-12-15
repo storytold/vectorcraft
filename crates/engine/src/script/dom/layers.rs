@@ -422,8 +422,12 @@ fn put_layer(h: &Host, doc: Doc, id: NodeId, parent: Option<NodeId>, index: usiz
     if now.is_some_and(|(p, i, _)| p == parent && i == index) {
         return Ok(());
     }
-    let parent = parent.map_or(Value::Null, |p| json!(p.0));
-    on_doc(h, doc.uid, true, |h| command(h, "node.move", &json!({"id": id.0, "parent": parent, "index": index})))?;
+    // Left out, `parent` is the top level.
+    let mut p = json!({"id": id.0, "index": index});
+    if let Some(parent) = parent {
+        p["parent"] = json!(parent.0);
+    }
+    on_doc(h, doc.uid, true, |h| command(h, "node.move", &p))?;
     Ok(())
 }
 
@@ -1265,7 +1269,7 @@ fn board_rect(h: &Host, a: &[Data]) -> Answer {
 /// A rectangle `[left, top, right, bottom]` a script gave, in document coordinates, checked: finite,
 /// inside the canvas, and from 1 to [`super::MAX_SIZE`] points on each side, the sides the artboard
 /// commands keep.
-fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<vectorcraft_geom::Rect> {
+fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<craft_geom::Rect> {
     let Data::Array(v) = d else { return Err(HostError::Type(format!("{what} must be an array of four numbers"))) };
     let [l, t, r, b] = v.as_slice() else { return Err(HostError::Type(format!("{what} must be an array of four numbers"))) };
     let n = |d: &Data| super::coordinate(d, what);
@@ -1274,7 +1278,7 @@ fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<vectorcraft
     let c = h.dom.coords.get();
     let p = f.to_document(c, [l, t]);
     let q = f.to_document(c, [r, b]);
-    let rect = vectorcraft_geom::Rect::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y));
+    let rect = craft_geom::Rect::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y));
     if q.x <= p.x || q.y <= p.y {
         return Err(HostError::Range(format!("{what} must have its right side right of its left side and its bottom below its top")));
     }
@@ -1352,7 +1356,7 @@ fn board_set_ruler_origin(h: &Host, a: &[Data]) -> Answer {
     let (b, i) = this_board(h, a)?;
     let (to, now) = with_doc(h, b.doc, |_, st| {
         let ab = &st.doc.artboards[i];
-        (vectorcraft_geom::Point::new(ab.rect.x0 + p[0], ab.rect.y0 + p[1]), st.doc.ruler_origin_for(i))
+        (craft_geom::Point::new(ab.rect.x0 + p[0], ab.rect.y0 + p[1]), st.doc.ruler_origin_for(i))
     });
     if to.distance(now) > 1e-9 {
         on_doc(h, b.doc.uid, false, |h| command(h, "document.setRulerOrigin", &json!({"x": to.x, "y": to.y, "artboard": i})))?;

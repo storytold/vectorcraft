@@ -1574,12 +1574,12 @@ fn recolor_commands_refuse_params_of_the_wrong_form() {
     }
     assert_eq!(fill(&s, art).to_hex(), "#1a1a1a", "nothing changed");
     assert_eq!(undo(&s), before, "no undo step");
-    let r = run(&mut s, "recolor.reduce", json!({"colors": null, "method": null, "limitTo": null, "preserve": null}));
+    let r = run(&mut s, "recolor.reduce", json!({}));
     assert_eq!(r["method"], "scaleTints");
-    let r = run(&mut s, "recolor.randomize", json!({"map": map, "seed": null, "order": null, "saturationBrightness": null}));
+    assert!(s.execute("recolor.randomize", &json!({"map": map, "seed": null})).is_err());
+    let r = run(&mut s, "recolor.randomize", json!({"map": map}));
     assert_eq!(r["map"][0]["to"], "rgb 255 0 0");
-    let p = json!({"map": map, "limitTo": null, "method": null, "includeImages": null, "includePatterns": null, "group": null, "rename": null, "groupColors": null});
-    run(&mut s, "recolor.apply", p);
+    run(&mut s, "recolor.apply", json!({"map": map}));
     assert_eq!(fill(&s, art).to_hex(), "#ff0000");
 }
 
@@ -1730,6 +1730,7 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
     for (adjust, msg) in [
         (json!(5), "`globalAdjust` must be an object"),
         (json!({"saturation": "50"}), "`saturation` must be a number"),
+        (json!({"saturation": null}), "`saturation` must be a number"),
         (json!({"brightness": 101}), "`brightness` must be between -100 and 100 (got 101)"),
         (json!({"luminosity": -100.5}), "`luminosity` must be between -100 and 100 (got -100.5)"),
     ] {
@@ -1738,14 +1739,16 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
     }
     assert_eq!(fill(&s, art).to_hex(), "#ff0000", "nothing changed");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": null}));
-    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": {"saturation": null, "temperature": -100}}));
+    assert!(s.execute("recolor.apply", &json!({"map": {"#ff0000": "#0000ff"}, "globalAdjust": null})).is_err());
+    assert_eq!(fill(&s, art).to_hex(), "#ff0000");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": {"temperature": -100}}));
     assert_ne!(fill(&s, art).to_hex(), "#ff0000", "an amount at the end of the range applies");
 }
 
 /// A placed `w` × `h` px image whose left half is `left` and right half `right` (RGBA), and its
 /// bounds on the page.
-fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, vectorcraft_geom::Rect) {
+fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, craft_geom::Rect) {
     let img = image::RgbaImage::from_fn(w, h, |x, _| image::Rgba(if x < w / 2 { left } else { right }));
     let mut png = Vec::new();
     {
@@ -2088,6 +2091,27 @@ fn theme_picker_leaves_out_art_a_curved_clipping_path_hides() {
     assert_eq!(pick_theme(&mut s, all), ["rgb 255 0 0"], "the corner square is hidden");
 }
 
+/// A group made a clipping mask clips to where its members overlap, so art inside one member
+/// only gives no color.
+#[test]
+fn theme_picker_leaves_out_art_outside_a_group_masks_overlap() {
+    let mut s = session();
+    // Blue in the overlap (x 40 to 60), red inside the left member only.
+    let blue = filled(&mut s, [45.0, 45.0, 10.0, 10.0], "#0000ff");
+    let red = filled(&mut s, [15.0, 45.0, 10.0, 10.0], "#ff0000");
+    let (a, b) = (filled(&mut s, [10.0, 40.0, 50.0, 20.0], "#000000"), filled(&mut s, [40.0, 40.0, 50.0, 20.0], "#000000"));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [blue.0, red.0, mask.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    // A click on the blue square takes the whole clip group, and a marquee over all of it.
+    for pick in [json!({"at": [50, 50]}), json!({"rect": [0, 0, 100, 100]})] {
+        let mut got = pick_theme(&mut s, json!({"picks": [pick]}));
+        got.retain(|k| k == "rgb 255 0 0" || k == "rgb 0 0 255");
+        assert_eq!(got, ["rgb 0 0 255"], "the red square lies outside the overlap");
+    }
+}
+
 /// A filled rectangle without a stroke.
 fn filled(s: &mut Session, [x, y, w, h]: [f64; 4], fill: &str) -> NodeId {
     let id = NodeId(run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap());
@@ -2357,5 +2381,80 @@ fn weigh_refuses_bad_weights() {
     ] {
         let e = s.execute("recolor.weigh", &p).unwrap_err().to_string();
         assert!(e.contains(msg), "{p}: {e}");
+    }
+}
+
+/// Sampling uses mask effects for clicks and marquees, including the copied overlap.
+#[test]
+fn review_theme_picker_reads_copied_overlap() {
+    let mut s = session();
+    let blue = filled(&mut s, [75.0, 45.0, 10.0, 10.0], "#0000ff");
+    let red = filled(&mut s, [63.0, 45.0, 4.0, 10.0], "#ff0000");
+    let a = filled(&mut s, [10.0, 40.0, 50.0, 20.0], "#000000");
+    let b = filled(&mut s, [40.0, 40.0, 50.0, 20.0], "#000000");
+    run(&mut s, "select.set", json!({"ids": [a.0,b.0]}));
+    let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [blue.0,red.0,mask.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform","params": {"moveH": 30,"copies": 1},"ids": [mask.0],"item": null}));
+    for pick in [json!({"at": [80,50]}), json!({"rect": [70,40,90,60]})] {
+        assert_eq!(pick_theme(&mut s, json!({"picks": [pick]})), ["rgb 0 0 255"]);
+    }
+    assert!(pick_theme(&mut s, json!({"picks": [{"rect": [62,40,68,60]}]})).is_empty(), "the gap stays hidden");
+}
+
+/// A text counter contributes no color, while a glyph stroke does.
+#[test]
+fn review_theme_picker_uses_group_mask_glyphs() {
+    let mut s = session();
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 5,"y": 80,"text": "O","size": 90}))["id"].as_u64().unwrap());
+    let outline = vectorcraft_render::effects::clip_outline(s.doc().unwrap().doc.node(text).unwrap()).unwrap();
+    let bounds = s.doc().unwrap().doc.node(text).unwrap().geometric_bounds().unwrap();
+    let mid = bounds.center();
+    assert!(!craft_geom::hit::fill_contains(&outline.0, outline.1, mid));
+    let ring =
+        (0..100).map(|x| craft_geom::Point::new(f64::from(x), mid.y)).find(|p| craft_geom::hit::fill_contains(&outline.0, outline.1, *p)).unwrap();
+    let red = filled(&mut s, [mid.x - 0.1, mid.y - 0.1, 0.2, 0.2], "#ff0000");
+    let blue = filled(&mut s, [ring.x - 0.1, ring.y - 0.1, 0.2, 0.2], "#0000ff");
+    let rect = filled(&mut s, [0.0, 0.0, 100.0, 100.0], "#000000");
+    run(&mut s, "select.set", json!({"ids": [text.0,rect.0]}));
+    let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [red.0,blue.0,mask.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    assert_eq!(pick_theme(&mut s, json!({"picks": [{"rect": [0,0,100,100]}]})), ["rgb 0 0 255"]);
+    s.edit("empty mask", |d, _| {
+        d.node_mut(mask).unwrap().children_mut().unwrap().clear();
+        Ok(())
+    })
+    .unwrap();
+    assert!(pick_theme(&mut s, json!({"picks": [{"rect": [0,0,100,100]}]})).is_empty(), "an empty mask supplies no colors");
+}
+
+/// Opacity mask clip groups use overlap for marked groups and union for legacy groups.
+#[test]
+fn review_theme_picker_opacity_mask_keeps_overlap() {
+    for legacy in [false, true] {
+        let mut s = session();
+        let red = filled(&mut s, [1.0, 1.0, 1.0, 1.0], "#ff0000");
+        let blue = filled(&mut s, [6.0, 6.0, 1.0, 1.0], "#0000ff");
+        let white = filled(&mut s, [0.0, 0.0, 20.0, 20.0], "#ffffff");
+        let a = filled(&mut s, [0.0, 0.0, 10.0, 10.0], "#ffffff");
+        let b = filled(&mut s, [5.0, 5.0, 10.0, 10.0], "#ffffff");
+        run(&mut s, "select.set", json!({"ids": [a.0,b.0]}));
+        let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [white.0,mask.0]}));
+        let clip = NodeId(run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap());
+        if legacy {
+            s.edit("legacy mask", |d, _| {
+                d.node_mut(mask).unwrap().extras_mut().clip_intersect = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        run(&mut s, "select.set", json!({"ids": [red.0,blue.0,clip.0]}));
+        run(&mut s, "transparency.makeOpacityMask", json!({"clip": true}));
+        let got = pick_theme(&mut s, json!({"picks": [{"rect": [-1,-1,21,21]}]}));
+        assert!(got.contains(&"rgb 0 0 255".into()));
+        assert_eq!(got.contains(&"rgb 255 0 0".into()), legacy);
     }
 }

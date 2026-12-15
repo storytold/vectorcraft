@@ -6,6 +6,11 @@ use super::{
     Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
+#[cfg(test)]
+thread_local! {
+    static ART_PATH_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A symbol's `<symbol>` def and the instance transforms that can `<use>` it.
 pub(super) struct SymbolDef {
     /// The def's id, once written.
@@ -48,6 +53,15 @@ fn export_shape_bounds(n: &Node) -> Option<Rect> {
         .flatten()
 }
 
+/// The node's appearance and, for type outside perspective, its drawable type path's appearance.
+fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path)
+}
+
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, scales: false };
 
@@ -59,7 +73,8 @@ impl Reuse {
         r
     }
 
-    /// Narrow down to what `n` (inside symbols nested `depth` deep) allows.
+    /// Narrow down to what `n` (inside symbols nested `depth` deep) allows, including its type
+    /// path's stroke weights, brush orientation and visible stack and row effects.
     fn scan<'d>(&mut self, doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, depth: u32) {
         let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
         let text_patterns = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke)));
@@ -69,18 +84,20 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
-        if effects(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects(i.effects())) {
-            (self.turns, self.scales) = (false, false);
-        }
-        for i in &n.appearance.items {
-            if let AppearanceItem::Stroke(s) = i
-                && s.visible
-                && !s.paint.is_none()
-                && s.width > 0.0
-            {
-                // Stroke weights don't scale; brushes can orient their art to the page.
-                self.scales = false;
-                self.turns &= s.brush.is_none();
+        for ap in node_appearances(n) {
+            if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
+                (self.turns, self.scales) = (false, false);
+            }
+            for i in &ap.items {
+                if let AppearanceItem::Stroke(s) = i
+                    && s.visible
+                    && !s.paint.is_none()
+                    && s.width > 0.0
+                {
+                    // Stroke weights don't scale; brushes can orient their art to the page.
+                    self.scales = false;
+                    self.turns &= s.brush.is_none();
+                }
             }
         }
         match &n.kind {
@@ -198,7 +215,20 @@ impl Writer<'_> {
     /// space, for strokes that aren't plain (it may be empty when all are). `basic` is the shape
     /// as an SVG basic shape element ([`Writer::basic_shape`]) to paint instead of `<path>`.
     pub(super) fn shape(&mut self, n: &Node, d: &str, basic: Option<(&str, String)>, paths: &[&PathData], rule: FillRule, bounds: Option<Rect>) {
-        let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{d}\"")));
+        self.shape_with_path_data(n, |_| d, basic, paths, rule, bounds);
+    }
+
+    /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
+    fn shape_with_path_data<'p>(
+        &mut self,
+        n: &Node,
+        path_data: impl Fn(&Self) -> &'p str,
+        basic: Option<(&str, String)>,
+        paths: &[&PathData],
+        rule: FillRule,
+        bounds: Option<Rect>,
+    ) {
+        let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{}\"", path_data(self))));
         let id = self.id_attr(n);
         let items: Vec<&AppearanceItem> = n
             .appearance
@@ -262,7 +292,8 @@ impl Writer<'_> {
                     if let (Some(g), Some(b)) = (pixel_gradient(&f.paint, true), bounds) {
                         p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
                         p.extend(blend);
-                        self.raster_paint(g, b, b, &[d.to_string()], rule, &p, "", true);
+                        let d = path_data(self).to_string();
+                        self.raster_paint(g, b, b, &[d], rule, &p, "", true);
                     } else {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
@@ -270,7 +301,7 @@ impl Writer<'_> {
                         self.line(&format!("<{tag}{geom}{a}/>"));
                     }
                 }
-                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush(art))) => {
+                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
                     // The brush art takes the stroke's opacity and blend mode as a group.
                     if s.opacity < 1.0 {
                         p.push(("opacity", fmt_num(s.opacity as f64, 3)));
@@ -288,20 +319,24 @@ impl Writer<'_> {
                     self.line("</g>");
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
+                    let d = w.side.map_or("", |_| path_data(self));
                     let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     match (&w.shape, pixel_gradient(&s.paint, false).zip(paint_bounds(s))) {
+                        // Empty outlines paint no ink, including gradients clipped to them.
+                        (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
                             let bp = bp.get_or_insert_with(|| doc_path(paths));
                             let outline = stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE);
-                            let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
-                            p.extend(opacity);
-                            p.extend(blend);
-                            let reach =
-                                if outline.elements().is_empty() { b } else { b.union(vectorcraft_geom::kurbo::Shape::bounding_box(&outline)) };
-                            self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            if !outline.elements().is_empty() {
+                                let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
+                                p.extend(opacity);
+                                p.extend(blend);
+                                let reach = b.union(craft_geom::kurbo::Shape::bounding_box(&outline));
+                                self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            }
                         }
                         (WrittenShape::Fill(outlines), Some((g, b))) if s.path_gradient().is_none() => {
                             let clip: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
@@ -310,7 +345,7 @@ impl Writer<'_> {
                             let reach = outlines
                                 .iter()
                                 .filter(|o| !o.elements().is_empty())
-                                .fold(b, |r, o| r.union(vectorcraft_geom::kurbo::Shape::bounding_box(o)));
+                                .fold(b, |r, o| r.union(craft_geom::kurbo::Shape::bounding_box(o)));
                             self.raster_paint(g, b, reach, &clip, FillRule::NonZero, &p, &side, false);
                         }
                         (WrittenShape::Stroke { width }, _) => {
@@ -323,12 +358,15 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
                             if let Some(ws) = bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)) {
+                                // Note original stops as well as colors derived for the slices.
+                                self.note_paint(&s.paint);
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.sliced(&ws, &p, &side);
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
+                            self.note_sources(&s.paint, &s.source_inks);
                             let paint = self.paint(&s.paint, paint_bounds(s));
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
                             let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
@@ -449,8 +487,9 @@ impl Writer<'_> {
         }
     }
 
-    /// Do `n`, its fills and strokes, its members at any depth, its symbols' art or the art its
-    /// live objects are written as have a visible raster effect (shadow, glow, blur, feather)?
+    /// Do `n`, its drawable type path, their fills and strokes, its members at any depth, its
+    /// symbols' art or the art its live objects are written as have a visible raster effect
+    /// (shadow, glow, blur, feather)?
     /// Objects that aren't written (hidden ones, unless the options keep them) are skipped, and so
     /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
     /// An instance with overrides is looked at in the art it is written as
@@ -468,7 +507,7 @@ impl Writer<'_> {
             if !(n.visible || self.opts.hidden_layers) {
                 return false;
             }
-            if has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| paints(i) && has_raster(i.effects())) {
+            if node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| paints(i) && has_raster(i.effects()))) {
                 return true;
             }
             // A live object is written as its expanded art ([`Self::node_body`]), which holds no
@@ -945,9 +984,27 @@ impl Writer<'_> {
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
-                if paint.stroke.is_some() {
+                let wrapped = paint.background.is_some() || paint.stroke.is_some();
+                if wrapped {
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
+                    if let Some(background) = &paint.background {
+                        // A synthetic background can wrap several pieces with the same source
+                        // id. Give its identity to one wrapper when no character part owns it.
+                        let owns_identity = paint.fill.is_none() && paint.stroke.is_none();
+                        if owns_identity {
+                            let id = self.id_attr(clip);
+                            self.line(&format!("<g{id}>"));
+                            self.depth += 1;
+                        }
+                        let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+                        self.node(background);
+                        self.suppress_identity = suppressed;
+                        if owns_identity {
+                            self.depth -= 1;
+                            self.line("</g>");
+                        }
+                    }
                     self.line(&format!("<g clip-path=\"url(#{cid})\">"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
@@ -961,10 +1018,12 @@ impl Writer<'_> {
                 self.line("</g>");
                 if let Some(stroke) = &paint.stroke {
                     // One element keeps the clipping path's id.
-                    let anonymous = self.anonymous;
-                    self.anonymous |= paint.fill.is_some();
+                    let suppressed = self.suppress_identity;
+                    self.suppress_identity |= paint.fill.is_some();
                     self.node(stroke);
-                    self.anonymous = anonymous;
+                    self.suppress_identity = suppressed;
+                }
+                if wrapped {
                     self.depth -= 1;
                     self.line("</g>");
                 }
@@ -974,11 +1033,18 @@ impl Writer<'_> {
                 if path.is_empty() {
                     return;
                 }
-                let d = self.path_d(path, self.xf);
+                let xf = self.xf;
+                let format_path = |writer: &Self| {
+                    #[cfg(test)]
+                    ART_PATH_FORMATS.with(|count| count.set(count.get() + 1));
+                    writer.path_d(path, xf)
+                };
+                let data = std::cell::OnceCell::new();
+                let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, self.xf, dashed);
-                self.shape(n, &d, basic, &[path], *rule, export_shape_bounds(n));
+                let basic = self.basic_shape(path, xf, dashed);
+                self.shape_with_path_data(n, path_data, basic, &[path], *rule, export_shape_bounds(n));
             }
             NodeKind::Compound { children, rule } => {
                 let paths: Vec<&PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).filter(|p| !p.is_empty()).collect();
@@ -992,11 +1058,11 @@ impl Writer<'_> {
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 let shown = self.doc.shown_image(n, im);
                 let im = &*shown;
-                if let Some(Paint::Solid { color, .. }) = n.extras().colorize.as_deref()
+                if let Some(Paint::Solid { color, swatch, .. }) = n.extras().colorize.as_deref()
                     && let Some(blob) = self.doc.image_blob(im)
                     && blob.gray_source().is_some()
                 {
-                    self.colorized_image(n, im, *color, blob);
+                    self.colorized_image(n, im, *color, swatch.as_deref(), blob);
                     return;
                 }
                 if matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && self.doc.image_blob(im).is_none_or(|b| b.bytes.is_empty()) {
@@ -1011,7 +1077,7 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                if let Some(shared) = self.shared_images.get(&(im.key.clone(), im.width, im.height)) {
+                if let Some(shared) = self.shared_images.get(&self.shared_image_key(im)) {
                     let shared = shared.clone();
                     self.line(&format!("<use{id} transform=\"{m}\"{a} xlink:href=\"#{shared}\"/>"));
                     return;
@@ -1032,27 +1098,57 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
-                let id = self.id_attr(n);
-                let a = self.attrs(&css::transparency(n));
-                // A scaled instance of a symbol with 9-slice guides is written as its placed art,
-                // as the canvas draws it, instead of one `<use>` transform. The scale counts the
-                // transforms of the instances it sits in. The placed art of all such instances in
-                // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
-                // it past that is left out, as the canvas leaves it out.
-                if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
-                    let art = vectorcraft_brush::instance_art(&sym.art, n);
-                    let most = map.most_placed(&art, doc);
-                    let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
-                        let a = map.place(&art, doc);
-                        let c = a.count_with_masks() as u64;
-                        (a, c)
-                    }) else {
-                        return;
-                    };
+                'instance_art: {
+                    let id = self.id_attr(n);
+                    let a = self.attrs(&css::transparency(n));
+                    // A scaled instance of a symbol with 9-slice guides is written as its placed art,
+                    // as the canvas draws it, instead of one `<use>` transform. The scale counts the
+                    // transforms of the instances it sits in. The placed art of all such instances in
+                    // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
+                    // it past that is left out, as the canvas leaves it out.
+                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                        let stained = vectorcraft_brush::instance_art(&sym.art, n);
+                        let most = map.most_placed(&stained, doc);
+                        let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+                            let a = map.place(&stained, doc);
+                            let c = a.count_with_masks() as u64;
+                            (a, c)
+                        }) else {
+                            break 'instance_art;
+                        };
+                        let saved = (self.xf, self.instance_xf);
+                        (self.xf, self.instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                        self.line(&format!("<g{id}{a}>"));
+                        self.depth += 1;
+                        let knockout = std::mem::take(&mut self.knockout);
+                        self.symbol_nest += 1;
+                        self.node(&art);
+                        self.symbol_nest -= 1;
+                        self.knockout = knockout;
+                        self.depth -= 1;
+                        self.line("</g>");
+                        (self.xf, self.instance_xf) = saved;
+                        break 'instance_art;
+                    }
+                    let m = self.xf * *xf;
+                    if let Some(def) = self.symbol_use(sym, n, m) {
+                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+                        self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
+                        break 'instance_art;
+                    }
+                    // An instance of its own: the (stained) art moved by the instance, its pattern
+                    // paints and unlinked masks left in place as on the canvas.
+                    let mut art = vectorcraft_brush::instance_art(&sym.art, n);
+                    let moved = self.instance_xf * *xf;
+                    if moved.determinant().abs() > 1e-12 {
+                        pin_to_page(&mut art, moved.inverse());
+                    }
                     let saved = (self.xf, self.instance_xf);
-                    (self.xf, self.instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                    self.xf = saved.0 * *xf;
+                    self.instance_xf = moved;
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
+                    // The symbol's art is the instance's own picture, outside any knockout around it.
                     let knockout = std::mem::take(&mut self.knockout);
                     self.symbol_nest += 1;
                     self.node(&art);
@@ -1061,35 +1157,7 @@ impl Writer<'_> {
                     self.depth -= 1;
                     self.line("</g>");
                     (self.xf, self.instance_xf) = saved;
-                    return;
                 }
-                let m = self.xf * *xf;
-                if let Some(def) = self.symbol_use(sym, n, m) {
-                    let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
-                    self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
-                    return;
-                }
-                // An instance of its own: the (stained) art moved by the instance, its pattern
-                // paints and unlinked masks left in place as on the canvas.
-                let mut art = vectorcraft_brush::instance_art(&sym.art, n);
-                let moved = self.instance_xf * *xf;
-                if moved.determinant().abs() > 1e-12 {
-                    pin_to_page(&mut art, moved.inverse());
-                }
-                let saved = (self.xf, self.instance_xf);
-                self.xf = saved.0 * *xf;
-                self.instance_xf = moved;
-                self.line(&format!("<g{id}{a}>"));
-                self.depth += 1;
-                // The symbol's art is the instance's own picture, outside any knockout around it.
-                let knockout = std::mem::take(&mut self.knockout);
-                self.symbol_nest += 1;
-                self.node(&art);
-                self.symbol_nest -= 1;
-                self.knockout = knockout;
-                self.depth -= 1;
-                self.line("</g>");
-                (self.xf, self.instance_xf) = saved;
             }
             // Live blends/envelopes/meshes (and distorted images) export their evaluated
             // (expanded) form.
@@ -1207,5 +1275,50 @@ fn paints_opaque(n: &Node) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|c| paints_opaque(c)),
         NodeKind::Mesh(m) => m.points.iter().all(|p| p.opacity >= 1.0),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod path_format_tests {
+    use super::*;
+    use craft_geom::shapes;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::Appearance;
+
+    fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {
+        let mut doc = Document::new(200., 200.);
+        let layer = Some(doc.layers[0].id);
+        for (path, appearance) in paths {
+            let node = Node::path(doc.alloc_id(), path, appearance);
+            doc.insert(layer, usize::MAX, node).map_err(|error| error.to_string())?;
+        }
+        ART_PATH_FORMATS.with(|count| count.set(0));
+        let svg = crate::export(&doc, &crate::ExportOptions::default());
+        Ok((svg, ART_PATH_FORMATS.with(std::cell::Cell::get)))
+    }
+
+    #[test]
+    fn basic_shape_elements_do_not_format_unused_path_data() -> Result<(), String> {
+        let fill = Appearance::default_art();
+        let (svg, formats) = export_paths([
+            (shapes::rectangle(Rect::new(10., 10., 80., 50.)), fill.clone()),
+            (shapes::ellipse(Rect::new(100., 10., 180., 60.)), fill),
+        ])?;
+        assert!(svg.contains("<rect ") && svg.contains("<ellipse ") && !svg.contains("<path "));
+        assert_eq!(formats, 0, "Neither primitive uses path data");
+        Ok(())
+    }
+
+    #[test]
+    fn generic_paths_and_masks_still_format_their_path_data() -> Result<(), String> {
+        let mut curve = shapes::ellipse(Rect::new(10., 10., 80., 50.));
+        curve.subpaths[0].anchors[0].h_out.y += 5.;
+        let mut outline = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.);
+        outline.stroke_mut().ok_or("Missing stroke")?.align = StrokeAlign::Outside;
+        let (svg, formats) = export_paths([(curve, Appearance::default_art()), (shapes::rectangle(Rect::new(100., 10., 180., 60.)), outline)])?;
+        assert!(svg.contains("<path ") && svg.contains("<mask "));
+        assert!(svg.contains("M100 10 L180 10 L180 60 L100 60 Z"), "The mask needs the rectangle's full path");
+        assert_eq!(formats, 2);
+        Ok(())
     }
 }

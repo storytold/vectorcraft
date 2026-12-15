@@ -2576,6 +2576,9 @@ font-technology	Variable	Variables
 	No document open	No hay ningún documento abierto
 	No document open.	No hay ningún documento abierto.
 	No filter plug-ins installed	No hay plugins de filtro instalados
+	No panel plug-ins installed	No hay plugins de panel instalados
+	This plug-in is no longer installed.	Este plugin ya no está instalado.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	El archivo supera los 4 MiB, lo máximo que recibe un panel de plugin.
 	No fonts are available.	No hay fuentes disponibles.
 	No gradient swatches	No hay muestras de degradado
 	No graphic styles	No hay estilos gráficos
@@ -2898,6 +2901,8 @@ font-technology	Variable	Variables
 	Append adds the default set after the current sets instead.	Añadir agrega en su lugar el conjunto predeterminado después de los conjuntos actuales.
 	Append	Añadir
 	Plug-in Info	Información del plugin
+	Plug-in Panel	Panel de plugin
+	Plug-in Panel Event	Evento de panel de plugin
 	Plug-ins	Plugins
 	Plug-in…	Plugin…
 	Point Sample	Muestra de punto
@@ -10981,3 +10986,13 @@ breakText	Glyphs	Glifos
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Editar original con:
 file-filter	Applications	Aplicaciones
+
+@msgplural	{n} instruction of kinds VectorCraft doesn't read was skipped|{n} instructions of kinds VectorCraft doesn't read were skipped	se omitió {n} instrucción de un tipo que VectorCraft no lee|se omitieron {n} instrucciones de tipos que VectorCraft no lee
+@msgplural	{n} record of kinds VectorCraft doesn't read was skipped|{n} records of kinds VectorCraft doesn't read were skipped	se omitió {n} registro de un tipo que VectorCraft no lee|se omitieron {n} registros de tipos que VectorCraft no lee
+@msgplural	{n} RGB colour|{n} RGB colours	{n} color RGB|{n} colores RGB
+@msgplural	{n} RGB image|{n} RGB images	{n} imagen RGB|{n} imágenes RGB
+@msg	this CMYK document has {converted}; and {kept}	este documento CMYK contiene {converted}; también contiene {kept}
+@msg	this CMYK document has {contents}	este documento CMYK contiene {contents}
+@msg	{colours} and {images}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{colours} y {images}: los ajustes de color los convierten a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
+@msg	{source}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{source}: los ajustes de color hacen la conversión a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
+@msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} imagen RGB guardada en RGB: para guardarla en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001|{n} imágenes RGB guardadas en RGB: para guardarlas en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001

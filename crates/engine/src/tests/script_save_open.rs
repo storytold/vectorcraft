@@ -174,7 +174,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 /// A test that fails leaves no folder behind, also when it made a file in it read-only.
@@ -359,7 +359,7 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
 #[cfg(unix)]
 #[test]
 fn save_as_selects_the_format_before_resolving_a_link() {
-    let base = folder("save-link-format");
+    let base = folder("save-link-format-select");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -1756,15 +1756,15 @@ fn pdf_open_options_reject_other_detected_formats() {
 }
 
 #[test]
-fn script_document_open_treats_null_pdf_options_as_omitted() {
-    let base = folder("nullpdfdefaults");
+fn script_document_open_treats_undefined_pdf_options_as_omitted() {
+    let base = folder("undefinedpdfdefaults");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({})).unwrap();
     for extension in ["svg", "vectorcraft"] {
         let file = dir.join(format!("drawing.{extension}"));
         s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
-        for options in ["page: null", "cropTo: null", "page: null, cropTo: null"] {
+        for options in ["page: undefined", "cropTo: undefined", "page: undefined, cropTo: undefined"] {
             let count = s.documents().len();
             logged(&mut s, &base, &format!("Folder.userData; vc.run('document.open', {{path: {}, {options}}});", quoted(&file)));
             assert_eq!(s.documents().len(), count + 1, "{extension}: {options}");
@@ -2228,7 +2228,7 @@ fn setting_saved_records_the_saved_state() {
 /// The warnings of a save go to the console after the method's name.
 #[test]
 fn save_as_writes_its_warnings_to_the_console() {
-    let base = folder("warnings");
+    let base = folder("warnings-console");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
@@ -2287,7 +2287,8 @@ fn full_name_and_path_leave_out_a_file_outside_the_read_roots() {
     let base = folder("fullnameroots");
     let mut s = session(&base);
     data_folder(&mut s, &base);
-    let file = base.join("outside/hidden.svg");
+    // `fsName` uses the system's own separators, so each name is joined separately.
+    let file = base.join("outside").join("hidden.svg");
     s.execute("file.new", &json!({})).unwrap();
     s.execute("document.save", &json!({"path": file.to_string_lossy()})).unwrap();
     let query = "var d = app.activeDocument; vc.log([d.fullName.name, d.fullName.fsName, d.path === '' ? '' : d.path.fsName]);";

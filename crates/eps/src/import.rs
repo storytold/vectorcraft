@@ -80,16 +80,15 @@ mod tests_type42;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
-pub use ai::NameEncoding;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
 #[cfg(test)]
@@ -102,6 +101,7 @@ pub(crate) use ai::{
     blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright, mesh_reads, parse_art_style, parsed_moves_with,
     parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
+pub use ai::{NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
@@ -325,7 +325,10 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
 
 /// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]).
 fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
-    let mut r = read_names(bytes, editing_data, trust, names, ai_file)?;
+    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    // The PostScript reader can fall back to the page or preview when the editing data fails.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    let mut r = read?;
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
     let (carried, missing) = missing_fonts(&r.document);
     for (note, families) in [(CARRIED_FONTS_NOTE, carried), (MISSING_FONTS_NOTE, missing)] {
@@ -384,6 +387,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     {
         return Ok(Imported { document, warnings, preview: false });
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let mut doc = Document::new(frame.width(), frame.height());
@@ -400,7 +404,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), trust, dsc.illustrator, ai_file, names)),
+        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),
@@ -413,6 +417,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Imported { document: p.document, warnings, preview: true });
@@ -447,6 +452,14 @@ fn finish(mut out: Out) -> Imported {
         *c = children;
     }
     finish_with(out, vec![Arc::new(layer)])
+}
+
+pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
+pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
+
+/// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
+pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
+    warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when

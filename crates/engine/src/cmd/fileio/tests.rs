@@ -599,6 +599,9 @@ fn listed_formats(command: &str) -> Vec<String> {
 /// command writes (.ai among them).
 #[test]
 fn export_params_list_every_format_the_command_writes() {
+    // DWG export converts in a worker process, or in this one once allowed. Allowing it here gives
+    // the same result whether or not another test in this process allowed it first.
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 80.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
@@ -610,7 +613,13 @@ fn export_params_list_every_format_the_command_writes() {
             .map(|f| f.id.to_string())
             .collect();
         written.sort();
-        assert_eq!(listed_formats(command), written, "{command}; refused: {refused:?}");
+        let mut listed = listed_formats(command);
+        // Builds without a DWG decoder (web, FreeBSD on aarch64) refuse DWG.
+        if !vectorcraft_cad::dwg::DECODES {
+            assert!(refused.iter().any(|r| r.starts_with("dwg: ")), "{command} wrote DWG: {written:?}");
+            listed.retain(|f| f != "dwg");
+        }
+        assert_eq!(listed, written, "{command}; refused: {refused:?}");
     }
 }
 
@@ -792,6 +801,36 @@ fn new_files_never_replace_a_file() {
     assert!(e.starts_with(&format!("{path}: ")), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn native_save_defaults_ignore_remembered_pdf_and_compression() {
+    let dir = tmp_dir("native-save-defaults");
+    let mut s = session(200.0, 100.0, 1);
+    s.prefs.use_compression = true;
+    let original = dir.join("Original.vectorcraft");
+    s.execute("document.save", &json!({"path": original, "pdfCompatible": false})).unwrap();
+    let save_copy = |s: &mut Session, name: &str, mut params: Value| {
+        let path = dir.join(name);
+        params["path"] = json!(path);
+        s.execute("file.saveCopy", &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let bytes = std::fs::read(path).unwrap();
+        (vectorcraft_format::pdf_content(&bytes).is_some(), bytes.starts_with(&[0x1f, 0x8b]))
+    };
+    assert_eq!(save_copy(&mut s, "Remembered.vectorcraft", json!({})), (false, true));
+    assert_eq!(save_copy(&mut s, "Defaults.vectorcraft", json!({"useRememberedOptions": false})), (true, false));
+    assert_eq!(
+        save_copy(&mut s, "Explicit.vectorcraft", json!({"useRememberedOptions": false, "pdfCompatible": false, "compress": true})),
+        (false, true)
+    );
+    let defaults = dir.join("DocumentSave.vectorcraft");
+    s.execute("document.save", &json!({"path": defaults, "useRememberedOptions": false})).unwrap();
+    assert!(std::fs::metadata(&defaults).unwrap().len() < 1024 * 1024);
+    let bytes = std::fs::read(defaults).unwrap();
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

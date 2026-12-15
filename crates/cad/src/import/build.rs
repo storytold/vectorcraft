@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
     Symbol, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
 use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
@@ -412,7 +412,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// unit and at the scale asked for (fitting computes its own).
     pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
         let items = self.conv.items(&self.d.layout_records(layout));
-        let bounds = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, 0)));
+        let bounds = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
         let (k, size, offset) = self.placement(bounds, natural, ratio)?;
         self.map = Affine::new([k, 0.0, 0.0, -k, offset.x, offset.y]);
         self.symbol_map = Affine::new([k, 0.0, 0.0, -k, 0.0, 0.0]);
@@ -440,7 +440,7 @@ impl<'d, 'a> Build<'d, 'a> {
     }
 
     /// Points per drawing unit, the artboard's size, and where the drawing's origin goes.
-    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64) -> Result<(f64, vectorcraft_geom::Size, Point), String> {
+    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64) -> Result<(f64, craft_geom::Size, Point), String> {
         let b = bounds.unwrap_or(Rect::ZERO);
         let k = if self.o.fit {
             let (w, h) = self.fit_box(b);
@@ -454,9 +454,9 @@ impl<'d, 'a> Build<'d, 'a> {
         }
         let size = if self.o.fit {
             let (w, h) = self.fit_box(b);
-            vectorcraft_geom::Size::new(w, h)
+            craft_geom::Size::new(w, h)
         } else {
-            vectorcraft_geom::Size::new((b.width() * k).max(1.0), (b.height() * k).max(1.0))
+            craft_geom::Size::new((b.width() * k).max(1.0), (b.height() * k).max(1.0))
         };
         // Centred: the art's centre on the artboard's; else the drawing's origin (fitted art: its
         // bottom-left corner) on the artboard's bottom-left corner.
@@ -728,7 +728,7 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let inner = self.inner(name, depth);
-        let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, inner)));
+        let b = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, inner)));
         self.stack.pop();
         let frame = self.frame(name);
         let b = b.map(|r| frame.transform_rect_bbox(r));
@@ -760,7 +760,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 let b = self.block_bounds(&ins.block, depth);
                 let cells = b.into_iter().flat_map(|b| ins.cells.iter().map(move |m| m.transform_rect_bbox(b)));
                 let attribs: Vec<Option<Rect>> = ins.attribs.iter().map(|a| self.item_bounds(a, depth)).collect();
-                cells.map(Some).chain(attribs).fold(None, vectorcraft_geom::union_opt)
+                cells.map(Some).chain(attribs).fold(None, craft_geom::union_opt)
             }
             Geom::Image(im) => {
                 self.image_file(im)?;

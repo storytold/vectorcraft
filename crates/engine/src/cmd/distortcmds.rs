@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile};
-use vectorcraft_geom::{Affine, Homography, PathData, Point, Rect};
-use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Sample, reach_bounds};
+use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
-use vectorcraft_tools::distort::{PinSet, arap, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
+use vectorcraft_tools::distort::{PinSet, arap, closed_stroke, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
 use super::{
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Point",
             [],
             None,
-            "{id, t: 0..1 (fraction of the path length), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\"} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed",
+            "{id, t: 0..1 (fraction of the path length), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\"} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once. Non-finite width factors are an error.",
             has_doc,
             width_point_set
         ),
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Width Point",
             [],
             None,
-            "{id, index | indices: [..]} remove width points (removing the last one leaves a uniform stroke)",
+            "{id, index | indices: [..]} remove width points (removing the last one leaves a uniform stroke). On a stroke whose subpaths are all closed, removing the point at t 0 or 1 while their widths match sets both to the stroke's weight",
             has_doc,
             width_point_remove
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile",
             [],
             None,
-            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform}",
+            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without ids or id edit their active or top stroke row; explicit item and aligned parameters are not accepted.",
             has_doc,
             width_profile_set
         ),
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Liquify",
             [],
             None,
-            "{tool: warp|twirl|pucker|bloat|scallop|crystallize|wrinkle, points: [[x,y,pressure?]…] (the brush stroke; pen pressure 0..1, default 1), diameter?|width?, height? (pt, default 100), angle? (deg clockwise: the brush's width axis from level), intensity? (0..1 or %), usePressure?: bool (each point's pressure is the intensity there), detail? (1..10), simplify?: 0..100, simplifyOn?: bool (default true; both for warp, twirl, pucker, bloat), rate? (twirl °, positive turns clockwise), complexity? (0..15), horizontal?, vertical? (wrinkle, 0..1 or %), affectAnchors?, affectIn?, affectOut?: bool (scallop, crystallize, wrinkle; default true), ids?|id? (default: selection, else every path the brush touches)}",
+            "{tool: warp|twirl|pucker|bloat|scallop|crystallize|wrinkle, points: [[x,y,pressure?]…] (the brush stroke; pen pressure 0..1, default 1), diameter?|width?, height? (pt, default 100), angle? (deg clockwise: the brush's width axis from level), intensity? (0..1 or %), usePressure?: bool (each point's pressure is the intensity there), detail? (1..10), simplify?: 0..100, simplifyOn?: bool (default true; both for warp, twirl, pucker, bloat), rate? (twirl °, positive turns clockwise), complexity? (0..15), horizontal?, vertical? (wrinkle, 0..1 or %), affectAnchors?, affectIn?, affectOut?: bool (scallop, crystallize, wrinkle; default true), ids?|id? (default: selection, else every path the brush touches, in isolation mode every one in the isolated object)}",
             has_doc,
             liquify
         ),
@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attach to Active Plane",
             [],
             None,
-            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane",
+            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is",
             has_doc,
             attach
         ),
@@ -277,8 +277,16 @@ fn place(points: &mut Vec<(f64, f64, f64)>, mut pt: (f64, f64, f64), from_below:
 
 /// Adjust Adjoining Width Points: point `i` changes from `old` to `new` widths, and the nearest
 /// points farther than [`SAME_T`] from place `t` on the sides `sides` names (before, after)
-/// change in proportion (by the same amount from zero).
-fn adjust_adjoining(points: &mut [(f64, f64, f64)], i: usize, t: f64, old: (f64, f64, f64), new: (f64, f64, f64), sides: [bool; 2]) {
+/// change in proportion (by the same amount from zero). A matched seam counts as one point.
+fn adjust_adjoining(
+    points: &mut [(f64, f64, f64)],
+    i: usize,
+    t: f64,
+    old: (f64, f64, f64),
+    new: (f64, f64, f64),
+    sides: [bool; 2],
+    seam: Option<(usize, usize)>,
+) {
     let scale = |v: f64, o: f64, n: f64| {
         let width = if o > 1e-9 {
             let product = v * n;
@@ -295,8 +303,18 @@ fn adjust_adjoining(points: &mut [(f64, f64, f64)], i: usize, t: f64, old: (f64,
         };
         width.max(0.0)
     };
-    let before = (0..i).rev().find(|j| (points[*j].0 - t).abs() > SAME_T).filter(|_| sides[0]);
-    let after = (i + 1..points.len()).find(|j| (points[*j].0 - t).abs() > SAME_T).filter(|_| sides[1]);
+    let partner = seam.and_then(|(a, b)| {
+        if i == a {
+            Some(b)
+        } else if i == b {
+            Some(a)
+        } else {
+            None
+        }
+    });
+    let adjoining = |j: &usize| Some(*j) != partner && (points[*j].0 - t).abs() > SAME_T;
+    let before = (0..i).rev().find(adjoining).filter(|_| sides[0]);
+    let after = (i + 1..points.len()).find(adjoining).filter(|&j| sides[1] && seam.is_none_or(|(a, b)| before != Some(a) || j != b));
     for j in before.into_iter().chain(after) {
         let q = &mut points[j];
         (q.1, q.2) = (scale(q.1, old.1, new.1), scale(q.2, old.2, new.2));
@@ -343,8 +361,8 @@ fn set_pair(
     // Both halves measure their neighbors from the point's place, so a point within SAME_T of the
     // outgoing half but not of that place is the point after the pair.
     if adjust {
-        adjust_adjoining(points, i, at, old_in, new_in, [true, false]);
-        adjust_adjoining(points, j, at, old_out, new_out, [false, true]);
+        adjust_adjoining(points, i, at, old_in, new_in, [true, false], None);
+        adjust_adjoining(points, j, at, old_out, new_out, [false, true], None);
     }
     points[i] = new_in;
     points[j] = new_out;
@@ -352,6 +370,13 @@ fn set_pair(
         points.remove(j);
     }
     Ok(i)
+}
+
+/// The seam pair of `prof` ([`WidthProfile::seam`]) on a stroke whose subpaths are all closed
+/// (`closed`), when its two points have the same widths: the two are one place, so they act as one
+/// point. → their widths.
+fn matched_seam(prof: &WidthProfile, closed: bool) -> Option<(f64, f64)> {
+    WidthProfile::matched_seam(&prof.points).filter(|_| closed)
 }
 
 fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -386,6 +411,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
     // history stay as they are.
     let mut pos = 0;
     super::overprint::edit_counted(s, "Width Point", |d| {
+        let closed = closed_stroke(d, stroke_owner(d, id));
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
         let half = st.width / 2.0;
@@ -394,6 +420,14 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "width factors must be finite"));
         }
         let mut prof = st.profile.take().unwrap_or_else(uniform);
+        let seam = matched_seam(&prof, closed);
+        let partner = |prof: &WidthProfile, i| {
+            seam.and_then(|_| prof.seam()).and_then(|(a, b)| match (i == a, i == b) {
+                (true, _) => Some(b),
+                (_, true) => Some(a),
+                _ => None,
+            })
+        };
         pos = match (point_index(p, &prof, C)?, out) {
             (None, Some(_)) => return Err(bad(C, "missing index")),
             (Some(i), Some((j, l, r))) => {
@@ -406,7 +440,8 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
             (Some(i), None) => {
                 let old = prof.points[i];
                 if adjust {
-                    adjust_adjoining(&mut prof.points, i, old.0, old, pt, [true, true]);
+                    let ends = seam.and_then(|_| prof.seam());
+                    adjust_adjoining(&mut prof.points, i, old.0, old, pt, [true, true], ends);
                 }
                 if (old.0 - t).abs() <= SAME_T {
                     // Widths only: it keeps its place (and its side of a discontinuous point).
@@ -422,11 +457,30 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
                 prof.points.retain(|q| (q.0 - t).abs() > SAME_T);
                 let i = place(&mut prof.points, pt, true);
                 if let Some((left, right)) = old {
-                    adjust_adjoining(&mut prof.points, i, pt.0, (t, left, right), pt, [true, true]);
+                    let ends = seam.and_then(|_| prof.seam());
+                    adjust_adjoining(&mut prof.points, i, pt.0, (t, left, right), pt, [true, true], ends);
                 }
                 i
             }
         };
+        if let Some(old) = seam {
+            let other = partner(&prof, pos);
+            let edited = prof.points[pos];
+            // Adjust the neighbor across the seam once, even if it adjoins both endpoints.
+            if adjust && let Some(other) = other {
+                let neighbor = |i: usize, partner: usize| {
+                    let at = prof.points[i].0;
+                    let far = |j: &usize| *j != partner && (prof.points[*j].0 - at).abs() > SAME_T;
+                    if i < partner { (i + 1..prof.points.len()).find(far) } else { (0..i).rev().find(far) }
+                };
+                if neighbor(pos, other) != neighbor(other, pos) {
+                    let at = prof.points[other].0;
+                    let ends = (pos.min(other), pos.max(other));
+                    adjust_adjoining(&mut prof.points, other, at, (at, old.0, old.1), edited, [other > pos, other < pos], Some(ends));
+                }
+            }
+            WidthProfile::rejoin_seam(&mut prof.points, old, other.map(|_| (edited.1, edited.2)));
+        }
         // Validate on edit_counted's copy: a failed adjoining adjustment must not change
         // the document, its dirty state or either side of its history.
         if prof.points.iter().any(|p| !p.1.is_finite() || !p.2.is_finite()) {
@@ -470,21 +524,47 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let mut indices = indices.ok_or_else(|| bad(C, "no such width point"))?;
     indices.sort_unstable();
     indices.dedup();
-    s.edit("Delete Width Point", |d, _| {
+    // When nothing changes (a seam point deleted that already has the stroke's weight), the document
+    // and its undo history stay as they are.
+    super::overprint::edit_counted(s, "Delete Width Point", |d| {
+        let closed = closed_stroke(d, stroke_owner(d, id));
         let st = stroke_mut(d, id)?;
+        let before = st.profile.clone();
         let fits = |pr: &&mut WidthProfile| indices.last().is_some_and(|i| *i < pr.points.len());
         let prof = st.profile.as_mut().filter(fits).ok_or_else(|| bad(C, "no such width point"))?;
+        // On a closed stroke a matched seam pair is one place: deleting either of its points gives
+        // both the stroke's own weight back.
+        let seam = prof.seam().filter(|_| matched_seam(prof, closed).is_some());
+        let resets = seam.is_some_and(|(a, b)| indices.iter().any(|i| *i == a || *i == b));
         for i in indices.iter().rev() {
-            prof.points.remove(*i);
+            if !seam.is_some_and(|(a, b)| *i == a || *i == b) {
+                prof.points.remove(*i);
+            }
+        }
+        // The seam pair is the first and the last point, before and after the others go.
+        if resets {
+            if let Some(q) = prof.points.first_mut() {
+                (q.1, q.2) = (1.0, 1.0);
+            }
+            if let Some(q) = prof.points.last_mut() {
+                (q.1, q.2) = (1.0, 1.0);
+            }
+        }
+        // Only the seam pair at the stroke's weight left: the stroke is uniform again, as when the
+        // last point goes.
+        if resets && prof.points.len() == 2 {
+            prof.points.clear();
         }
         if prof.points.is_empty() {
             st.profile = None;
         }
-        Ok(())
+        Ok(usize::from(st.profile != before))
     })?;
     ok()
 }
 
+/// Set or clear variable width on selected strokes, using the active or top stroke of selected
+/// type paths unless non-null object targets are given. Unchanged strokes record no undo step.
 fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.set";
     let profile = match p.get("points") {
@@ -505,6 +585,18 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(C, "points must be an array or null")),
     };
+    let type_paths = super::typepath::targets(s, p)?;
+    if !type_paths.is_empty() {
+        let _ = super::appearance::item_target(s, p, C)?;
+        let index = super::typepath::item(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Width Profile", |ap, _, _| {
+            if let Some(st) = ap.stroke_at_mut(index) {
+                st.profile = profile.clone();
+            }
+            Ok(())
+        })?;
+        return ok();
+    }
     let doc = &s.doc()?.doc;
     let mut ids: Vec<NodeId> = targets(s, p)?.into_iter().map(|id| stroke_owner(doc, id)).collect();
     ids.sort_unstable();
@@ -688,13 +780,13 @@ impl LiquifyStroke {
         }
     }
 
-    /// The paths the stroke changed (in document order) and their new geometry.
-    fn results(&self) -> Vec<(NodeId, PathData)> {
+    /// The paths the stroke changed (in document order) and what it made of them.
+    fn results(&self) -> Vec<(NodeId, Reshaped)> {
         let tail = self.dabs.tail();
-        let mut out: Vec<(usize, NodeId, PathData)> =
+        let mut out: Vec<(usize, NodeId, Reshaped)> =
             self.paths.iter().filter_map(|(i, ps)| Some((*i, self.targets.paths.get(*i)?.0, ps.finish(&self.dabs.dabs, tail, &self.prm)?))).collect();
         out.sort_by_key(|(i, ..)| *i);
-        out.into_iter().map(|(_, id, p)| (id, p)).collect()
+        out.into_iter().map(|(_, id, r)| (id, r)).collect()
     }
 
     /// The objects under the brush left as they are, and the status message about them.
@@ -737,7 +829,13 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let roots = match named_ids(p)? {
         Some(v) => v,
-        None => s.doc()?.selection.objects.clone(),
+        None => {
+            let st = s.doc()?;
+            let selected: Vec<NodeId> =
+                st.selection.objects.iter().copied().filter(|id| vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id)).collect();
+            // With nothing selected in isolation mode, every path in the isolated object.
+            if selected.is_empty() { st.isolation.into_iter().collect() } else { selected }
+        }
     };
     let base = s.doc()?.doc.clone();
     let mut key = p.clone();
@@ -758,12 +856,13 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = if results.is_empty() {
         vec![]
     } else {
-        s.edit(&format!("{} Tool", prm.kind.label()), |d, _| {
+        s.edit(&format!("{} Tool", prm.kind.label()), |d, sel| {
             let mut changed = vec![];
             for (id, new) in results {
                 let Some(n) = d.node_mut(id) else { continue };
                 if let NodeKind::Path { path, live, .. } = &mut n.kind {
-                    *path = new;
+                    sel.renumber_anchors(id, &new.to, &new.path);
+                    *path = new.path;
                     *live = None;
                     changed.push(id.0);
                 }

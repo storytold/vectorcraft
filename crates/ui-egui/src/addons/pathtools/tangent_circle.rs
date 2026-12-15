@@ -119,7 +119,7 @@ mod tests {
             app.session.active().unwrap().doc.layers[0].children().unwrap().len()
         }
 
-        fn last_bounds(app: &VectorcraftApp) -> vectorcraft_geom::Rect {
+        fn last_bounds(app: &VectorcraftApp) -> craft_geom::Rect {
             app.session.active().unwrap().doc.layers[0].children().unwrap().last().unwrap().geometric_bounds().unwrap()
         }
 

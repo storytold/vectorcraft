@@ -22,6 +22,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::{TypeRole, rgba_color};
+use craft_geom::{Affine, Rect as DRect};
 use egui::load::SizedTexture;
 use egui::{Ui, vec2};
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,6 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
-use vectorcraft_geom::{Affine, Rect as DRect};
 use vectorcraft_render::RenderOptions;
 
 use crate::VectorcraftApp;
@@ -434,8 +434,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use vectorcraft_engine::Session;
-    use vectorcraft_geom::Point;
 
     /// A half-transparent blue rectangle over type, and a green square apart.
     fn app() -> VectorcraftApp {

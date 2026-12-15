@@ -185,9 +185,8 @@ pub(crate) fn begin(d: &mut Document, sel: &mut Selection, id: NodeId) -> Result
     let layer = d.add_layer(Some(MASK_EDIT_LAYER));
     let parts = mask_parts(&art);
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        // Fresh ids: copies of a masked object share the ids inside their mask art.
-        let copy = d.reid(part);
+    for copy in d.reid_connector_parts(&parts) {
+        // Fresh IDs keep separate instances of mask art independent.
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
     // Copied type whose layout caches `reid` dropped has them again.
@@ -227,7 +226,7 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 /// also ends View Opacity Mask).
 pub(crate) fn show_editing(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     if layer.is_none() {
         st.mask_view = None;
@@ -310,7 +309,7 @@ mod tests {
         // Rendered: the object shows through the moved mask; the mask art itself isn't painted
         // (the ellipse pokes out of the object at x = 210).
         let doc = s.doc().unwrap().doc.clone();
-        let img = vectorcraft_render::Renderer::new().render(&doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+        let img = vectorcraft_render::Renderer::new().render(&doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
         assert!(img.pixel(100, 100)[3] > 200);
         assert_eq!(img.pixel(25, 100)[3], 0);
         assert_eq!(img.pixel(212, 170)[3], 0);

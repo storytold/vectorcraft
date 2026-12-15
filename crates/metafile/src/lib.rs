@@ -40,8 +40,8 @@ mod import;
 mod pict;
 mod scene;
 
+use craft_geom::Rect;
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
 /// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
@@ -138,14 +138,14 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
 #[derive(Clone, Debug)]
 pub enum Painted {
     Fill {
-        path: vectorcraft_geom::BezPath,
-        rule: vectorcraft_geom::FillRule,
+        path: craft_geom::BezPath,
+        rule: craft_geom::FillRule,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,
     },
     Stroke {
-        path: vectorcraft_geom::BezPath,
+        path: craft_geom::BezPath,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,

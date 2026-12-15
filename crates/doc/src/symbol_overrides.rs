@@ -43,7 +43,7 @@ impl SymbolOverride {
     }
 
     /// Put this override's changes on object `n`.
-    fn apply(&self, n: &mut Node) {
+    fn apply(&self, n: &mut Node, plate_stroke: Option<&Paint>) {
         if let NodeKind::Text(t) = &mut n.kind {
             for r in &mut t.runs {
                 if let Some(p) = &self.fill {
@@ -71,6 +71,9 @@ impl SymbolOverride {
                     s.width = 1.0;
                 }
                 n.appearance.set_stroke(p.clone());
+                if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
+                    stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                }
             }
         }
         if let Some(o) = self.opacity.filter(|o| o.is_finite()) {
@@ -137,9 +140,13 @@ fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
 
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
-    for o in overrides.iter().filter(|o| o.path.len() <= MAX_PATH_DEPTH) {
+    apply_with_plate_strokes(art, overrides, &[]);
+}
+
+fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
+    for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
-            o.apply(n);
+            o.apply(n, plate_strokes.get(i).and_then(Option::as_ref));
         }
     }
 }
@@ -147,34 +154,112 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 /// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
-    apply(&mut a, &inst.extras().symbol_overrides);
+    let extras = inst.extras();
+    apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
     a
+}
+
+thread_local! {
+    static TRACK_INKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Retain the source inks of generated paints during `run`, including stains, mesh patches,
+/// brush colorization and geometry baking. Attribution travels with each appearance paint, is not saved,
+/// and does not change its color or swatch link. Nested scopes and unwinding restore the caller.
+pub fn with_source_inks<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACK_INKS.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(TRACK_INKS.with(|slot| slot.replace(true)));
+    run()
+}
+
+/// Allocate attribution only in an export diagnostic scope. Generated copies can share it.
+pub fn source_inks(make: impl FnOnce() -> Vec<(Color, Option<String>)>) -> crate::PaintSources {
+    TRACK_INKS.with(std::cell::Cell::get).then(|| Arc::new(make()))
+}
+
+/// Sources for a solid paint while export diagnostics are active, retaining any earlier
+/// attribution. Non-solid paints and ordinary drawing need no additional allocation.
+pub fn paint_sources(paint: &Paint, sources: &crate::PaintSources) -> crate::PaintSources {
+    if sources.is_some() {
+        return sources.clone();
+    }
+    if TRACK_INKS.with(std::cell::Cell::get)
+        && let Paint::Solid { color, swatch, .. } = paint
+    {
+        return Some(Arc::new(vec![(*color, swatch.clone())]));
+    }
+    None
+}
+
+fn mixed_sources(
+    source: &Paint,
+    sources: &crate::PaintSources,
+    stain: &Paint,
+    stain_sources: &crate::PaintSources,
+    amount: f32,
+) -> crate::PaintSources {
+    if !TRACK_INKS.with(std::cell::Cell::get) {
+        return None;
+    }
+    let inks = |paint: &Paint, sources: &crate::PaintSources| {
+        sources.as_deref().cloned().unwrap_or_else(|| match paint {
+            Paint::Solid { color, swatch, .. } => vec![(*color, swatch.clone())],
+            _ => Vec::new(),
+        })
+    };
+    let mut result = inks(stain, stain_sources);
+    if amount < 1.0 {
+        result.extend(inks(source, sources));
+    }
+    Some(Arc::new(result))
 }
 
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None);
+}
+
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<Color>) {
+    let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
-    for it in &mut n.appearance.items {
-        let p = match it {
-            AppearanceItem::Fill(f) => &mut f.paint,
-            AppearanceItem::Stroke(s) => &mut s.paint,
-        };
+    let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
         if let Paint::Solid { color: c, .. } = p {
-            *p = Paint::solid(c.lerp(color, amount));
+            let mixed = Paint::solid(c.lerp(&color, amount));
+            *sources = mixed_sources(p, sources, stain, stain_sources, amount);
+            *p = mixed;
+        }
+    };
+    let mix_plate = |p: &mut Paint| {
+        if let Some(stain) = plate_stain
+            && let Some(color) = p.color()
+        {
+            *p = Paint::solid(color.lerp(&stain, amount));
+        }
+    };
+    for it in &mut n.appearance.items {
+        match it {
+            AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
+            AppearanceItem::Stroke(s) => {
+                s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
+                mix(&mut s.paint, &mut s.source_inks);
+            }
         }
     }
+    n.extras_if_any().and_then(|extras| extras.plate_stain.as_deref_mut()).into_iter().for_each(mix_plate);
     if let NodeKind::Text(t) = &mut n.kind {
         for r in &mut t.runs {
-            for p in [&mut r.style.fill, &mut r.style.stroke] {
-                if let Paint::Solid { color: c, .. } = p {
-                    *p = Paint::solid(c.lerp(color, amount));
-                }
-            }
+            mix(&mut r.style.fill, &mut r.style.fill_source_inks);
+            mix(&mut r.style.stroke, &mut r.style.stroke_source_inks);
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            tint_node(Arc::make_mut(c), color, amount);
+            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain);
         }
     }
 }
@@ -191,8 +276,11 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
-    if let Some((c, amount)) = stain(inst) {
-        tint_node(&mut a, &c, amount);
+    if let Some((stain, amount)) = stain(inst)
+        && let Some(fill) = inst.appearance.fill()
+    {
+        let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
     }
     a
 }
@@ -206,7 +294,32 @@ pub fn retain_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
 mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
+
+    #[test]
+    fn enclosing_stain_updates_nested_brush_plate_stain() {
+        let stain = |id, paint, retained, opacity| {
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Brush".into(), xf: craft_geom::Affine::IDENTITY });
+            n.appearance.set_fill(Paint::solid(paint));
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n.extras_mut().plate_stain = Some(Box::new(Paint::solid(retained)));
+            n
+        };
+        let inner = stain(2, Color::WHITE, Color::BLACK, 1.0);
+        let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::WHITE), 1.0);
+        stroke.brush = Some("Pen".into());
+        stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        let mut path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        path.appearance.items.push(AppearanceItem::Stroke(stroke));
+
+        for (opacity, expected) in [(1.0, Color::WHITE), (0.0, Color::BLACK)] {
+            let outer = stain(1, Color::WHITE, Color::WHITE, opacity);
+            let nested = instance_art(&inner, &outer);
+            let art = instance_art(&path, &nested);
+            assert_eq!(art.appearance.stroke().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
+        }
+        assert_eq!(inner.extras().plate_stain.as_deref(), Some(&Paint::solid(Color::BLACK)));
+    }
 
     fn square(id: u64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
@@ -215,6 +328,29 @@ mod tests {
     fn art() -> Node {
         let inner = Node::group(NodeId(3), vec![square(4), square(5)]);
         Node::group(NodeId(1), vec![square(2), Arc::new(inner)])
+    }
+
+    #[test]
+    fn stain_sources_follow_paints_without_changing_or_serializing_them() {
+        let mut inst = (*square(90)).clone();
+        inst.appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb8(0, 0, 255));
+        inst.appearance.fill_mut().unwrap().opacity = 0.5;
+        let mut leaf = (*square(91)).clone();
+        leaf.appearance.fill_mut().unwrap().paint = Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0));
+        let ordinary = instance_art(&leaf, &inst);
+        assert!(ordinary.appearance.fill().unwrap().source_inks.is_none());
+        let tracked = with_source_inks(|| {
+            let nested = with_source_inks(|| instance_art(&leaf, &inst));
+            assert!(nested.appearance.fill().unwrap().source_inks.is_some());
+            instance_art(&leaf, &inst)
+        });
+        assert!(tracked.appearance.fill().unwrap().source_inks.as_ref().unwrap().iter().any(|(c, _)| matches!(c, Color::Cmyk { .. })));
+        assert_eq!(tracked.appearance.fill_paint(), ordinary.appearance.fill_paint());
+        assert_eq!(serde_json::to_value(&*tracked.appearance).unwrap(), serde_json::to_value(&*ordinary.appearance).unwrap());
+        assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
+        let failed = std::panic::catch_unwind(|| with_source_inks(|| panic!("end export")));
+        assert!(failed.is_err());
+        assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
     }
 
     #[test]
@@ -249,7 +385,7 @@ mod tests {
     fn a_stroke_on_type_without_a_weight_gets_one_point() {
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         let style = crate::CharStyle { stroke: Paint::None, stroke_width: 0.0, ..crate::CharStyle::default() };
-        let text = Node::new(NodeId(2), NodeKind::Text(Box::new(crate::TextObject::point(vectorcraft_geom::Point::ZERO, "Hi", style))));
+        let text = Node::new(NodeId(2), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::ZERO, "Hi", style))));
         let mut a = Node::group(NodeId(1), vec![Arc::new(text)]);
         apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
         let Some(NodeKind::Text(t)) = part(&a, &[0]).map(|n| &n.kind) else { panic!("type") };

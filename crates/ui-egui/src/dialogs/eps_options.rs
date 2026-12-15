@@ -40,7 +40,8 @@ const FIXED: [&str; 2] = ["preserveAlpha", "preserveOverprints"];
 const FIXED_REASON: &str = "EPS has no alpha transparency, and Overprints sets whether overprints are kept.";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 7] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly"];
+const PER_EXPORT: [&str; 9] =
+    ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "editableEps", io::EXPORT_SELECTION];
 
 /// The options a first EPS Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
@@ -52,6 +53,7 @@ fn defaults() -> Map<String, Value> {
         ("overprints", json!(Overprint::default().id())),
         ("flattenerPreset", json!(medium)),
         ("includeLinkedFiles", json!(false)),
+        ("editableEps", json!(false)),
         ("thumbnails", json!(true)),
         ("cmykPostScript", json!(true)),
         ("compatibleGradients", json!(false)),
@@ -101,6 +103,8 @@ fn rows(presets: &Arc<[(String, String)]>) -> Vec<Param> {
                     .disabled_text(tl!("Type is written as glyph outlines, which need no fonts.")),
             ),
         Param::section(tl!("Options")),
+        check_param("editableEps", tl!("Editable EPS"))
+            .tooltip(TooltipSpec::new(tl!("Include an editing copy for other applications. Requires one artboard and the whole document."))),
         check_param("includeLinkedFiles", tl!("Include Linked Files")),
         check_param("thumbnails", tl!("Include Document Thumbnails")),
         check_param("cmykPostScript", tl!("Include CMYK PostScript in RGB Files")),
@@ -122,6 +126,17 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) {
 
 /// [`open`] for Export Selection when `selection` is set: the options then write the selected art alone.
 pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
+    // Export Selection's flag in `params` says what the options write: it is no option. A flag
+    // that is not true or false stays, for the export to refuse.
+    let mut params = params.clone();
+    let asked = params.get(io::EXPORT_SELECTION).and_then(Value::as_bool);
+    if asked.is_some()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.remove(io::EXPORT_SELECTION);
+    }
+    let selection = selection || asked == Some(true);
+    let params = &params;
     let mut fields = defaults();
     for given in [&app.ui.eps_options, params] {
         if let Some(o) = given.as_object() {

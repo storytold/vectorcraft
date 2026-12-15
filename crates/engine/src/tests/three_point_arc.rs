@@ -1,9 +1,9 @@
 //! `shape.threePointArc`: an open circular arc between two ends, through a third point or
 //! leaving an end toward it, and the Three-Point Arc tool's clicks that run it.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -83,14 +83,14 @@ fn the_arc_toward_a_point_has_that_tangent_at_its_end() {
     let n = node(&s, id_of(&out));
     let first = n.path_data().unwrap().subpaths[0].anchors[0];
     let d = (first.h_out - first.p).normalize();
-    assert!((d.dot(vectorcraft_geom::Vec2::new(1.0, -1.0).normalize()) - 1.0).abs() < 1e-12, "{d:?}");
+    assert!((d.dot(craft_geom::Vec2::new(1.0, -1.0).normalize()) - 1.0).abs() < 1e-12, "{d:?}");
     // A quarter turn's tangent: the center is at (40, 40) and the radius √3200.
     assert!((out["radius"].as_f64().unwrap() - 3200f64.sqrt()).abs() < 1e-9, "{out}");
     let out = s.execute(C, &json!({"start": [0, 0], "end": [80, 0], "toward": [50, -30], "at": "end"})).unwrap();
     let n = node(&s, id_of(&out));
     let last = *n.path_data().unwrap().subpaths[0].anchors.last().unwrap();
     let d = (last.p - last.h_in).normalize();
-    assert!((d.dot(vectorcraft_geom::Vec2::new(1.0, 1.0).normalize()) - 1.0).abs() < 1e-12, "{d:?}");
+    assert!((d.dot(craft_geom::Vec2::new(1.0, 1.0).normalize()) - 1.0).abs() < 1e-12, "{d:?}");
     // The direction from the start and from the end mirror each other.
     assert!((out["cx"].as_f64().unwrap() - 40.0).abs() < 1e-9 && (out["cy"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{out}");
 }

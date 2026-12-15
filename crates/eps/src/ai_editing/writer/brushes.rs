@@ -14,10 +14,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, SubPath};
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Calligraphic, Colorization, Direction, Scatter, Variation};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, PathData, SubPath};
 
 use super::{Writer, Xy};
 use crate::ai_ops;
@@ -466,7 +466,7 @@ impl Writer<'_> {
         let frame = art
             .geometric_bounds()
             .filter(|b| b.width() > 0.0 && b.height() > 0.0)
-            .and_then(|b| vectorcraft_geom::shapes::rectangle(b).subpaths.first().cloned());
+            .and_then(|b| craft_geom::shapes::rectangle(b).subpaths.first().cloned());
         match frame {
             Some(frame) if self.take_objects(2) => {
                 self.line("u\n0 XR");

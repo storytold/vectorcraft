@@ -1,11 +1,11 @@
 //! Translate VectorCraft's drawing operations to the shared metafile writers (EMF, WMF) and to
 //! the PICT writer.
+use craft_geom::{FillRule, Rect};
 use craft_metafile::{
     Cap, Join,
     write::{self, Dash, Op, Pen},
 };
 use vectorcraft_doc::{LineCap, LineJoin};
-use vectorcraft_geom::{FillRule, Rect};
 
 use crate::{Kind, scene};
 

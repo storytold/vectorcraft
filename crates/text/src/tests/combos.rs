@@ -4,9 +4,9 @@
 //! one doesn't undo or skip another (as vertical alignment once left inline art behind).
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::Shape;
 use vectorcraft_doc::{AreaFit, CharStyle, Composer, InlineArt, Justify, TextKind, TextRun, VerticalAlign};
-use vectorcraft_geom::PathData;
 
 const COPY: &str = "Typography is the craft of arranging type to make written language legible, readable and appealing when displayed. \
 The arrangement of type involves selecting typefaces, point sizes, line lengths, line spacing and letter spacing.";

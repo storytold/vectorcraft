@@ -1,8 +1,8 @@
 //! Object › Objects on Path (#2545): objects attached to a path, spread along it and turned to
 //! follow it, kept there while the path is edited. Driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::tests_clip::{id_of, select};
 use crate::*;
@@ -326,7 +326,7 @@ fn the_group_saves_and_reopens_live_and_exports_as_plain_art() {
         let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
         let mut o = Session::new();
         o.execute("document.open", &json!({"name": format!("objects.{format}"), "dataBase64": data})).unwrap();
-        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
         let c = bounds(&s, middle).center();
         assert!(r.pixel(c.x as u32, c.y as u32 - 4)[3] > 128, "{format}: the square is drawn where it is attached");
         assert!(r.pixel(130, 10)[3] < 10, "{format}: not where it was drawn");

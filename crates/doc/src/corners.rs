@@ -5,13 +5,15 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use vectorcraft_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
-use vectorcraft_geom::kurbo::ParamCurveNearest;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, SubPath};
+use craft_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
+use craft_geom::kurbo::ParamCurveNearest;
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, SubPath};
 
 use crate::node::{LiveShape, Node, NodeKind};
 use crate::selection::AnchorRef;
+
+mod recover;
 
 /// Stored corner radii as document lengths for cutting and display (fractions when `relative`).
 pub fn resolve_stored_radii(base: &PathData, stored: &[f64], relative: bool) -> Vec<f64> {
@@ -116,6 +118,10 @@ impl<'a> LiveCorners<'a> {
             }
             Some(LiveShape::Ellipse { .. } | LiveShape::Line { .. }) => return None,
         };
+        Some(Self::from_outline(base, xf, stored, kinds, relative))
+    }
+
+    fn from_outline(base: Cow<'a, PathData>, xf: Affine, stored: Vec<f64>, kinds: Vec<CornerKind>, relative: bool) -> Self {
         let radii = resolve_stored_radii(&base, &stored, relative);
         let sources = if radii.iter().any(|r| *r > 0.0) {
             cut_corners(&base, &radii, &kinds).1
@@ -131,13 +137,30 @@ impl<'a> LiveCorners<'a> {
         };
         let corners = path_corners(&base);
         let drawn = fitted_radii(&corners, &radii);
-        Some(Self { corners, base, xf, radii: stored, drawn, kinds, relative, sources })
+        Self { corners, base, xf, radii: stored, drawn, kinds, relative, sources }
     }
 
     /// The Live Corners of a path object.
     pub fn of(node: &'a Node) -> Option<Self> {
         let NodeKind::Path { path, live, .. } = &node.kind else { return None };
         Self::new(path, live.as_deref())
+    }
+
+    /// The corners shown by Direct Selection, including circular corners of an expanded path.
+    pub fn for_widgets(node: &'a Node) -> Option<Self> {
+        let NodeKind::Path { path, live, .. } = &node.kind else { return None };
+        if live.is_none()
+            && let Some((base, radii)) = recover::recover_rounds(path)
+        {
+            return Some(Self::from_outline(Cow::Owned(base), Affine::IDENTITY, radii, Vec::new(), false));
+        }
+        Self::new(path, live.as_deref())
+    }
+
+    /// A live outline for circular corners recovered from a plain, expanded path.
+    pub fn recover_shape(path: &PathData) -> Option<LiveShape> {
+        let (base, radii) = recover::recover_rounds(path)?;
+        Some(LiveShape::Path { base, radii, kinds: Vec::new(), radii_relative: false })
     }
 
     /// The corner at anchor `index` of `base`.
@@ -558,7 +581,7 @@ pub fn remove_corner_anchors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::{Point, SubPath};
+    use craft_geom::{Point, SubPath};
 
     fn set(v: &[usize]) -> BTreeSet<usize> {
         v.iter().copied().collect()

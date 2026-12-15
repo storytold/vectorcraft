@@ -1,6 +1,7 @@
 //! Perspective Grid definition, presets and view options (`perspective.grid.get` / `define`,
 //! `perspective.presets.*`, View → Perspective Grid toggles, the grid widgets).
 
+use craft_geom::Shape as _;
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
 
@@ -270,14 +271,14 @@ fn presets_import_refuses_replace_given_as_text() {
         refuses_non_boolean(&mut s, "perspective.presets.import", &json!({"data": text, "replace": v}), "replace");
         assert_eq!(s.prefs.perspective_presets, before, "{v}");
     }
-    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": null}))["imported"], json!(["Street 2"]));
+    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text}))["imported"], json!(["Street 2"]));
     assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": true}))["imported"], json!(["Street"]));
     assert_eq!(s.prefs.perspective_presets.len(), 2);
 }
 
 // ---------- M8.10: view options ----------
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
@@ -557,8 +558,8 @@ use vectorcraft_tools::{Mods, ScreenFrame, ToolKey};
 fn screen() -> ScreenFrame {
     ScreenFrame {
         origin: Point::new(100.0, 50.0),
-        right: vectorcraft_geom::Vec2::new(0.5, 0.0),
-        down: vectorcraft_geom::Vec2::new(0.0, 0.5),
+        right: craft_geom::Vec2::new(0.5, 0.0),
+        down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
     }
 }
@@ -624,6 +625,44 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
 }
 
 #[test]
+fn direct_selection_leaves_a_mesh_point_under_the_plane_widget_unmarked() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    let panned = ViewInfo { screen: Some(ScreenFrame { origin: Point::new(0.0, 50.0), ..screen() }), ..view };
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    let rect = run(&mut s, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": 100, "height": 80}));
+    run(&mut s, "object.mesh.create", json!({"ids": [rect["id"]], "rows": 1, "cols": 1}));
+    s.select_tool("directSelection", view).unwrap();
+    let marked = |s: &mut Session, view| {
+        s.overlays(view).iter().any(|o| {
+            let Overlay::Path { path, .. } = o else { return false };
+            // The widget's face outline shares this center, so look for the curved ring.
+            near(path.bounding_box().center().distance(p), 0.0) && path.elements().iter().any(|el| matches!(el, craft_geom::PathEl::CurveTo(..)))
+        })
+    };
+
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    assert!(!marked(&mut s, view), "the visible widget takes priority over the mesh point");
+    assert!(!marked(&mut s, panned), "panning under the resting pointer keeps the point unmarked");
+    run(&mut s, "perspective.widget.options", json!({"show": false}));
+    assert!(marked(&mut s, view), "hiding the widget lets the resting pointer mark the mesh point");
+    assert!(!marked(&mut s, panned), "panning clears a visible mark");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), panned).unwrap();
+    assert!(marked(&mut s, panned), "a move over the point in the panned view marks it again");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    run(&mut s, "perspective.widget.options", json!({"show": true}));
+    assert!(!marked(&mut s, view), "showing the widget hides the mark under the resting pointer");
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    assert!(marked(&mut s, view), "hiding the grid also hides the widget and lets the point be marked");
+    run(&mut s, "perspective.grid.show", json!({"visible": true}));
+    assert!(!marked(&mut s, view), "showing the grid brings back the widget and hides the mark");
+
+    click(&mut s, p, view);
+    assert_eq!(grid(&s).plane, Plane::Right);
+}
+
+#[test]
 fn digit_keys_pick_the_plane_while_the_grid_shows() {
     let mut s = session();
     let view = ViewInfo::default();
@@ -646,7 +685,7 @@ fn ground_level_points_move_the_whole_grid() {
     // The left ground-level point sits 24 px from the origin along the left wall's ground line.
     let towards = g.to_page(Plane::Left, Point::new(g.cell, 0.0)).unwrap();
     let gl = o + (towards - o).normalize() * 24.0;
-    drag(&mut s, "perspectiveGrid", gl, gl + vectorcraft_geom::Vec2::new(30.0, -20.0));
+    drag(&mut s, "perspectiveGrid", gl, gl + craft_geom::Vec2::new(30.0, -20.0));
     let n = grid(&s);
     let moved = [n.origin[0] - o.x, n.origin[1] - o.y, n.horizon - g.horizon, n.vp_left - g.vp_left, n.vp_right - g.vp_right];
     for (got, want) in moved.into_iter().zip([30.0, -20.0, -20.0, 30.0, 30.0]) {
@@ -655,7 +694,7 @@ fn ground_level_points_move_the_whole_grid() {
     assert_eq!((n.cell, n.viewing_angle()), (g.cell, g.viewing_angle()), "the same grid, elsewhere");
     // Shift keeps it on one axis.
     s.execute("edit.undo", &json!({})).unwrap();
-    gesture_mods(&mut s, gl, gl + vectorcraft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
+    gesture_mods(&mut s, gl, gl + craft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
     let n = grid(&s);
     assert!(near(n.origin[0], o.x + 30.0) && n.origin[1] == o.y && n.horizon == g.horizon);
 }

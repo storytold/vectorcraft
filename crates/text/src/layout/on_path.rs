@@ -794,7 +794,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
 #[cfg(test)]
 mod tests {
     use super::{Affine, ArcPath, BezPath, GlyphBend, PathEl, Point, bend_outline, longest_start_tried};
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     /// A glyph-sized rectangle in pen space, `w` wide and `h` tall, standing on the baseline.
     fn block(w: f64, h: f64) -> BezPath {

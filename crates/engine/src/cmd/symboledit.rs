@@ -14,10 +14,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration};
-use vectorcraft_geom::{Affine, Point};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
@@ -180,8 +180,7 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let mut copy = d.reid(part);
+    for mut copy in d.reid_connector_parts(&parts) {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
@@ -210,11 +209,13 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // Not after edits that were undone (their redo steps hold the editing layer), nor after a save
     // (taking the entering step back would undo what the save changed). The last step is the
     // entering step only when it starts from the document entering started from: a batch step
-    // that entered after other edits starts from before them.
+    // that entered after other edits starts from before them. Palette identity edits joined to
+    // that step must stay even when the symbol's art did not change.
     if unchanged
         && !saved_here
         && st.history.redo.is_empty()
         && let Some(entry) = st.history.undo.last()
+        && entry.swatch_edits.is_empty()
         && before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
         && let Some(entry) = st.history.undo.pop()
     {
@@ -242,6 +243,8 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     leave_editing(s, &se)?;
+    let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     Ok(json!({ "name": se.symbol }))
 }
 
@@ -268,7 +271,7 @@ pub(crate) struct Return {
 /// Isolate the editing layer `layer` and draw into it.
 fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = Some(layer);
+    st.choose_isolation(Some(layer));
     st.active_layer = Some(layer);
     st.revision += 1;
     Ok(())

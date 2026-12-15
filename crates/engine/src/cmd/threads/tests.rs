@@ -383,7 +383,7 @@ fn threads(s: &Session) -> Vec<Vec<u64>> {
 }
 
 /// Bounds of area type `id`'s frame on the page.
-fn frame_box(s: &Session, id: u64) -> vectorcraft_geom::Rect {
+fn frame_box(s: &Session, id: u64) -> craft_geom::Rect {
     let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(id)) else { panic!("not area type") };
     let TextKind::Area { frame } = &t.kind else { panic!("not area type") };
     t.xf.transform_rect_bbox(frame.bounds().unwrap())
@@ -404,9 +404,9 @@ fn add_threads_into_a_path_a_frame_at_a_point_and_a_rectangle() {
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind, NodeKind::Path { .. }), "undo gives the path back");
 
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200]})).unwrap());
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
     let d = new_id(s.execute("text.thread.add", &json!({"from": c, "rect": [10, 100, 300, 150]})).unwrap());
-    assert_eq!(frame_box(&s, d), vectorcraft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
+    assert_eq!(frame_box(&s, d), craft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
     assert_eq!(threads(&s), [[a, c, d]], "each new frame comes after the one it was threaded from");
     assert_eq!(format!("{}{}{}", text(&s, a), text(&s, c), text(&s, d)), TEXT.repeat(4));
     assert!(!text(&s, d).is_empty());
@@ -426,7 +426,7 @@ fn add_before_threads_the_story_from_the_new_frame_into_the_clicked_one() {
     let (mut s, a, b) = setup();
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200], "before": true})).unwrap());
     assert_eq!(threads(&s), [[c, a]]);
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
     assert!(TEXT.repeat(4).starts_with(&text(&s, c)) && !text(&s, c).is_empty(), "the story starts in the new frame: {:?}", text(&s, c));
     assert_eq!(format!("{}{}", text(&s, c), text(&s, a)), TEXT.repeat(4));
     assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a), NodeId(c)]);
@@ -836,27 +836,101 @@ fn type_that_expand_appearance_keeps_takes_its_frames_place() {
     }
 }
 
+/// A last frame whose ruby base crosses the visible boundary. Install it without reflowing,
+/// as the last frame keeps all overflow even when a ruby base does not fit.
+fn overflowing_frames_with_ruby(ruby: bool) -> (Session, [u64; 3]) {
+    let (mut s, frames) = three_frames(&TEXT.repeat(12), 100.0);
+    if ruby {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(frames[2])).map(|n| &mut n.kind) else { panic!("not area type") };
+        let len = t.plain_text().len();
+        t.ruby = vec![
+            vectorcraft_doc::RubySpan::new(0, 1, "shown"),
+            vectorcraft_doc::RubySpan::new(1, len - 1, "crossing"),
+            vectorcraft_doc::RubySpan::new(len - 1, len, "hidden"),
+        ];
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let end = laid.lines.last().unwrap().end;
+        assert!(1 < end && end < len - 1, "the ruby base crosses the rendered boundary");
+    }
+    (s, frames)
+}
+
+#[test]
+fn copied_last_frame_keeps_the_text_it_renders_across_a_ruby_base() {
+    let (s, [_, _, c]) = overflowing_frames_with_ruby(true);
+    let d = &s.doc().unwrap().doc;
+    let from = text_of(d, NodeId(c)).unwrap();
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), from);
+    let end = laid.lines.last().unwrap().end;
+    let mut cut = end;
+    let plain = from.plain_text();
+    while plain.as_bytes().get(cut) == Some(&b' ') {
+        cut += 1;
+    }
+    if plain.as_bytes().get(cut) == Some(&b'\n') {
+        cut += 1;
+    }
+    let mut art = d.node(NodeId(c)).unwrap().clone();
+    keep_shown_text(d, &mut art);
+    let NodeKind::Text(t) = &art.kind else { panic!("not area type") };
+    assert_eq!(t.plain_text(), plain[..cut], "copy includes every rendered base character");
+    assert_eq!(t.ruby, [from.ruby[0].clone(), vectorcraft_doc::RubySpan { end: cut, ..from.ruby[1].clone() }]);
+    assert_eq!(vectorcraft_text::edit::copy_range(from, 0, cut).ruby, [from.ruby[0].clone()], "selections still require the whole base");
+    let copied = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(copied.ruby.len(), laid.ruby.len(), "shown readings survive extraction");
+    for (a, b) in copied.ruby.iter().zip(&laid.ruby) {
+        assert_eq!(a.outline, b.outline, "shown reading geometry stays intact");
+    }
+    assert_eq!(text(&s, c), plain, "copy leaves the story intact");
+
+    let (mut s, [_, _, c]) = three_frames(&TEXT.repeat(12), 1.0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(c)).map(|n| &mut n.kind) else { panic!("not area type") };
+    for run in &mut t.runs {
+        run.style.size *= 2.0;
+    }
+    let style = t.first_style();
+    assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.is_empty(), "no line fits");
+    let mut art = d.node(NodeId(c)).unwrap().clone();
+    keep_shown_text(d, &mut art);
+    let NodeKind::Text(t) = &art.kind else { panic!("not area type") };
+    assert!(t.plain_text().is_empty(), "no hidden base characters go into the copy");
+    assert_eq!(t.first_style(), style, "an empty copy keeps its insertion style");
+}
+
 /// The text that does not fit a thread's last frame, which its outlines do not draw, stays in
 /// the story: when the last frame is outlined, the frame before it takes that text after its
 /// own.
 #[test]
 fn outlining_the_last_frame_keeps_the_text_it_has_no_room_for() {
-    let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(12), 100.0);
-    let shown = [a, b, c].map(|id| text(&s, id));
-    let laid = {
-        let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(c)) else { panic!("not area type") };
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
-    };
-    assert!(laid.overflow, "the last frame has more text than it shows");
-    let end = laid.lines.last().map_or(0, |l| l.end);
-    let hidden = shown[2][end..].trim_start_matches(' ');
-    s.execute("select.set", &json!({"ids": [c]})).unwrap();
-    s.execute("type.createOutlines", &json!({})).unwrap();
-    assert_eq!(text(&s, a), shown[0]);
-    assert_eq!(text(&s, b), format!("{}{hidden}", shown[1]), "the frame before it keeps its text and takes the rest");
-    assert_eq!(threads(&s), [[a, b]]);
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!([a, b, c].map(|id| text(&s, id)), shown);
+    for ruby in [false, true] {
+        let (mut s, [a, b, c]) = overflowing_frames_with_ruby(ruby);
+        let shown = [a, b, c].map(|id| text(&s, id));
+        let laid = {
+            let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(c)) else { panic!("not area type") };
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+        };
+        assert!(laid.overflow, "the last frame has more text than it shows");
+        let end = laid.lines.last().map_or(0, |l| l.end);
+        let hidden = shown[2][end..].trim_start_matches(' ');
+        let before_ruby = text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().ruby.clone();
+        s.execute("select.set", &json!({"ids": [c]})).unwrap();
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        assert_eq!(text(&s, a), shown[0]);
+        assert_eq!(text(&s, b), format!("{}{hidden}", shown[1]), "the frame before it keeps its text and takes the rest");
+        assert_eq!(threads(&s), [[a, b]]);
+        if ruby {
+            let d = &s.doc().unwrap().doc;
+            let kept = vectorcraft_text::thread::story_ruby(&[text_of(d, NodeId(a)).unwrap(), text_of(d, NodeId(b)).unwrap()]);
+            assert_eq!(kept.len(), 1, "only wholly hidden ruby returns to the story");
+            assert_eq!(kept[0].text, "hidden");
+            assert_eq!(kept[0].end, text(&s, a).len() + text(&s, b).len(), "hidden ruby is rebased to the surviving text");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!([a, b, c].map(|id| text(&s, id)), shown);
+        assert_eq!(text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().ruby, before_ruby, "undo restores all readings");
+    }
 }
 
 /// Object › Rasterize on frames of threaded text takes them out of their thread with the text

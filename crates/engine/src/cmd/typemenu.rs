@@ -2,13 +2,15 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use super::object::choice;
+use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
@@ -113,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
             has_selection,
             insert_char
         ),
@@ -766,7 +768,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let mut grown = start;
     for l in &laid.lines {
         for y in [l.baseline - l.ascent, l.baseline + l.descent] {
-            grown = grown.union_pt(laid.line_xf * vectorcraft_geom::Point::new(l.x0, y));
+            grown = grown.union_pt(laid.line_xf * craft_geom::Point::new(l.x0, y));
         }
     }
     // Only the depth grows (for vertical type, the columns run on to the left), with a hundredth
@@ -907,7 +909,7 @@ fn has_closed_path_type(s: &Session) -> std::result::Result<(), String> {
 fn centered_brackets(t: &TextObject, bottom: bool) -> Option<(f64, Option<f64>)> {
     let TextKind::OnPath { path, end, .. } = &t.kind else { return None };
     let (from, to) = t.kind.path_span()?;
-    let arc = vectorcraft_geom::ArcPath::new(path);
+    let arc = craft_geom::ArcPath::new(path);
     if arc.is_empty() {
         return None;
     }
@@ -1050,8 +1052,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
-    let start = match p.get("start") {
-        None | Some(Value::Null) => None,
+    let start = match crate::cmd::given(p, "start") {
+        None => None,
         Some(v) => Some(
             v.as_f64()
                 .filter(|x| x.is_finite())
@@ -1059,7 +1061,7 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
         ),
     };
-    let start_on = |path: &vectorcraft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
+    let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
     let end = p.get("end").map(|_| fraction("end")).transpose()?;
     let flip = switch_or(p, "flip", false, C)?;
@@ -1071,8 +1073,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => Some(vectorcraft_doc::PathAlign::parse(a).ok_or_else(|| bad(C, format!("unknown alignToPath `{a}`")))?),
         None => None,
     };
-    let spacing = match p.get("spacing") {
-        None | Some(Value::Null) => None,
+    let spacing = match crate::cmd::given(p, "spacing") {
+        None => None,
         Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
     };
     // Without a flip, when every object already has every value given, the document and its undo
@@ -1314,7 +1316,7 @@ fn has_preset_type(s: &Session) -> std::result::Result<(), String> {
 /// the start bracket the text starts at. Circle: a circle `w` across, run clockwise from its
 /// bottom; Arch and Bow: a 120° arc of a circle whose chord is `w`, bulging up or down, run from
 /// left to right.
-fn preset_path(preset: &str, c: vectorcraft_geom::Point, w: f64) -> (vectorcraft_geom::PathData, f64) {
+fn preset_path(preset: &str, c: craft_geom::Point, w: f64) -> (craft_geom::PathData, f64) {
     let h = w / 2.0;
     if preset == "circle" {
         // `shapes::ellipse` runs clockwise on screen from its left: its bottom is 3/4 of the way.
@@ -1354,7 +1356,7 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
         .flatten()
         .or_else(|| preset_shape(t, preset, Affine::IDENTITY).map(|s| (s, Affine::IDENTITY)))
         .unwrap_or_else(|| {
-            let (path, start) = preset_path(preset, vectorcraft_geom::Point::ZERO, 48.0);
+            let (path, start) = preset_path(preset, craft_geom::Point::ZERO, 48.0);
             ((path, start, 48.0), Affine::IDENTITY)
         });
     let mut out = t.clone();
@@ -1379,21 +1381,21 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
 /// The path of `preset` for `t` made upright through transform `xf` (see [`with_preset`]), in the
 /// text's space, with its start bracket and its width on the page; None when the path isn't
 /// finite.
-fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(vectorcraft_geom::PathData, f64, f64)> {
+fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(craft_geom::PathData, f64, f64)> {
     // How long `(x, y)` in the text's space is on the page.
-    let on_page = |x: f64, y: f64| (xf * vectorcraft_geom::Point::new(x, y) - xf * vectorcraft_geom::Point::ZERO).hypot();
+    let on_page = |x: f64, y: f64| (xf * craft_geom::Point::new(x, y) - xf * craft_geom::Point::ZERO).hypot();
     // The center on the page, and the width measured (0 when nothing can be measured).
     let (c, longer) = match &t.kind {
         TextKind::OnPath { path, .. } => path
             .transformed(xf)
             .bounds()
             .filter(|b| b.is_finite())
-            .map_or((xf * vectorcraft_geom::Point::ZERO, 0.0), |b| (b.center(), b.width().max(b.height()))),
+            .map_or((xf * craft_geom::Point::ZERO, 0.0), |b| (b.center(), b.width().max(b.height()))),
         _ => {
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
             match Some(lay).filter(|b| b.area() > 0.0 && b.is_finite()) {
                 Some(b) => (xf * b.center(), on_page(b.width(), 0.0).max(on_page(0.0, b.height()))),
-                None => (xf * Some(t.estimate_bounds()).filter(|b| b.is_finite()).map_or(vectorcraft_geom::Point::ZERO, |b| b.center()), 0.0),
+                None => (xf * Some(t.estimate_bounds()).filter(|b| b.is_finite()).map_or(craft_geom::Point::ZERO, |b| b.center()), 0.0),
             }
         }
     };
@@ -1414,8 +1416,8 @@ fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(vectorcraft
 
 /// Whether paths `a` and `b` have the same subpaths, closed alike, with every anchor and handle
 /// within `eps` of each other.
-fn same_path(a: &vectorcraft_geom::PathData, b: &vectorcraft_geom::PathData, eps: f64) -> bool {
-    let near = |p: vectorcraft_geom::Point, q: vectorcraft_geom::Point| (p - q).hypot() <= eps;
+fn same_path(a: &craft_geom::PathData, b: &craft_geom::PathData, eps: f64) -> bool {
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= eps;
     a.subpaths.len() == b.subpaths.len()
         && a.subpaths.iter().zip(&b.subpaths).all(|(s, t)| {
             s.closed == t.closed
@@ -1595,7 +1597,7 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     // source ahead of it is given.
     let ch = text_param(p, "char", C)?;
     let txt = text_param(p, "text", C)?;
-    let code = match p.get("code").filter(|v| !v.is_null()) {
+    let code = match crate::cmd::given(p, "code") {
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`code` must be a whole number"))?),
         None => None,
     };
@@ -1607,8 +1609,9 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, None, Some(u)) => unicode_char(u).ok_or_else(|| bad(C, format!("`{u}` is no Unicode character")))?.to_string(),
         (None, None, None, None) => return Err(bad(C, "give `char`, `text`, `code` or `unicode`")),
     };
+    let font = insert_font(s, p, C)?;
     if named_ids(p)?.is_none()
-        && let Some(r) = insert_at_type_caret(s, &text)?
+        && let Some(r) = insert_at_type_caret(s, &text, font.as_ref())?
     {
         return Ok(r);
     }
@@ -1623,30 +1626,71 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     if text.is_empty() && ids.iter().all(ends_with_text) {
         return Ok(ids_json(&ids));
     }
+    let mut fonts = BTreeSet::new();
     s.edit("Typing", |d, _| {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            match t.runs.last_mut() {
-                Some(r) if r.inline.is_none() => r.text.push_str(&text),
-                // After an inline graphic: a run of its own, in its style.
-                Some(r) => {
-                    let style = r.style.clone();
-                    t.runs.push(TextRun::new(text.clone(), style));
+            let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
+            if let Some(font) = &font {
+                let run = TextRun::new(text.clone(), in_font(font, own));
+                fonts.extend(super::fonts::run_fonts(&run));
+                t.runs.push(run);
+                vectorcraft_text::edit::normalize(&mut t.runs);
+            } else {
+                match t.runs.last_mut() {
+                    Some(r) if r.inline.is_none() => r.text.push_str(&text),
+                    // After an inline graphic: a run of its own, in its style.
+                    _ => t.runs.push(TextRun::new(text.clone(), own)),
                 }
-                None => t.runs.push(TextRun { text: text.clone(), style: CharStyle::default(), inline: None }),
             }
             refresh_bounds(t);
         }
         Ok(())
     })?;
-    Ok(ids_json(&ids))
+    Ok(inserted(&ids, fonts))
 }
 
-/// `type.insert` while the Type tool edits text: `text` replaces the tool's selection (inserts at
-/// its caret) as one undo step, and the caret goes after it. `None` when no text is being edited.
-fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
+/// The font change of `type.insert {font?, style?}`; `None` without either.
+fn insert_font(s: &Session, p: &Value, c: &str) -> Result<Option<CharChange>> {
+    let params = ["font", "style"].into_iter().filter_map(|key| p.get(key).map(|value| (key.to_owned(), value.clone()))).collect();
+    let change = CharChange::parse(&Value::Object(params), c, &s.doc()?.doc.setup)?;
+    Ok((!change.is_empty()).then_some(change))
+}
+
+/// `st` in the font of `change` ([`vectorcraft_text::edit::with_insert_font`]).
+fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
+    let mut fitted = st.clone();
+    change.apply(&mut fitted);
+    vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
+}
+
+/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// it set the text in, isn't available.
+fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
+    let mut out = ids_json(ids);
+    if let Some(w) = super::fonts::set_font_warning(fonts) {
+        out["warning"] = json!(w);
+    }
+    out
+}
+
+/// `type.insert` while the Type tool edits text: `text` (in `font`, when given) replaces the
+/// tool's selection (inserts at its caret) as one undo step, and the caret goes after it. `None`
+/// when no text is being edited.
+fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) -> Result<Option<Value>> {
     let tool = s.tool_options();
     let Some(id) = tool.get("editing").and_then(Value::as_u64).map(NodeId) else { return Ok(None) };
+    if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    // A typing session ends first: the insertion is a step of its own. Typing that Real-time
+    // Drawing off left unapplied is applied first, and the caret is read in the typed text.
+    let story_selected = tool.get("story").and_then(Value::as_array).is_some_and(|story| !story.is_empty());
+    let inserts = !text.is_empty() || tool.get("start") != tool.get("end") || story_selected;
+    if inserts && tool.get("typing").and_then(Value::as_bool) == Some(true) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::settle_interaction(s)?;
+    }
     let d = &s.doc()?.doc;
     let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return Ok(None) };
     let len = vectorcraft_text::edit::runs_len(&t.runs);
@@ -1665,19 +1709,19 @@ fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
     if text.is_empty() && a == b && clear.is_empty() {
         return Ok(Some(ids_json(&[id])));
     }
-    // A typing session ends first: the insertion is a step of its own.
-    if tool.get("typing").and_then(Value::as_bool) == Some(true) {
-        s.set_tool_option("commitTyping", &Value::Bool(true));
-        s.commit_interaction()?;
-    }
+    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, vectorcraft_text::edit::insertion_style(&t.runs, a, b))));
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
-    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear}))?;
+    let mut params = json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear});
+    if let Some(run) = &run {
+        params["runs"] = json!([run]);
+    }
+    let r = super::textedit::edit_range(s, &params)?;
     let caret = r.get("caret").and_then(Value::as_u64).map_or(a + text.len(), |c| c as usize);
     // Threaded text re-flows in the edit: the caret goes to the frame its place moved to.
     super::panelcmds::select_story_range(s, id, start + caret, start + caret)?;
-    Ok(Some(ids_json(&[id])))
+    Ok(Some(inserted(&[id], run.iter().flat_map(super::fonts::run_fonts).collect())))
 }
 
 // ---------- Find and Replace ----------
@@ -1811,7 +1855,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();
     let (hidden, locked) = (switch_or(p, "hiddenLayers", false, C)?, switch_or(p, "lockedLayers", false, C)?);
-    let ids = match p.get("ids").filter(|v| !v.is_null()) {
+    let ids = match crate::cmd::given(p, "ids") {
         Some(_) => text_ids(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => searched_texts(&s.doc()?.doc, hidden, locked),
     };

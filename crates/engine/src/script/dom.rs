@@ -55,7 +55,8 @@
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
-//!   the shown paths in the object; a clip group or clipping layer takes in only its clipping path's.
+//!   the shown paths in the object, every path of a compound path counting as shown; a clip group or
+//!   clipping layer takes in only its clipping path's.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
@@ -89,9 +90,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
 };
@@ -244,7 +245,7 @@ pub(super) struct State {
     paths: RefCell<Vec<paths::PathList>>,
     /// A path and its subpaths with the point changes the run has made to it and not written yet
     /// ([`flush`]).
-    pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
+    pending: RefCell<Option<(Item, Vec<craft_geom::path::SubPath>)>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
@@ -896,7 +897,7 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     }
     let partial = |id: &NodeId| before.anchors.contains_key(id) || before.segments.contains_key(id);
     // Anchors and segments the change removed (a path opened or given fewer points) are left out.
-    let left = |id: &NodeId, p: usize, test: &dyn Fn(&vectorcraft_geom::path::SubPath) -> bool| {
+    let left = |id: &NodeId, p: usize, test: &dyn Fn(&craft_geom::path::SubPath) -> bool| {
         doc.node(*id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(test))
     };
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
@@ -2787,7 +2788,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     // Each object and anchor the walk visits is charged, so reading a large group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
-    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps, false)));
     h.charge_call(steps)?;
     Ok(f.bounds(h.dom.coords.get(), r))
 }
@@ -2795,10 +2796,11 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
 /// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
 /// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
 /// the visible bounds leave them out, a clip group or clipping layer gives only its clipping
-/// path's, and the source art a Shaper Group or a tracing keeps is left out.
-fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+/// path's, and the source art a Shaper Group or a tracing keeps is left out. The paths of a
+/// compound path count even when hidden, since the compound path draws them (`drawn`).
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64, drawn: bool) -> Rect {
     *steps += 1;
-    if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+    if !(n.visible || drawn) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
         return r;
     }
     for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
@@ -2807,8 +2809,9 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
     }
     let children = n.editing_children();
     let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
     for c in children {
-        r = take_in_handles(c, r, steps);
+        r = take_in_handles(c, r, steps, compound);
     }
     r
 }

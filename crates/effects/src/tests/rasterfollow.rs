@@ -1,10 +1,10 @@
 //! Raster effects listed before a Transform effect follow it: the Transform effect transforms
 //! what they paint.
 
+use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
@@ -952,7 +952,7 @@ fn a_groups_copies_past_the_budget_each_keep_their_shadow() {
 /// A layer's ruler guides stay once above the copies of its Transform effect, and carry no shadow.
 #[test]
 fn a_layers_guides_stay_once_above_copies_that_carry_its_shadow() {
-    let guide = Node::new(NodeId(152), vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None });
+    let guide = Node::new(NodeId(152), vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 3.0, angle: 0.0, artboard: None });
     let l = layer(150, vec![square(151, vec![]), guide], vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 2}))]);
     let art = crate::evaluate_container(None, &l).unwrap();
     let ch = art.children().unwrap();
@@ -1106,7 +1106,7 @@ fn image(id: u64, effects: Vec<Effect>) -> Node {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,

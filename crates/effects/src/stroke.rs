@@ -5,6 +5,7 @@
 //!   filled outlines (hollow kinds are rings), placed by [`ArrowAlign`](vectorcraft_doc::ArrowAlign);
 //! - [`dash`]: the dash pattern, exact or fitted to corners and path ends; zero-length dashes
 //!   become [`Dot`]s that a round or projecting cap turns into discs or squares ([`dot_outline`]);
+//! - [`expand`]: constant-width strokes, whose parts add up where they overlap;
 //! - [`width_outline`]: variable-width (profile) strokes, with the stroke's joins at corners;
 //! - [`line_outline`]: the line part of a stroke as one filled outline (profile, dashes, dots,
 //!   caps and joins);
@@ -12,18 +13,20 @@
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
 mod dash;
+mod expand;
 mod gradient;
 mod outline;
 mod width;
 
+pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
 use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 use vectorcraft_doc::arrow;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
-pub(crate) use vectorcraft_geom::bez::{kink, segments, subpaths, tangent, unit};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
+pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
 pub use width::width_outline;
@@ -66,6 +69,14 @@ pub fn style(st: &StrokeLayer, width: f64) -> kurbo::Stroke {
 /// the width profile (each dash and dot as wide as the profile where it sits along the path), with
 /// the stroke's caps and joins. Fill it with the non-zero rule. Arrowheads are not included.
 pub fn line_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+    outline_by(expand, line, st, width, tol)
+}
+
+/// What outlines a constant-width stroke: the path, the stroke's style and the tolerance.
+type Stroker = fn(&BezPath, &kurbo::Stroke, f64) -> BezPath;
+
+/// [`line_outline`], with `stroker` outlining the parts of one width.
+fn outline_by(stroker: Stroker, line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
     if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
         return BezPath::new();
     }
@@ -84,9 +95,9 @@ pub fn line_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> B
             }
             out
         }
-        (None, Some(d)) => dashed_outline(&d, st, width, tol),
+        (None, Some(d)) => dashed_outline(stroker, &d, st, width, tol),
         (None, None) => {
-            let mut out = plain_outline(line, &style(st, width), tol);
+            let mut out = stroker(line, &style(st, width), tol);
             out.extend(dot_outline(&point_dots(line), width, st.cap, tol).iter());
             out
         }
@@ -113,48 +124,22 @@ pub fn dashed_line_outline_kept(line: &BezPath, st: &StrokeLayer, width: f64, to
     if width <= 0.0 || !width.is_finite() {
         return Some(BezPath::new());
     }
-    Some(dashed_outline(&d, st, width, tol.max(1e-4)))
+    Some(dashed_outline(expand, &d, st, width, tol.max(1e-4)))
 }
 
 /// The filled outline of the dashes and dots `d` of a stroke `st` without a width profile, at
-/// `width` and flattened/fitted to `tol`.
-fn dashed_outline(d: &Dashed, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
-    let mut out = kurbo::stroke(d.path.iter(), &style(st, width), &kurbo::StrokeOpts::default(), tol);
+/// `width` and flattened/fitted to `tol`, the dashes outlined by `stroker`.
+fn dashed_outline(stroker: Stroker, d: &Dashed, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+    let mut out = stroker(&d.path, &style(st, width), tol);
     out.extend(dot_outline(&d.dots, width, st.cap, tol).iter());
     out
 }
 
-/// The subpaths of `line` that never leave their first point (`m` then `L` to the same point, as
-/// `.ai` files write dots, #1613), as dots: kurbo strokes nothing for them, where PDF and SVG
-/// viewers paint the cap. They lie along the x axis, which a projecting cap's square follows
-/// (SVG 2, "Path data": zero-length path segments).
-fn point_dots(line: &BezPath) -> Vec<Dot> {
-    let els = line.elements();
-    subpaths(line)
-        .into_iter()
-        .filter_map(|(r, _)| {
-            let sub = els.get(r)?;
-            let at = sub.first()?.end_point()?;
-            let still = sub.iter().all(|e| match e {
-                PathEl::MoveTo(p) | PathEl::LineTo(p) => *p == at,
-                PathEl::QuadTo(a, b) => *a == at && *b == at,
-                PathEl::CurveTo(a, b, c) => *a == at && *b == at && *c == at,
-                PathEl::ClosePath => true,
-            });
-            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0 })
-        })
-        .collect()
-}
-
-/// `line` stroked with `style`, to fill with the non-zero rule.
-///
 /// kurbo offsets a closed subpath to both sides, as two contours. Once half the weight is more
 /// than the shape can hold (its inradius), the inner one has crossed the middle and comes out
 /// the far side: wound against the outer contour it would cut a hole where the pen in fact
 /// overlaps itself (#1396). Such a contour is left out, so the stroke paints solid.
-// shortcut: closed subpaths of plain strokes only. An open path that turns back on itself inside
-// a wider stroke (and dashes on such a shape) can still cancel; fix it in the offsetting if reported.
-fn plain_outline(line: &BezPath, style: &kurbo::Stroke, tol: f64) -> BezPath {
+pub(super) fn plain_outline(line: &BezPath, style: &kurbo::Stroke, tol: f64) -> BezPath {
     let stroke = |els: &[PathEl]| kurbo::stroke(els.iter().copied(), style, &kurbo::StrokeOpts::default(), tol);
     let els = line.elements();
     // Only a stroke at least as wide as a closed subpath's bounds can cross over: everything
@@ -194,6 +179,28 @@ fn reaches_edge(contour: &[PathEl], path: &BezPath, reach: f64) -> bool {
     kurbo::segments(contour.iter().copied()).any(|s| far(s.eval(0.0)) || far(s.eval(0.5)))
 }
 
+/// The subpaths of `line` that never leave their first point (`m` then `L` to the same point, as
+/// `.ai` files write dots, #1613), as dots: kurbo strokes nothing for them, where PDF and SVG
+/// viewers paint the cap. They lie along the x axis, which a projecting cap's square follows
+/// (SVG 2, "Path data": zero-length path segments).
+fn point_dots(line: &BezPath) -> Vec<Dot> {
+    let els = line.elements();
+    subpaths(line)
+        .into_iter()
+        .filter_map(|(r, _)| {
+            let sub = els.get(r)?;
+            let at = sub.first()?.end_point()?;
+            let still = sub.iter().all(|e| match e {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => *p == at,
+                PathEl::QuadTo(a, b) => *a == at && *b == at,
+                PathEl::CurveTo(a, b, c) => *a == at && *b == at && *c == at,
+                PathEl::ClosePath => true,
+            });
+            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0 })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -204,3 +211,5 @@ mod tests_fit;
 mod tests_gradient;
 #[cfg(test)]
 mod tests_reach;
+#[cfg(test)]
+mod tests_union;

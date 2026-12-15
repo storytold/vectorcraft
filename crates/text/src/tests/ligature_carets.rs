@@ -2,9 +2,9 @@
 //! character a ligature glyph stands for, at the font's ligature carets (`GDEF`) or, without them,
 //! at the glyph's advance divided equally.
 
+use craft_geom::PathData;
 use kurbo::{BezPath, Point, Vec2};
 use vectorcraft_doc::{CharStyle, TextKind, TextObject};
-use vectorcraft_geom::PathData;
 
 use crate::test_fonts::{
     LIGATURE_CARET_FAMILY, LIGATURE_CARET_GLYPH, VARIABLE_LIGATURE_CARET_FAMILY, VERTICAL_LIGATURE_CARET_FAMILY, lam_alef_family, lam_alef_font,

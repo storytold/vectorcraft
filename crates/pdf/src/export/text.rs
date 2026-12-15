@@ -1,4 +1,4 @@
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use super::exporter::{GlyphLine, MAX_INLINE_DEPTH, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
@@ -8,15 +8,23 @@ use super::{
 };
 
 impl Exporter<'_> {
-    ///
+    /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
     /// write no glyph.
     pub(super) fn text(&mut self, s: &mut Surface, n: &Node, t: &TextObject, page: Rect) {
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.warn_raster(&shape.appearance.effects, || "path objects".into());
+            self.shape(s, &shape, &path.to_bezpath(), *rule, page);
+        }
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
         let t = &*resolved;
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let source_xf = vectorcraft_doc::placed_document::mounted_source_xf(n, t.xf, self.mounted_origin);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // The object's own fills and strokes paint the whole outline: those below the Characters
         // row under the characters, the others over them.
@@ -26,12 +34,13 @@ impl Exporter<'_> {
             for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
                 all.extend(bar.iter());
             }
+            let source = source_xf.map(|xf| xf * all.clone());
             all.apply_affine(t.xf);
-            to_path(s, &all).map(|p| (all, p))
+            to_path(s, &all).map(|p| (all, source, p))
         });
         let all = all.flatten();
-        if let Some((bp, path)) = &all {
-            self.text_items(s, below, bp, path, page, tb);
+        if let Some((bp, source, path)) = &all {
+            self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
@@ -123,7 +132,7 @@ impl Exporter<'_> {
                 let st = run.style.stroke_layer();
                 self.char_overprinting(s, st.overprint, &st.paint, |ex, s| {
                     s.push_transform(&text_space);
-                    ex.stroke(s, &bp, &path, FillRule::NonZero, &st, page, layout.bounds);
+                    ex.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds);
                     s.pop();
                 });
             }
@@ -137,20 +146,33 @@ impl Exporter<'_> {
                 let Some(sym) = self.symbols.symbol(&art.symbol) else { continue };
                 let mut node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                node.transform(source_xf.unwrap_or(t.xf) * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                if source_xf.is_some() {
+                    vectorcraft_doc::placed_document::rebase_mounted_art(&mut node, self.mounted_origin);
+                } else {
+                    vectorcraft_doc::placed_document::rebase_materialized_art(&mut node, self.mounted_origin);
+                }
                 self.node(s, &node, page, true);
             }
             self.inline_depth -= 1;
         }
-        if let Some((bp, path)) = &all {
-            self.text_items(s, above, bp, path, page, tb);
+        if let Some((bp, source, path)) = &all {
+            self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
         }
     }
 
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
     /// `tb`: their bounds). Strokes take every stroke option, as on paths.
     #[allow(clippy::too_many_arguments)]
-    fn text_items(&mut self, s: &mut Surface, items: &[AppearanceItem], bp: &BezPath, path: &Path, page: Rect, tb: Rect) {
+    fn text_items(
+        &mut self,
+        s: &mut Surface,
+        items: &[AppearanceItem],
+        (bp, source): (&BezPath, Option<&BezPath>),
+        path: &Path,
+        page: Rect,
+        tb: Rect,
+    ) {
         for item in items {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
@@ -170,7 +192,7 @@ impl Exporter<'_> {
                     }
                 }),
                 AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 => {
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, path, FillRule::NonZero, st, page, tb))
+                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb))
                 }
                 _ => {}
             }

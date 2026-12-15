@@ -10,13 +10,15 @@ thread_local! {
 #[derive(Debug)]
 pub struct HistoryEntry {
     pub label: String,
+    /// Forward identity edits committed by this step, shared by Undo and Redo.
+    pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// The document as it was. It keeps no lookup cache ([`Document::drop_lookup_cache`]): a
     /// table per step would add up, and undoing builds it again once.
     pub doc: Arc<Document>,
     /// The selection as it was, shared with the neighbouring steps that have the same one.
     pub selection: Arc<Selection>,
     /// Roughly the memory this step keeps of its own: the unshared document data
-    /// ([`Document::retained_bytes`]) plus owned color-mode paint snapshots.
+    /// ([`Document::retained_bytes`]) plus owned paint snapshots and swatch identity edits.
     pub bytes: usize,
     /// The same the other way round: what that next state keeps that `doc` doesn't share. Undoing
     /// (redoing) this step makes a step that keeps the next state: this is its `bytes`.
@@ -33,11 +35,21 @@ pub struct HistoryEntry {
     /// Original and changed new-art paints, only for steps that change them: a document color mode
     /// change, and a pattern Cancel, Delete or rename that clears or renames a pattern paint.
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
-    /// Owned new-art snapshots included in both directional estimates.
-    color_mode_bytes: usize,
+    /// Owned new-art snapshots and swatch edits included in both directional estimates.
+    metadata_bytes: usize,
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
+    /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
+    /// step that keeps them as they are when it is undone or redone.
+    pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+    /// Active Appearance row restored with this step; the outer `None` leaves session state alone.
+    /// Subject IDs share their immutable allocation with the panel and neighboring snapshots.
+    pub(crate) appearance_item: Option<Option<crate::cmd::appearance::ActiveItem>>,
+    /// The step remapped rows; ordinary paint edits leave gradient-mark restoration in charge.
+    pub(crate) appearance_item_changed: bool,
+    /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
+    pub(crate) appearance_item_remaps: u64,
 }
 
 impl Clone for HistoryEntry {
@@ -46,6 +58,7 @@ impl Clone for HistoryEntry {
         ENTRY_CLONES.with(|n| n.set(n.get() + 1));
         HistoryEntry {
             label: self.label.clone(),
+            swatch_edits: self.swatch_edits.clone(),
             doc: self.doc.clone(),
             selection: self.selection.clone(),
             bytes: self.bytes,
@@ -55,8 +68,12 @@ impl Clone for HistoryEntry {
             effect: self.effect,
             serial: self.serial,
             color_mode_paints: self.color_mode_paints.clone(),
-            color_mode_bytes: self.color_mode_bytes,
+            metadata_bytes: self.metadata_bytes,
             unrecorded: self.unrecorded.clone(),
+            gradient_marks: self.gradient_marks,
+            appearance_item: self.appearance_item.clone(),
+            appearance_item_changed: self.appearance_item_changed,
+            appearance_item_remaps: self.appearance_item_remaps,
         }
     }
 }
@@ -99,6 +116,7 @@ impl HistoryEntry {
         let (bytes, next_bytes) = doc.retained_bytes_each(next);
         HistoryEntry {
             label,
+            swatch_edits: vec![],
             doc,
             selection,
             bytes,
@@ -108,8 +126,12 @@ impl HistoryEntry {
             effect: None,
             serial: next_serial(),
             color_mode_paints: None,
-            color_mode_bytes: 0,
+            metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
+            gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 
@@ -146,6 +168,7 @@ impl HistoryEntry {
         doc.drop_lookup_cache();
         HistoryEntry {
             label,
+            swatch_edits: vec![],
             doc,
             selection,
             bytes: costs.next_bytes,
@@ -155,12 +178,16 @@ impl HistoryEntry {
             effect: None,
             serial: next_serial(),
             color_mode_paints: None,
-            color_mode_bytes: 0,
+            metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
+            gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 
-    /// Recount the separately owned paints after a color-mode step or group changes them.
+    /// Recount separately owned paint snapshots and swatch identity edits.
     pub(crate) fn recost_paints(&mut self) {
         let owned = |p: &vectorcraft_tools::PaintDefaults| {
             std::mem::size_of::<vectorcraft_tools::PaintDefaults>()
@@ -170,17 +197,20 @@ impl HistoryEntry {
                 + p.style.as_ref().map_or(0, String::capacity)
         };
         let bytes = self.color_mode_paints.as_ref().map_or(0, |(before, after)| owned(before).saturating_add(owned(after)));
-        self.bytes = self.bytes.saturating_sub(self.color_mode_bytes).saturating_add(bytes);
-        self.next_bytes = self.next_bytes.saturating_sub(self.color_mode_bytes).saturating_add(bytes);
-        self.color_mode_bytes = bytes;
+        let bytes = bytes
+            + self.swatch_edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>()
+            + self.swatch_edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+        self.bytes = self.bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
+        self.next_bytes = self.next_bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
+        self.metadata_bytes = bytes;
     }
 
-    /// The document-only figures [`HistoryEntry::turned`] reuses. Its paint snapshots are
+    /// The document-only figures [`HistoryEntry::turned`] reuses. Its owned metadata is
     /// attached and counted separately, so swapping direction never doubles their cost.
     pub(crate) fn costs(&self) -> StepCosts {
         StepCosts {
-            bytes: self.bytes.saturating_sub(self.color_mode_bytes),
-            next_bytes: self.next_bytes.saturating_sub(self.color_mode_bytes),
+            bytes: self.bytes.saturating_sub(self.metadata_bytes),
+            next_bytes: self.next_bytes.saturating_sub(self.metadata_bytes),
             next: self.next,
         }
     }
@@ -212,11 +242,50 @@ pub struct History {
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
+    /// Applied identity edits from trimmed working undo steps, oldest first. Only script
+    /// histories keep this prefix for consolidation; ordinary histories drop unreachable edits.
+    pub(crate) swatch_prefix: Option<SwatchPrefix>,
+}
+
+/// Prefix edits and their cached heap cost travel together through history clones and restores.
+#[derive(Debug, Default)]
+pub(crate) struct SwatchPrefix {
+    edits: Vec<crate::swatch_state::SwatchEdit>,
+    heap_bytes: usize,
+}
+
+impl Clone for SwatchPrefix {
+    fn clone(&self) -> Self {
+        // Cloning the strings may shrink their allocations, so count the copies' heap.
+        let edits = self.edits.clone();
+        let heap_bytes = edits.iter().map(|e| e.heap_bytes()).sum();
+        Self { edits, heap_bytes }
+    }
+}
+
+impl SwatchPrefix {
+    fn append(&mut self, edits: &mut Vec<crate::swatch_state::SwatchEdit>) {
+        self.heap_bytes += edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+        self.edits.append(edits);
+    }
+
+    fn bytes(&self) -> usize {
+        self.edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + self.heap_bytes
+    }
 }
 
 impl Default for History {
     fn default() -> Self {
-        History { undo: vec![], redo: vec![], limit: 0, byte_budget: default_history_budget(), rewrites: 0, held: false, set_aside: None }
+        History {
+            undo: vec![],
+            redo: vec![],
+            limit: 0,
+            byte_budget: default_history_budget(),
+            rewrites: 0,
+            held: false,
+            set_aside: None,
+            swatch_prefix: None,
+        }
     }
 }
 
@@ -259,9 +328,40 @@ impl History {
     /// Undo (and redo) steps kept whatever memory they take.
     pub const MIN_STEPS: usize = 8;
 
-    /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]).
+    /// An interaction with no preview keeps its document without making a step. Update both
+    /// edges of the current state: Undo reverses these edits, while Redo first reverses them
+    /// before applying its own edits. Either direction then keeps the exact opposite edge.
+    pub(crate) fn join_swatch_edits(&mut self, edits: Vec<crate::swatch_state::SwatchEdit>) {
+        if edits.is_empty() {
+            return;
+        }
+        if let Some(e) = self.redo.last_mut() {
+            e.swatch_edits.splice(..0, edits.iter().rev().map(|e| e.reversed()));
+            e.serial = next_serial();
+            e.recost_paints();
+        }
+        if let Some(e) = self.undo.last_mut() {
+            e.swatch_edits.extend(edits);
+            e.serial = next_serial();
+            e.recost_paints();
+        }
+    }
+
+    /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]), plus any
+    /// identity prefix kept for script consolidation.
     pub fn bytes(&self) -> usize {
-        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum()
+        let prefix = self.swatch_prefix.as_ref().map_or(0, SwatchPrefix::bytes);
+        self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>().saturating_add(prefix)
+    }
+
+    /// Start collecting trimmed script edits with an empty allocation and byte count.
+    pub(crate) fn start_swatch_prefix(&mut self) {
+        self.swatch_prefix = Some(SwatchPrefix::default());
+    }
+
+    /// Finish collecting trimmed script edits, removing their cached cost with them.
+    pub(crate) fn take_swatch_prefix(&mut self) -> Vec<crate::swatch_state::SwatchEdit> {
+        self.swatch_prefix.take().map_or_else(Vec::new, |prefix| prefix.edits)
     }
 
     /// Which step the document is at: the newest undo step and the next redo step, by numbers no
@@ -287,7 +387,7 @@ impl History {
     pub fn trim(&mut self) {
         let over = self.undo.len().saturating_sub(self.limit);
         if over > 0 {
-            self.undo.drain(..over);
+            self.trim_undo(over);
         }
         let mut total = self.bytes();
         if total <= self.byte_budget {
@@ -295,16 +395,34 @@ impl History {
         }
         let mut n = 0;
         while total > self.byte_budget && self.undo.len() - n > Self::MIN_STEPS {
-            total -= self.undo.get(n).map_or(0, |e| e.bytes);
+            total -= self.undo.get(n).map_or(0, |e| self.trimmed_bytes(e, false));
             n += 1;
         }
-        self.undo.drain(..n);
+        self.trim_undo(n);
+        total = self.bytes();
         let mut n = 0;
         while total > self.byte_budget && self.redo.len() - n > Self::MIN_STEPS {
             total -= self.redo.get(n).map_or(0, |e| e.bytes);
             n += 1;
         }
         self.redo.drain(..n);
+    }
+
+    /// Dropped undo steps have already been applied. A working script keeps only their
+    /// identity edits, separate from the surviving steps so Undo cannot reverse the prefix.
+    fn trim_undo(&mut self, n: usize) {
+        let dropped = self.undo.drain(..n);
+        if let Some(prefix) = &mut self.swatch_prefix {
+            for mut e in dropped {
+                prefix.append(&mut e.swatch_edits);
+            }
+        }
+    }
+
+    /// Working undo steps retain identity metadata. Conservatively count all their owned
+    /// metadata as retained while choosing steps to drop; recount after the prefix is extended.
+    fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool) -> usize {
+        if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes }
     }
 
     /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
@@ -364,8 +482,8 @@ impl History {
     pub(crate) fn recost_last(&mut self, now: &Document) {
         if let Some(e) = self.undo.last_mut() {
             let (before, after) = e.doc.retained_bytes_each(now);
-            e.bytes = before.saturating_add(e.color_mode_bytes);
-            e.next_bytes = after.saturating_add(e.color_mode_bytes);
+            e.bytes = before.saturating_add(e.metadata_bytes);
+            e.next_bytes = after.saturating_add(e.metadata_bytes);
             e.next = std::ptr::from_ref(now) as usize;
             e.serial = next_serial();
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
@@ -397,7 +515,7 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut Hist
                 .zip(&gone)
                 .enumerate()
                 .filter(|(_, (h, n))| steps(h, redo).len().saturating_sub(**n) > History::MIN_STEPS)
-                .filter_map(|(i, (h, n))| steps(h, redo).get(*n).map(|e| (e.serial, i, e.bytes)))
+                .filter_map(|(i, (h, n))| steps(h, redo).get(*n).map(|e| (e.serial, i, h.trimmed_bytes(e, redo))))
                 .min();
             let Some((_, i, bytes)) = next else { break };
             total = total.saturating_sub(bytes);
@@ -406,8 +524,11 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut Hist
             }
         }
         for (h, n) in free.iter_mut().zip(gone) {
-            let steps = if redo { &mut h.redo } else { &mut h.undo };
-            steps.drain(..n.min(steps.len()));
+            if redo {
+                h.redo.drain(..n.min(h.redo.len()));
+            } else {
+                h.trim_undo(n.min(h.undo.len()));
+            }
         }
     }
 }
@@ -462,4 +583,69 @@ pub fn default_history_budget() -> usize {
 /// reading is `None` or 0.
 pub(crate) fn history_budget_for(memory: Option<u64>) -> usize {
     memory.filter(|&m| m > 0).map_or(1 << 30, |m| usize::try_from(m / 4).unwrap_or(usize::MAX).clamp(64 << 20, usize::MAX / 4))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn swatch_prefix_reuse_clears_the_previous_scripts_bytes() {
+        let mut h = History::default();
+        for run in 0..2 {
+            h.start_swatch_prefix();
+            assert_eq!(h.bytes(), 0, "script {run} starts with an empty prefix");
+            for step in 0..12 {
+                let doc = Arc::new(Document::new(100.0, 100.0));
+                let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+                entry
+                    .swatch_edits
+                    .push(crate::swatch_state::SwatchEdit::Rename { from: format!("Ink {run} {step}"), to: format!("Ink {run} {}", step + 1) });
+                h.undo.push(entry);
+                h.trim();
+            }
+            assert!(h.bytes() > 0);
+            let edits = h.take_swatch_prefix();
+            assert_eq!(edits.len(), 12);
+            assert_eq!(h.bytes(), 0, "script {run} no longer retains the prefix");
+        }
+    }
+
+    #[test]
+    fn swatch_prefix_accounts_for_appended_edits_without_rescanning() {
+        let mut h = History::default();
+        h.start_swatch_prefix();
+        assert_eq!(h.bytes(), 0);
+        for n in 0..12 {
+            let doc = Arc::new(Document::new(100.0, 100.0));
+            let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+            let mut from = format!("Ink {n}");
+            from.reserve(64);
+            entry.swatch_edits.push(crate::swatch_state::SwatchEdit::Rename { from, to: format!("Ink {}", n + 1) });
+            h.undo.push(entry);
+            h.trim();
+            let prefix = &h.swatch_prefix.as_ref().unwrap().edits;
+            assert_eq!(prefix.len(), n + 1);
+            let heap = prefix.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert!(heap > 0);
+            assert_eq!(h.swatch_prefix.as_ref().unwrap().heap_bytes, heap);
+            let reads = crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get());
+            assert_eq!(h.bytes(), prefix.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert_eq!(crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get()), reads, "accounting must not rescan retained edits");
+            let cloned = h.clone();
+            let edits = &cloned.swatch_prefix.as_ref().unwrap().edits;
+            let heap = edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert_eq!(cloned.bytes(), edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert!(cloned.bytes() < h.bytes(), "cloning shrinks the reserved strings");
+        }
+        let mut ordinary = History::default();
+        ordinary.undo.push(HistoryEntry::kept(
+            "Empty".into(),
+            Arc::new(Document::new(100.0, 100.0)),
+            Arc::new(Selection::default()),
+            &Document::new(100.0, 100.0),
+        ));
+        ordinary.trim();
+        assert_eq!(ordinary.bytes(), 0);
+    }
 }

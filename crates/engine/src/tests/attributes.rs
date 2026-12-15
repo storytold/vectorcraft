@@ -3,9 +3,9 @@
 //! the links SVG export writes for objects with a URL, and what objects keep for other software
 //! (their `data-*` attributes and their attributes in other applications' namespaces).
 
+use craft_geom::{Affine, FillRule};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageMap, NodeKind};
-use vectorcraft_geom::{Affine, FillRule};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;

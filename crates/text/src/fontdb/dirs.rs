@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, font_dirs};
+use craft::font_catalog::{Catalog, FontEnv, Lister, font_dirs};
 
 use super::{Arc, Path, PathBuf};
 
@@ -49,7 +49,9 @@ pub fn set_platform_font_files(list: PlatformFontFiles) {
 
 /// [`set_platform_font_files`] for a lister that lists every font the platform's font service
 /// lists. [`FontDb::global`]'s scan then reads the lister's files and does not also ask the font
-/// service, which opens every installed face a second time. Only the first lister set counts.
+/// service, which opens every installed face a second time. On macOS, font lists also leave out
+/// the fonts in the font folders that the lister leaves out ([`FontDb::menu_family_list`]). Only
+/// the first lister set counts.
 pub fn set_platform_font_files_complete(list: PlatformFontFiles) {
     #[cfg(not(target_arch = "wasm32"))]
     if PLATFORM_FONT_FILES.set(list).is_ok() {
@@ -63,21 +65,25 @@ pub fn set_platform_font_files_complete(list: PlatformFontFiles) {
 #[cfg(not(target_arch = "wasm32"))]
 static LISTER_IS_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The most files [`platform_font_files`] takes from the lister.
-#[cfg(not(target_arch = "wasm32"))]
+/// Platform font scans use at most this many unique absolute paths.
 const MAX_PLATFORM_FILES: usize = 1 << 16;
 
-/// The files [`set_platform_font_files`]'s lister gives now: full paths only, each once, at most
-/// [`MAX_PLATFORM_FILES`]. None before it is set, and none on wasm.
+/// This returns the paths from [`set_platform_font_files`]'s lister. The list is empty before
+/// the lister is set and on wasm.
 fn platform_font_files() -> Vec<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(list) = PLATFORM_FONT_FILES.get() {
-        let mut files: Vec<PathBuf> = list().into_iter().take(MAX_PLATFORM_FILES).map(PathBuf::from).filter(|p| p.is_absolute()).collect();
-        files.sort();
-        files.dedup();
-        return files;
+        return list().into_iter().map(PathBuf::from).collect();
     }
     Vec::new()
+}
+
+fn bounded_platform_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_absolute()).collect();
+    files.sort();
+    files.dedup();
+    files.truncate(MAX_PLATFORM_FILES);
+    files
 }
 
 /// Whether [`system_catalog`] asks the platform's font service: not when the lister was set with
@@ -91,88 +97,48 @@ pub(crate) fn uses_font_service() -> bool {
 
 /// The catalog of [`FontDb::global`]: the platform's font folders, the platform's font service
 /// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
-/// [`set_platform_font_files`] lists, with the registry's fonts its own change check leaves out.
-pub(super) fn system_catalog() -> (Catalog, Option<Arc<RegisteredFonts>>) {
-    system_catalog_with(uses_font_service(), platform_font_files)
-}
-
-/// [`system_catalog`], asking the platform's font service when `service` and reading the files
-/// `platform` lists. Without the service the catalog neither reads nor compares the fonts the
-/// Windows registry lists, so its lister adds them to the scan and the database compares them
-/// ([`RegisteredFonts`]).
-pub(super) fn system_catalog_with(service: bool, platform: fn() -> Vec<PathBuf>) -> (Catalog, Option<Arc<RegisteredFonts>>) {
-    let registered = (!service).then(|| Arc::new(RegisteredFonts::default()));
-    let seen = registered.clone();
-    let lister = move || {
-        let mut files = platform();
-        if let Some(seen) = &seen {
-            files.extend(seen.record());
-        }
-        files
-    };
-    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_lister(Arc::new(lister));
+/// [`set_platform_font_files`] lists. On Windows the scan reads the fonts the registry lists, and
+/// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
+/// On macOS, font lists leave out the fonts in the font folders that the lister leaves out
+/// ([`lister_hides_unlisted`]).
+pub(super) fn system_catalog() -> Catalog {
+    // Read once, so the font service and the lister's kind agree.
+    let service = uses_font_service();
+    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_registry(true);
+    let catalog = with_platform_lister(catalog, Arc::new(platform_font_files), lister_hides_unlisted(service));
     catalog.set_app_dirs(app_dirs());
-    (catalog, registered)
+    catalog
 }
 
-/// The font files the Windows registry lists by full path, as the last scan of a catalog whose
-/// font service is off read them. That catalog does not compare them, so without this a font
-/// registered from a folder no scan has read waits for a manual rescan. Remove it once the pinned
-/// font catalog has `Catalog::with_registry` (storytold/craft-libs#5676) and [`system_catalog_with`]
-/// turns that on.
-#[derive(Default)]
-pub(super) struct RegisteredFonts(super::Mutex<Option<Vec<PathBuf>>>);
-
-impl RegisteredFonts {
-    /// Note the registry's list for the scan that is starting, and return it for the scan to read.
-    fn record(&self) -> Vec<PathBuf> {
-        let now = registered_font_files();
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now.clone());
-        now
+/// `catalog` reading the files `lister` names. With `complete`, the lister names every font the
+/// platform lists as available: the system fonts in the font folders that it leaves out are left
+/// out of font lists ([`Catalog::listed_families`]), while documents that name them still find
+/// them ([`Catalog::with_complete_lister`]). A scan hides no font when the lister names no file
+/// or exceeds [`MAX_PLATFORM_FILES`] unique absolute paths.
+pub(super) fn with_platform_lister(catalog: Catalog, lister: Lister, complete: bool) -> Catalog {
+    if !complete {
+        return catalog.with_lister(Arc::new(move || bounded_platform_files(lister())));
     }
-
-    /// Whether the registry's list changed since the last scan noted it: `false` before one. The
-    /// registry is read before the lock is taken, so a scan's [`RegisteredFonts::record`] does not
-    /// wait for the read.
-    pub(super) fn changed(&self) -> bool {
-        let now = registered_font_files();
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|seen| *seen != now)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What [`registered_font_files`] gives on this thread in tests, in place of the registry.
-    pub(crate) static REGISTERED_IN_TESTS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The full paths the registry lists for the machine's and the current user's fonts, sorted and
-/// each once, as the font catalog reads them. Bare file names (files in the Windows font folder)
-/// are left out: the scan reads that folder. Empty elsewhere than on Windows.
-fn registered_font_files() -> Vec<PathBuf> {
-    #[cfg(test)]
-    if let Some(files) = REGISTERED_IN_TESTS.with_borrow(Clone::clone) {
-        return files;
-    }
-    #[cfg(windows)]
-    {
-        const MAX_REGISTERED: usize = 1 << 16;
-        const KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
-        use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
-        let mut files: Vec<PathBuf> = [LOCAL_MACHINE, CURRENT_USER]
-            .into_iter()
-            .filter_map(|root| root.open(KEY).ok())
-            .flat_map(|key| key.values().map(|vs| vs.filter_map(|(_, v)| String::try_from(v).ok()).collect::<Vec<_>>()).unwrap_or_default())
-            .take(MAX_REGISTERED)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .collect();
+    let complete_files = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listed = complete_files.clone();
+    let supplemental: Lister = Arc::new(move || {
+        let mut files: Vec<_> = lister().into_iter().filter(|p| p.is_absolute()).collect();
         files.sort();
         files.dedup();
+        let complete = files.len() <= MAX_PLATFORM_FILES;
+        files.truncate(MAX_PLATFORM_FILES);
+        *listed.lock().unwrap_or_else(|e| e.into_inner()) = if complete { files.clone() } else { Vec::new() };
         files
-    }
-    #[cfg(not(windows))]
-    Vec::new()
+    });
+    catalog.with_lister(supplemental).with_complete_lister(Arc::new(move || complete_files.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+}
+
+/// Whether [`system_catalog`] hides the system fonts the lister leaves out: on macOS, when the
+/// lister was set with [`set_platform_font_files_complete`], so the scan does not ask the font
+/// service (`service` is false). CoreText's list of available fonts leaves out the fonts macOS
+/// keeps for documents only and the fonts the user turned off in Font Book.
+fn lister_hides_unlisted(service: bool) -> bool {
+    cfg!(target_os = "macos") && !service
 }
 
 /// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
@@ -276,7 +242,7 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     }
     let mut dirs = font_dirs(&FontEnv::from_process());
     dirs.extend(app_font_dir().map(Path::to_path_buf));
-    dirs.extend(platform_font_files());
+    dirs.extend(bounded_platform_files(platform_font_files()));
     dirs.extend(user_font_dirs());
     dirs
 }

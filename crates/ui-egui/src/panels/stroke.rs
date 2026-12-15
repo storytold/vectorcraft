@@ -15,11 +15,11 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, EditResponse, Entry, FieldLabelRole, Inner, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
+    Bind, EditResponse, Entry, FieldLabelRole, Inner, LeastWidth, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
@@ -42,7 +42,7 @@ use vectorcraft_tools::PaintDefaults;
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
 use crate::VectorcraftApp;
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16).
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_event, apply_number};
 
 /// The Arrowheads row's columns: the start and end heads share the width, and Swap keeps its own.
 const ARROWHEAD_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::Content];
@@ -79,6 +79,24 @@ pub(crate) struct StrokePanel {
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
     scale_gesture: FieldGesture,
+}
+
+/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
+/// panel drops its own while its options are hidden.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    hide_options: bool,
+    editor_gesture: FieldGesture,
+    scale_gesture: FieldGesture,
+}
+
+impl PopupView {
+    /// Exchanges the settings with those of `panel`.
+    pub(crate) fn exchange(&mut self, panel: &mut StrokePanel) {
+        std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
+        std::mem::swap(&mut self.editor_gesture, &mut panel.editor_gesture);
+        std::mem::swap(&mut self.scale_gesture, &mut panel.scale_gesture);
+    }
 }
 
 /// The stroke a weight edit goes to.
@@ -502,7 +520,7 @@ fn may_edit_new_art(app: &VectorcraftApp) -> bool {
     !st.selection.objects.iter().any(|id| edited_path(*id))
 }
 
-fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
+pub(crate) fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     use std::fmt::Write as _;
 
     struct HashSink(DefaultHasher);
@@ -552,19 +570,16 @@ fn weight_ladder(app: &VectorcraftApp) -> Option<&'static Ladder> {
 /// Sends a weight edit of `out` to `target`: a scrub or slider drag is one undo step, a typed, stepped or picked
 /// value commits at once, and while the Type tool edits text the weight goes to the selected characters.
 pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target: WeightTarget) {
-    apply_edits(app, &out.edit, EditPath::Preview, |app, weight: &Option<f64>, phase| {
-        let Some(w) = *weight else { return };
-        match target {
-            WeightTarget::Shown if character::text_editing(app).is_some() => {
-                if matches!(phase, Live::Released) {
-                    set(app, json!({"weight": w}));
-                }
+    apply_number(app, &out.edit, |app, w, phase| match target {
+        WeightTarget::Shown if character::text_editing(app).is_some() => {
+            if matches!(phase, Live::Released) {
+                set(app, json!({"weight": w}));
             }
-            WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
-            WeightTarget::Item(index) => {
-                let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
-                live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
-            }
+        }
+        WeightTarget::Shown => live_run(app, tl!("Stroke Weight"), "stroke.set", json!({"weight": w}), phase),
+        WeightTarget::Item(index) => {
+            let params = super::appearance::aligned(app, json!({"index": index, "weight": w}));
+            live_run(app, tl!("Stroke Weight"), "appearance.setItem", params, phase);
         }
     });
 }
@@ -584,8 +599,10 @@ fn weight_row(
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
 /// opens the Stroke panel in a popover anchored to it, and whose drag scrubs the weight. The field keeps its name,
-/// Weight: the label beside the Stroke chip says which paint it is the weight of.
-pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
+/// Weight: the label beside the Stroke chip says which paint it is the weight of. The popover's body is a dock column
+/// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320). Returns whether
+/// the popover is open after this pass.
+pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let target = edit_target(app, ui.ctx());
     let field = weight_row(app, ui, label, side, weight, &target);
@@ -595,8 +612,11 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
+        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    });
     ui.data_mut(|d| d.insert_temp(open_id, open));
+    open
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
@@ -798,7 +818,7 @@ pub(super) fn arrow_doc(mut a: Option<Arrowhead>, start: bool, w: f64, h: f64) -
         inset = -b.x0.min(0.0) * weight;
         if weight < LEAST {
             let shrink = weight / LEAST;
-            let path = c.path.transformed(vectorcraft_geom::Affine::scale(shrink));
+            let path = c.path.transformed(craft_geom::Affine::scale(shrink));
             let mut head = vectorcraft_doc::CustomArrowhead::new(c.name.clone(), path);
             if let Some(stop) = c.stop {
                 head = head.with_stop(stop * shrink);
@@ -818,11 +838,11 @@ pub(super) fn arrow_doc(mut a: Option<Arrowhead>, start: bool, w: f64, h: f64) -
         st.end_arrow = a
     }
     let (x0, x1) = if start { (3.0 + inset, w - 3.0) } else { (3.0, w - 3.0 - inset) };
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((x0, h / 2.0));
     bp.line_to((x1, h / 2.0));
     let (id, l) = (doc.alloc_id(), doc.layers[0].id);
-    doc.insert(Some(l), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
+    doc.insert(Some(l), 0, Node::path(id, craft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
     Some(doc)
 }
 
@@ -843,7 +863,7 @@ impl ThumbSource<(String, bool)> for ArrowSource<'_> {
         let Some(doc) = arrow_doc(self.0.cloned(), key.1, w, h) else { return ThumbRender::Blank };
         let scale = f64::from(request.side.max(1)) / w;
         let (px, py) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
-        let img = vectorcraft_render::Renderer::new().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
         let rgba: Vec<u8> = (0..py).flat_map(|y| (0..px).map(move |x| (x, y))).flat_map(|(x, y)| img.pixel(x, y)).collect();
         ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([px as usize, py as usize], &rgba))
     }
@@ -1082,8 +1102,6 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
-    // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
-    let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
     // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
     // face without a row of its own.
     let unlisted = match cur {
@@ -1093,6 +1111,16 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         _ => None,
     };
+    // The tooltip names the shown profile, which the Control bar's face draws without its name.
+    let shown_name =
+        entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str()).or(unlisted.as_ref().map(|u| u.0.as_str()));
+    let named = shown_name.map_or_else(
+        || tl!("Variable Width Profile").to_owned(),
+        |name| crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", name)]),
+    );
+    // The enabled and disabled tooltips for brushed strokes show the brush explanation below the profile name.
+    let brushed_tip = format!("{named}\n{brush_tip}");
+    let tip = TooltipSpec::new(if brushed == Some(true) { brushed_tip.clone() } else { named }).disabled_text(brushed_tip);
     let actions = ProfileActions {
         can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
         can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in)
@@ -1270,8 +1298,8 @@ mod tests {
     #[test]
     fn stroke_selects_name_a_current_value_outside_their_choices() {
         use craft::ui::contract::Role;
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1298,6 +1326,59 @@ mod tests {
         panel.app().run("stroke.set", json!({"startArrow": imported(" ")})).unwrap();
         panel.frame();
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
+    }
+
+    /// Whether the latest frame paints the Profile select's tooltip.
+    fn shows_profile_tip(panel: &Panel) -> bool {
+        let tip = crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", tl!("Uniform"))]);
+        panel.texts().iter().any(|(text, _)| *text == tip)
+    }
+
+    /// Lets the tooltip delay pass and settles the frames after it.
+    fn rest(panel: &mut Panel) {
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+    }
+
+    /// A click on the Profile select's face opens its list, and the select's tooltip stays hidden over the open list
+    /// while the pointer rests on the face, and after Escape closes the list.
+    #[test]
+    fn a_click_that_opens_the_profile_list_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.hover(tl!("Profile"));
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "a rest on the select shows its tooltip");
+
+        panel.click(tl!("Profile"));
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "the click opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden over the open list");
+
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(!panel.shows(tl!("Lens")), "Escape closes the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden after the list closes while the pointer rests on the face");
+    }
+
+    /// A Profile list opened with Space hides the tooltip the keyboard showed on the focused select.
+    #[test]
+    fn a_profile_list_opened_with_space_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        // Tab away and back, so the focus on the select came from the keyboard.
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert!(panel.focused(tl!("Profile")), "Shift+Tab brings the focus back to the select");
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "the keyboard on the select shows its tooltip");
+
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "Space opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip hides while the list is open");
     }
 
     /// A line with weight 6 whose stroke has `profile` (a list of width points, or a profile id), or the uniform one.
@@ -1353,8 +1434,8 @@ mod tests {
     /// them back, a head the list does not hold included.
     #[test]
     fn escape_after_a_keyboard_preview_keeps_the_new_art_defaults() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let (mut app, _) = profiled_line(None);
         app.run("select.none", json!({})).unwrap();
@@ -1439,8 +1520,8 @@ mod tests {
     /// brought), with no undo step left behind.
     #[test]
     fn escape_after_a_keyboard_preview_keeps_an_arrowhead_outside_the_list() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let (mut app, _) = profiled_line(None);
         let outline = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
@@ -1498,8 +1579,8 @@ mod tests {
 
     #[test]
     fn custom_arrowhead_thumbnails_preserve_where_the_stroke_ends() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let outline = PathData::single(SubPath::polyline(&[Point::new(0.0, -60.0), Point::new(4.0, 60.0), Point::new(4.0, -60.0)], true));
         let custom = CustomArrowhead::new("Wide Flag".into(), outline);

@@ -9,11 +9,12 @@ description = "VectorCraft renderer: document to pixels (vello_cpu backend)"
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-effects = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vello_cpu = { workspace = true }
 # Filter types (Gaussian blur, drop shadow) are not re-exported by vello_cpu 0.2.
@@ -47,6 +48,8 @@ vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Live-effect plug-ins the cache tests install, written in WebAssembly text.
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
+# The base64 of the overlays those plug-ins return.
+craft-vectorcraft-format = { workspace = true }
 # Decoders the export tests read their files back with.
 image = { workspace = true }
 craft-tiff = { workspace = true }

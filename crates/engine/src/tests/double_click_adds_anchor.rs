@@ -2,9 +2,9 @@
 //! Direct Selection double-click on a path segment adds an anchor there. Off (the default), the
 //! double-click adds nothing.
 
+use craft_geom::kurbo::ParamCurveNearest;
+use craft_geom::{ParamCurve, PathData, Point};
 use serde_json::json;
-use vectorcraft_geom::kurbo::ParamCurveNearest;
-use vectorcraft_geom::{ParamCurve, PathData, Point};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::history;

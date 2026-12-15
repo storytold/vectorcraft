@@ -27,9 +27,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Rect, Shape, union_opt};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, SymbolBoxes};
-use vectorcraft_geom::{Affine, PathData, Rect, Shape, union_opt};
 
 use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
@@ -389,15 +389,23 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// without its strokes, measured as the region it clips to, and its strokes ([`Node::clip_paint`])
     /// as their [`Self::drawn_art`]. The renderer clips by the clipping path's geometry before its
     /// geometry effects ([`crate::clip_outline`]) and paints the path's fills inside that region and
-    /// its strokes over the clipped art, unclipped. `None` for any other object, when the clipping
-    /// path is hidden and when its strokes have no drawn art.
+    /// its strokes over the clipped art, unclipped. Frame paint stays behind the clip. Unchanged
+    /// paint parts remain alongside reshaped parts. `None` for any other object, when the clipping
+    /// path is hidden or when neither its frame nor its strokes has drawn art.
     fn clip_art(&self, n: &Node) -> Option<Node> {
         if !n.clips() {
             return None;
         }
         let clip = n.children()?.first().filter(|c| c.visible)?;
-        let strokes = self.drawn_art(&clip.clip_paint().stroke?)?;
-        Some(Node::group(n.id, vec![Arc::new(unstroked(clip)), Arc::new(strokes)]))
+        let paint = clip.clip_paint();
+        let background = paint.background.as_ref().and_then(|part| self.drawn_art(part));
+        let strokes = paint.stroke.as_ref().and_then(|part| self.drawn_art(part));
+        if background.is_none() && strokes.is_none() {
+            return None;
+        }
+        let background = background.or(paint.background).map(Arc::new);
+        let strokes = strokes.or(paint.stroke).map(Arc::new);
+        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(unstroked(clip)))).chain(strokes).collect()))
     }
 }
 
@@ -406,6 +414,7 @@ fn unstroked(clip: &Node) -> Node {
     let mut n = clip.clone();
     n.appearance.items.retain(AppearanceItem::is_fill);
     if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
         for r in &mut t.runs {
             r.style.stroke = Paint::None;
         }

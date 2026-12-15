@@ -501,8 +501,8 @@ fn stroke_rings(img: &mut egui::ColorImage, rings: &[Vec<Pos2>], width: f32, col
 
 /// `path`'s elements, made as they are taken, so that taking the first few of a long path does
 /// not convert the rest.
-fn elements(path: &vectorcraft_geom::PathData) -> impl Iterator<Item = vectorcraft_geom::PathEl> + '_ {
-    use vectorcraft_geom::PathEl;
+fn elements(path: &craft_geom::PathData) -> impl Iterator<Item = craft_geom::PathEl> + '_ {
+    use craft_geom::PathEl;
     path.subpaths.iter().filter_map(|sp| sp.anchors.first().map(|first| (sp, first.p))).flat_map(|(sp, start)| {
         let segments = (0..sp.segment_count()).map(move |i| {
             let c = sp.segment(i);
@@ -515,14 +515,14 @@ fn elements(path: &vectorcraft_geom::PathData) -> impl Iterator<Item = vectorcra
 /// `els` until no point is `left` to take, checked as each element is taken; a closing element
 /// still closes its ring.
 fn within_budget<'a>(
-    els: impl Iterator<Item = vectorcraft_geom::PathEl> + 'a,
+    els: impl Iterator<Item = craft_geom::PathEl> + 'a,
     left: &'a std::cell::Cell<usize>,
-) -> impl Iterator<Item = vectorcraft_geom::PathEl> + 'a {
-    els.take_while(move |el| left.get() > 0 || matches!(el, vectorcraft_geom::PathEl::ClosePath))
+) -> impl Iterator<Item = craft_geom::PathEl> + 'a {
+    els.take_while(move |el| left.get() > 0 || matches!(el, craft_geom::PathEl::ClosePath))
 }
 
 /// How many elements [`elements`] makes of `path`.
-fn element_count(path: &vectorcraft_geom::PathData) -> usize {
+fn element_count(path: &craft_geom::PathData) -> usize {
     path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum()
 }
 
@@ -534,7 +534,7 @@ fn preview(v: &Variation, label: String, size: (u32, u32)) -> Preview {
     let aspect = (w / h) as f32;
     let mut image = egui::ColorImage::filled(image_size(aspect), PAPER);
     let left = std::cell::Cell::new(PREVIEW_POINTS);
-    let at = |q: vectorcraft_geom::Point| Pos2::new((q.x / w) as f32, (q.y / h) as f32);
+    let at = |q: craft_geom::Point| Pos2::new((q.x / w) as f32, (q.y / h) as f32);
     let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
     let cut = std::cell::Cell::new(false);
     for p in &v.paths {
@@ -549,17 +549,17 @@ fn preview(v: &Variation, label: String, size: (u32, u32)) -> Preview {
         let els = within_budget(elements(&p.path), &left).inspect(|_| taken.set(taken.get() + 1));
         // `flatten` takes an element only after the points of the one before, and makes a bounded
         // number of each curve, so the elements past the points left are neither made nor flattened.
-        vectorcraft_geom::flatten(els, (w.max(h) / 400.0).max(0.25), |el| {
+        craft_geom::flatten(els, (w.max(h) / 400.0).max(0.25), |el| {
             let q = match el {
-                vectorcraft_geom::PathEl::MoveTo(q) => {
+                craft_geom::PathEl::MoveTo(q) => {
                     if ring.len() > 1 {
                         rings.push(std::mem::take(&mut ring));
                     }
                     ring.clear();
                     q
                 }
-                vectorcraft_geom::PathEl::LineTo(q) => q,
-                vectorcraft_geom::PathEl::ClosePath => {
+                craft_geom::PathEl::LineTo(q) => q,
+                craft_geom::PathEl::ClosePath => {
                     if let Some(first) = ring.first().copied() {
                         ring.push(first);
                     }

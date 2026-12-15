@@ -20,10 +20,10 @@ another.
 
 Each solid follows its shape as it is filled. Separate and nested contours are built as drawn. Contours that cross,
 touch or run along each other or themselves, as type often draws a glyph, are first merged into one outline by
-[`vectorcraft-pathops`](../crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
+[`craft-pathops`](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
 Whether contours meet is judged on the outline as it is followed (see the curve tolerance below), so curves that
 overlap by less than that are built as drawn. All three effects share pathops'
-[limits](../crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
+[limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
 ## 3D and Materials panel
@@ -68,15 +68,23 @@ pages describe it.
   [Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)
   page describes the shadows of all the lights appearing in a full render, while the preview shows one. With Shadows
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
-  values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
+  values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
+  3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
+  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
+  which keeps the 3D at the quality it was saved with. Before the
+  value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
+  going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
+  quality, and a drag of a mapped graphic's handle on the canvas keeps it.
   **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
   Background (Transparent or White), and Color: RGB, Grayscale or Bitmap (`colorModel`: `document`, the default,
   `grayscale` or `bitmap`). Both apply after the background. Grayscale gives each pixel the Rec. 709 luma of its
   color and keeps its transparency. Bitmap makes an image with two pixel values: with a White background each pixel
-  is black or white, and with a Transparent background each pixel is black or transparent, where a dark pixel at
-  least half covered is black and every other pixel is transparent. When the object draws several images over a White
-  background, each image takes the Transparent rule over the one white rectangle behind them, so a shadow pixel at
-  least half covered is black in its image where one image on white could make it white, and that image's opacity
+  is black or white. With a Transparent background, a dark pixel with at least 50% alpha becomes opaque black and
+  every other pixel becomes transparent. When the object draws several images over a White background, each image
+  uses the Transparent rule over the white rectangle behind them. A dark shadow pixel with at least 50% alpha can
+  become black in its image where one image on white could make it white, and that image's opacity
   and blending mode then apply to it. RGB is shown in every document because the image
   is made in RGB: in a CMYK document, PDF
   export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
@@ -210,7 +218,7 @@ object is where the art was.
 | Twist | 0° to 360°: the back face turned against the front, the walls following in slices. |
 | Taper | 1–100 %: the back face's size against the front's. Without a twist, each wall (and each bevel band) stays flat, so it is one face, not cut into slices. |
 | Cap | **Solid** closes the front and back; **Hollow** leaves them open, showing the insides of the walls. |
-| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). |
+| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). Picking a bevel enables its size controls, including when dialog automation sets a shape ID from another tab. |
 | Width, Height | How far the bevel reaches across the face and along the depth (0–1,000 pt each). The height is limited to the depth (half of it on each side with Bevel both sides). |
 | Repeat, Space | The cross-section repeated 1–32 times across the width, with a share (0–90 %) of the width flat between repeats. |
 | Bevel Inside | The bevel carved into the shape (the front face shrinks) instead of added around it (the walls stand outside the art). |
@@ -433,8 +441,12 @@ back shows when it is turned past 90°. The plane has a seam ([Seams](#seams)).
 **Front**, **Back**, **Left**, **Right**, **Top** and **Bottom** face the art that way. **Off-Axis** tilts each 20°
 down and 25° aside, so the top and the right show. **Isometric Left/Right/Top/Bottom** lay the art on that plane
 of an isometric view (each visible axis foreshortened equally). These are our own values, from the geometry of
-each view; the dialog shows a preset's name when the angles match it and **Custom** otherwise. The new effects
-open at Off-Axis Front.
+each view; the dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
+otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
+at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
+rotation angles, preserving shape, perspective, material and lighting settings.
+When selected objects have different rotations, the menu shows **Custom**. Choosing a preset applies its
+rotation to all selected 3D effects.
 
 ## Track cube
 

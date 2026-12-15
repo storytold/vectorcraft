@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::corners::cut_corners;
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_geom::corners::cut_corners;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 
 use crate::appearance::Appearance;
 use crate::live::{BlendSpec, EnvelopeKind, GradientMesh, Outliner};
@@ -25,13 +25,15 @@ mod opacity;
 mod ops;
 mod wire;
 
+pub(crate) use ops::presized_bezpath;
+
 pub use attributes::{
     ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies,
 };
 #[cfg(test)]
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
-pub use clip::{ClipPaint, Uniter};
+pub use clip::{ClipPaint, Intersector, Uniter};
 pub use extras::{Extras, ExtrasMut, NodeExtras};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};

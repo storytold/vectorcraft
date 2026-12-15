@@ -20,7 +20,7 @@ vectorcraft-render = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-tools = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 # `automation-agents` and `control-agents`: plain `mcp` finds the open window through the ArtCraft
 # Launcher's switch and the connection file, with the shared live client and the agent folders.

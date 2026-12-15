@@ -6,9 +6,9 @@
 //! pages, and is written as a PDF by laying it out as a document. The CSV file lists every row
 //! ([RFC 4180](https://www.rfc-editor.org/rfc/rfc4180.txt) quoting, CRLF line ends).
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 /// One section of the list: Tools or a top-level menu, with its rows in the dialog's order.
 #[derive(Clone, Debug, PartialEq)]

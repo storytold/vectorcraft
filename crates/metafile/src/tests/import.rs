@@ -1,9 +1,9 @@
 //! Metafiles read back: VectorCraft's own EMF and WMF round-trip, hand-built records of other
 //! writers play as they draw, and damaged files fail or import partly without a panic.
 
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::{Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, Dash, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::bytes::Out;
 use crate::tests::*;
@@ -1103,7 +1103,7 @@ fn opaque_backgrounds_fill_behind_the_character_cells() {
         let b = layer[0].geometric_bounds().unwrap();
         assert!((b.y0 - top * mm).abs() < 0.01 && (b.height() - 10.0 * (a + d) / em * mm).abs() < 0.01, "{align}: {b:?}");
         let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
-        let baseline = (t.xf * vectorcraft_geom::Point::ZERO).y;
+        let baseline = (t.xf * craft_geom::Point::ZERO).y;
         assert!((baseline - (top + 10.0 * a / em) * mm).abs() < 0.01, "{align}: {baseline}");
     }
     // A leading NUL's advance is filled too: right aligned at 50 mm, "\0Hi" fills from 10 mm.
@@ -1140,7 +1140,7 @@ fn opaque_backgrounds_reach_as_far_as_the_advances() {
     // Two lines: a rectangle behind each, not one block over the space between them.
     let layer = opaque(arial(), "Hi\nHi", &[]);
     let NodeKind::Path { path, .. } = &layer[0].kind else { panic!("a path") };
-    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, vectorcraft_geom::PathEl::MoveTo(_))).count();
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
     assert_eq!(rects, 2);
     // Without advances, one line's cells run across its glyphs' advances, trailing spaces
     // included: right aligned, they run from the "H" to the end of the space after the "i".
@@ -1169,11 +1169,11 @@ fn opaque_backgrounds_reach_as_far_as_the_advances() {
     let mut rects: Vec<(f64, f64, f64)> = Vec::new();
     for el in path.to_bezpath().elements() {
         let p = match el {
-            vectorcraft_geom::PathEl::MoveTo(p) => {
+            craft_geom::PathEl::MoveTo(p) => {
                 rects.push((p.x, p.x, p.y));
                 *p
             }
-            vectorcraft_geom::PathEl::LineTo(p) => *p,
+            craft_geom::PathEl::LineTo(p) => *p,
             _ => continue,
         };
         if let Some(r) = rects.last_mut() {
@@ -1232,7 +1232,7 @@ fn first_text(d: &Document) -> TextObject {
 fn glyph_xs(t: &TextObject) -> (Vec<f64>, f64) {
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let xs = laid.glyphs.iter().map(|g| (t.xf * g.origin).x).collect();
-    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + vectorcraft_geom::Vec2::new(g.advance, 0.0))).x);
+    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + craft_geom::Vec2::new(g.advance, 0.0))).x);
     (xs, end)
 }
 
@@ -1459,7 +1459,7 @@ fn split_type_keeps_its_underline_and_right_to_left_order() {
     let gaps: Vec<Node> = all(&back.document).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
     assert_eq!(gaps.len(), 1);
     let NodeKind::Path { path, .. } = &gaps[0].kind else { panic!("a path") };
-    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, vectorcraft_geom::PathEl::MoveTo(_))).count();
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
     assert_eq!(rects, 1);
     let b = gaps[0].geometric_bounds().unwrap();
     assert!(b.x0 > 20.0 * mm && (b.x1 - 140.0 * mm).abs() < 0.01, "{b:?}");

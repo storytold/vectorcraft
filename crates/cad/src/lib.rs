@@ -34,8 +34,8 @@ pub mod hpgl;
 pub mod import;
 mod scene;
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;

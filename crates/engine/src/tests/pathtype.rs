@@ -1,9 +1,9 @@
 //! Type on a path (#429): Type on a Path Options keep its brackets, flip it, align it to the path
 //! and space it; the selection tools drag its brackets to move it along the path and across it.
 
+use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, PathAlign, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -470,7 +470,7 @@ fn direct_selection_drags_an_anchor_of_the_path_and_the_type_reflows() {
     let path = |s: &Session| text(s, id).type_path().unwrap();
     let (first, middle) = (path(&s).subpaths[0].anchors[0].p, path(&s).subpaths[0].anchors[1].p);
     let (glyphs, n) = (origins(&s, id), undo_len(&s));
-    drag(&mut s, "directSelection", middle, middle + vectorcraft_geom::Vec2::new(40.0, 0.0), Mods::default());
+    drag(&mut s, "directSelection", middle, middle + craft_geom::Vec2::new(40.0, 0.0), Mods::default());
     let after = path(&s);
     let moved = after.subpaths[0].anchors[1].p;
     assert!(near(moved.x, middle.x + 40.0) && near(moved.y, middle.y), "{middle:?} → {moved:?}");
@@ -530,6 +530,102 @@ fn click(s: &mut Session, tool: &str, p: Point) {
     assert!(!s.in_interaction());
 }
 
+/// Draw the path `d` and click it with `tool` at `p`, then give the type made the text "Slide".
+fn clicked_type(s: &mut Session, d: &str, tool: &str, p: Point) -> NodeId {
+    s.execute("path.create", &json!({ "d": d })).unwrap();
+    click(s, tool, p);
+    let id = *s.doc().unwrap().selection.whole().first().expect("the new type is selected");
+    s.execute("text.setText", &json!({"ids": [id.0], "text": "Slide"})).unwrap();
+    id
+}
+
+/// Where the start bracket stands in the document.
+fn start_point(s: &Session, id: NodeId) -> Point {
+    let path = craft_geom::ArcPath::new(&type_path(s, id));
+    path.at(brackets(s, id).0 * path.len()).0
+}
+
+/// A click beside an open path sets the type on the side of the path clicked, starting at the click,
+/// whichever way the path was drawn. A click on the line keeps the side the path's direction gives,
+/// its left.
+#[test]
+fn a_click_beside_a_path_sets_the_type_on_that_side() {
+    for (d, left_is_above) in [("M100 300 L500 300", true), ("M500 300 L100 300", false)] {
+        for dy in [-2.0, 2.0, 0.0] {
+            let mut s = session();
+            let id = clicked_type(&mut s, d, "type", Point::new(260.0, 300.0 + dy));
+            let above = if dy == 0.0 { left_is_above } else { dy < 0.0 };
+            let ink = ink(&s, id);
+            assert_eq!(ink.center().y < 300.0, above, "{d} {dy}: {ink:?}");
+            assert!(close(start_point(&s, id), Point::new(260.0, 300.0)), "{d} {dy}: {}", start_point(&s, id));
+            // Above, it reads to the right from the click, and below, to the left.
+            assert_eq!(ink.center().x > 260.0, above, "{d} {dy}: {ink:?}");
+        }
+    }
+}
+
+/// On a closed path the type goes outside or inside, as clicked, and on a path with a heavy stroke
+/// the side is the one of its center line.
+#[test]
+fn a_click_outside_or_inside_a_closed_path_sets_the_type_there() {
+    for d in ["M100 200 A100 100 0 1 1 300 200 A100 100 0 1 1 100 200 Z", "M100 200 A100 100 0 1 0 300 200 A100 100 0 1 0 100 200 Z"] {
+        for (y, outside) in [(98.0, true), (102.0, false)] {
+            let mut s = session();
+            let path = s.execute("path.create", &json!({ "d": d })).unwrap()["id"].clone();
+            s.execute("stroke.set", &json!({"ids": [path], "weight": 20})).unwrap();
+            click(&mut s, "typeOnPath", Point::new(200.0, y));
+            let id = *s.doc().unwrap().selection.whole().first().expect("the new type is selected");
+            s.execute("text.setText", &json!({"ids": [id.0], "text": "Slide"})).unwrap();
+            let first = *origins(&s, id).first().unwrap();
+            assert!(first.distance(Point::new(200.0, 100.0)) < 8.0, "{d} {y}: the type starts at the click, {first}");
+            let ink = ink(&s, id);
+            assert_eq!(ink.center().distance(Point::new(200.0, 200.0)) > 100.0, outside, "{d} {y}: {ink:?}");
+        }
+    }
+}
+
+/// Vertical type stands centered on its path, so the side clicked sets the way it reads: down, on
+/// the right of a vertical path.
+#[test]
+fn a_click_beside_a_path_sets_the_way_vertical_type_reads() {
+    for d in ["M300 100 L300 500", "M300 500 L300 100"] {
+        for (dx, down) in [(2.0, true), (-2.0, false)] {
+            let mut s = session();
+            let id = clicked_type(&mut s, d, "verticalTypeOnPath", Point::new(300.0 + dx, 300.0));
+            assert!(text(&s, id).vertical);
+            assert!(close(start_point(&s, id), Point::new(300.0, 300.0)), "{d} {dx}");
+            let o = origins(&s, id);
+            assert_eq!(o.last().unwrap().y > o.first().unwrap().y, down, "{d} {dx}: {o:?}");
+        }
+    }
+}
+
+/// `flip` is part of the one step that makes the type. Left out or false, the type stands on the
+/// left of the path's direction; with area type true is an error that changes nothing, and so is a
+/// value that is not true or false.
+#[test]
+fn create_in_path_takes_the_other_side_with_flip() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M100 300 L500 300"})).unwrap()["id"].clone();
+    let before = history(&s);
+    for bad in [json!({"path": path, "mode": "area", "flip": true}), json!({"path": path, "mode": "onPath", "flip": "yes"})] {
+        assert!(s.execute("text.createInPath", &bad).is_err(), "{bad}");
+        assert_eq!(history(&s), before, "{bad}");
+    }
+    for (flip, above) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let mut p = json!({"path": path, "mode": "onPath", "text": "Slide", "size": 12, "at": [300, 290]});
+        if let Some(flip) = flip {
+            p["flip"] = json!(flip);
+        }
+        let id = NodeId(s.execute("text.createInPath", &p).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(ink(&s, id).center().y < 300.0, above, "{flip:?}");
+        assert!(close(start_point(&s, id), Point::new(300.0, 300.0)), "{flip:?}");
+        assert_eq!(undo_len(&s), before.0 + 1, "{flip:?}: one step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(matches!(s.doc().unwrap().doc.node(NodeId(path.as_u64().unwrap())).unwrap().kind, NodeKind::Path { .. }));
+    }
+}
+
 /// Type along "M100 300 L300 300 L500 300" turned a quarter turn, so a document-space edit isn't
 /// the path's own, and selected; with its path in document space.
 fn turned_path_type(s: &mut Session) -> NodeId {
@@ -539,7 +635,7 @@ fn turned_path_type(s: &mut Session) -> NodeId {
     id
 }
 
-fn type_path(s: &Session, id: NodeId) -> vectorcraft_geom::PathData {
+fn type_path(s: &Session, id: NodeId) -> craft_geom::PathData {
     text(s, id).type_path().unwrap()
 }
 
@@ -555,11 +651,11 @@ fn anchor_point_tool_pulls_handles_out_of_type_on_a_path() {
     let id = turned_path_type(&mut s);
     let middle = type_path(&s, id).subpaths[0].anchors[1].p;
     let (glyphs, n) = (origins(&s, id), undo_len(&s));
-    let to = middle + vectorcraft_geom::Vec2::new(40.0, 0.0);
+    let to = middle + craft_geom::Vec2::new(40.0, 0.0);
     drag(&mut s, "anchorPoint", middle, to, Mods::default());
     let a = type_path(&s, id).subpaths[0].anchors[1];
     assert!(close(a.p, middle) && close(a.h_out, to) && close(a.h_in, middle - (to - middle)), "{a:?}");
-    assert_eq!(a.kind, vectorcraft_geom::AnchorKind::Smooth);
+    assert_eq!(a.kind, craft_geom::AnchorKind::Smooth);
     assert_ne!(origins(&s, id), glyphs, "the type reflows along the curved path");
     assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -574,13 +670,13 @@ fn anchor_point_tool_reshapes_type_on_a_path() {
     let mut s = session();
     let id = turned_path_type(&mut s);
     let [first, middle, last] = [0, 1, 2].map(|i| type_path(&s, id).subpaths[0].anchors[i].p);
-    let up = vectorcraft_geom::Vec2::new(40.0, 0.0);
+    let up = craft_geom::Vec2::new(40.0, 0.0);
     drag(&mut s, "anchorPoint", middle, middle + up, Mods::default());
     // A handle end, dragged, moves alone and makes the anchor a corner.
-    let handle = middle + vectorcraft_geom::Vec2::new(40.0, 30.0);
+    let handle = middle + craft_geom::Vec2::new(40.0, 30.0);
     drag(&mut s, "anchorPoint", middle + up, handle, Mods::default());
     let a = type_path(&s, id).subpaths[0].anchors[1];
-    assert!(close(a.h_out, handle) && close(a.h_in, middle - up) && a.kind == vectorcraft_geom::AnchorKind::Corner, "{a:?}");
+    assert!(close(a.h_out, handle) && close(a.h_in, middle - up) && a.kind == craft_geom::AnchorKind::Corner, "{a:?}");
     // A click on the anchor takes its handles back.
     click(&mut s, "anchorPoint", middle);
     let a = type_path(&s, id).subpaths[0].anchors[1];
@@ -591,7 +687,7 @@ fn anchor_point_tool_reshapes_type_on_a_path() {
     assert!(close(type_path(&s, id).subpaths[0].anchors[1].p, middle + up));
     // A drag on the first segment bends it; its anchors stay.
     let on_segment = first.midpoint(middle + up);
-    drag(&mut s, "anchorPoint", on_segment, on_segment + vectorcraft_geom::Vec2::new(0.0, 30.0), Mods::default());
+    drag(&mut s, "anchorPoint", on_segment, on_segment + craft_geom::Vec2::new(0.0, 30.0), Mods::default());
     let sp = &type_path(&s, id).subpaths[0];
     assert!(close(sp.anchors[0].p, first) && close(sp.anchors[2].p, last));
     assert!(sp.anchors[0].has_out() && sp.anchors[1].has_in(), "the segment curves: {sp:?}");
@@ -611,10 +707,10 @@ fn add_delete_and_pen_alt_edit_type_on_a_path() {
     assert_eq!(sp.anchors.len(), 4);
     assert!(close(sp.anchors[1].p, quarter), "{sp:?}");
     let alt = Mods { alt: true, ..Mods::default() };
-    let to = quarter + vectorcraft_geom::Vec2::new(0.0, 25.0);
+    let to = quarter + craft_geom::Vec2::new(0.0, 25.0);
     drag(&mut s, "pen", quarter, to, alt);
     let a = type_path(&s, id).subpaths[0].anchors[1];
-    assert!(close(a.p, quarter) && close(a.h_out, to) && a.kind == vectorcraft_geom::AnchorKind::Smooth, "{a:?}");
+    assert!(close(a.p, quarter) && close(a.h_out, to) && a.kind == craft_geom::AnchorKind::Smooth, "{a:?}");
     // The Pen's Auto Add/Delete adds an anchor on a segment and deletes it again.
     let last = type_path(&s, id).subpaths[0].anchors[3].p;
     let three_quarters = middle.midpoint(last);
@@ -651,6 +747,6 @@ fn an_anchor_added_to_type_on_a_path_leaves_it_selected_whole() {
         assert!(sel.contains(id) && sel.partial(id).is_none() && !sel.anchors.contains_key(&id), "selectAnchor {select_anchor}");
         let before = type_path(&s, id).subpaths[0].anchors[0].p;
         s.execute("path.moveAnchors", &json!({"dx": 10, "dy": 0})).unwrap();
-        assert!(close(type_path(&s, id).subpaths[0].anchors[0].p, before + vectorcraft_geom::Vec2::new(10.0, 0.0)));
+        assert!(close(type_path(&s, id).subpaths[0].anchors[0].p, before + craft_geom::Vec2::new(10.0, 0.0)));
     }
 }

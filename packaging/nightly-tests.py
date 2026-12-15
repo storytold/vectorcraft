@@ -14,6 +14,7 @@ def main() -> int:
         ("vector_plist_suite", "macos/nightly_plist_tests.py"),
         ("vector_release_dispatch_suite", "nightly-release-tests.py"),
         ("vector_mac_sign_suite", "macos/nightly_sign_tests.py"),
+        ("vector_freebsd_rustc_wrapper_suite", "freebsd/rustc-wrapper-tests.py"),
     ):
         spec = importlib.util.spec_from_file_location(name, here / relative)
         module = importlib.util.module_from_spec(spec)

@@ -9,6 +9,8 @@
 //! compositor's GPU; the compositor states it, as the `main_device` of its linux-dmabuf feedback
 //! (protocol version 4): the device it imports client buffers on.
 
+use std::ffi::OsString;
+
 #[cfg(target_os = "linux")]
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 #[cfg(target_os = "linux")]
@@ -22,10 +24,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{self
 
 /// PCI `(vendor, device)` ids of the GPU the Wayland compositor draws with. `None` outside a
 /// Wayland session, when the compositor doesn't say (linux-dmabuf older than version 4), when its
-/// device isn't a PCI GPU, and on other systems.
+/// device isn't a PCI GPU, when the app was given an inherited `WAYLAND_SOCKET` (the window needs
+/// it, so it isn't asked), and on other systems.
 #[cfg(target_os = "linux")]
 pub(crate) fn compositor_gpu() -> Option<(u32, u32)> {
-    let device = match main_device() {
+    let device = match main_device(|n| std::env::var_os(n), Connection::connect_to_env) {
         Ok(device) => device,
         Err(why) => {
             log::debug!("the compositor's GPU is unknown: {why}");
@@ -45,11 +48,27 @@ pub(crate) fn compositor_gpu() -> Option<(u32, u32)> {
     None
 }
 
+/// Can `main_device` open a connection of its own? Not when the session hands the app one
+/// inherited socket (`WAYLAND_SOCKET`): connecting takes that socket and removes the variable, and
+/// the window could not open on it after the probe closes it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn may_probe(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    var("WAYLAND_SOCKET").is_none_or(|s| s.is_empty())
+}
+
 /// The `main_device` of the compositor's default linux-dmabuf feedback, asked on a connection of
-/// its own that is closed again before the window opens.
+/// its own (`connect`) that is closed again before the window opens. Not asked, and `connect` not
+/// called, when the app was given an inherited socket ([`may_probe`], with `var` reading the
+/// environment).
 #[cfg(target_os = "linux")]
-fn main_device() -> Result<u64, String> {
-    let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland compositor: {e}"))?;
+fn main_device(
+    var: impl Fn(&str) -> Option<OsString>,
+    connect: impl FnOnce() -> Result<Connection, wayland_client::ConnectError>,
+) -> Result<u64, String> {
+    if !may_probe(var) {
+        return Err("not asked: the window needs the inherited WAYLAND_SOCKET".to_owned());
+    }
+    let conn = connect().map_err(|e| format!("no Wayland compositor: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<Feedback>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
     // Version 4 brought the feedback; older compositors only list formats.
@@ -132,6 +151,34 @@ fn pci_ids(sys_dev_char: &std::path::Path, device: u64) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |k| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| OsString::from(v))
+    }
+
+    #[test]
+    fn an_inherited_wayland_socket_is_left_for_the_window() {
+        assert!(!super::may_probe(env(&[("WAYLAND_SOCKET", "5"), ("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(super::may_probe(env(&[("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(super::may_probe(env(&[("WAYLAND_SOCKET", ""), ("WAYLAND_DISPLAY", "wayland-0")])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_does_not_connect_on_an_inherited_wayland_socket() {
+        let connects = std::cell::Cell::new(0);
+        let connect = || {
+            connects.set(connects.get() + 1);
+            Err(wayland_client::ConnectError::NoCompositor)
+        };
+        let why = super::main_device(env(&[("WAYLAND_SOCKET", "5")]), connect).err().unwrap_or_default();
+        assert_eq!(connects.get(), 0, "{why}");
+        // Without an inherited socket the probe does connect.
+        let why = super::main_device(env(&[("WAYLAND_DISPLAY", "wayland-0")]), connect).err().unwrap_or_default();
+        assert_eq!(connects.get(), 1, "{why}");
+    }
+
     /// glibc's `makedev()`.
     fn makedev(major: u64, minor: u64) -> u64 {
         ((major & 0x0000_0fff) << 8) | ((major & 0xffff_f000) << 32) | (minor & 0x0000_00ff) | ((minor & 0xffff_ff00) << 12)

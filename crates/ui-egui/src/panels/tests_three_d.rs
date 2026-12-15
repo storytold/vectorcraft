@@ -14,7 +14,7 @@ use craft::ui::testing::Fixture;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 
-use super::{Target, apply, changed_settings, handles, send, set_type, show, target};
+use super::{Target, apply, changed_settings, drafting, handles, send, set_type, show, target};
 use crate::dialogs::form;
 use crate::panels::Live;
 use crate::tests_labels::painted_text;
@@ -285,6 +285,40 @@ fn a_drag_previews_and_records_one_undo_step_when_released() {
     assert_eq!(undo_len(&app), history + 1);
 }
 
+/// The canvas draws rendered 3D effects at draft quality only while a drag previews a change: not
+/// before the value moves, nor once it is back where it began, released, canceled or its control went away.
+#[test]
+fn a_drag_drafts_rendered_3d_only_while_it_previews_a_change() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    assert!(!drafting(&app), "no drag");
+    let before = begin(&mut app, GESTURE);
+    assert!(!drafting(&app), "a drag that changed nothing yet");
+    update(&mut app, GESTURE, &[("depth", json!(80.0))]);
+    assert!(drafting(&app), "a drag previewing a change");
+    update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+    assert!(!drafting(&app), "a drag back where it began");
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    assert!(drafting(&app), "a drag previewing a change again");
+    commit(&mut app, GESTURE, before);
+    assert!(!drafting(&app), "a released drag");
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert!(drafting(&app), "a second drag");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert!(!drafting(&app), "a canceled drag");
+    assert_eq!(effect(&app).1["depth"], 90.0, "the cancel restores the value");
+    // The panel closing or showing another page during a drag removes the control: the drag ends with what it
+    // previewed, as one undo step.
+    begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    assert!(drafting(&app), "a third drag");
+    let history = undo_len(&app);
+    super::end_removed(&mut app, &[GESTURE]);
+    assert!(!drafting(&app) && !app.session.in_interaction(), "a drag whose control went away");
+    assert_eq!((effect(&app).1["depth"].as_f64(), undo_len(&app)), (Some(60.0), history + 1), "the removed drag keeps its value as one step");
+}
+
 /// A bevel shape highlighted with the arrow keys leaves the effect as it was, Escape closes the list with nothing
 /// changed, and the shape chosen with Enter applies in one undo step.
 #[test]
@@ -316,6 +350,116 @@ fn a_highlighted_bevel_shape_applies_only_once_it_is_chosen() {
     let (params, undo) = state(&panel);
     assert_ne!(params["bevel"], before.0["bevel"], "Enter applies the chosen bevel shape");
     assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+}
+
+/// Revolve's view picker is reachable without the pointer, previews no merely highlighted entry, returns focus on
+/// Escape, and commits a chosen view in one undo step.
+#[test]
+fn revolve_rotation_presets_select_by_keyboard_and_undo_as_one_step() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "revolve").unwrap();
+    app.three_d.page = "rotation".into();
+    app.session.doc_mut().unwrap().mark_saved();
+    let before = app.session.doc().unwrap().doc.clone();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows_role("Presets", Role::COMBO_BOX));
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.focus("Presets");
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting a view edits nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX), "Escape returns focus to the picker");
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Back"));
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    let changed = panel.app().session.doc().unwrap().doc.clone();
+    assert_ne!(changed, before);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert!(!panel.app().session.doc().unwrap().is_dirty());
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.app().run("edit.redo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+}
+
+/// Different rotations have no shared preset. Choosing one unifies every object in one undo step.
+#[test]
+fn revolve_rotation_presets_show_custom_for_mixed_axes_and_apply_to_every_object() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for mixed_axis in ["rotationX", "rotationY", "rotationZ"] {
+        let mut app = app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        set_type(&mut app, "revolve").unwrap();
+        let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        let mut params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+        params[mixed_axis] = json!(90.0);
+        app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.three_d.page = "rotation".into();
+        app.session.doc_mut().unwrap().mark_saved();
+        let before = app.session.doc().unwrap().doc.clone();
+        let history = undo_len(&app);
+        let mut panel = Panel::new(app, show);
+        for ids in [[a, b], [b, a]] {
+            panel.app().run("select.set", json!({"ids": ids})).unwrap();
+            panel.frame();
+            assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"), "{mixed_axis}");
+            assert_eq!(panel.app().session.doc().unwrap().doc, before, "reading a mixed preset edits nothing");
+            assert_eq!(undo_len(&panel.app()), history);
+        }
+
+        panel.focus("Presets");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.key(Key::Home, Modifiers::NONE);
+        assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting Front edits nothing");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        {
+            let app = panel.app();
+            let doc = &app.session.doc().unwrap().doc;
+            for id in [a, b] {
+                let params = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+                let params = vectorcraft_effects::merged_params("threeD.revolve", params);
+                for key in ["rotationX", "rotationY", "rotationZ"] {
+                    assert_eq!(params[key].as_f64(), Some(0.0), "Front applies to {id}'s {key}");
+                }
+            }
+        }
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+        assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+        let changed = panel.app().session.doc().unwrap().doc.clone();
+        assert_eq!(undo_len(&panel.app()), history + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, before);
+        assert!(!panel.app().session.doc().unwrap().is_dirty());
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"));
+        panel.app().run("edit.redo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    }
 }
 
 #[test]
@@ -704,6 +848,40 @@ fn graphics(app: &VectorcraftApp) -> Value {
 }
 
 #[test]
+fn effect_menu_materials_opens_and_focuses_the_materials_page() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let entry = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.path == ["Effect", "3D and Materials"] && entry.label == "Materials…")
+        .expect("Materials menu entry");
+    assert!(entry.enabled);
+    let command = entry.command.as_deref().expect("Materials command");
+    let history = undo_len(&app);
+
+    for _ in 0..2 {
+        app.three_d.page = "rotation".into();
+        app.run(command, entry.params.clone()).unwrap();
+        assert!(crate::panel_docking::visible(&app, super::ID));
+        assert_eq!(app.three_d.page, "materials");
+    }
+    named(&controls(&mut app, &ctx), "Add as Single Graphic");
+    assert_eq!(undo_len(&app), history);
+
+    app.run("shape.rectangle", json!({"x": 8, "y": 8, "width": 12, "height": 12})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    app.run(command, entry.params.clone()).unwrap();
+    let classic = controls(&mut app, &ctx);
+    named(&classic, "Add as Single Graphic");
+    assert!(!classic.iter().any(|node| node.label() == Some("Roughness")));
+
+    app.ui.screen_mode = 3;
+    assert!(!crate::menus::menu_entries(&app).into_iter().any(|entry| entry.command.as_deref() == Some(command) && entry.enabled));
+    assert!(app.run(command, entry.params).is_err());
+}
+
+#[test]
 fn the_materials_tab_lists_the_graphics_and_maps_one_in_one_undo_step() {
     let (mut app, ctx) = materials_app();
     ctx.enable_accesskit();
@@ -934,7 +1112,7 @@ thread_local! {
 /// Where document point (`x`, `y`) is on the canvas of [`handles_fixture`], as the canvas shows it.
 fn screen_at(x: f64, y: f64) -> egui::Pos2 {
     let space = SHOWN_SPACE.with(std::cell::Cell::get).expect("the canvas has shown");
-    space.view.to_screen(vectorcraft_geom::Point::new(x, y))
+    space.view.to_screen(craft_geom::Point::new(x, y))
 }
 
 /// Whether a drag from `from` moves a graphic (it records an undo step then); a drag that did is undone.
@@ -947,6 +1125,23 @@ fn grabs(app: &Rc<RefCell<VectorcraftApp>>, fixture: &mut Fixture, from: egui::P
         fixture.idle(1);
     }
     moved
+}
+
+/// A held drag of a graphic's handle previews the move without drafting rendered 3D effects, and its release records
+/// one undo step.
+#[test]
+fn a_graphic_handle_drag_does_not_draft_rendered_3d() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let (app, mut fixture) = handles_fixture(app);
+    let history = undo_len(&app.borrow());
+    let (from, by) = (screen_at(150.0, 150.0), egui::vec2(12.0, 0.0));
+    fixture.drag_hold_at(from, by).settle();
+    assert!(app.borrow().session.in_interaction(), "the held drag previews the move");
+    assert!(!drafting(&app.borrow()), "a handle drag draws at the quality each effect holds");
+    fixture.release_at(from + by).settle();
+    assert!(!app.borrow().session.in_interaction());
+    assert_eq!(undo_len(&app.borrow()), history + 1, "the release records one undo step");
 }
 
 #[test]
@@ -1894,7 +2089,7 @@ fn raster_settings_ok_is_refused_while_a_tool_edit_is_pending() {
         let view = app.view_info();
         let at = |kind| PointerEvent {
             kind,
-            pos: vectorcraft_geom::Point::new(1015.0, 10.0),
+            pos: craft_geom::Point::new(1015.0, 10.0),
             mods: Mods::default(),
             pressure: 1.0,
             backquote: false,

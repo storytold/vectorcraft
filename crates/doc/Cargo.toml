@@ -19,7 +19,9 @@ locked-artboard-count = []
 swatch-scans = []
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
+# Resolve filled Repeater boundaries, including intersecting and canceling contours.
+craft-pathops = { workspace = true }
 vectorcraft-color = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }

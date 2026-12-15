@@ -137,6 +137,34 @@ pub(crate) fn settled_reply(
     sent.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "no reply after the frame that pumps the dialogs"}))
 }
 
+/// The reply to control request `method` with `params`, as the control channel answers it: at once, or for a confirm
+/// that filed a dialog's held OK, once the app answered it ([`settled_reply`]) and the next pass closed the dialog
+/// whose OK it accepted. The dialogs' pump runs after it.
+pub(crate) fn control_reply(app: &mut crate::VectorcraftApp, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx.clone().expect("an app with a window");
+    let (req, answer) = craft::automation::ControlRequest::new(method, params.clone());
+    let reply = match crate::control::handle(app, &ctx, &req) {
+        craft::automation::Reply::Done(reply) => reply,
+        held @ craft::automation::Reply::AfterHeldOk { .. } => {
+            let reply = settled_reply(app, &ctx, req, &answer, held);
+            app_frame(app, &ctx, egui::RawInput::default());
+            reply
+        }
+        _ => panic!("{method} {params} is answered at once or after the app's answer to a held OK"),
+    };
+    crate::dialogs::host::pump(app, &ctx);
+    reply
+}
+
+/// Panics unless `doc` (the text of the file `name`, with runs of whitespace read as one space) contains each of
+/// `texts`: the requests a test sends as the docs give them.
+pub(crate) fn assert_documented(name: &str, doc: &str, texts: &[&str]) {
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    for &text in texts {
+        assert!(doc.contains(text), "{name}: missing {text}; the test's requests must be updated with the docs");
+    }
+}
+
 /// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
 /// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
 /// from the start.
@@ -199,4 +227,47 @@ pub(crate) fn fixture_input(app: &mut crate::VectorcraftApp, fixture: &mut craft
     if let Some(host) = input.host {
         fixture.host(host);
     }
+}
+
+/// A 100 × 100 pt document with two stacks of colorized images on one pixel grid each, covering
+/// the page over a gray band: red and blue images 400 pixels square, and over them yellow and cyan
+/// ones 200 pixels square, each black on alternate pixels of a checkerboard, so each stack's two
+/// images share every pixel. Drawn shrunk with both stacks made, the page is half yellow, half cyan.
+pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let band = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+    );
+    d.insert(layer, 0, band).unwrap();
+    let images = [
+        (400, Color::rgb(0.9, 0.1, 0.2), 0),
+        (400, Color::rgb(0.1, 0.2, 0.9), 1),
+        (200, Color::rgb(1.0, 1.0, 0.0), 0),
+        (200, Color::rgb(0.0, 1.0, 1.0), 1),
+    ];
+    for (i, (size, color, parity)) in images.into_iter().enumerate() {
+        let gray = image::GrayImage::from_fn(size, size, |x, y| image::Luma([if (x + y) % 2 == parity { 0 } else { 255 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let key = format!("stacked{i}");
+        d.images.insert(key.clone(), ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key,
+            width: size,
+            height: size,
+            xf: craft_geom::Affine::scale(100.0 / f64::from(size)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(color)));
+        d.insert(layer, i + 1, n).unwrap();
+    }
+    d
 }

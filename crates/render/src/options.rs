@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -133,12 +135,20 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -199,6 +209,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -223,8 +234,10 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
         }
     }
 }
@@ -354,6 +367,10 @@ impl Rendered {
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
         let img = craft_image_codecs::Image::from_raw(
             self.width,
             self.height,
@@ -362,8 +379,8 @@ impl Rendered {
             self.to_straight(),
         )
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map_err(|e| format!("PNG encoding failed: {e}"))
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
     }
     /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
     /// black below 128 and white from there up. A clear pixel is white: no ink where a fill

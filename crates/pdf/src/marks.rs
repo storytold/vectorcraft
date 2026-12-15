@@ -2,11 +2,11 @@
 //! is the shared [`PrinterMarks`] (print draws the same marks); here it gets the page's bleed,
 //! spot inks and page information.
 
+use craft_geom::Rect;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::marks::{MarkStyle, PrinterMarks, outset};
 use vectorcraft_doc::setup::{MAX_BLEED, bleed_in_range};
 use vectorcraft_doc::{Document, Node, NodeId};
-use vectorcraft_geom::Rect;
 
 use crate::{BleedSettings, MarkKind, MarkSettings, PdfSettings};
 

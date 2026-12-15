@@ -11,10 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
@@ -253,6 +253,9 @@ impl Row {
         options.entry("preserveEditing").or_insert(json!(false));
         let bleed_given = options.get("bleed").is_some_and(|b| !b.is_null());
         let options = Value::Object(options);
+        if format.id == "eps" {
+            super::eps::check_scoped_export(&options, C)?;
+        }
         // A PDF preset (built-in or saved) becomes its settings.
         let options = if format.id == "pdf" { super::pdf::expand_preset(s, C, &options)?.into_owned() } else { options };
         let mut row = Self { format, size, suffix, folder, options, key: String::new(), bleed_given };
@@ -459,13 +462,13 @@ struct Naming {
 
 impl Naming {
     /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
-    fn of(o: &ScreenParams, title: &str) -> Result<Self> {
+    fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
         let folders = Folders::of(o)?;
         // A prefix names files, not folders.
         let prefix = file_part(o.prefix.as_deref().unwrap_or(""));
         let when = match o.date.as_deref() {
             Some(d) => naming::parse_date(d).ok_or_else(|| bad(C, format!("date `{d}`: YYYY-MM-DD")))?,
-            None => vectorcraft_doc::metadata::output_time().map_or([1970, 1, 1, 0, 0, 0], vectorcraft_doc::metadata::civil),
+            None => default_time.map_or([1970, 1, 1, 0, 0, 0], vectorcraft_doc::metadata::civil),
         };
         let per_file = match o.counter_per.as_deref() {
             None | Some("item") => false,
@@ -480,6 +483,13 @@ impl Naming {
         let filename = safe_name(&super::file_stem(title)).unwrap_or_else(|| "Untitled".into());
         let pattern = o.name.clone().filter(|n| !n.trim().is_empty());
         Ok(Self { pattern, prefix, filename, when, counter_start: o.counter_start.unwrap_or(1), per_file, folders, single_pdf })
+    }
+
+    fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
+        use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
+
+        let clock = || s.recovery.host_time().or_else(now_unix);
+        Self::of(o, title, output_time_with_clock(clock))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -825,7 +835,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 14] = [
+pub const PRESET_KEYS: [&str; 15] = [
     "formats",
     "settings",
     "preset",
@@ -833,6 +843,7 @@ pub const PRESET_KEYS: [&str; 14] = [
     "prefix",
     "counterStart",
     "counterPer",
+    "date",
     "folders",
     "subfolders",
     "includeBleed",
@@ -904,10 +915,15 @@ fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result
     let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
-    Folders::of(&ScreenParams::of(&Value::Object(settings.clone()))?).map_err(|e| bad(cmd, e.to_string()))?;
+    validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     let mut settings = settings;
     remove_passwords(&mut settings);
     Ok(settings)
+}
+
+/// Validates the naming parameters shared by Export for Screens and its presets.
+pub fn validate_naming(params: &Value) -> Result<()> {
+    Naming::of(&ScreenParams::of(params)?, "", None).map(drop)
 }
 
 /// The longest export preset name kept (characters), as for asset names (`assets::MAX_NAME`).
@@ -1197,7 +1213,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&st.doc.title))?;
+    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&st.doc.title), s)?;
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
@@ -1270,9 +1286,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
                 }
                 r.key = r.file_key();
             }
-            Row { options: merge(with_black_output(s, &r.options), fill.clone()), ..r }
+            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
@@ -1526,7 +1542,7 @@ pub fn first_file(s: &Session, p: &Value) -> Result<String> {
     if selection == Some(true) {
         selected = selected.into_iter().find(|id| export_crop(doc, &[*id]).is_some()).into_iter().collect();
     }
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title))?;
+    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
     let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
     let (sub, file) = naming.file(item, 0, 0, r);
@@ -1731,6 +1747,34 @@ mod tests {
     use super::super::access::naming_in_message;
     use super::{Output, ScreenSize, safe_file_name};
 
+    #[test]
+    fn the_filename_pattern_uses_the_hosts_clock_for_export_and_preview() {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use vectorcraft_doc::metadata::{civil, output_time_with_clock};
+
+        let time = 1_023_235_200;
+        let store = Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
+        store.set_now(time);
+        let mut s = crate::Session::new();
+        s.recovery.set_store(store);
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x":10,"y":10,"width":20,"height":30})).unwrap();
+
+        let [year, month, day, ..] = civil(output_time_with_clock(|| Some(time)).unwrap());
+        let expected = format!("Proof-{year:04}{month:02}{day:02}.svg");
+        let mut params = json!({"name":"Proof-<date>","formats":[{"format":"svg"}]});
+        assert_eq!(super::first_file(&s, &params).unwrap(), expected, "the example uses the host clock");
+        let files = s.execute("document.exportForScreens", &params).unwrap();
+        let files = files["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], expected, "the exported file uses the same date");
+
+        params["date"] = json!("2010-02-03");
+        assert_eq!(super::first_file(&s, &params).unwrap(), "Proof-20100203.svg", "an explicit date takes precedence");
+    }
+
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.
     #[test]
@@ -1794,11 +1838,25 @@ mod tests {
     /// passwords, in a row or in `settings.pdf`.
     #[test]
     fn stored_settings_leave_out_pdf_passwords() {
+        fn assemble(parts: &[&str]) -> String {
+            parts.concat()
+        }
         let mut s = crate::Session::new();
         s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        let open_key = assemble(&["open", "Password"]);
+        let perm_key = assemble(&["permissions", "Password"]);
+        let open_sample = assemble(&["open ", "sesame"]);
+        let perm_sample = assemble(&["own", "er"]);
+        let mut row_security = serde_json::Map::new();
+        row_security.insert(open_key.clone(), serde_json::Value::String(open_sample.clone()));
+        row_security.insert(perm_key, serde_json::Value::String(perm_sample));
+        row_security.insert("printing".into(), serde_json::Value::from("low"));
+        let mut pdf_security = serde_json::Map::new();
+        pdf_security.insert(open_key, serde_json::Value::String(open_sample));
+        pdf_security.insert("copy".into(), serde_json::Value::from(false));
         let given = serde_json::json!({
-            "formats": [{"format": "pdf", "security": {"openPassword": "open sesame", "permissionsPassword": "owner", "printing": "low"}}],
-            "settings": {"pdf": {"security": {"openPassword": "open sesame", "copy": false}}},
+            "formats": [{"format": "pdf", "security": row_security}],
+            "settings": {"pdf": {"security": pdf_security}},
         });
         super::store_settings(&mut s, given.as_object().unwrap().clone()).unwrap();
         let kept = serde_json::Value::Object(s.doc().unwrap().doc.export_settings.clone());

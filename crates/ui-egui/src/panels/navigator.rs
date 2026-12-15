@@ -18,12 +18,12 @@ use craft::ui::primitives::{LoadedPicture, Priority, Revision, ThumbPaint, Thumb
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::StyleCx;
+use craft_geom::Rect as DRect;
 use egui::{Color32, Rect, Shape, Ui, pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::LAYER_COLORS;
-use vectorcraft_geom::Rect as DRect;
 
 use crate::{CanvasCache, VectorcraftApp};
 
@@ -456,12 +456,11 @@ mod tests {
         use vectorcraft_doc::{Appearance, Document, Node};
         let line = |dash: bool| {
             let mut d = Document::new(100.0, 100.0);
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((10.0, 50.0));
             bp.line_to((90.0, 50.0));
             let id = d.alloc_id();
-            let mut n =
-                Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+            let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
             n.appearance.stroke_mut().unwrap().dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
             let l = d.layers[0].id;
             d.insert(Some(l), 0, n).unwrap();
@@ -511,14 +510,14 @@ mod tests {
         d.artboards.push(second);
         let l = d.layers[0].id;
         for (x0, y0, x1, y1) in [(110.0, 20.0, 140.0, 80.0), (20.0, 80.0, 60.0, 130.0)] {
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x1, y0));
             bp.line_to((x1, y1));
             bp.line_to((x0, y1));
             bp.close_path();
             let id = d.alloc_id();
-            let n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             d.insert(Some(l), 0, n).unwrap();
         }
         let alpha = |artboard_only: bool, x: u32, y: u32| {

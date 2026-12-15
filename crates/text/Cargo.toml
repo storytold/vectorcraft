@@ -13,12 +13,17 @@ workspace = true
 # with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
 # PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
 craft = { workspace = true, features = ["font-catalog-system"] }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }
 log = { workspace = true }
+# Font indexes a host gives (RFC-0034: craft-font-index format) and the check of a face fetched
+# from one; the index and the check build on every target. Natively it brings its store and HTTP
+# client too, already in every app through vectorcraft-engine.
+craft-font-store = { workspace = true }
+thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
 subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
@@ -47,12 +52,6 @@ vello_cpu = { workspace = true }
 write-fonts = "0.48"
 # The craft-fonts face types of the tables `build.rs` writes (`CRAFT_FONTS`, and `SERVED_FONTS` on the web).
 craft-fonts-build = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-# The fonts registered in the registry, compared by the font database's change check while the
-# font catalog's own check leaves them out (src/fontdb/dirs.rs); MIT OR Apache-2.0, already in the
-# build through the font catalog.
-windows-registry = "0.6"
 
 [build-dependencies]
 # Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).

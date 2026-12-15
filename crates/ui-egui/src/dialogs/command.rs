@@ -225,7 +225,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         open.preview.clone().commit(app, &open.command, value)
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
-        let at = |x: &str, y: &str| Some(vectorcraft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
+        let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
         match at("cx", "cy").or_else(|| at("x", "y")).and_then(|pt| vectorcraft_engine::perspective_click(&app.session, &open.command, &value, pt)) {
             Some((c, p)) => app.run(&c, p),
             None => app.run(&open.command, value),

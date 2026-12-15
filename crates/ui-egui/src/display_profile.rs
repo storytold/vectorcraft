@@ -1,4 +1,4 @@
-//! Preferences › Performance › Use Monitor Profile for Canvas: the canvas's art, its artboards'
+//! Preferences › User Interface › Use Monitor Profile for Canvas: the canvas's art, its artboards'
 //! paper and the transparency grid are converted from sRGB into the ICC profile of the display
 //! that shows most of the main window, as the last step before they are drawn. Translucent art
 //! and the anti-aliased edges of art over the paper or the grid are blended with it in sRGB first,
@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use craft::cms::Profile;
 use craft::color_ui::display::{DisplayTransform, check_monitor};
 use craft::color_ui::ui::ProfileWords;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 // `ProfileWords::english` is a `WordSet` method.
 use craft::i18n::WordSet as _;
@@ -308,6 +308,29 @@ pub struct Backdrop {
     pub(crate) grid: Option<([[u8; 3]; 2], f32)>,
 }
 
+impl Backdrop {
+    /// The visible paper at a document point, before converting to a monitor profile.
+    pub(crate) fn paper_at(&self, at: Point, zoom: f64) -> Option<[u8; 3]> {
+        let Some((rect, paper)) = self.artboards.iter().rev().find(|(rect, _)| rect.abs().contains(at)) else {
+            return self.everywhere;
+        };
+        Some(match self.grid {
+            Some((colors, cell)) => colors[checker_cell(at, rect.origin(), grid_cell(cell, zoom))],
+            None => *paper,
+        })
+    }
+}
+
+fn grid_cell(cell: f32, zoom: f64) -> f64 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    (f64::from(cell) / zoom).max(5e-10)
+}
+
+fn checker_cell(at: Point, origin: Point, cell: f64) -> usize {
+    let cells = ((at.x - origin.x) / cell).floor() + ((at.y - origin.y) / cell).floor();
+    usize::from(cells.rem_euclid(2.0) >= 1.0)
+}
+
 /// A color of the backdrop: in sRGB, and as the canvas shows it, converted.
 #[derive(Clone, Copy, PartialEq)]
 struct Paper {
@@ -374,13 +397,12 @@ impl<'a> Over<'a> {
             .map(|&(r, color)| Board { rect: r.abs(), origin: r.origin(), paper: paper(color) })
             .filter(|b| in_view(&b.rect))
             .collect();
-        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         Some(Self {
             t,
             to_doc,
             everywhere: b.everywhere.map(paper),
             boards,
-            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], (f64::from(cell) / zoom).max(5e-10))),
+            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], grid_cell(cell, zoom))),
         })
     }
 
@@ -463,8 +485,7 @@ impl<'a> Over<'a> {
         Some(match &self.grid {
             Some((colors, cell)) => {
                 let p = self.to_doc * Point::new(i as f64 + 0.5, y);
-                let cells = ((p.x - b.origin.x) / cell).floor() + ((p.y - b.origin.y) / cell).floor();
-                colors[usize::from(cells.rem_euclid(2.0) >= 1.0)]
+                colors[checker_cell(p, b.origin, *cell)]
             }
             None => b.paper,
         })

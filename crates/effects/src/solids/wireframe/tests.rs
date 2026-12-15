@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
-use vectorcraft_geom::{BezPath, Rect};
 
 use super::*;
 
@@ -523,4 +523,132 @@ fn an_object_without_a_visible_3d_effect_is_an_error() {
     assert!(three_d_wireframe_in(None, &n).unwrap_err().contains("no 3D effect"));
     n.appearance.effects.clear();
     assert!(three_d_wireframe_in(None, &n).is_err());
+}
+
+/// Sampling exclusions remove generated edges while ordinary zero opacity keeps its mesh.
+#[test]
+fn wireframe_sampling_exclusions_keep_surviving_members_and_shared_bounds() {
+    for id in WIRE {
+        let member =
+            |x, key| Arc::new(Node::path(NodeId(key), square(x, 100.0, 50.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let mut g = Node::group(NodeId(1), vec![member(100.0, 2), member(300.0, 3)]);
+        g.appearance.effects.push(crate::new_effect(id, &json!({"rotationZ": 180, "render": {"mode": "wireframe"}})).unwrap());
+        let all = face_paths(&drawn(&g));
+        let children = g.children_mut().unwrap();
+        Arc::make_mut(&mut children[0]).opacity = 0.0;
+        assert_eq!(segments(&face_paths(&drawn(&g))), segments(&all), "{id}: ordinary transparency keeps its edges");
+        Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
+        let surviving = segments(&face_paths(&drawn(&g)));
+        let all = segments(&all);
+        assert!(!surviving.is_empty() && surviving.len() < all.len(), "{id}: only surviving members draw");
+        assert!(
+            surviving.iter().all(|edge| all.contains(edge) || all.contains(&(edge.1, edge.0))),
+            "{id}: exclusions retain shared projection bounds"
+        );
+        Arc::make_mut(&mut g.children_mut().unwrap()[1]).extras_mut().exclude_effect_paint = true;
+        assert!(face_paths(&drawn(&g)).is_empty(), "{id}: excluded members cannot regenerate edges");
+    }
+}
+
+/// Resolved clipping and symbol sources retain exclusions on their enclosing source scopes.
+#[test]
+fn wireframe_sampling_exclusions_survive_resolved_sources() {
+    fn draw(doc: &Document, n: &Node) -> Node {
+        crate::revolve_art_in(Some(doc), n).or_else(|| super::super::solid_art_in(Some(doc), n)).unwrap()
+    }
+    for id in WIRE {
+        for symbol in [false, true] {
+            let mut doc = Document::new(1000.0, 1000.0);
+            let mut member = |x, key| {
+                let art = |x, y| Node::path(NodeId(key + 100), square(x, y, 50.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                let mut n = if symbol {
+                    let name = format!("Source {key}");
+                    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art(0.0, 0.0)) });
+                    let mut n = Node::group(NodeId(key), vec![]);
+                    n.kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name, xf: craft_geom::Affine::translate((x, 100.0)) };
+                    n
+                } else {
+                    let clip = Node::path(NodeId(key + 200), square(x, 100.0, 50.0), Appearance::default());
+                    let mut n = Node::group(NodeId(key), vec![Arc::new(clip), Arc::new(art(x, 100.0))]);
+                    if let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut n.kind {
+                        *clip = true;
+                    }
+                    n
+                };
+                n.opacity = 0.0;
+                Arc::new(n)
+            };
+            let mut g = Node::group(NodeId(1), vec![member(100.0, 2), member(300.0, 3)]);
+            g.appearance.effects.push(crate::new_effect(id, &json!({"rotationZ": 180, "render": {"mode": "wireframe"}})).unwrap());
+            let all = segments(&face_paths(&draw(&doc, &g)));
+            assert!(!all.is_empty(), "{id} symbol={symbol}: ordinary transparency keeps source edges");
+            Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
+            let surviving = segments(&face_paths(&draw(&doc, &g)));
+            assert!(!surviving.is_empty() && surviving.len() < all.len(), "{id} symbol={symbol}: excluded resolved sources draw no edges");
+            assert!(
+                surviving.iter().all(|edge| all.contains(edge) || all.contains(&(edge.1, edge.0))),
+                "{id} symbol={symbol}: shared bounds survive resolution"
+            );
+            Arc::make_mut(&mut g.children_mut().unwrap()[1]).extras_mut().exclude_effect_paint = true;
+            assert!(face_paths(&draw(&doc, &g)).is_empty(), "{id} symbol={symbol}: all resolved sources are excluded");
+        }
+    }
+}
+
+/// Cutting a geometry-effect group reconstructs its members' scopes around the cut pieces.
+#[test]
+fn wireframe_sampling_exclusions_survive_clipped_geometry_scopes() {
+    for id in WIRE {
+        let member = |x, key| {
+            let mut n = Node::path(NodeId(key), square(x, 100.0, 50.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.opacity = 0.0;
+            Arc::new(n)
+        };
+        let mut geometry = Node::group(NodeId(4), vec![member(100.0, 2), member(300.0, 3)]);
+        geometry.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveH": 0.0})).unwrap());
+        let mask = Node::path(NodeId(5), square(50.0, 50.0, 350.0), Appearance::default());
+        let mut clip = Node::group(NodeId(6), vec![Arc::new(mask), Arc::new(geometry)]);
+        if let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut clip.kind {
+            *clip = true;
+        }
+        let mut g = Node::group(NodeId(1), vec![Arc::new(clip)]);
+        g.appearance.effects.push(crate::new_effect(id, &json!({"rotationZ": 180, "render": {"mode": "wireframe"}})).unwrap());
+        let exclude = |g: &mut Node, at: usize| {
+            let clip = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+            let geometry = Arc::make_mut(&mut clip.children_mut().unwrap()[1]);
+            Arc::make_mut(&mut geometry.children_mut().unwrap()[at]).extras_mut().exclude_effect_paint = true;
+        };
+        let all = segments(&face_paths(&drawn(&g)));
+        assert!(!all.is_empty(), "{id}: ordinary transparent members keep their edges");
+        exclude(&mut g, 0);
+        let surviving = segments(&face_paths(&drawn(&g)));
+        assert!(!surviving.is_empty() && surviving.len() < all.len(), "{id}: reconstructed scopes exclude hidden members");
+        assert!(surviving.iter().all(|edge| all.contains(edge) || all.contains(&(edge.1, edge.0))), "{id}: reconstructed scopes keep shared bounds");
+        exclude(&mut g, 1);
+        assert!(face_paths(&drawn(&g)).is_empty(), "{id}: excluded cut pieces draw no edges");
+    }
+}
+
+/// Excluded Rotate profiles still determine whether the canvas falls back to source art.
+#[test]
+fn wireframe_sampling_exclusions_preserve_rotate_build_failures() {
+    let member = |key, path| Arc::new(Node::path(NodeId(key), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut g = Node::group(NodeId(1), vec![member(2, square(100.0, 100.0, 50.0)), member(3, square(300.0, 100.0, 50.0))]);
+    let fx = crate::new_effect(crate::solids::ROTATE, &json!({"render": {"mode": "wireframe"}})).unwrap();
+    let profiles = |g: &Node| members(g, "Rotate").unwrap();
+    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty());
+    Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
+    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty(), "valid excluded profiles leave surviving edges");
+    let anchors = (0..65_537)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / 65_537.0;
+            craft_geom::Anchor::corner(craft_geom::Point::new(100.0 + 50.0 * angle.cos(), 100.0 + 50.0 * angle.sin()))
+        })
+        .collect();
+    let mut oversized = member(2, PathData::single(craft_geom::SubPath::new(anchors, true)));
+    Arc::make_mut(&mut oversized).extras_mut().exclude_effect_paint = true;
+    g.children_mut().unwrap()[0] = oversized;
+    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "excluded over-limit profiles must still reject the build");
+    Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = false;
+    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "the visible profile rejects the same build");
 }

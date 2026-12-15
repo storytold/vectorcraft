@@ -1,11 +1,9 @@
 //! Integration tests: one test binary for the crate, one module per area.
-// Unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md ÃƒÂ¢Ã¢â€šÂ¬Ã‚Âº Robustness).
+// Unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/affinity_docs.rs"]
 mod affinity_docs;
-#[path = "../../../affinity/tests/support/corpus.rs"]
-mod corpus;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
 
@@ -16,6 +14,8 @@ mod artboard_click;
 mod beyond_canvas;
 mod blend_render_consistency;
 mod clear_commands;
+mod cmd_drag_snapping;
+mod color_contrast;
 mod compound_attributes;
 mod copy_direct_selection;
 mod delete_path_pieces;
@@ -25,10 +25,14 @@ mod ellipse_drag_anchors;
 mod eraser_open_fill;
 mod eyedropper_sources;
 mod find_replace_paras;
+mod graph_design_patterns;
 mod group3_reference;
+mod import_fuzz;
 mod inline_text;
+mod interaction_paints;
 mod js_lexer_vs_scriptcheck;
 mod known_bugs;
+mod live_corner_targets;
 mod lossy_overwrite;
 mod model_based;
 mod param_keys;
@@ -40,6 +44,8 @@ mod pen_endpoint_picking;
 mod pen_rubber_band;
 mod pen_space_handle;
 mod preflight;
+mod print_queue_copies;
+mod repeater;
 mod ruler_guide_nodes;
 mod ruler_guide_perf;
 mod ruler_origin;
@@ -48,6 +54,5 @@ mod script_host_vs_scriptcheck;
 mod selection_commands;
 mod several_handles;
 mod stroke_visibility;
-mod text_import_fuzz;
 mod text_stroke_scale;
 mod three_d_light_color;

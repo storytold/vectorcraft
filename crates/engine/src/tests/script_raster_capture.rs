@@ -493,7 +493,7 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// [`doc`] in a session whose scripts keep their data folders in `base`, and the data folder, where
@@ -831,7 +831,7 @@ fn capture_denied_or_source_path_writes_nothing() {
             key: "pic".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link,
             placement: Default::default(),
             pixels: None,
@@ -854,7 +854,7 @@ fn capture_denied_or_source_path_writes_nothing() {
             key: "symbol-pic".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link,
             placement: Default::default(),
             pixels: None,
@@ -887,7 +887,7 @@ fn capture_to_a_missing_links_path_writes_nothing() {
             key: "gone".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link,
             placement: Default::default(),
             pixels: None,
@@ -925,7 +925,7 @@ fn capture_to_a_missing_links_path_writes_nothing() {
                 key: "sub-gone".into(),
                 width: 1,
                 height: 1,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link,
                 placement: Default::default(),
                 pixels: None,
@@ -949,7 +949,7 @@ fn place_linked(s: &mut Session, key: &str, link: vectorcraft_doc::LinkInfo) {
             key: key.into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: Some(link),
             placement: Default::default(),
             pixels: None,
@@ -1010,7 +1010,7 @@ fn capture_over_a_plate_beside_a_found_dcs_file_writes_nothing() {
     let plate = dir.join("cyan.png");
     std::fs::write(&plate, b"kept").unwrap();
     let separated = Separated::new(1, 1, vec![InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255] }]).unwrap();
-    let files = [PlateFile { name: "cyan.png".into(), size: 4, modified: 0 }];
+    let files = [PlateFile { name: "cyan.png".into(), size: 4, modified: 0, hash: None }];
     let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &files).unwrap();
     s.edit("Blob", |d, _| {
         d.images.insert("dcs".into(), blob);

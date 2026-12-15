@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use super::{selectable_ids, step_target, walk_visits};
 use crate::Session;
@@ -60,7 +60,7 @@ fn layer_node(d: &mut Document, children: Vec<Node>) -> Node {
 }
 
 fn ruler_guide(d: &mut Document, pos: f64) -> Node {
-    Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: pos > 300.0, pos, artboard: None })
+    Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: pos > 300.0, pos, angle: 0.0, artboard: None })
 }
 
 /// Up to six objects: rectangles on and off the artboard, guides made from paths, ruler guides,

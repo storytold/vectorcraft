@@ -27,7 +27,7 @@ fn set(s: &mut Session, p: serde_json::Value) -> usize {
 fn dark(s: &Session, x: u32, y: u32) -> bool {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(x, y)[0] < 128
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(x, y)[0] < 128
 }
 
 /// Invalid entries in an explicit multi-point delete must not delete the valid entries.

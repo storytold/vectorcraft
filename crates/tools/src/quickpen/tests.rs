@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{ParamCurve, PathData, PathSeg};
 use vectorcraft_doc::Selection;
-use vectorcraft_geom::{ParamCurve, PathData, PathSeg};
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
@@ -465,4 +465,140 @@ fn the_canvas_check_measures_the_curve_not_its_control_points() {
     let mut far = start(pt(m + 1.0, 0.0));
     far.anchors.push(Anchor::corner(pt(0.0, 0.0)));
     assert!(!on_canvas(&far));
+}
+
+/// A pressed piece, with the document holding its current geometry.
+fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickPenTool) {
+    let (mut d, id) = doc_with_rect();
+    let base = start(pt(100.0, y));
+    let pc = Piece { turn, ..piece(500.0, y, stroke) };
+    let node = d.node_mut(id).unwrap();
+    let NodeKind::Path { path, .. } = &mut node.kind else { panic!("path fixture") };
+    *path = PathData::single(build(&base, &[pc], false));
+    let seen = shared_node(&d, id).unwrap().clone();
+    let mut before = seen.as_ref().clone();
+    let NodeKind::Path { path, .. } = &mut before.kind else { panic!("path fixture") };
+    *path = PathData::single(base);
+    let t = QuickPenTool {
+        action: stroke,
+        turn,
+        drawing: Some(Drawing {
+            id: Some(id),
+            pieces: vec![pc],
+            kept: vec![1],
+            seen: Some(seen),
+            before_press: Some(Arc::new(before)),
+            ..Default::default()
+        }),
+        press: Some(Press { at: pc.to, dragged: false, begun: true, end: None }),
+        ..Default::default()
+    };
+    (d, id, t)
+}
+
+/// Size and action changes reject geometry before changing the piece or options.
+#[test]
+fn rejected_arc_size_and_action_changes_preserve_state() {
+    for (resize, held) in [(false, true), (true, true), (true, false)] {
+        let (d, id, mut t) =
+            if resize { pressed_piece(-3_999_750.0, Stroke::SharpArc, 195.0) } else { pressed_piece(-3_999_900.0, Stroke::Line, 180.0) };
+        if !held {
+            t.press = None;
+            t.drawing.as_mut().unwrap().before_press = None;
+        }
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let before = t.options();
+        let piece = *t.drawing.as_ref().unwrap().pieces.last().unwrap();
+        let k = if resize { ToolKey::BracketRight } else { ToolKey::AltTap };
+        assert!(t.key(&cx, k, Mods::default()).is_empty(), "an out-of-range candidate is not submitted");
+        assert_eq!(t.options(), before);
+        assert_eq!(*t.drawing.as_ref().unwrap().pieces.last().unwrap(), piece);
+        if resize {
+            assert!(!t.key(&cx, ToolKey::BracketLeft, Mods::default()).is_empty(), "a size that fits is accepted");
+        } else {
+            assert!(!t.drag_to(&cx, pt(500.0, -3_999_500.0)).is_empty());
+            assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty(), "an action whose arc fits is accepted");
+        }
+    }
+}
+
+/// A rejected endpoint drag leaves the accepted piece available for subsequent edits.
+#[test]
+fn rejected_arc_endpoint_drag_keeps_the_last_valid_piece() {
+    for (y, invalid) in [(300.0, pt(4_000_100.0, 300.0)), (-3_999_750.0, pt(700.0, -3_999_750.0))] {
+        let (d, id, mut t) = pressed_piece(y, Stroke::SharpArc, 180.0);
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let piece = *t.drawing.as_ref().unwrap().pieces.last().unwrap();
+        let end = t.press.unwrap().end;
+        assert!(t.drag_to(&cx, invalid).is_empty(), "invalid geometry is not submitted");
+        assert_eq!(*t.drawing.as_ref().unwrap().pieces.last().unwrap(), piece);
+        assert_eq!(t.press.unwrap().end, end, "a later action must not reuse a rejected endpoint");
+        let flip = t.key(&cx, ToolKey::Letter('c'), Mods::default());
+        assert!(
+            matches!(&flip[0], Action::Preview(_, p) if p["pieces"][0]["x"] == piece.to.x && p["pieces"][0]["y"] == piece.to.y),
+            "C still edits the accepted endpoint"
+        );
+        assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty(), "an action change retains the accepted endpoint");
+        assert_eq!(t.drawing.as_ref().unwrap().pieces.last().unwrap().to, piece.to);
+        assert!(!t.drag_to(&cx, pt(540.0, y)).is_empty(), "a valid drag recovers");
+    }
+}
+
+/// Held side changes persist through action cycling and release; placed edits stay local.
+#[test]
+fn held_arc_side_changes_persist_without_changing_placed_defaults() {
+    for stroke in [Stroke::SharpArc, Stroke::ContinuousArc] {
+        for key in [ToolKey::Down, ToolKey::Letter('c')] {
+            for held in [false, true] {
+                let (d, id, mut t) = pressed_piece(300.0, stroke, DEFAULT_TURN);
+                if !held {
+                    t.press = None;
+                    t.drawing.as_mut().unwrap().before_press = None;
+                }
+                let mut sel = Selection::default();
+                sel.set([id]);
+                let paint = paint();
+                let cx = cx(&d, &sel, &paint);
+                // Up and Down target only an aimed or held arc, so use C after placement.
+                let key = if held { key } else { ToolKey::Letter('c') };
+                assert!(!t.key(&cx, key, Mods::default()).is_empty());
+                assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip);
+                assert_eq!(t.piece_to(pt(700.0, 300.0)).flip, held, "only held edits set upcoming arcs");
+                if held {
+                    assert!(t.key(&cx, ToolKey::Down, Mods::default()).is_empty(), "the chosen side is idempotent");
+                    for _ in 0..3 {
+                        assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty());
+                    }
+                    assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip, "action cycling keeps the chosen side");
+                    assert!(!t.key(&cx, ToolKey::Up, Mods::default()).is_empty());
+                    assert!(!t.piece_to(pt(700.0, 300.0)).flip, "Up replaces the upcoming side too");
+                    assert!(!t.key(&cx, ToolKey::Down, Mods::default()).is_empty());
+                    t.press = None;
+                    assert!(t.piece_to(pt(700.0, 300.0)).flip, "release keeps upcoming arcs on that side");
+                }
+            }
+        }
+    }
+}
+
+/// Rejected held side changes must not change the side used by a later piece.
+#[test]
+fn rejected_held_side_changes_preserve_upcoming_arcs() {
+    let (d, id, mut t) = pressed_piece(3_999_900.0, Stroke::SharpArc, DEFAULT_TURN);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = cx(&d, &sel, &paint);
+    let before = t.drawing.clone();
+    for key in [ToolKey::Down, ToolKey::Letter('c')] {
+        assert!(t.key(&cx, key, Mods::default()).is_empty());
+        assert_eq!(t.drawing, before);
+        assert!(!t.piece_to(pt(700.0, 300.0)).flip);
+    }
 }

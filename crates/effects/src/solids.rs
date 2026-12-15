@@ -2,11 +2,11 @@
 //! shared by the canvas and every exporter. Like Revolve, the source path stays editable and the effect draws its 3D faces.
 use std::sync::Arc;
 
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
+use craft_pathops::BoolOp;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
-use vectorcraft_pathops::BoolOp;
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshedSolid, PlanarFace, SolidFaces, View,
 };
@@ -630,10 +630,12 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
 }
 
 /// A group in a 3D effect's group, or a member of it, whose opacity is below 100%, whose blending
-/// mode is not Normal or that has an opacity mask. The members of one group share its `key`.
+/// mode is not Normal, that has an opacity mask, or that sampling excludes from generated paint.
+/// The members of one group share its `key`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Scope {
     pub(crate) key: usize,
+    pub(crate) exclude_effect_paint: bool,
     pub(crate) opacity: f32,
     pub(crate) blend: BlendMode,
     /// The object's opacity mask, unless it has none or it is disabled. The mask art is in
@@ -643,22 +645,26 @@ pub(crate) struct Scope {
 
 impl Scope {
     /// The scope of `n` with key `key`, or `None` when `n` is opaque, blends normally and has no
-    /// opacity mask that applies.
+    /// opacity mask or sampling exclusion that applies.
     fn of(n: &Node, key: usize) -> Option<Self> {
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        (n.opacity < 1.0 || n.blend != BlendMode::Normal || mask.is_some()).then(|| Scope {
+        (n.opacity < 1.0 || n.blend != BlendMode::Normal || mask.is_some() || n.extras().exclude_effect_paint).then(|| Scope {
             key,
+            exclude_effect_paint: n.extras().exclude_effect_paint,
             opacity: n.opacity,
             blend: n.blend,
             mask: mask.map(|m| Arc::new(m.clone())),
         })
     }
 
-    /// A group of `children` with id `id` and this scope's opacity, blending mode and opacity mask.
+    /// A group of `children` with id `id` and this scope's transparency and sampling exclusion.
     pub(crate) fn group(&self, id: NodeId, children: Vec<Arc<Node>>) -> Node {
         let mut group = Node::group(id, children);
         group.opacity = self.opacity;
         group.blend = self.blend;
+        if self.exclude_effect_paint {
+            group.extras_mut().exclude_effect_paint = true;
+        }
         if let Some(mask) = &self.mask {
             group.extras_mut().mask = Some(Box::new((**mask).clone()));
         }
@@ -913,7 +919,7 @@ fn surface_with_parts(
     group.blend = blend;
     if let Some(mask) = mask {
         let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
-        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
     group
@@ -1431,7 +1437,7 @@ fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> O
     side.line_to(q0 + along * reach + across * reach);
     side.line_to(q0 - along * reach + across * reach);
     side.close_path();
-    let kept = vectorcraft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
+    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
     kept.bounds().is_some().then_some(kept)
 }
 
@@ -1465,50 +1471,36 @@ fn half(p: &[Point], values: &[f64], sign: f64) -> Vec<Point> {
 /// A face drawn last (a planar end turned toward the viewer, at depth `f64::MAX`) keeps its place:
 /// no face moves across it. Otherwise `order` as it is.
 fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
-    // The faces of each shape that take part, from left to right for a sweep along x.
-    let mut shapes: Vec<Vec<usize>> = vec![];
-    for (k, f) in faces.iter().enumerate() {
-        if f.outline.len() < 3 || f.plane.is_none() {
-            continue;
-        }
-        if shapes.len() <= f.member {
-            shapes.resize_with(f.member + 1, Vec::new);
-        }
-        shapes[f.member].push(k);
-    }
-    if !shapes.iter().any(|list| list.iter().any(|&k| faces[k].paints != Paints::Fill)) || u32::try_from(faces.len()).is_err() {
+    if u32::try_from(faces.len()).is_err() {
         return order;
     }
-    for list in &mut shapes {
-        list.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
-    }
+    // Planar faces from every member, from left to right for a sweep along x.
+    let mut sweep: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].outline.len() >= 3 && faces[k].plane.is_some()).collect();
+    sweep.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
     // A fill wall and a face of the same shape's covering stroke keep the order [`draw_order`] gave
     // them: the stroke's solid holds the wall, which never shows.
     let covered = |f: &Placed, s: &Placed| f.paints == Paints::Fill && f.side && s.paints == Paints::Stroke && f.member == s.member;
-    // Is there a face of a shape's strokes and a face of the same shape's fill or strokes that the
-    // order of their depths draws the wrong way round where they overlap?
+    // Is any pair drawn in the wrong order where its faces overlap?
     let mut position = vec![0usize; faces.len()];
     for (at, &k) in order.iter().enumerate() {
         position[k] = at;
     }
     let mut checks = 0usize;
     let mut misordered = false;
-    'shapes: for list in &shapes {
-        for (i, &f) in list.iter().enumerate() {
-            let a = &faces[f];
-            for &s in list.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
-                if checks >= MAX_LOCAL_CHECKS {
-                    break 'shapes;
-                }
-                checks += 1;
-                let b = &faces[s];
-                if (a.paints == Paints::Fill && b.paints == Paints::Fill) || covered(a, b) || covered(b, a) || !rects_overlap(a.bounds, b.bounds) {
-                    continue;
-                }
-                if nearer_where_overlapping(a, b).is_some_and(|a_nearer| a_nearer != (position[f] > position[s])) {
-                    misordered = true;
-                    break 'shapes;
-                }
+    'probe: for (i, &f) in sweep.iter().enumerate() {
+        let a = &faces[f];
+        for &s in sweep.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
+            if checks >= MAX_LOCAL_CHECKS {
+                break 'probe;
+            }
+            checks += 1;
+            let b = &faces[s];
+            if covered(a, b) || covered(b, a) || !rects_overlap(a.bounds, b.bounds) {
+                continue;
+            }
+            if nearer_where_overlapping(a, b).is_some_and(|a_nearer| a_nearer != (position[f] > position[s])) {
+                misordered = true;
+                break 'probe;
             }
         }
     }
@@ -1517,8 +1509,6 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     }
     // Moving those faces must not carry them past any other face they overlap, so every pair of
     // faces with a polygon and a plane that overlap goes in the order of their depths there.
-    let mut sweep: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].outline.len() >= 3 && faces[k].plane.is_some()).collect();
-    sweep.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
     // Each pair in its order: a face, and a face drawn after it (as `u32`: there are fewer faces
     // than that, which is checked above).
     let mut pairs: Vec<(u32, u32)> = vec![];
@@ -2095,7 +2085,7 @@ fn art_for(
     // Rendered, the solids' image, with the shadows of every light on the solids and on the shadow
     // plane; the shaded faces when it can't be made, and for vector measurements.
     if build != Build::Vector
-        && let Some(settings) = wireframe::render_settings(&fx.id, &p)
+        && let Some(settings) = wireframe::render_settings(&fx.id, &p).map(|s| build.settings(s))
     {
         let image = if rendered::reshapes_paths_only(later) {
             Err(rendered::PATHS_ONLY.into())
@@ -2111,7 +2101,7 @@ fn art_for(
                 };
                 match build {
                     Build::Bounds => rendered::bounds_art(doc, n.id, &lighting, &meshes, settings, apart).map(|art| art.map(|art| (vec![], art))),
-                    Build::Draw => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
+                    Build::Draw | Build::Draft => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
                 }
             })
@@ -2911,6 +2901,12 @@ pub fn solid_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Draw, &mut None)
 }
 
+/// [`solid_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn solid_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, Build::Draft, &mut None)
+}
+
 /// What a 3D effect's art is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Build {
@@ -2924,6 +2920,17 @@ pub(crate) enum Build {
     Check,
     /// The art drawn and exported: the rendered image where it can be made.
     Draw,
+    /// The art drawn while a 3D and Materials panel control is dragged: as [`Build::Draw`], with
+    /// the rendered image made at Low quality (one sample a pixel and draft shadow maps).
+    Draft,
+}
+
+impl Build {
+    /// `settings` as the rendered image is made for this build: Low quality for a draft, the
+    /// effect's own settings otherwise.
+    pub(crate) fn settings(self, settings: RenderSettings) -> RenderSettings {
+        if self == Build::Draft { RenderSettings { quality: 0, ..settings } } else { settings }
+    }
 }
 
 /// Build the object's 3D art or report its rendered fallback. Object and group effects combine

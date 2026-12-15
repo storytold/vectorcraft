@@ -16,19 +16,19 @@ fn arabic_face() -> Option<Arc<FontFace>> {
 }
 
 /// A circle of radius `r` round the origin, one closed path.
-fn circle(r: f64) -> vectorcraft_geom::PathData {
-    vectorcraft_geom::PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), r).to_path(1e-3))
+fn circle(r: f64) -> craft_geom::PathData {
+    craft_geom::PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), r).to_path(1e-3))
 }
 
 /// A circle of radius `r` run the other way (clockwise): type on it stands on the inside, its
 /// tops towards the centre, as Flip puts it.
-fn circle_reversed(r: f64) -> vectorcraft_geom::PathData {
+fn circle_reversed(r: f64) -> craft_geom::PathData {
     let mut bp = kurbo::Circle::new((0.0, 0.0), r).to_path(1e-3);
     bp = bp.reverse_subpaths();
-    vectorcraft_geom::PathData::from_bezpath(&bp)
+    craft_geom::PathData::from_bezpath(&bp)
 }
 
-fn on(path: vectorcraft_geom::PathData, s: &str, style: CharStyle) -> TextLayout {
+fn on(path: craft_geom::PathData, s: &str, style: CharStyle) -> TextLayout {
     let mut t = TextObject::point(Point::ZERO, s, style);
     t.kind = TextKind::OnPath { path, start: 0.25, end: None };
     layout(FontDb::global(), &t)
@@ -36,8 +36,8 @@ fn on(path: vectorcraft_geom::PathData, s: &str, style: CharStyle) -> TextLayout
 
 /// The largest gap between neighbouring bent glyphs of a word at the baseline and `h` above it,
 /// where their bends put their edges; and how many glyphs were bent.
-fn bent_gaps(l: &TextLayout, text: &str, path: &vectorcraft_geom::PathData, h: f64) -> (f64, f64, usize) {
-    let ap = vectorcraft_geom::ArcPath::new(path);
+fn bent_gaps(l: &TextLayout, text: &str, path: &craft_geom::PathData, h: f64) -> (f64, f64, usize) {
+    let ap = craft_geom::ArcPath::new(path);
     let at = |b: &GlyphBend, x: f64, y: f64| {
         let (p, d) = ap.at(b.s + x * b.step / b.advance);
         p + kurbo::Vec2::new(-d.y, d.x) * (y + b.rise)
@@ -111,7 +111,7 @@ fn joined_type_on_a_straight_path_is_unchanged() {
     line.move_to((0.0, 0.0));
     line.line_to((400.0, 0.0));
     let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 29.0, ..CharStyle::default() };
-    let l = on(vectorcraft_geom::PathData::from_bezpath(&line), "سلسلة متصلة", style);
+    let l = on(craft_geom::PathData::from_bezpath(&line), "سلسلة متصلة", style);
     for g in &l.glyphs {
         assert!(g.bend.is_none());
         let face = db.face_by_id(g.font_id).unwrap();

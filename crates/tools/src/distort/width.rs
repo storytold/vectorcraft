@@ -2,7 +2,9 @@
 //!
 //! Hovering a stroked path shows a hollow width-point diamond with the stroke's width at that
 //! spot. Dragging outward from the path creates (or, on an existing width point's handle end,
-//! edits) a width point — symmetric by default, Alt changes only the side being dragged. Dragging
+//! edits) a width point — symmetric by default, Alt changes only the side being dragged.
+//! Alt+Shift-clicking a stroked path adds a width point at that spot with the stroke's current
+//! width without opening a dialog. Dragging
 //! a width point's centre slides it along the path; Alt-dragging the centre slides a copy; dropping
 //! either onto another width point makes a discontinuous point (the width steps there). Shift-click
 //! adds width points to the selection (or takes them out), and dragging one of several selected
@@ -21,6 +23,10 @@
 //! points show on every subpath of the stroke (one profile runs along each). The cursor says what a
 //! drag does: add a width point on a stroke, or move or widen the one under it.
 //!
+//! On a closed stroke the profile's points at t = 0 and t = 1 sit at one place, the seam. While
+//! they have the same widths they show as one point, and they do not show while both have the
+//! stroke's own weight, as they do when the first width point creates the profile.
+//!
 //! A stroke drawn with a brush is left alone, as a width profile does not change it: a press or a
 //! double-click on it sends no command and shows why in the status bar ([`KEEPS_SIZE`]). Without
 //! Shift, the press or double-click deselects the width points, and the cursor over it offers no
@@ -30,10 +36,10 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Point, Vec2};
 
 use super::pathutil::{eval_fraction, left_normal, nearest_fraction};
 use super::{BLUE, diamond};
@@ -42,6 +48,12 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// Width points closer than this (in t) are at the same place (the two sides of a discontinuous
 /// point).
 const SAME_T: f64 = 1e-6;
+
+/// Whether selected place `a` and width point place `b` are the same point: within [`SAME_T`], or
+/// both at the seam of a closed stroke (`seam`), one at the start and one at the end.
+fn same_selection_place(a: f64, b: f64, seam: bool) -> bool {
+    (a - b).abs() <= SAME_T || (seam && a.min(b) <= SAME_T && 1.0 - a.max(b) <= SAME_T)
+}
 
 /// Where the pointer is relative to a stroked path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +103,8 @@ struct Group {
     points: Vec<(f64, f64, f64)>,
     /// Which of them move.
     moving: Vec<usize>,
+    /// The seam positions that stay fixed during this drag, captured before the preview.
+    fixed: Vec<f64>,
     /// The stroke's half weight.
     half: f64,
 }
@@ -107,7 +121,47 @@ struct Drag {
     group: Option<Group>,
     /// The other width points of the subpath when the drag began, which a slid point snaps onto.
     others: Vec<WPoint>,
+    /// Where the press landed, so sub-threshold pointer jitter on an Alt+Shift-click stays a click.
+    press: Point,
+    /// Alt+Shift press on a stroke spot with no existing width point: clicking commits a marker at
+    /// `spot.t` with its sampled widths instead of opening a dialog.
+    add_on_click: bool,
     moved: bool,
+    /// The seam point of a closed stroke: it keeps its place, so a drag of its center does not
+    /// slide it.
+    fixed: bool,
+}
+
+impl Drag {
+    /// The planned group profile, shared by the preview and release selection.
+    fn group_points(&self) -> Option<Vec<(f64, f64, f64)>> {
+        let g = self.group.as_ref()?;
+        let (dt, dl, dr) = (self.t - self.spot.t, (self.left - self.spot.left) / g.half, (self.right - self.spot.right) / g.half);
+        let mut pts: Vec<(f64, f64, f64)> = g
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, l, r))| match (g.moving.contains(&i), self.mode) {
+                (true, Mode::Move) => ((t + dt).clamp(0.0, 1.0), l, r),
+                (true, _) => (t, (l + dl).max(0.0), (r + dr).max(0.0)),
+                (false, _) => (t, l, r),
+            })
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Some(pts)
+    }
+
+    fn apply_width(&mut self, p: Point, side: Option<bool>) {
+        let off = (p - self.spot.p).dot(self.spot.n);
+        match side {
+            None => {
+                self.left = off.abs();
+                self.right = off.abs();
+            }
+            Some(true) => self.left = off.max(0.0),
+            Some(false) => self.right = (-off).max(0.0),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,7 +171,7 @@ pub struct WidthTool {
     /// Selected width points: the stroke's owner and their positions t.
     selected: Option<(NodeId, Vec<f64>)>,
     /// The selected width points when the button went down: a dropped press puts them back.
-    before_press: Option<(NodeId, Vec<f64>)>,
+    before_press: Option<Option<(NodeId, Vec<f64>)>>,
     /// The width points selected before a click on one of them selected just that one, and
     /// whether the button has gone down again since: a double-click on that point edits them all.
     before_click: Option<((NodeId, Vec<f64>), bool)>,
@@ -150,6 +204,21 @@ fn paths_of(doc: &Document, owner: NodeId) -> Vec<NodeId> {
         });
     }
     out
+}
+
+/// Whether every subpath `owner`'s stroke draws is closed. The two points of its profile's seam
+/// pair ([`WidthProfile::seam`](vectorcraft_doc::WidthProfile::seam)) then sit at one place on
+/// each subpath.
+pub fn closed_stroke(doc: &Document, owner: NodeId) -> bool {
+    let mut any = false;
+    let all = paths_of(doc, owner).into_iter().all(|id| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => path.subpaths.iter().all(|sp| {
+            any = true;
+            sp.closed
+        }),
+        _ => true,
+    });
+    all && any
 }
 
 /// The status message for a press on a stroke the tool leaves alone ([`WidthTool::keeps_size`]).
@@ -195,14 +264,15 @@ impl WidthTool {
     /// The hovered stroke while the tool still edits it: a brush applied since the last pointer
     /// move takes away its handles and its edit cursor.
     fn live_hover(&self, cx: &ToolContext) -> Option<Spot> {
-        self.hover.filter(|s| !self.keeps_size(cx, s.owner))
+        let editable = cx.editable_in_isolation();
+        self.hover.filter(|s| editable(s.id) && editable(s.owner) && !self.keeps_size(cx, s.owner))
     }
 
-    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), passing over
-    /// the strokes whose owner `skip` returns true for. `skip` is asked only about strokes within
-    /// reach.
+    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), in isolation
+    /// mode in the isolated object, passing over the strokes whose owner `skip` returns true for.
+    /// `skip` is asked only about strokes within reach.
     fn spot_at(cx: &ToolContext, p: Point, skip: &dyn Fn(NodeId) -> bool) -> Option<Spot> {
-        let editable = cx.doc.editable();
+        let editable = cx.editable_in_isolation();
         let consider = |id: NodeId| -> Option<(f64, Spot)> {
             if !editable(id) {
                 return None;
@@ -210,6 +280,9 @@ impl WidthTool {
             let n = cx.doc.node(id)?;
             let NodeKind::Path { path, guide: false, .. } = &n.kind else { return None };
             let owner = stroke_owner(cx.doc, id);
+            if !editable(owner) {
+                return None;
+            }
             let st = stroke_of(cx.doc, owner)?;
             let widest = st.profile.as_ref().map_or(1.0, |pr| pr.points.iter().map(|q| q.1.max(q.2)).fold(1.0, f64::max));
             let reach = widest * st.width / 2.0 + cx.tol(4.0);
@@ -237,8 +310,24 @@ impl WidthTool {
         best_of(&mut all.into_iter().rev()).map(|b| b.1)
     }
 
-    /// Width points of `owner`'s stroke on subpath `sub` of path `id`.
-    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize) -> Vec<WPoint> {
+    /// The seam pair of `owner`'s profile on a closed stroke, when its two points show as one: its
+    /// two indices, the first the one that shows. Both have the same widths, so they make no step.
+    fn merged_seam(cx: &ToolContext, owner: NodeId) -> Option<(usize, usize)> {
+        let pr = stroke_of(cx.doc, owner)?.profile.as_ref()?;
+        let (a, b) = pr.seam()?;
+        let (p, q) = (pr.points[a], pr.points[b]);
+        (p.1 == q.1 && p.2 == q.2 && closed_stroke(cx.doc, owner)).then_some((a, b))
+    }
+
+    /// The seam entries omitted from every subpath of this stroke.
+    fn hidden_seam(cx: &ToolContext, owner: NodeId) -> [Option<usize>; 2] {
+        let Some((a, b)) = Self::merged_seam(cx, owner) else { return [None, None] };
+        let at_weight = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.seam_is_weight());
+        [at_weight.then_some(a), Some(b)]
+    }
+
+    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`.
+    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize, hidden: [Option<usize>; 2]) -> Vec<WPoint> {
         let Some(st) = stroke_of(cx.doc, owner) else { return vec![] };
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
@@ -246,6 +335,7 @@ impl WidthTool {
         pr.points
             .iter()
             .enumerate()
+            .filter(|(index, _)| !hidden.contains(&Some(*index)))
             .filter_map(|(index, (t, l, r))| {
                 let (p, tan) = eval_fraction(sp, *t)?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
@@ -259,14 +349,18 @@ impl WidthTool {
             Some(NodeKind::Path { path, .. }) => path.subpaths.len(),
             _ => 0,
         };
-        paths_of(cx.doc, owner).into_iter().flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of(cx, owner, id, sub))).collect()
+        let hidden = Self::hidden_seam(cx, owner);
+        paths_of(cx.doc, owner)
+            .into_iter()
+            .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of(cx, owner, id, sub, hidden)))
+            .collect()
     }
 
     /// The width point part nearest to `p` within a few pixels: a centre (`None`) or the end of a
     /// left (`Some(true)`) or right (`Some(false)`) handle.
     fn hit(cx: &ToolContext, spot: &Spot, p: Point) -> Option<(WPoint, Option<bool>)> {
         let tol = cx.tol(5.0);
-        Self::points_of(cx, spot.owner, spot.id, spot.sub)
+        Self::points_of(cx, spot.owner, spot.id, spot.sub, Self::hidden_seam(cx, spot.owner))
             .into_iter()
             .flat_map(|w| [(w, None, w.p), (w, Some(true), w.p + w.n * w.left), (w, Some(false), w.p - w.n * w.right)])
             .map(|(w, part, q)| (q.distance(p), w, part))
@@ -275,15 +369,15 @@ impl WidthTool {
             .map(|(_, w, part)| (w, part))
     }
 
-    fn is_selected(&self, id: NodeId, t: f64) -> bool {
-        self.selected.as_ref().is_some_and(|(sid, ts)| *sid == id && ts.iter().any(|s| (s - t).abs() <= SAME_T))
+    fn is_selected(&self, id: NodeId, t: f64, seam: bool) -> bool {
+        self.selected.as_ref().is_some_and(|(sid, ts)| *sid == id && ts.iter().any(|&s| same_selection_place(s, t, seam)))
     }
 
     /// Shift-click on the width point at `t` of `id`: add it to the selection or take it out.
     /// → whether it is selected now.
-    fn toggle(&mut self, id: NodeId, t: f64) -> bool {
+    fn toggle(&mut self, id: NodeId, t: f64, seam: bool) -> bool {
         match &mut self.selected {
-            Some((sid, ts)) if *sid == id => match ts.iter().position(|s| (s - t).abs() <= SAME_T) {
+            Some((sid, ts)) if *sid == id => match ts.iter().position(|&s| same_selection_place(s, t, seam)) {
                 Some(i) => {
                     ts.remove(i);
                     false
@@ -302,39 +396,128 @@ impl WidthTool {
 
     /// The indices of the selected width points of `id` (both sides of a discontinuous point).
     fn selected_indices(&self, cx: &ToolContext, id: NodeId) -> Vec<usize> {
+        if !cx.editable_in_isolation()(id) {
+            return vec![];
+        }
         let Some(pr) = stroke_of(cx.doc, id).and_then(|s| s.profile.as_ref()) else { return vec![] };
-        (0..pr.points.len()).filter(|i| self.is_selected(id, pr.points[*i].0)).collect()
+        let seam = Self::merged_seam(cx, id);
+        let hidden = seam.map_or([None, None], |(a, b)| [pr.seam_is_weight().then_some(a), Some(b)]);
+        (0..pr.points.len()).filter(|i| !hidden.contains(&Some(*i)) && self.is_selected(id, pr.points[*i].0, seam.is_some())).collect()
     }
 
     /// A drag of `id`'s selected points together: a move when more than one profile point is
     /// selected (a discontinuous point moves as one), a width change when several are.
     fn group(&self, cx: &ToolContext, id: NodeId, mode: Mode) -> Option<Group> {
         let st = stroke_of(cx.doc, id)?;
-        let moving = self.selected_indices(cx, id);
+        let mut moving = self.selected_indices(cx, id);
+        // Decide group ownership before removing the fixed seam from the moving indices.
         let several = match mode {
             Mode::Move => moving.len() > 1,
             Mode::Width(_) => self.selected.as_ref().is_some_and(|(_, ts)| ts.len() > 1),
             Mode::Copy => false,
         };
-        several.then(|| Group { points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(), moving, half: st.width / 2.0 })
+        let mut fixed = Vec::new();
+        // The seam point of a closed stroke changes its width on both sides of the seam, and keeps
+        // its place.
+        match (mode, Self::merged_seam(cx, id)) {
+            (Mode::Width(_), Some((a, b))) if moving.contains(&a) && !moving.contains(&b) => moving.push(b),
+            (Mode::Move, Some((a, b))) => {
+                if let Some(profile) = &st.profile {
+                    fixed.extend([profile.points[a].0, profile.points[b].0]);
+                }
+                moving.retain(|i| *i != a && *i != b);
+            }
+            _ => {}
+        }
+        several.then(|| Group { points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(), moving, fixed, half: st.width / 2.0 })
+    }
+
+    /// Finish a press and retain the selection using the planned drag, even with deferred previews.
+    fn release(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        match (self.drag.take(), self.before_press.take()) {
+            (Some(mut d), before_press) => {
+                // When the host absorbs a small move into its click slop and sends only Down + Up,
+                // a release past the 2 pt click threshold still applies as a final width drag.
+                if d.add_on_click && !d.moved && p.distance(d.press) >= cx.tol(2.0) {
+                    if let Mode::Width(side) = d.mode {
+                        d.apply_width(p, side);
+                    }
+                    self.selected = Some((d.spot.owner, vec![d.t]));
+                    return vec![Self::preview(&d), Action::Commit];
+                }
+                let dt = d.t - d.spot.t;
+                self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
+                    // A click on one of several selected points selects just that one, even
+                    // if there is only one movable point.
+                    (grouped, false, sel) if !ev.mods.shift && (grouped || sel.as_ref().is_some_and(|(_, ts)| ts.len() > 1)) => {
+                        if let Some(sel) = sel.filter(|(_, ts)| ts.len() > 1) {
+                            self.before_click = Some((sel, false));
+                        }
+                        Some((d.spot.owner, vec![d.spot.t]))
+                    }
+                    (_, false, sel) if ev.mods.shift && d.index.is_some() => sel,
+                    // Points moved together stay selected.
+                    // The seam point of a closed stroke stays where it is ([`Self::group`]).
+                    (true, _, Some((id, ts))) if d.mode == Mode::Move => {
+                        let fixed = d.group.as_ref().map(|g| g.fixed.as_slice()).unwrap_or_default();
+                        let stationary = |t: f64| fixed.iter().any(|s| (s - t).abs() <= SAME_T);
+                        let selected_seam = ts.iter().any(|t| stationary(*t));
+                        let mut places: Vec<_> = ts.into_iter().map(|t| if stationary(t) { t } else { (t + dt).clamp(0.0, 1.0) }).collect();
+                        // A new endpoint step separates the two formerly shared entries. Keep
+                        // both selected, including when the selection was stored at the end.
+                        if selected_seam && d.group_points().is_some_and(|points| vectorcraft_doc::WidthProfile::matched_seam(&points).is_none()) {
+                            for &t in fixed {
+                                if !places.iter().any(|s| (s - t).abs() <= SAME_T) {
+                                    places.push(t);
+                                }
+                            }
+                        }
+                        // Several points can clamp onto the same selected place.
+                        places.sort_by(f64::total_cmp);
+                        places.dedup_by(|a, b| (*a - *b).abs() <= SAME_T);
+                        Some((id, places))
+                    }
+                    (true, _, sel) => sel.map(|(id, mut places)| {
+                        // A grouped width change can merge formerly separate endpoints. Use the
+                        // planned profile so deferred previews retain the same single seam pick.
+                        if let Some(points) = d
+                            .group_points()
+                            .filter(|points| closed_stroke(cx.doc, id) && vectorcraft_doc::WidthProfile::matched_seam(points).is_some())
+                        {
+                            for t in &mut places {
+                                if same_selection_place(*t, points[0].0, true) {
+                                    *t = points[0].0;
+                                }
+                            }
+                            places.sort_by(f64::total_cmp);
+                            places.dedup_by(|a, b| (*a - *b).abs() <= SAME_T);
+                        }
+                        (id, places)
+                    }),
+                    // An Alt-click without a drag copies nothing: like a plain click on one of
+                    // several selected points, it lets a double-click edit them all.
+                    (false, false, _) if d.mode == Mode::Copy && !ev.mods.shift => {
+                        let seam = Self::merged_seam(cx, d.spot.owner).is_some();
+                        if let Some(sel) = before_press.flatten().filter(|(owner, ts)| {
+                            *owner == d.spot.owner && ts.len() > 1 && ts.iter().any(|&t| same_selection_place(t, d.spot.t, seam))
+                        }) {
+                            self.before_click = Some((sel, false));
+                        }
+                        Some((d.spot.owner, vec![d.t]))
+                    }
+                    (false, _, _) => Some((d.spot.owner, vec![d.t])),
+                };
+                if d.add_on_click && !d.moved { vec![Self::preview(&d), Action::Commit] } else { vec![Action::Commit] }
+            }
+            (None, _) => vec![],
+        }
     }
 
     /// The command previewing drag `d`.
     fn preview(d: &Drag) -> Action {
         let id = d.spot.owner.0;
-        if let Some(g) = &d.group {
-            let (dt, dl, dr) = (d.t - d.spot.t, (d.left - d.spot.left) / g.half, (d.right - d.spot.right) / g.half);
-            let mut pts: Vec<[f64; 3]> = g
-                .points
-                .iter()
-                .enumerate()
-                .map(|(i, &(t, l, r))| match (g.moving.contains(&i), d.mode) {
-                    (true, Mode::Move) => [(t + dt).clamp(0.0, 1.0), l, r],
-                    (true, _) => [t, (l + dl).max(0.0), (r + dr).max(0.0)],
-                    (false, _) => [t, l, r],
-                })
-                .collect();
-            pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        if let Some(pts) = d.group_points() {
             return Action::Preview("stroke.widthProfile.set".into(), json!({"ids": [id], "points": pts}));
         }
         match (d.mode, d.index) {
@@ -377,24 +560,43 @@ impl Tool for WidthTool {
                         return vec![Action::Status(KEEPS_SIZE.into())];
                     }
                 };
+                let seam = Self::merged_seam(cx, spot.owner).is_some();
+                if ev.mods.alt && ev.mods.shift {
+                    if let Some((w, _)) = Self::hit(cx, &spot, p)
+                        && !self.is_selected(spot.owner, w.t, seam)
+                    {
+                        self.selected = Some((spot.owner, vec![w.t]));
+                    }
+                    return vec![];
+                }
                 let Some((w, _)) = Self::hit(cx, &spot, p) else {
                     self.selected = Some((spot.owner, vec![spot.t]));
                     return vec![Action::Dialog("widthPoint".into(), json!({"id": spot.owner.0, "t": spot.t}))];
                 };
                 if let Some((owner, ts)) = before_click
                     && owner == spot.owner
-                    && self.is_selected(owner, w.t)
-                    && ts.iter().any(|t| (t - w.t).abs() <= SAME_T)
+                    && self.is_selected(owner, w.t, seam)
+                    && ts.iter().any(|&t| same_selection_place(t, w.t, seam))
                 {
                     self.selected = Some((owner, ts));
                 }
                 // A selected point edits every selected point; another one edits itself alone.
-                if !self.is_selected(spot.owner, w.t) {
+                if !self.is_selected(spot.owner, w.t, seam) {
                     self.selected = Some((spot.owner, vec![w.t]));
                 }
                 // Every selected entry goes to the dialog, which opens one point (or the two
                 // halves of a discontinuous point) as `index` would.
-                let indices = self.selected_indices(cx, spot.owner);
+                let mut indices = self.selected_indices(cx, spot.owner);
+                // With other points, the seam point of a closed stroke goes to the dialog as both of
+                // its points, so an edit there changes both. Alone it goes as one `index`, which the
+                // command edits on both.
+                if let Some((a, b)) = Self::merged_seam(cx, spot.owner)
+                    && indices.len() > 1
+                    && indices.contains(&a)
+                    && !indices.contains(&b)
+                {
+                    indices.push(b);
+                }
                 let mut params = json!({"id": spot.owner.0, "adjustAdjoining": ev.mods.shift});
                 if indices.len() > 1 {
                     params["indices"] = json!(indices);
@@ -404,7 +606,7 @@ impl Tool for WidthTool {
                 vec![Action::Dialog("widthPoint".into(), params)]
             }
             PointerKind::Down => {
-                self.before_press = self.selected.clone();
+                self.before_press = Some(self.selected.clone());
                 // Only the press right after the click counts as the double-click's second one.
                 self.before_click = self.before_click.take().filter(|(_, pressed)| !pressed).map(|(sel, _)| (sel, true));
                 let spot = match self.edit_spot_at(cx, p) {
@@ -418,28 +620,60 @@ impl Tool for WidthTool {
                 };
                 let drag = match Self::hit(cx, &spot, p) {
                     Some((w, part)) => {
+                        let seam = Self::merged_seam(cx, spot.owner);
                         let mode = match part {
                             None if ev.mods.alt => Mode::Copy,
                             None => Mode::Move,
                             Some(left) => Mode::Width(ev.mods.alt.then_some(left)),
                         };
                         if ev.mods.shift {
-                            if !self.toggle(spot.owner, w.t) {
+                            if !self.toggle(spot.owner, w.t, seam.is_some()) {
                                 return vec![];
                             }
-                        } else if mode == Mode::Copy || !self.is_selected(spot.owner, w.t) {
+                        } else if mode == Mode::Copy || !self.is_selected(spot.owner, w.t, seam.is_some()) {
                             self.selected = Some((spot.owner, vec![w.t]));
                         }
-                        let others = Self::points_of(cx, spot.owner, spot.id, spot.sub).into_iter().filter(|o| o.index != w.index).collect();
+                        let hidden = Self::hidden_seam(cx, spot.owner);
+                        let others = Self::points_of(cx, spot.owner, spot.id, spot.sub, hidden).into_iter().filter(|o| o.index != w.index).collect();
                         let group = self.group(cx, spot.owner, mode);
+                        let fixed = mode == Mode::Move && seam.is_some_and(|(a, _)| a == w.index);
                         let spot = Spot { t: w.t, p: w.p, n: w.n, left: w.left, right: w.right, ..spot };
-                        Drag { spot, index: Some(w.index), mode, left: w.left, right: w.right, t: w.t, group, others, moved: false }
+                        Drag {
+                            spot,
+                            index: Some(w.index),
+                            mode,
+                            left: w.left,
+                            right: w.right,
+                            t: w.t,
+                            group,
+                            others,
+                            press: p,
+                            add_on_click: false,
+                            moved: false,
+                            fixed,
+                        }
                     }
                     None => {
                         let side = (p - spot.p).dot(spot.n) >= 0.0;
+                        let at_existing = stroke_of(cx.doc, spot.owner)
+                            .and_then(|st| st.profile.as_ref())
+                            .is_some_and(|pr| pr.points.iter().any(|&(t, _, _)| (t - spot.t).abs() <= SAME_T));
                         self.selected = Some((spot.owner, vec![spot.t]));
                         let mode = Mode::Width(ev.mods.alt.then_some(side));
-                        Drag { spot, index: None, mode, left: spot.left, right: spot.right, t: spot.t, group: None, others: vec![], moved: false }
+                        Drag {
+                            spot,
+                            index: None,
+                            mode,
+                            left: spot.left,
+                            right: spot.right,
+                            t: spot.t,
+                            group: None,
+                            others: vec![],
+                            press: p,
+                            add_on_click: ev.mods.alt && ev.mods.shift && !at_existing,
+                            moved: false,
+                            fixed: false,
+                        }
                     }
                 };
                 let label = if drag.mode == Mode::Copy { "Copy Width Point" } else { "Width Point" };
@@ -448,23 +682,17 @@ impl Tool for WidthTool {
             }
             PointerKind::Drag => {
                 let Some(d) = &mut self.drag else { return vec![] };
+                if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
+                    return vec![];
+                }
                 d.moved = true;
                 match d.mode {
-                    Mode::Width(side) => {
-                        let off = (p - d.spot.p).dot(d.spot.n);
-                        match side {
-                            None => {
-                                d.left = off.abs();
-                                d.right = off.abs();
-                            }
-                            Some(true) => d.left = off.max(0.0),
-                            Some(false) => d.right = (-off).max(0.0),
-                        }
-                    }
+                    Mode::Width(side) => d.apply_width(p, side),
+                    Mode::Move if d.fixed => return vec![],
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
-                        let Some((_, t, q, tan, _)) = nearest_fraction(&vectorcraft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                        let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
                         (d.t, d.spot.p, d.spot.n) = (t, q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
                         // there, making a discontinuous point.
@@ -478,46 +706,13 @@ impl Tool for WidthTool {
                 }
                 vec![Self::preview(d)]
             }
-            PointerKind::Up => match self.drag.take() {
-                Some(d) => {
-                    let dt = d.t - d.spot.t;
-                    self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
-                        // A click on one of several selected points selects just that one.
-                        (true, false, sel) if !ev.mods.shift => {
-                            // Only a selection of several places: a discontinuous point alone also
-                            // drags as a group, and its click must not replace the remembered one.
-                            if let Some(sel) = sel.filter(|(_, ts)| ts.len() > 1) {
-                                self.before_click = Some((sel, false));
-                            }
-                            Some((d.spot.owner, vec![d.spot.t]))
-                        }
-                        // Points moved together stay selected.
-                        (true, _, Some((id, ts))) if d.mode == Mode::Move => Some((id, ts.into_iter().map(|t| (t + dt).clamp(0.0, 1.0)).collect())),
-                        (true, _, sel) => sel,
-                        // An Alt-click without a drag copies nothing: like a plain click on one of
-                        // several selected points, it lets a double-click edit them all.
-                        (false, false, _) if d.mode == Mode::Copy && !ev.mods.shift => {
-                            if let Some(sel) = self
-                                .before_press
-                                .clone()
-                                .filter(|(owner, ts)| *owner == d.spot.owner && ts.len() > 1 && ts.iter().any(|t| (t - d.spot.t).abs() <= SAME_T))
-                            {
-                                self.before_click = Some((sel, false));
-                            }
-                            Some((d.spot.owner, vec![d.t]))
-                        }
-                        (false, _, _) => Some((d.spot.owner, vec![d.t])),
-                    };
-                    vec![Action::Commit]
-                }
-                None => vec![],
-            },
+            PointerKind::Up => self.release(cx, ev),
         }
     }
-    /// Delete/Backspace remove the selected width points and Escape deselects them; with none
-    /// selected the keys do what they do with other tools (Clear deletes the selected objects, and
-    /// Escape leaves isolation mode, for one). Width points of a brushed stroke, which show no
-    /// handles, count as none selected.
+    /// Escape cancels a drag. Between drags Delete/Backspace remove the selected width points and
+    /// Escape deselects them; with none selected the keys do what they do with other tools (Clear
+    /// deletes the selected objects, and Escape leaves isolation mode, for one). Width points of a
+    /// brushed stroke, which show no handles, count as none selected.
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Escape)
             && self.drag.is_none()
@@ -527,11 +722,18 @@ impl Tool for WidthTool {
     /// selected again.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
-        self.selected = self.before_press.take();
+        if let Some(selected) = self.before_press.take() {
+            self.selected = selected;
+        }
         vec![]
     }
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
-        if key == ToolKey::Escape && self.drag.is_none() {
+        if key == ToolKey::Escape {
+            // During a drag: the stroke and the selected width points go back.
+            if self.drag.take().is_some() {
+                self.selected = self.before_press.take().flatten();
+                return vec![Action::Cancel];
+            }
             self.selected = None;
             return vec![];
         }
@@ -556,8 +758,9 @@ impl Tool for WidthTool {
         let focus = self.drag.as_ref().map(|d| d.spot).or(hover);
         // Every subpath's width points of the stroke under the pointer, and of the selected ones'.
         let show = |owner: NodeId, out: &mut Vec<Overlay>| {
+            let seam = Self::merged_seam(cx, owner).is_some();
             for w in Self::all_points(cx, owner) {
-                let sel = self.is_selected(owner, w.t);
+                let sel = self.is_selected(owner, w.t, seam);
                 out.push(Overlay::Line { a: w.p + w.n * w.left, b: w.p - w.n * w.right, color: BLUE, dashed: false });
                 out.push(Overlay::Path { path: diamond(w.p, r), color: BLUE, width: if sel { 2.5 } else { 1.0 }, dashed: false });
                 out.push(Overlay::Handle { p: w.p + w.n * w.left, color: BLUE });
@@ -571,6 +774,7 @@ impl Tool for WidthTool {
         // longer edits them.
         if let Some((owner, _)) = &self.selected
             && focus.is_none_or(|s| s.owner != *owner)
+            && cx.editable_in_isolation()(*owner)
             && !self.keeps_size(cx, *owner)
         {
             show(*owner, &mut out);
@@ -612,9 +816,37 @@ impl Tool for WidthTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::Point;
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
-    use vectorcraft_geom::Point;
-    use vectorcraft_geom::{PathData, SubPath};
+
+    #[test]
+    fn retained_width_picks_follow_isolation_for_delete_and_overlays() {
+        let (mut d, id) = doc_three_points();
+        let other = d.alloc_id();
+        let mut other_node = d.node(id).unwrap().clone();
+        other_node.id = other;
+        d.insert(Some(d.layers[0].id), 1, other_node).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for scope in [None, Some(id), Some(other)] {
+            let mut c = cx(&d, &s, &p);
+            c.isolation = scope;
+            let mut t = WidthTool { selected: Some((id, vec![0.25])), ..Default::default() };
+            let allowed = scope != Some(other);
+            for key in [ToolKey::Delete, ToolKey::Backspace, ToolKey::Escape] {
+                assert_eq!(t.claims_key(&c, key), allowed);
+            }
+            assert_eq!(!t.overlays(&c).is_empty(), allowed);
+            assert_eq!(!t.key(&c, ToolKey::Delete, Mods::default()).is_empty(), allowed);
+        }
+        let mut missing = d.clone();
+        missing.remove(id).unwrap();
+        let c = cx(&missing, &s, &p);
+        let mut t = WidthTool { selected: Some((id, vec![0.25])), ..Default::default() };
+        assert!(!t.claims_key(&c, ToolKey::Delete));
+        assert!(t.key(&c, ToolKey::Delete, Mods::default()).is_empty());
+        assert!(t.overlays(&c).is_empty());
+    }
 
     fn doc_line() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
@@ -644,6 +876,171 @@ mod tests {
         match acts {
             [Action::Preview(cmd, v)] => (cmd.as_str(), v),
             _ => panic!("{acts:?}"),
+        }
+    }
+
+    /// A selection stored on the closing side of a matched seam highlights the visible marker.
+    /// A group width drag includes both entries, and Delete uses the visible seam index.
+    #[test]
+    fn a_selection_on_the_closing_side_acts_on_the_visible_seam() {
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        let stroke = ap.stroke_mut().unwrap();
+        stroke.width = 10.0;
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 2.0, 2.0), (0.5, 1.0, 1.0), (1.0 - SAME_T / 2.0, 2.0, 2.0)] });
+        let path = PathData::single(SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)], true));
+        d.insert(Some(layer), 0, Node::path(id, path, ap)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool { selected: Some((id, vec![1.0 - SAME_T / 2.0])), ..Default::default() };
+        let selected_markers = tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::Path { width, .. } if *width > 1.0)).count();
+        assert_eq!(selected_markers, 1);
+        assert!(tool.toggle(id, 0.5, true));
+        let group = tool.group(&c, id, Mode::Width(None)).unwrap();
+        assert_eq!(group.moving, vec![0, 1, 2]);
+        assert_eq!(
+            tool.key(&c, ToolKey::Delete, Mods::default()),
+            vec![Action::Exec("stroke.widthPoint.remove".into(), json!({"id": id.0, "indices": [0, 1]}))]
+        );
+    }
+
+    fn doc_square(points: Vec<(f64, f64, f64)>) -> (Document, NodeId) {
+        let (mut d, id) = doc_line();
+        let node = d.node_mut(id).unwrap();
+        if let NodeKind::Path { path, .. } = &mut node.kind {
+            *path = PathData::single(SubPath::polyline(
+                &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+                true,
+            ));
+        }
+        node.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        (d, id)
+    }
+
+    #[test]
+    fn a_group_move_keeps_the_seam_selected_with_one_movable_point() {
+        for seam_t in [0.0, 1.0] {
+            let (d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.25, 1.0, 1.0), (1.0, 2.0, 2.0)]);
+            let (s, p) = (Selection::default(), paint());
+            let c = cx(&d, &s, &p);
+            let original = Some((id, vec![seam_t, 0.25]));
+            let mut tool = WidthTool { selected: original.clone(), ..Default::default() };
+            // Canceling a group drag restores both selected points.
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 200.0));
+            assert_eq!(tool.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+            assert_eq!(tool.selected, original);
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+            let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 200.0));
+            assert_eq!(preview(&actions).0, "stroke.widthProfile.set");
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 300.0, 200.0));
+            let (owner, selected) = tool.selected.as_ref().unwrap();
+            assert_eq!(*owner, id);
+            assert_eq!(selected.len(), 2);
+            assert!(selected.contains(&seam_t));
+            assert!(selected.iter().any(|t| (t - 0.375).abs() < SAME_T));
+            // A single selected interior point still uses the single-point command.
+            tool.selected = Some((id, vec![0.25]));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+            let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 200.0));
+            assert_eq!(preview(&actions).0, "stroke.widthPoint.set");
+        }
+    }
+
+    #[test]
+    fn a_group_move_keeps_both_seam_entries_with_immediate_or_deferred_previews() {
+        for immediate in [true, false] {
+            for matched in [true, false] {
+                for seam_t in [0.0, 1.0] {
+                    for (from, to, dt) in [((300.0, 100.0), (200.0, 300.0), 0.375), ((100.0, 300.0), (300.0, 200.0), -0.375)] {
+                        let points = vec![(0.0, 2.0, 2.0), (0.25, 1.0, 1.0), (0.75, 1.0, 1.0), (1.0, 2.0, if matched { 2.0 } else { 3.0 })];
+                        let (mut d, id) = doc_square(points);
+                        let (s, p) = (Selection::default(), paint());
+                        let mut tool = WidthTool { selected: Some((id, vec![seam_t, 0.25, 0.75])), ..Default::default() };
+                        let c = cx(&d, &s, &p);
+                        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+                        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
+                        let (command, params) = preview(&actions);
+                        assert_eq!(command, "stroke.widthProfile.set");
+                        let points = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+                        if immediate {
+                            d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: points.clone() });
+                        }
+                        tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Up, to.0, to.1));
+                        // Commit applies the same planned profile after release in either preview mode.
+                        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+                        let c = cx(&d, &s, &p);
+                        assert!(WidthTool::merged_seam(&c, id).is_none());
+                        let expected = if matched { seam_t } else { (seam_t + dt).clamp(0.0, 1.0) };
+                        let selected = &tool.selected.as_ref().unwrap().1;
+                        for t in [expected, (0.25 + dt).clamp(0.0, 1.0), (0.75 + dt).clamp(0.0, 1.0)] {
+                            assert!(selected.iter().any(|s| (s - t).abs() < SAME_T), "missing {t}: {selected:?}");
+                        }
+                        let before_toggle = tool.selected.clone();
+                        let endpoint = if dt > 0.0 { 1.0 } else { 0.0 };
+                        assert!(!tool.toggle(id, endpoint, false));
+                        assert!(!tool.is_selected(id, endpoint, false), "one toggle deselects the clamped place");
+                        tool.selected = before_toggle;
+                        if matched {
+                            assert_eq!(tool.selected_indices(&c, id), vec![0, 1, 2, 3]);
+                            assert_eq!(
+                                tool.key(&c, ToolKey::Delete, Mods::default()),
+                                vec![Action::Exec("stroke.widthPoint.remove".into(), json!({"id": id.0, "indices": [0, 1, 2, 3]}))]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_width_drag_selects_a_newly_matched_seam_once() {
+        for immediate in [true, false] {
+            for closed in [true, false] {
+                for remaining in [0.0, 10.0] {
+                    let (mut d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.5, 1.0, 1.0), (1.0, 3.0, 3.0)]);
+                    if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+                        path.subpaths[0].closed = closed;
+                    }
+                    let (s, p) = (Selection::default(), paint());
+                    let original = Some((id, vec![0.0, 1.0]));
+                    let mut tool = WidthTool { selected: original.clone(), ..Default::default() };
+                    let (from, to) = if closed { ((115.0, 100.0), (100.0 + remaining, 100.0)) } else { ((100.0, 285.0), (100.0, 300.0 - remaining)) };
+                    // Canceling the gesture keeps the original, separate endpoint picks.
+                    let c = cx(&d, &s, &p);
+                    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+                    tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
+                    assert_eq!(tool.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+                    assert_eq!(tool.selected, original);
+                    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+                    let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
+                    let (command, params) = preview(&actions);
+                    assert_eq!(command, "stroke.widthProfile.set");
+                    let points = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+                    if immediate {
+                        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: points.clone() });
+                    }
+                    tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Up, to.0, to.1));
+                    d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+                    let c = cx(&d, &s, &p);
+                    let merged = closed && remaining == 0.0;
+                    assert_eq!(WidthTool::merged_seam(&c, id).is_some(), merged);
+                    assert_eq!(tool.selected.as_ref().unwrap().1.len(), if merged { 1 } else { 2 });
+                    let shift = Mods { shift: true, ..Default::default() };
+                    tool.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0, shift));
+                    tool.pointer(&c, &ev(PointerKind::Up, 100.0, 100.0, shift));
+                    assert!(!tool.is_selected(id, 0.0, merged), "one Shift-click deselects the visible start marker");
+                    let deletion = tool.key(&c, ToolKey::Delete, Mods::default());
+                    if merged {
+                        assert!(deletion.is_empty(), "the deselected seam must not be reset");
+                    } else {
+                        assert_eq!(deletion, vec![Action::Exec("stroke.widthPoint.remove".into(), json!({"id": id.0, "indices": [2]}))]);
+                    }
+                }
+            }
         }
     }
 
@@ -703,6 +1100,21 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
+    }
+
+    #[test]
+    fn width_hover_rechecks_isolation_without_pointer_motion() {
+        let (d, id) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let mut c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
+        c.isolation = Some(NodeId(u64::MAX));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::Width);
+        assert!(t.overlays(&c).is_empty());
+        c.isolation = Some(id);
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
     }
 
     /// A brush applied to the hovered stroke, with the pointer still, takes away its handles and its
@@ -982,12 +1394,46 @@ mod tests {
         // Delete then removes nothing, and Escape is the app's again.
         assert!(!t.claims_key(&c, ToolKey::Delete) && !t.claims_key(&c, ToolKey::Escape));
         assert!(t.key(&c, ToolKey::Delete, none).is_empty());
-        // During a drag the dragged point stays selected.
+    }
+
+    /// Escape during a drag cancels it: the release keeps nothing, and the width points selected
+    /// before the press are selected again.
+    #[test]
+    fn escape_cancels_a_drag() {
+        let (d, id) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let none = Mods::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.0, none));
+        // Drags that move a point along the path and that widen the stroke.
+        for (from, to) in [((200.0, 200.0), (210.0, 200.0)), ((120.0, 201.0), (120.0, 230.0))] {
+            t.pointer(&c, &ev(PointerKind::Down, from.0, from.1, none));
+            t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1, none));
+            assert!(t.busy());
+            assert_eq!(t.key(&c, ToolKey::Escape, none), vec![Action::Cancel]);
+            assert!(!t.busy());
+            assert!(t.pointer(&c, &ev(PointerKind::Up, to.0, to.1, none)).is_empty());
+            assert_eq!(t.selected_indices(&c, id), vec![1]);
+        }
+    }
+
+    #[test]
+    fn dropping_a_press_after_escape_keeps_the_restored_width_point() {
+        let (d, id) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let none = Mods::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.0, none));
         t.pointer(&c, &ev(PointerKind::Down, 200.0, 200.0, none));
         t.pointer(&c, &ev(PointerKind::Drag, 210.0, 200.0, none));
-        assert!(!t.claims_key(&c, ToolKey::Escape));
-        t.key(&c, ToolKey::Escape, none);
-        assert!(t.selected.is_some());
+        assert_eq!(t.key(&c, ToolKey::Escape, none), vec![Action::Cancel]);
+        assert_eq!(t.selected_indices(&c, id), vec![1]);
+        t.drop_press(&c);
+        assert_eq!(t.selected_indices(&c, id), vec![1]);
     }
 
     /// A dropped press keeps the width points earlier clicks selected: a press away from the
@@ -1168,5 +1614,114 @@ mod tests {
         click(&mut t, 200.0, none);
         let v = double_click(&mut t, 250.0, none);
         assert_eq!(v["index"], json!(3));
+    }
+
+    #[test]
+    fn alt_shift_click_adds_width_marker_at_current_width_without_dialog() {
+        let (d, id) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let alt_shift = Mods { alt: true, shift: true, ..Default::default() };
+        let alt = Mods { alt: true, ..Default::default() };
+        let shift = Mods { shift: true, ..Default::default() };
+        let none = Mods::default();
+
+        // Alt+Shift+Click on a uniform 10 pt stroke at t = 0.25 adds a marker with (5, 5) and no dialog.
+        let mut t = WidthTool::default();
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.5, alt_shift)), vec![Action::Begin("Width Point".into())]);
+        let up = t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.5, alt_shift));
+        let [Action::Preview(cmd, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert_eq!(v["id"], json!(id.0));
+        assert!(v.get("index").is_none());
+        assert!((v["t"].as_f64().unwrap() - 0.25).abs() < 1e-3);
+        assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        assert!(t.selected.as_ref().is_some_and(|(oid, ts)| *oid == id && ts.len() == 1 && (ts[0] - 0.25).abs() < 1e-3));
+
+        // Sub-threshold pointer jitter (< 2 pt) and releasing modifiers before Up still adds the marker at current width.
+        let mut t = WidthTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 200.0, 200.5, alt_shift));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 200.0, 201.5, alt_shift)).is_empty(), "sub-threshold jitter stays a click");
+        let up = t.pointer(&c, &ev(PointerKind::Up, 200.0, 201.5, none));
+        let [Action::Preview(cmd, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert!((v["t"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+
+        // Dragging past the click threshold with Alt+Shift widens one side as an Alt-drag does.
+        let mut t = WidthTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 201.0, alt_shift));
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 150.0, 220.0, alt_shift));
+        let (cmd, v) = preview(&drag);
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 150.0, 220.0, alt_shift)), vec![Action::Commit]);
+
+        // Release past the 2 pt threshold without an intermediate Drag still applies as a final width drag.
+        let mut t = WidthTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 201.0, alt_shift));
+        let up = t.pointer(&c, &ev(PointerKind::Up, 150.0, 203.5, alt_shift));
+        let [Action::Preview(cmd, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 3.5).abs() < 1e-6);
+
+        // Plain, Alt-only, and Shift-only clicks without dragging add no marker.
+        for mods in [none, alt, shift] {
+            let mut t = WidthTool::default();
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.5, mods)), vec![Action::Begin("Width Point".into())]);
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.5, mods)), vec![Action::Commit], "{mods:?}");
+        }
+
+        // On a tapered profile, Alt+Shift+Click samples the interpolated widths at the clicked spot.
+        let (mut d_taper, tid) = doc_line();
+        d_taper.node_mut(tid).unwrap().appearance.stroke_mut().unwrap().profile =
+            Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 2.0)] });
+        let ct = cx(&d_taper, &s, &p);
+        let mut t = WidthTool::default();
+        t.pointer(&ct, &ev(PointerKind::Down, 200.0, 200.0, alt_shift));
+        let up = t.pointer(&ct, &ev(PointerKind::Up, 200.0, 200.0, alt_shift));
+        let [Action::Preview(_, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
+        assert!((v["t"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        assert!((v["left"].as_f64().unwrap() - 10.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 7.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn alt_shift_click_skips_existing_points_dropped_presses_and_double_click_dialogs() {
+        let (d, _) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let alt_shift = Mods { alt: true, shift: true, ..Default::default() };
+        let none = Mods::default();
+
+        // On an existing (or discontinuous) width point's t, Alt+Shift+Click does not overwrite or collapse it.
+        let (mut d_disc, did) = doc_line();
+        d_disc.node_mut(did).unwrap().appearance.stroke_mut().unwrap().width = 40.0;
+        d_disc.node_mut(did).unwrap().appearance.stroke_mut().unwrap().profile =
+            Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        let cd = cx(&d_disc, &s, &p);
+        let mut t = WidthTool::default();
+        // Click along the width bar at x = 200 (t = 0.5) away from the centre and handle ends.
+        t.pointer(&cd, &ev(PointerKind::Down, 200.0, 190.0, alt_shift));
+        assert_eq!(t.pointer(&cd, &ev(PointerKind::Up, 200.0, 190.0, alt_shift)), vec![Action::Commit]);
+
+        // Dropped press cancels without adding a marker and restores prior selection.
+        let (d3, id3) = doc_three_points();
+        let c3 = cx(&d3, &s, &p);
+        let mut t = WidthTool::default();
+        t.pointer(&c3, &ev(PointerKind::Down, 150.0, 200.0, none));
+        t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, none));
+        assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+        t.pointer(&c3, &ev(PointerKind::Down, 175.0, 200.0, alt_shift));
+        assert!(t.drop_press(&c3).is_empty());
+        assert!(t.pointer(&c3, &ev(PointerKind::Up, 175.0, 200.0, alt_shift)).is_empty());
+        assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+
+        // A fast second Alt+Shift click (DoubleClick) keeps the newly added point selected and opens no dialog.
+        assert!(t.pointer(&c, &ev(PointerKind::DoubleClick, 150.0, 200.5, alt_shift)).is_empty());
+        let mut t = WidthTool { selected: Some((id3, vec![0.25])), ..Default::default() };
+        assert!(t.pointer(&c3, &ev(PointerKind::Down, 150.0, 200.0, alt_shift)).is_empty());
+        assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
+        assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
+        assert_eq!(t.selected_indices(&c3, id3), vec![1]);
     }
 }

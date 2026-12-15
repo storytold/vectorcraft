@@ -1607,7 +1607,7 @@ fn a_column_design_keeps_its_own_opacity_under_a_series_opacity() {
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
     let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
     look.fill_mut().unwrap().opacity = 0.5;
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let art = vectorcraft_doc::Node::path(d.alloc_id(), rect, look);
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Square".into(), art: std::sync::Arc::new(art) });
     let options = ColumnDesign { design: "Square".into(), column_type: ColumnType::Vertical, ..ColumnDesign::default() };
@@ -2288,6 +2288,23 @@ fn reducing_a_series_marks_appearance_keeps_the_row_it_leaves() {
 fn removing_a_series_marks_top_row_keeps_the_paint_now_on_top() {
     let (mut s, id, blue, bar, _, upper) = two_fills();
     top_row_command_keeps_blue(&mut s, id, &blue, "appearance.removeItem", &json!({"ids": [bar.0], "index": upper}));
+}
+
+/// An Eyedropper pick of some attributes onto a series mark writes its top fill, which the graph keeps, also with its
+/// lower fill as the active row.
+#[test]
+fn the_eyedropper_on_a_series_mark_writes_the_top_fill_the_graph_keeps() {
+    let (mut s, id, _, bar, lower, upper) = two_fills();
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#ff0000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": lower})).unwrap();
+    let lower_was = s.doc().unwrap().doc.node(bar).unwrap().appearance.fill_at(Some(lower)).unwrap().paint.clone();
+    s.execute("appearance.copyFrom", &json!({"source": r.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    let n = s.doc().unwrap().doc.node(bar).unwrap().clone();
+    let red = Paint::solid(vectorcraft_color::Color::from_hex("#ff0000").unwrap());
+    assert_eq!((&n.appearance.fill_at(Some(upper)).unwrap().paint, &n.appearance.fill_at(Some(lower)).unwrap().paint), (&red, &lower_was));
+    assert_eq!(spec(&s, id).series_paints[0].fill.as_ref(), Some(&red));
 }
 
 /// Moving a lower row above the others makes the graph keep its paint.
@@ -4174,14 +4191,14 @@ fn a_gradient_edit_on_a_series_mark_is_kept() {
 }
 
 /// Where gradient `paint` sits on box `b`: its vector's start and end, then each freeform point, as fractions of the box.
-fn gradient_place(paint: &Paint, b: vectorcraft_geom::Rect) -> Vec<f64> {
+fn gradient_place(paint: &Paint, b: craft_geom::Rect) -> Vec<f64> {
     let Paint::Gradient(g) = paint else { panic!("not a gradient: {paint:?}") };
     let points = g.geom.iter().flat_map(|geom| [geom.start, geom.end]).chain(g.freeform.iter().flat_map(|f| f.points.iter().map(|p| p.at)));
     points.flat_map(|p| [(p.x - b.x0) / b.width(), (p.y - b.y0) / b.height()]).collect()
 }
 
 /// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
-fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> vectorcraft_geom::Rect {
+fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
     let b = mark.geometric_bounds().unwrap();
     if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
 }
@@ -4225,6 +4242,34 @@ fn a_gradient_placed_on_a_series_mark_takes_the_same_place_on_every_mark() {
     s.execute("object.move", &json!({"dx": 50, "dy": 30})).unwrap();
     s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 2], [5, 4], [1, 1]]})).unwrap();
     series_0_gradients_at(&s, id, false, &place);
+}
+
+/// A gradient placed on a mark of a rotated graph's series is drawn again where it was placed: the graph keeps it as it
+/// stands on the mark along the graph's own axes.
+#[test]
+fn a_gradient_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let first = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        series(&n, 0).children().unwrap()[0].clone()
+    };
+    let mark = first(&s).id;
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
+    let ends = |p: &Paint| {
+        let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+        let geom = g.geom.as_ref().unwrap();
+        [geom.start, geom.end]
+    };
+    let placed = ends(&first(&s).appearance.fill_paint());
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let drawn = ends(&first(&s).appearance.fill_paint());
+    for (a, b) in placed.iter().zip(&drawn) {
+        assert!(a.distance(*b) < 1e-6, "the gradient placed at {placed:?} is drawn at {drawn:?}");
+    }
 }
 
 /// A gradient placed on a series mark's stroke is kept relative to the mark's stroke box, and every mark of the series has
@@ -4920,7 +4965,7 @@ fn spec(s: &Session, id: NodeId) -> GraphSpec {
 }
 
 /// Bounds of a series' marks, without its legend swatch (the last child).
-fn marks(s: &Session, id: NodeId, index: u32) -> Vec<vectorcraft_geom::Rect> {
+fn marks(s: &Session, id: NodeId, index: u32) -> Vec<craft_geom::Rect> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     let ch = series(&n, index).children().unwrap().to_vec();
     ch[..ch.len() - 1].iter().map(|c| c.geometric_bounds().unwrap()).collect()
@@ -5087,7 +5132,7 @@ fn series_types_survive_save_and_open_and_older_files_have_none() {
 }
 
 /// The value axis labels: text and bounds of the texts in the Axes group that read as numbers.
-fn value_labels(s: &Session, id: NodeId) -> Vec<(String, vectorcraft_geom::Rect)> {
+fn value_labels(s: &Session, id: NodeId) -> Vec<(String, craft_geom::Rect)> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     group(&n, "Axes")
         .children()
@@ -5286,7 +5331,10 @@ fn the_dialog_round_trip_keeps_series_on_both_axes_where_they_are() {
         s.execute("select.set", &json!({"ids": [series(&n, 0).id.0, series(&n, 1).id.0]})).unwrap();
         let fields = s.execute("graph.setType", &json!({})).unwrap();
         assert!(fields["valueAxis"].is_null(), "{side}: {fields}");
-        s.execute("graph.setType", &fields).unwrap();
+        // The dialog sends the fields it shows, leaving out the blank ones.
+        let mut fields = fields.as_object().cloned().unwrap();
+        fields.retain(|_, v| !v.is_null());
+        s.execute("graph.setType", &serde_json::Value::Object(fields)).unwrap();
         let g = spec(&s, id);
         assert_eq!((g.right_series, g.value_axis.id()), (vec![1], side), "{side}");
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -5352,7 +5400,7 @@ fn data_without_a_right_axis_series_drops_its_assignment() {
 }
 
 /// Bounds of the straight lines in the Axes group.
-fn axis_lines(s: &Session, id: NodeId) -> Vec<vectorcraft_geom::Rect> {
+fn axis_lines(s: &Session, id: NodeId) -> Vec<craft_geom::Rect> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     group(&n, "Axes").children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).filter_map(|c| c.geometric_bounds()).collect()
 }
@@ -6730,7 +6778,7 @@ fn designs_and_markers_survive_save_and_open() {
 /// is 5, a default legend swatch 8).
 fn sized(n: &vectorcraft_doc::Node, side: f64) -> bool {
     let Some(b) = n.geometric_bounds() else { return false };
-    let square = matches!(&n.kind, NodeKind::Path { path, .. } if *path == vectorcraft_geom::shapes::rectangle(b));
+    let square = matches!(&n.kind, NodeKind::Path { path, .. } if *path == craft_geom::shapes::rectangle(b));
     square && (b.width() - side).abs() < 1e-6 && (b.height() - side).abs() < 1e-6
 }
 
@@ -6932,11 +6980,11 @@ fn one_series(s: &mut Session, ty: &str, values: &[f64]) -> NodeId {
 }
 
 /// The bounds of the backmost object (the frame) of each copy of a design inside `n`, a column drawn with it.
-fn frames(n: &vectorcraft_doc::Node) -> Vec<vectorcraft_geom::Rect> {
+fn frames(n: &vectorcraft_doc::Node) -> Vec<craft_geom::Rect> {
     n.children().unwrap().iter().filter_map(|c| c.children()?.first()?.geometric_bounds()).collect()
 }
 
-fn near(a: vectorcraft_geom::Rect, b: [f64; 4]) -> bool {
+fn near(a: craft_geom::Rect, b: [f64; 4]) -> bool {
     [a.x0 - b[0], a.y0 - b[1], a.x1 - b[2], a.y1 - b[3]].iter().all(|d| d.abs() < 1e-6)
 }
 
@@ -6964,7 +7012,7 @@ fn a_repeating_column_design_stacks_a_copy_per_ten_and_chops_or_scales_the_last(
     assert!(clip.x0 <= copy.x0 && clip.x1 >= copy.x1 && clip.y1 >= copy.y1 && copy.x0 < plain.x0, "{clip:?} {copy:?}");
     // Nor is the brush art of a brushed path inside a group of the design.
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let square = |x0: f64, x1: f64| vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x0, 0.0, x1, 10.0));
+    let square = |x0: f64, x1: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0));
     let frame = vectorcraft_doc::Node::path(d.alloc_id(), square(0.0, 10.0), vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
     let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
     for item in &mut look.items {
@@ -7185,7 +7233,7 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     let bounds = columns[0].geometric_bounds();
     let height = bounds.map(|b| b.height());
     assert!(height.is_some_and(|h| (h - 140.0).abs() < 1e-6), "the column has the value's height: {height:?}");
-    let rectangle = bounds.map(vectorcraft_geom::shapes::rectangle);
+    let rectangle = bounds.map(craft_geom::shapes::rectangle);
     assert!(matches!(&columns[0].kind, NodeKind::Path { path, .. } if Some(path) == rectangle.as_ref()), "the plain column is a rectangle");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
@@ -7209,14 +7257,14 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
 /// A column design with totals: a 10 × 10 rectangle at the back, type "%31" set from 2 points above its top, and a
 /// group of type "Votes" inside it and type "%02 and %00" set from 4 points below it, with a horizontal guide line 5
 /// points from the top when `guide`, saved as `name`. Returns the points the two totals are set from.
-fn save_totals_design(s: &mut Session, name: &str, guide: bool) -> [vectorcraft_geom::Point; 2] {
+fn save_totals_design(s: &mut Session, name: &str, guide: bool) -> [craft_geom::Point; 2] {
     let id_of = |v: serde_json::Value| v["id"].as_u64().unwrap();
     let frame = id_of(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap());
     let above = id_of(s.execute("text.create", &json!({"x": 600, "y": 598, "text": "%31", "size": 4})).unwrap());
     let votes = id_of(s.execute("text.create", &json!({"x": 601, "y": 606, "text": "Votes", "size": 3})).unwrap());
     let below = id_of(s.execute("text.create", &json!({"x": 600, "y": 614, "text": "%02 and %00", "size": 4})).unwrap());
     let origin = |s: &Session, id: u64| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.xf * vectorcraft_geom::Point::ZERO,
+        NodeKind::Text(t) => t.xf * craft_geom::Point::ZERO,
         k => panic!("type: {k:?}"),
     };
     let points = [origin(s, above), origin(s, below)];
@@ -7246,21 +7294,21 @@ fn texts_in(n: &vectorcraft_doc::Node) -> Vec<String> {
 }
 
 /// The type among `nodes`, each as its text and the point it is set from; each must be type at its own size.
-fn totals_of(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> Vec<(String, vectorcraft_geom::Point)> {
+fn totals_of(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> Vec<(String, craft_geom::Point)> {
     nodes
         .iter()
         .map(|n| match &n.kind {
             NodeKind::Text(t) => {
                 let [a, b, c, d, x, y] = t.xf.as_coeffs();
                 assert_eq!([a, b, c, d], [1.0, 0.0, 0.0, 1.0], "a total keeps its size: {:?}", t.xf);
-                (t.plain_text(), vectorcraft_geom::Point::new(x, y))
+                (t.plain_text(), craft_geom::Point::new(x, y))
             }
             k => panic!("a total: {k:?}"),
         })
         .collect()
 }
 
-fn close(a: vectorcraft_geom::Point, b: vectorcraft_geom::Point) -> bool {
+fn close(a: craft_geom::Point, b: craft_geom::Point) -> bool {
     (a - b).hypot() < 1e-6
 }
 
@@ -7279,7 +7327,7 @@ fn column_design_totals_show_each_columns_value_at_their_own_size() {
             assert_eq!(texts_in(&children[0]), ["Votes"]);
             let frame = frames(column)[0];
             let (sx, sy) = (frame.width() / 10.0, frame.height() / 10.0);
-            let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
+            let at = |p: craft_geom::Point| craft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
             let totals = totals_of(&children[1..]);
             assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), want);
             // Each set from where the design's copy puts the point it was set from.
@@ -7301,7 +7349,7 @@ fn column_design_totals_show_each_columns_value_at_their_own_size() {
     let bar = series_parts(&s, bars, 0)[0].clone();
     let frame = frames(&bar)[0];
     let (sx, sy) = (frame.width() / 10.0, frame.height() / 10.0);
-    let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
+    let at = |p: craft_geom::Point| craft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
     let totals = totals_of(&bar.children().unwrap()[1..]);
     assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["-015.0", "-15.00 and -15"]);
     assert!((frame.x1 - 250.0).abs() < 1e-6 && close(totals[0].1, at(above)) && close(totals[1].1, at(below)), "{totals:?} {frame:?}");
@@ -7338,7 +7386,7 @@ fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_b
     assert!(children[..4].iter().all(|c| texts_in(c) == ["Votes"]));
     // Set as in a whole copy that ends at the value: 40 points tall from y 160, as wide as the column.
     let sx = plain.width() / 10.0;
-    let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(plain.x0 + (p.x - 600.0) * sx, 160.0 + (p.y - 600.0) * 4.0);
+    let at = |p: craft_geom::Point| craft_geom::Point::new(plain.x0 + (p.x - 600.0) * sx, 160.0 + (p.y - 600.0) * 4.0);
     let totals = totals_of(&children[4..]);
     assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["035.0", "35.00 and 35"]);
     assert!(close(totals[0].1, at(above)) && close(totals[1].1, at(below)), "{totals:?}");
@@ -7350,17 +7398,17 @@ fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_b
     assert_eq!(children.len(), 4, "two halves and two totals: {children:?}");
     let k = (140.0 - 5.0 * sx) / 5.0;
     let totals = totals_of(&children[2..]);
-    let kept = vectorcraft_geom::Point::new(plain.x0 + (above.x - 600.0) * sx, 160.0 + (above.y - 600.0) * sx);
-    let stretched = vectorcraft_geom::Point::new(plain.x0 + (below.x - 600.0) * sx, 300.0 + (below.y - 610.0) * k);
+    let kept = craft_geom::Point::new(plain.x0 + (above.x - 600.0) * sx, 160.0 + (above.y - 600.0) * sx);
+    let stretched = craft_geom::Point::new(plain.x0 + (below.x - 600.0) * sx, 300.0 + (below.y - 610.0) * k);
     assert!(close(totals[0].1, kept) && close(totals[1].1, stretched), "{totals:?} {kept:?} {stretched:?}");
     // A total's pattern fill moves with it.
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let frame = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
-    let origin = vectorcraft_geom::Point::new(0.0, -2.0);
+    let origin = craft_geom::Point::new(0.0, -2.0);
     let t = vectorcraft_doc::TextObject::point(origin, "%00", CharStyle::default());
     let mut total = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let dots = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let dots = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
     total.appearance = vectorcraft_doc::Appearance::basic(dots, Paint::None, 0.0).into();
     let art = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(frame), std::sync::Arc::new(total)]);
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Dotted".into(), art: std::sync::Arc::new(art) });
@@ -7496,7 +7544,7 @@ fn totals_take_their_places_from_the_two_digits_after_the_percent_sign() {
     }
     // Each `%` and two digits, left to right; any other `%` stays.
     let style = CharStyle::default;
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "%31 and %%12, %1x, 50%", style());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "%31 and %%12, %1x, 50%", style());
     assert!(super::fill_totals(&mut t, 7.25));
     assert_eq!(t.plain_text(), "007.3 and %7.25, %1x, 50%");
     // A total split between two runs takes the style of its `%`.
@@ -7505,7 +7553,7 @@ fn totals_take_their_places_from_the_two_digits_after_the_percent_sign() {
     assert!(super::fill_totals(&mut t, 7.25));
     assert_eq!(t.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect::<Vec<_>>(), [("a 007.3", 10.0), (" b", 20.0)]);
     // Type without a total is left as it is.
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "Votes: 50%", style());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Votes: 50%", style());
     assert!(!super::fill_totals(&mut t, 7.25));
     assert_eq!(t.plain_text(), "Votes: 50%");
 }
@@ -7977,8 +8025,7 @@ fn filled_lines_take_a_line_width() {
     assert_eq!(s.execute("graph.setType", &json!({"id": id.0})).unwrap()["lineWidth"], json!(8.0));
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
     let before = steps(&s);
-    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0, "lineWidth": null})]
-    {
+    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0})] {
         s.execute("graph.setType", &p).unwrap();
         assert_eq!(steps(&s), before, "nothing changed: {p}");
     }
@@ -8186,6 +8233,204 @@ fn restyling_a_graphs_labels_leaves_the_plot_in_place() {
     assert!((scaled.x0 - moved.x0).abs() < 1e-6 && (scaled.y0 - moved.y0).abs() < 1e-6, "{scaled:?}");
 }
 
+/// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
+/// their angle, also after a move, a scale along the graph's own axes and a size change to its labels, and a turn or
+/// reset of its bounding box alone does not change how it is drawn.
+#[test]
+fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    // The anchors of each shape of both series (its columns among them), and its box angle, in paint order.
+    let columns = |s: &Session, id: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        let g = doc.node(id).unwrap();
+        let mut out = vec![];
+        for index in 0..2 {
+            series(g, index).walk(&mut |n| {
+                if n.children().is_none() {
+                    let corners: Vec<craft_geom::Point> = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
+                    out.push((corners, n.bbox_angle));
+                }
+            });
+        }
+        out
+    };
+    let same = |was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str| {
+        assert_eq!(was.len(), now.len(), "{what}");
+        assert!(!was.is_empty(), "{what}");
+        for ((wp, wa), (np, na)) in was.iter().zip(now) {
+            assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
+            assert_eq!(wp.len(), np.len(), "{what}");
+            for (a, b) in wp.iter().zip(np) {
+                assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
+            }
+        }
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotated = columns(&s, id);
+    assert!(rotated.len() >= 6, "two series of three columns: {rotated:?}");
+    assert!(rotated.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "{rotated:?}");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Data");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.setType", &json!({"type": "column"})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Type");
+    // Larger labels leave less room for the columns, but the plot stays where it was and the columns stay turned.
+    let rect = spec(&s, id).rect;
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 14})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let r = spec(&s, id).rect;
+    let off = (r.x0 - rect.x0).abs() + (r.y0 - rect.y0).abs() + (r.x1 - rect.x1).abs() + (r.y1 - rect.y1).abs();
+    assert!(off < 1e-6, "after a size change to every label: the plot {rect:?} became {r:?}");
+    let restyled = columns(&s, id);
+    assert_eq!(restyled.len(), rotated.len(), "after a size change to every label");
+    assert!(restyled.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a size change to every label: {restyled:?}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 25, "dy": -15})).unwrap();
+    let moved = columns(&s, id);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&moved, &columns(&s, id), "after a move");
+    // A scale along the graph's own axes scales its plot along them (the scaled labels may take another share of it).
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let scaled = spec(&s, id).rect;
+    assert!((scaled.width() - 1.5 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{rect:?} became {scaled:?}");
+    let stretched = columns(&s, id);
+    assert_eq!(stretched.len(), rotated.len(), "after a scale");
+    assert!(stretched.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a scale: {stretched:?}");
+    // Turning or resetting the graph's bounding box moves none of its art, so a redraw leaves the columns, and the
+    // angle of their boxes, as they were.
+    for (cmd, params) in [("object.rotateBoundingBox", json!({"angle": 20})), ("object.resetBoundingBox", json!({}))] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(cmd, &params).unwrap();
+        let boxed = columns(&s, id);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        same(&boxed, &columns(&s, id), &format!("after {cmd}"));
+    }
+}
+
+/// Fresh design tiles follow the graph's axes on either redraw path, including after a box-only turn.
+#[test]
+fn graph_design_patterns_follow_redrawn_art() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::Appearance;
+
+    let placements = |n: &vectorcraft_doc::Node| {
+        let mut out = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            for (paint, width) in [(n.appearance.fill_paint(), 0.0), (n.appearance.stroke_paint(), n.appearance.stroke_width())] {
+                if let Paint::Pattern { xf, .. } = paint {
+                    out.push(([xf * Point::ZERO, xf * Point::new(1.0, 0.0), xf * Point::new(0.0, 1.0)], width));
+                }
+            }
+        });
+        out
+    };
+    for kind in ["column", "line"] {
+        for angle in [0, 30] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+            s.edit("Pattern design", |d, _| {
+                let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 7.0)) };
+                let appearance = Appearance::basic(pattern.clone(), pattern, 2.0);
+                let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
+                let held = vectorcraft_doc::Node::path(d.alloc_id(), shape.clone(), appearance.clone());
+                let mut held = vectorcraft_doc::OpacityMask::new(held, true);
+                held.linked = false;
+                let mut moving = vectorcraft_doc::Node::path(d.alloc_id(), shape, appearance.clone());
+                moving.extras_mut().mask = Some(Box::new(held));
+                let n = d.node_mut(mark).unwrap();
+                n.appearance = appearance.into();
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(moving, true)));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
+            s.execute("graph.design", &json!({"new": "Tiles"})).unwrap();
+            let id = graph(&mut s, kind);
+            let command = if kind == "column" { "graph.column" } else { "graph.marker" };
+            s.execute(command, &json!({"id": id.0, "design": "Tiles"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            // Rotate about the page origin to isolate the axes transform from design fitting.
+            s.execute("object.rotate", &json!({"angle": angle, "origin": [0, 0], "patterns": true})).unwrap();
+            s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+            let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+            let mut links = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&before, &mut |n| {
+                if let Some(mask) = &n.extras().mask {
+                    links.push(mask.linked);
+                }
+            });
+            assert!(links.contains(&true) && links.contains(&false), "linked and unlinked design masks survive generation");
+            let expected = placements(&before);
+            assert!(!expected.is_empty(), "{kind}: the design has pattern fills and strokes");
+            // An invalid design is rejected without disturbing the existing placements.
+            assert!(s.execute(command, &json!({"id": id.0, "design": "Missing"})).is_err());
+            assert_eq!(placements(s.doc().unwrap().doc.node(id).unwrap()), expected);
+            for detached in [false, true] {
+                let mut d = (*s.doc().unwrap().doc).clone();
+                let mut n = before.clone();
+                if detached {
+                    super::edit::regenerate_detached(&mut d, &mut n);
+                } else {
+                    super::edit::regenerate(&mut d, id, spec(&s, id)).unwrap();
+                    n = d.node(id).unwrap().clone();
+                }
+                let actual = placements(&n);
+                assert_eq!(actual.len(), expected.len());
+                for ((was, weight), (now, drawn_weight)) in expected.iter().zip(&actual) {
+                    assert!((weight - drawn_weight).abs() < 1e-6, "stroke weights stay fixed");
+                    for (a, b) in was.iter().zip(now) {
+                        assert!(a.distance(*b) < 1e-6, "{kind}, {angle} degrees, detached={detached}: {a:?} became {b:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ordinary series and label patterns keep their page placement when a rotated graph redraws.
+#[test]
+fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    let label = text_id(&s, id, "Axes", "Q2");
+    let expected = craft_geom::Affine::translate((150.0, 120.0));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
+    s.edit("Pattern series", |d, _| {
+        d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_label_rows(d, &[label]);
+        Ok(())
+    })
+    .unwrap();
+    // Ordinary series patterns are stored in page coordinates, independently of the graph's axes.
+    let slot = &spec(&s, id).series_paints[0];
+    assert_eq!(slot.fill.as_ref(), Some(&pattern));
+    assert_eq!(slot.stroke.as_ref(), Some(&pattern));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 20, "patterns": false})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let n = &series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0];
+    let label = text_id(&s, id, "Axes", "Q2");
+    let label = s.doc().unwrap().doc.node(label).unwrap();
+    for drawn in [n.appearance.fill_paint(), n.appearance.stroke_paint(), label.appearance.fill_paint(), label.appearance.stroke_paint()] {
+        let Paint::Pattern { xf, .. } = drawn else { panic!("pattern paint was lost") };
+        for p in [craft_geom::Point::ZERO, craft_geom::Point::new(1.0, 1.0)] {
+            assert!((xf * p).distance(expected * p) < 1e-6, "the edited pattern stays in place");
+        }
+    }
+}
+
 /// Moving one label of a graph on its own leaves the plot where it is when the graph is drawn again.
 #[test]
 fn moving_one_label_leaves_the_plot_in_place() {
@@ -8350,9 +8595,9 @@ fn a_graph_saved_with_only_its_whole_bounds_and_left_with_a_line_keeps_its_plot(
 /// clip does not change them; a clipping group whose clip is type is measured on its other art.
 #[test]
 fn a_clipping_group_holding_type_is_measured_on_its_clip() {
+    use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::graph::graph_art_without_type as measure;
-    use vectorcraft_geom::Affine;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let id = graph(&mut s, "column");
@@ -8401,7 +8646,7 @@ fn a_graph_whose_art_without_type_kept_no_width_still_follows_a_move() {
     let rect = spec(&s, id).rect;
     let mut flat = spec(&s, id);
     let art = flat.placed_art.unwrap();
-    flat.placed_art = Some(vectorcraft_geom::Rect::new(art.x0, art.y0, art.x0, art.y1));
+    flat.placed_art = Some(craft_geom::Rect::new(art.x0, art.y0, art.x0, art.y1));
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().graph = Some(Box::new(flat));
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("object.move", &json!({"dx": 25, "dy": 5})).unwrap();
@@ -8577,6 +8822,24 @@ fn the_eyedropper_on_a_label_is_kept_for_its_kind() {
     s.execute("appearance.copyFrom", &json!({"source": r.0, "ids": [c.0], "append": true})).unwrap();
     let looks = redrawn_label_rows(&mut s, id);
     assert!(rows_of(&looks, "Q3").0.iter().any(|(fill, hex, _, _)| *fill && hex == "#abcdef"), "{looks:?}");
+}
+
+/// A label with a fill row of its own still takes the Eyedropper's paints on its characters, which its kind keeps.
+#[test]
+fn the_eyedropper_on_a_label_with_its_own_rows_paints_its_characters() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#00ff00"})).unwrap();
+    let c = text_id(&s, id, "Axes", "Q2");
+    s.execute("appearance.addFill", &json!({"ids": [c.0]})).unwrap();
+    let pick = json!({"source": r.0, "ids": [c.0], "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "Q2").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "the label itself, before the graph is drawn again");
+    let looks = label_looks(&mut s, id);
+    assert!(looks.iter().any(|(t, _, fill)| t == "Q3" && fill == "#00ff00"), "every category label: {looks:?}");
 }
 
 /// Kept rows read from a saved graph's label styles are held to the ranges the controls keep to, and a place for the
@@ -10169,9 +10432,9 @@ fn a_row_attribute_set_on_an_axis_line_keeps_the_others_its_kind_keeps() {
     for key in ["weight", "opacity"] {
         let mut p = json!({"ids": [lines[1].id.0], "index": stroke_row(&lines[1])});
         p[key] = serde_json::Value::Null;
-        s.execute("appearance.setItem", &p).unwrap();
+        assert!(s.execute("appearance.setItem", &p).is_err(), "{key}");
     }
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a null value adds no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a refused null value adds no undo step");
     assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ff0000"));
 }
 
@@ -10799,11 +11062,14 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         refused(&mut s, "graph.create", p, msg);
     }
     assert_eq!((count(&s), undo_len(&s)), (objects, steps));
-    // A null is a key left out, except for an axis bound, where it goes back to the calculated value.
-    s.execute("graph.setType", &json!({"id": id.0, "legend": null, "ticks": null, "prefix": null, "axisMin": null})).unwrap();
+    // A null is refused, except for an axis bound, where it goes back to the calculated value.
+    refused(&mut s, "graph.setType", json!({"id": id.0, "legend": null}), "`legend` must be true or false");
+    refused(&mut s, "graph.setType", json!({"id": id.0, "prefix": null}), "`prefix` must be a string");
+    refused(&mut s, "graph.setData", json!({"id": id.0, "rows": [[1, 2]], "transpose": null}), "`transpose` must be true or false");
+    s.execute("graph.setType", &json!({"id": id.0, "axisMin": null})).unwrap();
     assert_eq!(spec(&s).axis_min, None);
     assert_eq!(spec(&s).axis_max, Some(10.0));
-    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]], "series": null, "transpose": null})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]]})).unwrap();
     assert_eq!(spec(&s).cells(), vec![vec![Some(1.0), None], vec![Some(2.0), Some(3.0)]]);
 }
 
@@ -11112,4 +11378,20 @@ fn a_graph_opened_from_ai_measures_moves_without_its_labels() {
     let moved = spec(&s, id).rect;
     assert!((moved.x0 - (rect.x0 + 15.0)).abs() < 1e-6 && (moved.y0 - (rect.y0 + 25.0)).abs() < 1e-6, "{moved:?}");
     assert!((moved.width() - rect.width()).abs() < 1e-6 && (moved.height() - rect.height()).abs() < 1e-6, "{moved:?}");
+}
+
+#[test]
+fn line_width_null_rejects_other_options_before_editing_and_replays_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("graph.create", &json!({"type": "line", "x": 0, "y": 0, "width": 300, "height": 200, "rows": [[1], [2]]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"legend": false, "lineWidth": null});
+    let error = s.execute("graph.setType", &params).unwrap_err().to_string();
+    assert!(error.contains("lineWidth"), "{error}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("graph.setType", &params).unwrap();
+    s.execute("graph.setType", &json!({"lineWidth": 2})).unwrap();
 }

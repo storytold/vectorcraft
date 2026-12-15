@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::{
     self as brush, ArtBrush, ArtScale, Bristle, BristleShape, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, PatternFit, Scatter,
@@ -17,7 +18,6 @@ use vectorcraft_brush::{
 };
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, Symbol};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 
 use super::brushsym::{apply_brush, brush_targets, roots, stroke_paint};
 use super::clipboard::Clipboard;
