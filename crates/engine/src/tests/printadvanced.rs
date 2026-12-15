@@ -749,6 +749,7 @@ fn simulated_character_outlines_skip_repainting_symbols_without_flags() {
     // Only the flagged placement needs a scan copy, a placement copy and its inline art.
     outline_simulated_characters("file.print", &mut doc, 3).unwrap();
     let (flagged, logos) = doc.layers[0].children().unwrap().split_last().unwrap();
+    assert_eq!(logos.len(), 8);
     assert!(logos.iter().all(|logo| matches!(logo.kind, NodeKind::SymbolInstance { .. })));
     assert!(matches!(flagged.kind, NodeKind::Group { .. }));
 }
