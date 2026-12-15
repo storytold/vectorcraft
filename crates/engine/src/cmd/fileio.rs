@@ -124,15 +124,15 @@ pub use save::{
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, ROW_KEYS as SCREEN_ROW_KEYS, UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS,
-    check_settings as check_screen_settings, export as export_screens, safe_file_name, sharing_names as sharing_screen_names,
-    store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
+    check_settings as check_screen_settings, export as export_screens, file_names_of as screen_file_names_of, safe_file_name,
+    sharing_names as sharing_screen_names, store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
     PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenSize,
-    builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, first_file_at as screen_first_file_at,
-    naming_time as screen_naming_time, preset_list as screen_export_preset_list, preset_rows as screen_preset_rows,
-    validate_naming as validate_screen_naming,
+    builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
+    first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
+    preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
 pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
 
