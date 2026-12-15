@@ -129,7 +129,8 @@ fn prune(cats: &mut Vec<ToolbarCategory>) {
 pub(crate) const EDITS_VERSION: u32 = 1;
 
 /// Upgrade version 0 edits by moving Circle and any Curvature Circle tool out of a saved slot
-/// containing both Ellipse and Circle and into a new slot immediately after it.
+/// containing both Ellipse and Circle and into a new slot immediately after it. A slot that one of
+/// the two leads stays whole: its button shows that tool already.
 fn upgrade(edits: &mut ToolbarEdits) {
     if edits.version >= EDITS_VERSION {
         return;
@@ -140,7 +141,8 @@ fn upgrade(edits: &mut ToolbarEdits) {
             let mut i = 0;
             while i < c.slots.len() {
                 let slot = &mut c.slots[i];
-                if slot.iter().any(|id| id == "ellipse") && slot.iter().any(|id| id == vectorcraft_tools::circle::ID) {
+                let led = slot.first().is_some_and(|id| circles.contains(&id.as_str()));
+                if !led && slot.iter().any(|id| id == "ellipse") && slot.iter().any(|id| id == vectorcraft_tools::circle::ID) {
                     let moved: Vec<String> = circles.iter().filter(|id| slot.iter().any(|s| s == *id)).map(|id| id.to_string()).collect();
                     slot.retain(|id| !circles.contains(&id.as_str()));
                     c.slots.insert(i + 1, moved);
@@ -233,12 +235,15 @@ pub(crate) fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &S
 /// Give the Circle tool's slot the Circle or Curvature Circle choice that `memory`, saved before the
 /// split, holds for the group either tool was in. The shipped group of the toolbar in use comes
 /// first (the Rectangle tool's when `advanced`, else the Ellipse tool's), then the other one, then a
-/// group the user made. A choice of either tool the Circle slot already has stays. The old entry stays too:
-/// [`crate::toolbar::shown_tool`] skips it in a slot without the tool.
-pub(crate) fn copy_circle_choice(memory: &mut LastUsed<String>, advanced: bool) {
+/// group the user made. A choice the Circle slot already has stays when the toolbar in use, as `edits`
+/// has it, shows that tool there. The old entry stays too: [`crate::toolbar::shown_tool`] skips it in
+/// a slot without the tool.
+pub(crate) fn copy_circle_choice(memory: &mut LastUsed<String>, edits: &ToolbarEdits, advanced: bool) {
     let circles = [vectorcraft_tools::circle::ID, vectorcraft_tools::curvature_circle::ID];
     let circle = crate::toolbar::slot_id(vectorcraft_tools::circle::ID);
-    if memory.get(circle).is_some_and(|id| circles.contains(&id.as_str())) {
+    let cats = effective_categories(edits, advanced);
+    let shown = slot_led_by(&cats, vectorcraft_tools::circle::ID).unwrap_or_default();
+    if memory.get(circle).is_some_and(|id| shown.contains(id)) {
         return;
     }
     let shipped = if advanced { ["rectangle", "ellipse"] } else { ["ellipse", "rectangle"] };

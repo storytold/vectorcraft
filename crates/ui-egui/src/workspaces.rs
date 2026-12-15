@@ -663,7 +663,7 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         if let Some((from, to)) = edit_toolbar::circle_strip_move(&ui.toolbar_edits) {
             edit_toolbar::rename_strip(&mut file.layout, &from, &to);
         }
-        edit_toolbar::copy_circle_choice(&mut file.record.tools_last_used, file.record.toolbar_advanced);
+        edit_toolbar::copy_circle_choice(&mut file.record.tools_last_used, &ui.toolbar_edits, file.record.toolbar_advanced);
     }
     let set = &mut ui.workspaces.set;
     // Each workspace reserves its name, title and ID, plus a name the generated ID might match.

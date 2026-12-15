@@ -707,6 +707,11 @@ fn a_saved_toolbar_with_circle_in_the_ellipse_slot_gives_it_its_own() {
     let mut apart: ToolbarEdits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["star", "circle"]]}]})).unwrap();
     crate::edit_toolbar::sanitize(&mut apart);
     assert_eq!(apart.basic, Some(vec![cat(Some("Shapes"), &[&["star", "circle"]])]));
+    // So does one that the Curvature Circle tool leads: the group torn off it goes by that name.
+    let led: &[&str] = &["curvatureCircle", "circle", "ellipse", "star"];
+    let mut whole: ToolbarEdits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [led]}]})).unwrap();
+    crate::edit_toolbar::sanitize(&mut whole);
+    assert_eq!(whole.basic, Some(vec![cat(Some("Shapes"), &[led])]));
     // Through the whole preferences load, the app shows the upgraded layout.
     let mut app = app();
     app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}]})).unwrap();
@@ -784,6 +789,13 @@ fn loading_old_preferences_keeps_an_existing_circle_choice() {
 
     let slot = slot_of(&app, "circle").unwrap();
     assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "curvatureCircle");
+
+    // So does another tool the user put in a slot that Circle leads.
+    app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["circle", "star"]]}]})).unwrap();
+    app.ui.tools_last_used.set(circle, "star".into());
+    app.ui.tools_last_used.set(crate::toolbar::slot_id("rectangle"), "curvatureCircle".into());
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+    assert_eq!(crate::toolbar::shown_tool(&app, &["circle", "star"]), "star");
 }
 
 /// Preferences saved while the Circle tool shared the Ellipse tool's slot can hold that group torn off the Tools
@@ -822,6 +834,7 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     app.ui.strips_hidden_with.insert(rail.clone(), vec![ellipse.clone()]);
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(app.ui.strips_hidden_with[&rail], std::slice::from_ref(&circle));
+    assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, true), "both open strips stay");
     // Preferences without toolbar edits used the old shipped groups.
     let mut app = old(ToolbarEdits::default());
     let mut saved = serde_json::to_value(&app.ui).unwrap();
@@ -837,6 +850,13 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     let live = &app.ui.dock_workspace;
     assert!(live.hidden().iter().any(|(panel, _)| panel == &circle));
     assert!(live.floated().iter().any(|(panel, _)| panel == &circle));
+    // A layout saved by a newer version is left as it is.
+    let mut newer = serde_json::to_value(&**live).unwrap();
+    newer["version"] = json!(live.version() + 1);
+    let mut newer: Workspace<String> = serde_json::from_value(newer).unwrap();
+    let untouched = newer.clone();
+    crate::edit_toolbar::rename_strip(&mut newer, &ellipse, &circle);
+    assert_eq!(newer, untouched);
     app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, false));
     // A closed old strip's record replaces the stale record of a closed Circle strip.
@@ -912,6 +932,28 @@ fn a_torn_off_ellipse_strip_stays_when_circle_has_no_group_after_the_split() {
     assert_eq!(
         (live.contains(&crate::toolbar::strip_id(&owner, "ellipse")), live.contains(&crate::toolbar::strip_id(&owner, "circle"))),
         (true, false)
+    );
+}
+
+/// The shipped Advanced toolbar has the Circle group when the split leaves Basic with one tool in
+/// each slot.
+#[test]
+fn a_torn_off_ellipse_strip_becomes_the_circle_group_of_the_shipped_advanced_toolbar() {
+    let owner = crate::toolbar::Owner::Tools;
+    let mut app = app();
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+
+    app.ui = std::mem::take(&mut app.ui).sanitized();
+
+    let live = crate::panel_docking::layout_of(&app.ui);
+    assert_eq!(
+        (live.contains(&crate::toolbar::strip_id(&owner, "ellipse")), live.contains(&crate::toolbar::strip_id(&owner, "circle"))),
+        (false, true)
     );
 }
 

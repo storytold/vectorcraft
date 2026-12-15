@@ -1557,9 +1557,9 @@ impl UiState {
             crate::edit_toolbar::move_circle_strip(&mut self);
         }
         if before_circle_slot {
-            crate::edit_toolbar::copy_circle_choice(&mut self.tools_last_used, self.toolbar_advanced);
+            crate::edit_toolbar::copy_circle_choice(&mut self.tools_last_used, &self.toolbar_edits, self.toolbar_advanced);
             for record in self.workspaces.records.values_mut().chain(self.workspaces.edited.values_mut()) {
-                crate::edit_toolbar::copy_circle_choice(&mut record.tools_last_used, record.toolbar_advanced);
+                crate::edit_toolbar::copy_circle_choice(&mut record.tools_last_used, &self.toolbar_edits, record.toolbar_advanced);
             }
         }
         // A file from before the shortcut sets: its overrides, set name and holds become the sets.
