@@ -630,7 +630,6 @@ fn one_char(text: &str) -> Option<char> {
 }
 
 fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<SimpleGlyph>), String> {
-    use craft_geom::Shape;
     let position = |character, glyph: SimpleGlyph| {
         let offset = letters.plan.bearing_placements.get(&character).map_or(0, |placement| match placement.point_bearing {
             Some(bearing) => crate::font_design::bearing_translation(&glyph, bearing),
@@ -645,7 +644,7 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
     let mut sources = vec![base];
     for master in letters.plan.weight_sources(ch) {
         let path = &letters[&master].0;
-        if base.subpaths().zip(path.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.) {
+        if !crate::font_design::matching_master_winding(base, path) {
             return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
         }
         sources.push(path);

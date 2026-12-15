@@ -184,8 +184,9 @@ of a line is clipped.
 
 ### Import font outlines
 
-Open **Import font outlines** in **Create Font**. Enter 1 to 256 distinct
-characters with outlines, then choose a standalone TTF or OTF file. The
+Open **Type > Create Font** with or without a drawing. Under
+**Import font outlines**, enter 1 to 256 distinct characters with outlines,
+then choose a standalone TTF or OTF file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
@@ -253,7 +254,8 @@ and use the artboard widths or fitted margins. Copy `glyphMetrics` and
 imported advances and horizontal placement.
 When calling `document.setFontSettings`, include the existing
 `features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
-Omitting `features` or `glyphMetrics` clears those saved values.
+Omitting `features` clears both. Omitting only `glyphMetrics` clears the
+custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all
 characters in the normalized sequence. Map each source and

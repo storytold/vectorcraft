@@ -125,6 +125,10 @@ pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<Simpl
     checked_glyph(glyph)
 }
 
+pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
+    !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
+}
+
 pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
     converted_masters(sources)?
         .into_iter()
