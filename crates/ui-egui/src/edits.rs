@@ -1,6 +1,6 @@
 //! Applying the edits a framework component reports to the document, one undo step per gesture.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
 use craft::ui::contract::EditResponse;
@@ -39,6 +39,8 @@ pub(crate) struct OpenPreview {
     uid: u64,
     /// The interaction ([`vectorcraft_engine::Interaction::id`]).
     interaction: u64,
+    /// The snapshot the engine uses to identify this interaction in its cancellation records.
+    selection: Weak<Selection>,
     /// The session's preview count after the gesture's last preview in this interaction.
     preview: u64,
     /// The Type tool's frame, byte range, and whole-story selection state when the gesture opens.
@@ -48,6 +50,10 @@ pub(crate) struct OpenPreview {
 impl OpenPreview {
     pub(crate) fn matches_text_target(&self, app: &VectorcraftApp) -> bool {
         self.text_target == text_target(app)
+    }
+
+    pub(crate) fn was_canceled(&self, state: &vectorcraft_engine::DocState) -> bool {
+        state.uid == self.uid && state.was_canceled(&self.selection)
     }
 }
 
@@ -63,7 +69,13 @@ fn text_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize, bool)> {
 fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
     let st = app.session.active()?;
     let interaction = st.interaction.as_ref()?;
-    Some(OpenPreview { uid: st.uid, interaction: interaction.id, preview: app.session.preview_count(), text_target: text_target(app) })
+    Some(OpenPreview {
+        uid: st.uid,
+        interaction: interaction.id,
+        selection: Arc::downgrade(&interaction.selection),
+        preview: app.session.preview_count(),
+        text_target: text_target(app),
+    })
 }
 
 /// Whether `open` is the active document's open interaction.

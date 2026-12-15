@@ -90,7 +90,7 @@ fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_
         apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(0.0)), space(80.0)));
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
         app.run("edit.undo", json!({})).unwrap();
-        assert!(spaces(&app).iter().all(|(_, v)| *v == 0.0), "one undo takes the scrub back");
+        assert_eq!(spaces(&app), [('a', 0.0), ('b', 0.0), ('c', 0.0), ('d', 0.0)], "one undo takes the scrub back");
     }
 }
 

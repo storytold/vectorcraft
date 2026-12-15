@@ -33,7 +33,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
+use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, Selection, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_tools::{Mods, ToolKey};
@@ -62,7 +62,7 @@ fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
-    let NodeKind::Text(t) = &first_selected_text_node_in(state, doc)?.kind else { return None };
+    let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
@@ -79,7 +79,7 @@ fn field_range_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorc
 /// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
 /// style the selected characters have in the notch's preview, which can move them on to the next frame of their
 /// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
-/// The family field of [`controls`] reports a wheel run only when it ends, so no preview changes its value.
+/// The preview supplies the family and style readout throughout the wheel run.
 pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
     let preview = || {
         let state = app.session.active()?;
@@ -103,13 +103,13 @@ pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_d
 
 /// The node of [`first_selected_text`]: the first text object among the selected objects and
 /// their descendants, in selection order, then paint order within each selected object.
-pub(crate) fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
+fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
     let st = app.session.active()?;
-    first_selected_text_node_in(st, &st.doc)
+    first_selected_text_node_in(&st.doc, &st.selection)
 }
 
-fn first_selected_text_node_in<'a>(state: &DocState, doc: &'a vectorcraft_doc::Document) -> Option<&'a vectorcraft_doc::Node> {
-    for node in state.selection.objects.iter().filter_map(|id| doc.node(*id)) {
+pub(super) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
+    for node in selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {
             if text.is_none() && matches!(n.kind, NodeKind::Text(_)) {
@@ -941,12 +941,19 @@ pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, 
 /// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
 /// first, which keeps the typing in the document, Real-time Drawing off included.
 pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
-    let st = app.session.active()?;
-    Some(st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&*st.doc, |it| &*it.doc))
+    Some(preview_base_with_selection(app.session.active()?).0)
+}
+
+/// The document and object selection from the same preview baseline.
+pub(super) fn preview_base_with_selection(st: &DocState) -> (&Document, &Selection) {
+    match st.interaction.as_ref().filter(|it| it.label != "Typing") {
+        Some(it) => (&it.doc, &it.selection),
+        None => (&st.doc, &st.selection),
+    }
 }
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
-fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
+pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId, usize, usize)> {
     if !app.session.tool_has_text_selection() {
         return None;
     }

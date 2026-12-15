@@ -1897,7 +1897,7 @@ fn reset_panels_keep_a_threaded_size_scrub_as_a_separate_undo_step() {
         app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
         if panel == "character" {
             let after = underlined(&app);
-            assert!(after[..split].iter().all(|&value| value == 0.0), "the edited frame's underline was reset");
+            assert_eq!(distinct(after[..split].iter().copied()), [0.0], "the edited frame's underline was reset");
             assert_eq!(after[split..], shown_underline[split..], "the moved text keeps its underline");
         } else {
             assert_eq!(story_frame(&app, a).para_at(0).space_before, 0.0, "the edited paragraph's spacing was reset");
@@ -2131,7 +2131,9 @@ fn a_scrub_in_threaded_text_keeps_another_callers_edit() {
         scrub_to(&mut app, scale(150.0));
         assert!(story_frame(&app, b).plain_text().len() < len, "selected characters move to the next frame");
         app.run("paint.setFill", json!({"ids": [a], "color": "#ff0000"})).unwrap();
-        let filled = story_frame(&app, a).runs[0].style.fill.clone();
+        let fill = |app: &VectorcraftApp| distinct(story_frame(app, a).runs.iter().map(|run| run.style.fill.clone()));
+        let filled = fill(&app);
+        assert_eq!(filled.len(), 1, "the filled frame has one fill");
         assert_eq!(off(&scales(&app), start..start + len, 150.0, 100.0), [], "the scrub's value stays on show ({case})");
         let mut value = 150.0;
         if update {
@@ -2149,7 +2151,7 @@ fn a_scrub_in_threaded_text_keeps_another_callers_edit() {
         assert_eq!(off(&scales(&app), start..start + len, value, 100.0), [], "the scrub keeps its last value ({case})");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(distinct(scales(&app)), [100.0], "one undo removes the scrub ({case})");
-        assert!(story_frame(&app, a).runs.iter().all(|run| run.style.fill == filled), "the other caller's edit stays ({case})");
+        assert_eq!(fill(&app), filled, "the other caller's edit stays ({case})");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(app.session.active().unwrap().doc, original, "the other caller's edit has its own undo step ({case})");
     }

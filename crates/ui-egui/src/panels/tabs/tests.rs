@@ -1212,6 +1212,334 @@ fn closing_tabs_after_clear_history_keeps_the_moved_stop_picked() {
 }
 
 #[test]
+fn undo_and_redo_of_a_fill_edit_keep_the_recovered_stop_picked() {
+    for redo in [false, true] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        {
+            let mut app = panel.app();
+            app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "fill": "#20965f"})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            if redo {
+                app.run("edit.redo", json!({})).unwrap();
+            }
+        }
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+        tab_command(&mut panel.app(), DELETE_TAB);
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (60.0, "c")]), "redo: {redo}");
+    }
+}
+
+#[test]
+fn clearing_and_recreating_stops_does_not_revive_the_recovered_pick() {
+    for (clear, redraw) in [(CLEAR_ALL, true), ("text.tabs.clear", false)] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        let moved = current(&panel.app()).unwrap().1;
+        panel.app().run(clear, json!({})).unwrap();
+        assert!(led_stops(&panel, id).is_empty());
+        if redraw {
+            panel.frame();
+        }
+        panel.app().run("text.tabs.set", json!({"stops": stops_json(&moved)})).unwrap();
+        assert_eq!(current(&panel.app()).unwrap().1, moved);
+        tab_command(&mut panel.app(), DELETE_TAB);
+        assert_eq!(led_stops(&panel, id), led(&[(35.0, "a"), (60.0, "c")]), "{clear}");
+    }
+}
+
+#[test]
+fn clearing_the_unselected_owner_retires_its_recovered_pick() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    panel.app().run("edit.clearHistory", json!({})).unwrap();
+    panel.end_wheel();
+    let mut app = panel.app();
+    let moved = current(&app).unwrap().1;
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+    assert!(stops_of(&app, id).is_empty());
+    app.run("text.tabs.set", json!({"ids": [id], "stops": stops_json(&moved)})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    tab_command(&mut app, DELETE_TAB);
+    drop(app);
+    assert_eq!(led_stops(&panel, id), led(&[(35.0, "a"), (60.0, "c")]));
+}
+
+#[test]
+fn undoing_a_committed_tab_clear_does_not_revive_the_recovered_pick() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    panel.app().run("edit.clearHistory", json!({})).unwrap();
+    panel.end_wheel();
+    tab_command(&mut panel.app(), CLEAR_ALL);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+    tab_command(&mut panel.app(), DELETE_TAB);
+    assert_eq!(led_stops(&panel, id), led(&[(35.0, "a"), (60.0, "c")]));
+}
+
+#[test]
+fn a_tab_clear_preview_retires_the_recovered_pick_only_if_committed() {
+    for commit in [false, true] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        let moved = current(&panel.app()).unwrap().1;
+        {
+            let mut app = panel.app();
+            assert!(app.run("text.tabs.set", json!({"stops": [{"position": 200000}]})).is_err());
+            app.begin_interaction("Tabs").unwrap();
+            app.session.preview("text.tabs.clear", &json!({})).unwrap();
+        }
+        assert!(led_stops(&panel, id).is_empty());
+        panel.frame();
+        {
+            let mut app = panel.app();
+            if commit {
+                app.session.commit_interaction().unwrap();
+                app.run("text.tabs.set", json!({"stops": stops_json(&moved)})).unwrap();
+            } else {
+                app.session.cancel_interaction().unwrap();
+            }
+            assert_eq!(current(&app).unwrap().1, moved);
+            tab_command(&mut app, DELETE_TAB);
+        }
+        let expected = if commit { led(&[(35.0, "a"), (60.0, "c")]) } else { led(&[(32.0, "b"), (60.0, "c")]) };
+        assert_eq!(led_stops(&panel, id), expected, "committed: {commit}");
+    }
+}
+
+#[test]
+fn a_second_x_draft_keeps_editing_the_recovered_stop() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    panel.app().run("edit.clearHistory", json!({})).unwrap();
+    panel.end_wheel();
+    panel.frame();
+    let before = led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]);
+    let depth = undo_steps(&panel.app());
+    assert_eq!(panel.value_role("Leader:", Role::TEXT_INPUT).as_deref(), Some("a"), "the recovered stop is shown");
+
+    draft(&mut panel, "X:", Role::SPIN_BUTTON, "2");
+    assert_eq!(led_stops(&panel, id), led(&[(2.0, "a"), (32.0, "b"), (60.0, "c")]));
+    let gesture = position_gesture(&panel.app()).expect("typing opened a preview");
+    panel.frame();
+    panel.type_text("5");
+    assert_eq!(led_stops(&panel, id), led(&[(25.0, "a"), (32.0, "b"), (60.0, "c")]));
+    assert_eq!(position_gesture(&panel.app()), Some(gesture));
+    assert_eq!(undo_steps(&panel.app()), depth);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(undo_steps(&panel.app()), depth + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), before);
+}
+
+#[test]
+fn closing_tabs_and_ending_a_font_hover_recovers_the_committed_stop_pick_in_either_order() {
+    use craft::behavior::Preview;
+
+    for hover_ends_first in [false, true] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+        let owner = egui::Id::unique("font hover");
+        let mut app = panel.app();
+        app.run("edit.clearHistory", json!({})).unwrap();
+        let committed = app.session.active().unwrap().doc.clone();
+        crate::font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+        assert!(app.session.in_interaction(), "font hover opened a replacement preview");
+        let hover = app.session.active().unwrap().doc.clone();
+        assert_ne!(hover, committed, "the hover changes the text");
+
+        if hover_ends_first {
+            let mut output = craft::ui::runtime::frame::FrameOutput::default();
+            output.ended_previews.push(owner);
+            output.removed_gestures.push(gesture);
+            app.frame_input(output);
+        } else {
+            crate::edits::end_removed(&mut app, &[gesture]);
+            assert!(app.session.in_interaction(), "closing Tabs leaves the hover open");
+            assert_eq!(app.session.active().unwrap().doc, hover);
+            crate::font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+        }
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().doc, committed);
+        tab_command(&mut app, DELETE_TAB);
+        drop(app);
+
+        assert_eq!(
+            led_stops(&panel, id),
+            led(&[(32.0, "b"), (60.0, "c")]),
+            "Delete Tab removes the committed move, hover ends first: {hover_ends_first}"
+        );
+    }
+}
+
+#[test]
+fn removing_a_canceled_x_draft_does_not_pick_an_identical_later_stop() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    let mut app = panel.app();
+    let gesture = position_gesture(&app).expect("the wheel opened a preview");
+    let moved = current(&app).unwrap().1;
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(stop_positions(&app), [30.0, 32.0, 60.0]);
+    app.run("text.tabs.set", json!({"stops": stops_json(&moved)})).unwrap();
+    assert_eq!(current(&app).unwrap().1, moved);
+
+    crate::edits::end_removed(&mut app, &[gesture]);
+    tab_command(&mut app, DELETE_TAB);
+    drop(app);
+    assert_eq!(led_stops(&panel, id), led(&[(35.0, "a"), (60.0, "c")]), "Delete Tab uses the original index");
+}
+
+#[test]
+fn closing_tabs_during_a_selection_preview_uses_the_committed_text() {
+    for keep_selection in [false, true] {
+        let (app, ids) = decimal_stops_app(2, &[30.0, 32.0, 60.0]);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.wheel_field("X:", 5);
+        let mut app = panel.app();
+        let gesture = position_gesture(&app).expect("the wheel opened a preview");
+        app.run("edit.clearHistory", json!({})).unwrap();
+        assert_eq!(stop_positions(&app), [32.0, 35.0, 60.0], "the first text keeps the move");
+
+        let (committed, previewed) = if keep_selection { (ids[0], ids[1]) } else { (ids[1], ids[0]) };
+        app.run("select.set", json!({"ids": [committed]})).unwrap();
+        app.begin_interaction("Selection").unwrap();
+        app.session.preview("select.set", &json!({"ids": [previewed]})).unwrap();
+        assert_eq!(current(&app).unwrap().0.id, NodeId(previewed));
+
+        crate::edits::end_removed(&mut app, &[gesture]);
+        assert!(app.session.in_interaction(), "closing Tabs leaves the replacement open");
+        assert_eq!(current(&app).unwrap().0.id, NodeId(previewed));
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(current(&app).unwrap().0.id, NodeId(committed));
+        tab_command(&mut app, DELETE_TAB);
+        assert_eq!(stop_positions(&app), [32.0, 60.0], "Delete Tab uses the committed selection's pick: {keep_selection}");
+    }
+}
+
+#[test]
+fn tab_commands_during_a_selection_preview_use_the_visible_paragraphs_pick() {
+    for command in [DELETE_TAB, REPEAT_TAB] {
+        let (app, ids) = decimal_stops_app(2, &[30.0, 32.0, 60.0]);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.wheel_field("X:", 5);
+        let mut app = panel.app();
+        let gesture = position_gesture(&app).expect("the wheel opened a preview");
+        app.run("edit.clearHistory", json!({})).unwrap();
+        app.begin_interaction("Selection").unwrap();
+        app.session.preview("select.set", &json!({"ids": [ids[1]]})).unwrap();
+        crate::edits::end_removed(&mut app, &[gesture]);
+        assert!(app.session.in_interaction(), "closing Tabs leaves the replacement open");
+        assert_eq!(current(&app).unwrap().0.id, NodeId(ids[1]));
+
+        let committed = stops_of(&app, ids[0]);
+        tab_command(&mut app, command);
+        let positions = stop_positions(&app);
+        if command == DELETE_TAB {
+            assert_eq!(positions, [32.0, 60.0], "Delete Tab removes the visible paragraph's first stop");
+        } else {
+            assert_eq!(&positions[..3], [30.0, 60.0, 90.0], "Repeat Tab uses the visible paragraph's first interval");
+        }
+        assert_eq!(stops_of(&app, ids[0]), committed);
+    }
+}
+
+#[test]
+fn redrawing_tabs_keeps_recovery_scoped_even_when_both_paragraphs_have_the_same_stops() {
+    let (mut app, ids) = decimal_stops_app(2, &[30.0, 32.0, 60.0]);
+    app.run(
+        "text.tabs.set",
+        json!({"ids": [ids[1]], "stops": [
+            {"position": 32, "align": "decimal"}, {"position": 35, "align": "decimal"}, {"position": 60, "align": "decimal"}
+        ]}),
+    )
+    .unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.wheel_field("X:", 5);
+    {
+        let mut app = panel.app();
+        app.run("edit.clearHistory", json!({})).unwrap();
+        assert_eq!(stops_of(&app, ids[0]), stops_of(&app, ids[1]));
+        app.begin_interaction("Selection").unwrap();
+        app.session.preview("select.set", &json!({"ids": [ids[1]]})).unwrap();
+    }
+    panel.frame();
+    {
+        let mut app = panel.app();
+        assert!(app.session.in_interaction(), "redrawing leaves the replacement open");
+        app.session.cancel_interaction().unwrap();
+    }
+    panel.frame();
+    let mut app = panel.app();
+    assert_eq!(current(&app).unwrap().0.id, NodeId(ids[0]));
+    app.run("select.set", json!({"ids": [ids[1]]})).unwrap();
+    tab_command(&mut app, DELETE_TAB);
+    assert_eq!(stop_positions(&app), [35.0, 60.0], "the second paragraph still uses its first stop");
+    app.run("select.set", json!({"ids": [ids[0]]})).unwrap();
+    tab_command(&mut app, REPEAT_TAB);
+    tab_command(&mut app, DELETE_TAB);
+    assert_eq!(&stop_positions(&app)[..3], [32.0, 38.0, 41.0], "Repeat and Delete both use the recovered pick in the first paragraph");
+}
+
+#[test]
+fn a_replacement_preview_showing_the_same_stops_does_not_recover_a_stale_pick() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    let mut app = panel.app();
+    let gesture = position_gesture(&app).expect("the wheel opened a preview");
+    let moved = current(&app).unwrap().1;
+    assert_eq!(stop_positions(&app), [32.0, 35.0, 60.0]);
+    app.run("edit.clearHistory", json!({})).unwrap();
+    app.run("text.tabs.set", json!({"stops": [{"position": 30, "leader": "a"}, {"position": 32, "leader": "b"}, {"position": 60, "leader": "c"}]}))
+        .unwrap();
+    app.begin_interaction("Tabs").unwrap();
+    app.session.preview("text.tabs.set", &json!({"stops": stops_json(&moved)})).unwrap();
+    assert_eq!(current(&app).unwrap().1, moved);
+
+    crate::edits::end_removed(&mut app, &[gesture]);
+    assert_eq!(current(&app).unwrap().1, moved, "closing Tabs leaves the replacement open");
+    app.session.cancel_interaction().unwrap();
+    tab_command(&mut app, DELETE_TAB);
+    drop(app);
+
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (60.0, "c")]), "Delete Tab removes the original pick at 30");
+}
+
+#[test]
+fn redrawing_tabs_with_fewer_previewed_stops_preserves_the_committed_pick() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    panel.wheel_field("X:", 5);
+    {
+        let mut app = panel.app();
+        app.run("edit.clearHistory", json!({})).unwrap();
+        app.begin_interaction("Tabs").unwrap();
+        app.session.preview("text.tabs.set", &json!({"stops": [{"position": 40}]})).unwrap();
+        assert_eq!(stop_positions(&app), [40.0]);
+    }
+    panel.frame();
+    panel.frame();
+    let mut app = panel.app();
+    assert_eq!(stop_positions(&app), [40.0], "redrawing leaves the preview open");
+    app.session.cancel_interaction().unwrap();
+    tab_command(&mut app, DELETE_TAB);
+    drop(app);
+
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (60.0, "c")]), "Delete Tab removes the committed move");
+}
+
+#[test]
 fn a_tabs_x_preview_committed_by_clear_history_ignores_the_wheels_late_release() {
     for delete_before_release in [false, true] {
         let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
@@ -1234,7 +1562,9 @@ fn closing_tabs_after_clear_history_keeps_a_reflowed_stop_picked() {
     let (mut app, _, gesture) = reflowing_tabs_x_preview();
     app.run("edit.clearHistory", json!({})).unwrap();
     crate::edits::end_removed(&mut app, &[gesture]);
-    assert_eq!(stop_positions(&app)[app.ui.tabs_panel.stop], 120.0, "the pick survives after the starting range is gone");
+    let (node, para, _) = current_para(&app).unwrap();
+    let picked = app.ui.tabs_panel.stop_for(shown_stop_target(&app, &node), &para.tabs);
+    assert_eq!(para.tabs[picked].position, 120.0, "the pick survives after the starting range is gone");
 }
 
 #[test]
