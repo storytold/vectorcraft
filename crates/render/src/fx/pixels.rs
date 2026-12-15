@@ -1233,6 +1233,9 @@ impl Renderer {
         }
         match item {
             AppearanceItem::Fill(fl) => {
+                if fl.opacity <= 0.0 {
+                    return;
+                }
                 let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
                 if layered {
                     ctx.set_transform(Affine::IDENTITY);

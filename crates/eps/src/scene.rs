@@ -1819,17 +1819,15 @@ impl<'a> Scene<'a> {
     // ---------- images ----------
 
     fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) -> Option<()> {
+        if g.has_only_transparent_stops() {
+            return Some(());
+        }
         let scale = self.doc.raster_effects_ppi / 72.0;
         let Some(mut raster) =
             vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
         else {
             return Some(());
         };
-        let b = raster.bounds;
-        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
-        if !invertible(place) {
-            return None;
-        }
         if self.plate && overprint {
             for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
                 let alpha = u16::from(*a);
@@ -1838,6 +1836,15 @@ impl<'a> Scene<'a> {
                     *a = 0;
                 }
             }
+        }
+        // A fully clear image is a successful render with no placement.
+        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+            return Some(());
+        }
+        let b = raster.bounds;
+        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
+        if !invertible(place) {
+            return None;
         }
         let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
         // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
@@ -1848,9 +1855,6 @@ impl<'a> Scene<'a> {
                 self.warn(TOO_LARGE);
                 return None;
             };
-            if mask.elements().is_empty() {
-                return Some(());
-            }
             Some(mask)
         } else {
             None

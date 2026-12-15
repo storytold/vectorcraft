@@ -676,7 +676,7 @@ impl Node {
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
-                // The characters' strokes paint around the glyphs, and the type path's around it.
+                // Character paint can extend past the glyphs. The type path has its own paint.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
                 let o = self.appearance.outset().max(t.char_paint_outset()).max(path_outset);
                 self.geometric(symbols).map(|b| b.inflate(o, o))

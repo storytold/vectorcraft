@@ -65,15 +65,18 @@ fn contours_follow_holes_only_when_the_fill_rule_creates_them() {
     }
 }
 
-#[test]
-fn over_budget_contour_reports_its_solid_fallback() {
+fn over_budget_outline() -> PathData {
     let mut points: Vec<Point> = (0..5000).map(|i| Point::new(20.0 + 60.0 * f64::from(i) / 5000.0, 20.0)).collect();
     points.extend([Point::new(80.0, 20.0), Point::new(80.0, 80.0), Point::new(20.0, 80.0)]);
-    let outline = PathData::single(SubPath::polyline(&points, true));
+    PathData::single(SubPath::polyline(&points, true))
+}
+
+#[test]
+fn over_budget_contour_reports_its_solid_fallback() {
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
     let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
     let mut doc = DocBuilder::new(100.0, 100.0);
-    doc.path(outline, Appearance::basic(paint, Paint::None, 0.0), |_| {});
+    doc.path(over_budget_outline(), Appearance::basic(paint, Paint::None, 0.0), |_| {});
     let mut renderer = vectorcraft_render::Renderer::new();
     let image = renderer.render(&doc.build(), 100, 100, Affine::IDENTITY, &Default::default());
     assert!(renderer.stats.contour_fallbacks > 0, "callers can identify the substituted paint");
@@ -88,6 +91,69 @@ fn black_contour(direction: ContourDirection, opacity: f32) -> Paint {
     }
     let gradient = Gradient::new(GradientKind::Contour, stops);
     Paint::Gradient(Box::new(GradientPaint { contour: Some(ContourGradient { direction, distance: 10.0 }), ..GradientPaint::new(gradient) }))
+}
+
+#[test]
+fn invisible_contour_fills_skip_fallbacks_in_paths_effects_and_text() {
+    use vectorcraft_doc::{Effect, text::TypeAntiAlias};
+    use vectorcraft_render::Renderer;
+
+    let mut renderer = Renderer::new();
+    for (row, stops) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+        let visible = row > 0.0 && stops > 0.0;
+        let paint = black_contour(ContourDirection::Inward, stops);
+        for effect in [false, true] {
+            let mut doc = DocBuilder::new(100.0, 100.0);
+            doc.path(over_budget_outline(), Appearance::basic(paint.clone(), Paint::None, 0.0), |n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                fill.opacity = row;
+                if effect {
+                    fill.effects.push(Effect { id: "rasterize".into(), visible: true, params: serde_json::json!({ "resolution": 72 }) });
+                }
+            });
+            let image = renderer.render(&doc.build(), 100, 100, Affine::IDENTITY, &Default::default());
+            assert_eq!(image.pixels[(50 * 100 + 50) * 4 + 3] > 0, visible, "path fill with effect={effect}, row={row}, stops={stops}");
+            assert_eq!(renderer.stats.contour_fallbacks > 0, visible, "path fill with effect={effect}, row={row}, stops={stops}");
+        }
+        for object in [true, false] {
+            if !object && row == 0.0 {
+                continue;
+            }
+            let mut doc = contour_type(&"O".repeat(700), paint.clone(), object, TypeAntiAlias::Sharp);
+            if object {
+                let id = doc.layers[0].children().unwrap()[0].id;
+                doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = row;
+            }
+            let image = renderer.render(&doc, 160, 140, Affine::IDENTITY, &Default::default());
+            let painted = image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0);
+            assert_eq!(painted, visible, "text fill with object={object}, row={row}, stops={stops}");
+            assert_eq!(renderer.stats.contour_fallbacks > 0, visible, "text fill with object={object}, row={row}, stops={stops}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_after_a_contour_uses_its_own_paint_coordinates() {
+    use vectorcraft_doc::{GradientMesh, Node, NodeKind};
+
+    let build = |contour| {
+        let mut doc = DocBuilder::new(100.0, 100.0);
+        if contour {
+            let paint = black_contour(ContourDirection::Inward, 1.0);
+            doc.path(shapes::rectangle(Rect::new(13.0, 19.0, 39.0, 55.0)), Appearance::basic(paint, Paint::None, 0.0), |_| {});
+        }
+        let mesh =
+            GradientMesh::from_surface(1, 1, &|u, v| Point::new(60.0 + u * 30.0, 50.0 + v * 30.0), &|u, v| Color::rgb(u as f32, v as f32, 0.5));
+        let id = doc.alloc();
+        doc.add(Node::new(id, NodeKind::Mesh(mesh)));
+        render_view(&doc.build(), 100, 100)
+    };
+    let mesh = build(false);
+    let after_contour = build(true);
+    assert!(after_contour.over_white(20, 30)[0] < 30, "the contour was painted");
+    for (x, y) in [(63, 55), (75, 65), (86, 73)] {
+        assert_eq!(mesh.over_white(x, y), after_contour.over_white(x, y), "mesh sample at ({x}, {y})");
+    }
 }
 
 #[test]

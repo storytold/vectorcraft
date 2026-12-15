@@ -1741,9 +1741,8 @@ fn paint_new_art(s: &mut Session, paint: &Paint, fill: bool) {
     }
 }
 
-/// Does `p` ask for `span: "selection"` (#2127)? Only a linear, radial, conic or diamond gradient the targets
-/// would each fit to their own bounds can span them: one with its own vector (`start`/`end`),
-/// a freeform one or a gradient swatch already has its placement.
+/// Does `p` ask for `span: "selection"` (#2127)? Only an unplaced linear, radial, conic or
+/// diamond gradient can span the targets. Freeform and contour paints use each object's shape.
 fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> {
     match super::given(p, "span") {
         None => return Ok(false),

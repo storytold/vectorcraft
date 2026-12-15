@@ -78,7 +78,7 @@ impl Renderer {
 /// Draw a contour, returning true when it painted its first stop as a fallback.
 fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, mut sampling: Sampling) -> bool {
     let Some(contour) = g.contour() else { return false };
-    if path.elements().is_empty() {
+    if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
     }
     let bounds = contour.bounds(path.bounding_box());
@@ -114,6 +114,7 @@ fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, mut sampling
     } else {
         ctx.fill_path(&bounds.to_path(0.0));
     }
+    ctx.reset_paint_transform();
     false
 }
 

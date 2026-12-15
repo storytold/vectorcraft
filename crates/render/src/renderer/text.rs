@@ -606,6 +606,9 @@ impl Renderer {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
             match item {
                 AppearanceItem::Fill(fl) => {
+                    if fl.opacity <= 0.0 {
+                        continue;
+                    }
                     let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);

@@ -3032,6 +3032,55 @@ fn eps_empty_contour_exports_without_a_fallback() {
 }
 
 #[test]
+fn eps_clear_contour_samples_do_not_draw_the_first_stop_under_a_tight_budget() {
+    let make = |last_opacity| {
+        doc_with(|d| {
+            let stops = vec![
+                GradientStop::new(0.0, Color::BLACK),
+                GradientStop { opacity: last_opacity, ..GradientStop::new(0.0, Color::WHITE) },
+                GradientStop { opacity: last_opacity, ..GradientStop::new(1.0, Color::WHITE) },
+            ];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint, Paint::None, 0.0)]
+        })
+    };
+    for level in Level::ALL {
+        let visible = make(1.0);
+        let options = EpsOptions { level, ..opts(&visible) };
+        let limited = |doc| crate::scene::Scene::new(doc, &options).with_max_body(96).run();
+        assert!(crate::scene::Scene::new(&visible, &options).run().warnings.iter().any(|w| w.contains("as raster images")));
+        let fallback = limited(&visible);
+        assert!(fallback.body.lines().any(|line| line == "f"));
+        assert!(fallback.warnings.iter().any(|w| w.contains("uses its first color stop")));
+        let clear = limited(&make(0.0));
+        assert!(clear.body.is_empty(), "{level:?}: {}", clear.body);
+        assert!(clear.warnings.iter().all(|w| !w.contains("contour gradient")), "{:?}", clear.warnings);
+    }
+}
+
+#[test]
+fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
+    let make = |opacity| {
+        doc_with(|d| {
+            let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            shape.subpaths = vec![shape.subpaths[0].clone(); 1100];
+            let stops = vec![
+                GradientStop { opacity, ..GradientStop::new(0.0, Color::BLACK) },
+                GradientStop { opacity, ..GradientStop::new(1.0, Color::WHITE) },
+            ];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            vec![path(d, shape, paint, Paint::None, 0.0)]
+        })
+    };
+    for opacity in [0.0, 1.0] {
+        let doc = make(opacity);
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+        assert_eq!(page.body.lines().any(|line| line == "f"), opacity > 0.0);
+        assert_eq!(page.warnings.iter().any(|w| w.contains("contour gradient")), opacity > 0.0, "{:?}", page.warnings);
+    }
+}
+
+#[test]
 fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let build = |count| {
         let mut doc = doc_with(|d| {

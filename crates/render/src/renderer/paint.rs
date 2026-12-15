@@ -56,7 +56,7 @@ impl Renderer {
         for item in &n.appearance.items {
             match item {
                 AppearanceItem::Fill(fl) => {
-                    if !fl.visible || fl.paint.is_none() {
+                    if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
                     let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;

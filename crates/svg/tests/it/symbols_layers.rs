@@ -7,7 +7,7 @@
 use craft_svg::tree::draw::resvg;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, FillRule, Rect, shapes};
 use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
@@ -16,10 +16,14 @@ use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 /// The exported SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
+    resvg_render_scaled(svg, w, h, 1.0)
+}
+
+fn resvg_render_scaled(svg: &str, w: u32, h: u32, scale: f32) -> Image {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
-    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
 }
 
@@ -78,6 +82,296 @@ fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
         assert!(image.over_white(32, 60)[0] < 30, "the mask includes the first eight points outside its shape");
         assert!(image.over_white(24, 60)[0] > 245, "the mask stays clear sixteen points outside its shape");
     }
+}
+
+#[test]
+fn svg_clear_contour_samples_do_not_embed_an_image() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let stops = vec![
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop { opacity, ..GradientStop::new(0.0, Color::WHITE) },
+            GradientStop { opacity, ..GradientStop::new(1.0, Color::BLACK) },
+        ];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.contains("<image "), opacity > 0.0);
+        assert_eq!(resvg_render(&svg, 100, 100).over_white(50, 50)[0] < 30, opacity > 0.0);
+    }
+}
+
+fn clear_contour_appearance(stroke: bool, sampled: bool) -> Appearance {
+    let mut stops = vec![
+        GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::WHITE) },
+        GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) },
+    ];
+    if sampled {
+        // The first stop at one ends the sampled span. The later stop keeps the
+        // transparent-stop shortcut from deciding that the ramp is clear.
+        stops.push(GradientStop::new(1.0, Color::BLACK));
+    }
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    if stroke { Appearance::basic(Paint::None, paint, 8.0) } else { Appearance::basic(paint, Paint::None, 0.0) }
+}
+
+fn add_box_flood(art: &mut Node) {
+    let xml = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true });
+}
+
+fn assert_clear_contour_supplies_filter_bounds(stroke: bool, sampled: bool) {
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0)), clear_contour_appearance(stroke, sampled));
+    add_box_flood(&mut art);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let result = export_full(&d, &ExportOptions::default(), None);
+    let image = resvg_render(&result.svg, 100, 100);
+    assert_eq!(image.over_white(50, 50), [255, 0, 0], "{}", result.svg);
+    assert_eq!(image.over_white(2, 2), [255, 255, 255], "{}", result.svg);
+    assert!(!result.svg.contains("<image"), "{}", result.svg);
+    assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")), "{:?}", result.warnings);
+}
+
+#[test]
+fn svg_clear_contour_stops_keep_filter_bounds() {
+    assert_clear_contour_supplies_filter_bounds(false, false);
+}
+
+#[test]
+fn svg_clear_contour_stroke_keeps_filter_bounds() {
+    assert_clear_contour_supplies_filter_bounds(true, false);
+}
+
+#[test]
+fn svg_clear_contour_samples_keep_filter_bounds() {
+    assert_clear_contour_supplies_filter_bounds(false, true);
+}
+
+fn assert_thin_clear_contour_keeps_filter_bounds(sampled: bool) {
+    let mut d = Document::new(1.0, 1.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.16, 0.2, 0.24, 0.8)), clear_contour_appearance(false, sampled));
+    add_box_flood(&mut art);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let svg = export(&d, &ExportOptions { decimals: 1, ..Default::default() });
+    let image = resvg_render_scaled(&svg, 100, 100, 100.0);
+    // The two edges round to the same coordinate, while their difference rounds to 0.1.
+    assert_eq!(image.over_white(25, 50), [255, 0, 0], "{svg}");
+    assert_eq!(image.over_white(35, 50), [255, 255, 255], "{svg}");
+    assert!(!svg.contains("<image "), "{svg}");
+}
+
+#[test]
+fn svg_thin_clear_contour_stops_keep_filter_bounds_at_low_precision() {
+    assert_thin_clear_contour_keeps_filter_bounds(false);
+}
+
+#[test]
+fn svg_thin_clear_contour_samples_keep_filter_bounds_at_low_precision() {
+    assert_thin_clear_contour_keeps_filter_bounds(true);
+}
+
+#[test]
+fn svg_clear_contour_filter_follows_the_fill_rule() {
+    for (rule, survives) in [(FillRule::EvenOdd, false), (FillRule::EvenOdd, true), (FillRule::NonZero, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut shape = shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0));
+        shape.subpaths.push(shape.subpaths[0].clone());
+        if survives {
+            shape.subpaths.extend(shapes::rectangle(Rect::new(85.0, 45.0, 95.0, 55.0)).subpaths);
+        }
+        let mut art = Node::path(d.alloc_id(), shape, clear_contour_appearance(false, false));
+        let NodeKind::Path { rule: fill_rule, .. } = &mut art.kind else { panic!("expected a path") };
+        *fill_rule = rule;
+        add_box_flood(&mut art);
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let image = resvg_render(&svg, 100, 100);
+        assert_eq!(image.over_white(50, 50), if rule == FillRule::EvenOdd { [255, 255, 255] } else { [255, 0, 0] }, "{svg}");
+        assert_eq!(image.over_white(90, 50), if survives { [255, 0, 0] } else { [255, 255, 255] }, "{svg}");
+    }
+}
+
+#[test]
+fn svg_unfiltered_clear_contours_leave_no_hit_geometry() {
+    for stroke in [false, true] {
+        for sampled in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0)), clear_contour_appearance(stroke, sampled));
+            d.insert(d.default_layer(), 0, art).unwrap();
+            let svg = export(&d, &ExportOptions::default());
+            assert!(!svg.contains("<path ") && !svg.contains("<rect ") && !svg.contains("<image "), "{svg}");
+        }
+    }
+}
+
+#[test]
+fn svg_filtered_clear_contour_bounds_ignore_pointer_events() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0)), clear_contour_appearance(true, false));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    add_box_flood(&mut group);
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(resvg_render(&svg, 100, 100).over_white(50, 50), [255, 0, 0], "{svg}");
+    assert!(svg.lines().any(|l| l.contains("fill-opacity=\"0\"") && l.contains("pointer-events=\"none\"")), "{svg}");
+}
+
+#[test]
+fn svg_filtered_symbol_gets_clear_contour_bounds_without_changing_its_shared_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), clear_contour_appearance(false, true));
+    d.symbols.push(Symbol { dynamic: false, name: "Clear".into(), art: Arc::new(art) });
+    instance(&mut d, "Clear", Affine::translate((10.0, 10.0)));
+    let child = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clear".into(), xf: Affine::translate((40.0, 40.0)) });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    add_box_flood(&mut group);
+    d.insert(d.default_layer(), usize::MAX, group).unwrap();
+    instance(&mut d, "Clear", Affine::translate((70.0, 70.0)));
+    let svg = export(&d, &ExportOptions::default());
+    let image = resvg_render(&svg, 100, 100);
+    assert_eq!(image.over_white(50, 50), [255, 0, 0], "{svg}");
+    assert_eq!(image.over_white(20, 20), [255, 255, 255], "{svg}");
+    assert_eq!(image.over_white(80, 80), [255, 255, 255], "{svg}");
+    let (defs, body) = svg.split_once("</defs>").expect("definitions");
+    let symbols: Vec<_> = defs.split("<symbol ").skip(1).map(|def| def.split_once("</symbol>").unwrap().0).collect();
+    assert_eq!(symbols.len(), 2, "{svg}");
+    assert!(!symbols[0].contains("fill-opacity=\"0\""), "{svg}");
+    assert!(symbols[1].contains("fill-opacity=\"0\"") && symbols[1].contains("pointer-events=\"none\""), "{svg}");
+    assert_eq!(body.matches("<use ").count(), 3, "{svg}");
+}
+
+#[test]
+fn svg_clear_contour_stops_skip_an_oversized_fill_outline() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut shape = shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0));
+        shape.subpaths = vec![shape.subpaths[0].clone(); 1100];
+        let stops =
+            vec![GradientStop { opacity, ..GradientStop::new(0.0, Color::BLACK) }, GradientStop { opacity, ..GradientStop::new(1.0, Color::WHITE) }];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        let art = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let result = export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(result.warnings.iter().any(|w| w.contains("uses its first color stop")), opacity > 0.0, "{:?}", result.warnings);
+        assert_eq!(resvg_render(&result.svg, 100, 100).over_white(50, 50)[0] < 30, opacity > 0.0);
+    }
+}
+
+#[test]
+fn svg_oversized_clear_contour_keeps_filter_bounds() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut shape = shapes::rectangle(Rect::new(15.0, 20.0, 85.0, 80.0));
+    shape.subpaths = vec![shape.subpaths[0].clone(); 1100];
+    let mut art = Node::path(d.alloc_id(), shape, clear_contour_appearance(false, false));
+    add_box_flood(&mut art);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let result = export_full(&d, &ExportOptions::default(), None);
+    let image = resvg_render(&result.svg, 100, 100);
+    assert_eq!(image.over_white(50, 50), [255, 0, 0], "the filter needs the fallback geometry's bounds");
+    assert_eq!(image.over_white(5, 5), [255, 255, 255]);
+    assert!(!result.svg.contains("<image ") && result.svg.contains("pointer-events=\"none\""));
+}
+
+#[test]
+fn svg_filtered_nested_symbols_share_contour_images() {
+    let mut d = Document::new(100.0, 100.0);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Tile".into(), art: Arc::new(art) });
+    let tiles =
+        [10.0, 30.0].map(|x| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile".into(), xf: Affine::translate((x, 0.0)) })));
+    let pair = Node::group(d.alloc_id(), tiles.into());
+    d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(pair) });
+    let pairs =
+        [10.0, 40.0].map(|y| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::translate((0.0, y)) })));
+    let mut group = Node::group(d.alloc_id(), pairs.into());
+    add_box_flood(&mut group);
+    d.insert(d.default_layer(), 0, group).unwrap();
+    instance(&mut d, "Pair", Affine::translate((0.0, 70.0)));
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<image ").count(), 1, "all instances should reference one rasterized tile");
+    assert_eq!(svg.matches("<symbol ").count(), 2);
+    assert_eq!(svg.matches("<use ").count(), 5);
+    let image = resvg_render(&svg, 100, 100);
+    assert_eq!(image.over_white(15, 15), [255, 0, 0]);
+    assert_eq!(image.over_white(35, 45), [255, 0, 0]);
+    assert_eq!(image.over_white(5, 5), [255, 255, 255]);
+}
+
+#[test]
+fn svg_visible_contour_symbol_reimports_as_one_shared_definition() {
+    for filter_first in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Visible".into(), art: Arc::new(art) });
+        instance(&mut d, "Visible", Affine::translate((10.0, 10.0)));
+        let child = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Visible".into(), xf: Affine::translate((40.0, 40.0)) });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        add_box_flood(&mut group);
+        d.insert(d.default_layer(), if filter_first { 0 } else { usize::MAX }, group).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let back = import(&svg).unwrap();
+        assert_eq!(back.symbols.len(), 1, "filter_first={filter_first}: {svg}");
+        assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
+        let mut uses = 0;
+        back.walk(|n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                assert_eq!(symbol, &back.symbols[0].name);
+                uses += 1;
+            }
+        });
+        assert_eq!(uses, 2);
+    }
+}
+
+#[test]
+fn svg_symbol_with_its_own_filter_shares_clear_contour_bounds() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), clear_contour_appearance(false, false));
+    add_box_flood(&mut art);
+    d.symbols.push(Symbol { dynamic: false, name: "Flooded".into(), art: Arc::new(art) });
+    instance(&mut d, "Flooded", Affine::translate((10.0, 10.0)));
+    let child = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Flooded".into(), xf: Affine::translate((40.0, 40.0)) });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    add_box_flood(&mut group);
+    d.insert(d.default_layer(), usize::MAX, group).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 1, "{svg}");
+    let image = resvg_render(&svg, 100, 100);
+    assert_eq!(image.over_white(20, 20), [255, 0, 0], "{svg}");
+    assert_eq!(image.over_white(50, 50), [255, 0, 0], "{svg}");
+}
+
+#[test]
+fn svg_filtered_brush_symbol_keeps_clear_stamp_bounds() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut d = Document::new(100.0, 100.0);
+    let stamp = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), clear_contour_appearance(false, false));
+    let brush = Brush { name: "Clear stamp".into(), kind: BrushKind::Scatter(Scatter { art: stamp, ..Default::default() }) };
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    vectorcraft_brush::store(&mut d, &[brush]);
+    let line = craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (60.0, 0.0).into()], false);
+    let art = Node::path(d.alloc_id(), craft_geom::PathData::single(line), appearance);
+    d.symbols.push(Symbol { dynamic: false, name: "Stamped".into(), art: Arc::new(art) });
+    instance(&mut d, "Stamped", Affine::translate((20.0, 20.0)));
+    let children = [40.0, 60.0]
+        .map(|y| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamped".into(), xf: Affine::translate((20.0, y)) })));
+    let mut group = Node::group(d.alloc_id(), children.into());
+    add_box_flood(&mut group);
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    let image = resvg_render(&svg, 100, 100);
+    assert_eq!(image.over_white(50, 50), [255, 0, 0], "the flood needs the clear stamps' bounds: {svg}");
+    assert_eq!(image.over_white(50, 20), [255, 255, 255]);
+    assert_eq!(svg.matches("<symbol ").count(), 2);
+    assert_eq!(svg.matches("<use ").count(), 3);
+    assert!(!svg.contains("<image "));
 }
 
 #[test]

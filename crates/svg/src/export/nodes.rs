@@ -2,8 +2,8 @@ use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, HashMap, Node, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeLayer,
-    Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, Node, NodeKind, Paint, PathData, Props, Rect,
+    StrokeAlign, StrokeLayer, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
 #[cfg(test)]
@@ -11,11 +11,16 @@ thread_local! {
     static ART_PATH_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A symbol's `<symbol>` def and the instance transforms that can `<use>` it.
+/// A symbol's definitions and the instance transforms that can `<use>` them.
 pub(super) struct SymbolDef {
-    /// The def's id, once written.
-    id: Option<String>,
     reuse: Reuse,
+    /// The regular definition and, when needed, one that retains clear bounds for live filters.
+    written: [Option<WrittenSymbol>; 2],
+}
+
+struct WrittenSymbol {
+    id: String,
+    filter_dependent: bool,
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
@@ -106,7 +111,7 @@ impl Reuse {
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
     pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &Node) -> Self {
-        let mut r = Self { moves: true, turns: true, reflects: true, scales: true };
+        let mut r = Self { scales: true, ..Self::RIGID };
         r.scan(doc, find, art, 0);
         r
     }
@@ -344,7 +349,7 @@ impl Writer<'_> {
         self.depth += 1;
         for (it, plan) in items.into_iter().zip(plans) {
             // The item's own raster effects filter that item alone.
-            let filters = self.open_filters(n, it.effects());
+            let (filters, _) = self.open_filters(n, it.effects());
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -359,7 +364,7 @@ impl Writer<'_> {
                         p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
                         p.extend(blend);
                         let bp = bp.get_or_insert_with(|| doc_path(paths));
-                        self.contour_image(g, bp, rule == FillRule::EvenOdd, &p, true);
+                        self.contour_image(g, bp, rule, &p, true);
                     } else if let (Some(g), Some(b)) = (pixel_gradient(&f.paint, true), bounds) {
                         p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
                         p.extend(blend);
@@ -389,17 +394,22 @@ impl Writer<'_> {
                     self.depth -= 1;
                     self.line("</g>");
                 }
-                (AppearanceItem::Stroke(s), Some(StrokePlan::Written(_))) if matches!(&s.paint, Paint::Gradient(g) if g.contour().is_some()) => {
-                    if let Paint::Gradient(g) = &s.paint
-                        && !g.has_only_transparent_stops()
-                    {
-                        p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
-                        p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
-                        let bp = bp.get_or_insert_with(|| doc_path(paths));
-                        match stroke::contour_region(&PathData::from_bezpath(bp), rule, s, 0.0) {
-                            Ok(region) => self.contour_image(g, &region.to_bezpath(), false, &p, false),
-                            Err(_) => self.warn("a contour stroke outline could not be written and was left out"),
+                (AppearanceItem::Stroke(s @ StrokeLayer { paint: Paint::Gradient(g), .. }), Some(StrokePlan::Written(_)))
+                    if g.contour().is_some() =>
+                {
+                    if g.has_only_transparent_stops() && !self.filter_context.check_clear_bounds() {
+                        self.close_filters(filters);
+                        continue;
+                    }
+                    p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
+                    p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
+                    let bp = bp.get_or_insert_with(|| doc_path(paths));
+                    match stroke::contour_region(&PathData::from_bezpath(bp), rule, s, 0.0) {
+                        Ok(region) => self.contour_image(g, &region.to_bezpath(), FillRule::NonZero, &p, false),
+                        Err(_) if !g.has_only_transparent_stops() || self.filter_context.active => {
+                            self.warn("a contour stroke outline could not be written and was left out");
                         }
+                        Err(_) => {}
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
@@ -528,7 +538,7 @@ impl Writer<'_> {
         let region = self.region_attrs(&[&bare, &m.art]);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let art = self.detached(2, |w| w.node(&m.art));
+        let art = self.detached_picture(2, |w| w.node(&m.art));
         self.knockout = knockout;
         let inv = m.invert.then(|| {
             let fid = self.fresh_id("invert");
@@ -625,13 +635,21 @@ impl Writer<'_> {
         false
     }
 
-    /// What `write` writes to the body, taken out of it (written at `depth`, for `<defs>`).
+    /// What `write` would write to the body.
     fn detached(&mut self, depth: usize, write: impl FnOnce(&mut Self)) -> String {
         let (body, saved) = (std::mem::take(&mut self.body), self.depth);
         self.depth = depth;
         write(self);
         self.depth = saved;
         std::mem::replace(&mut self.body, body)
+    }
+
+    /// Independent pictures, such as masks, start outside the body's filters.
+    fn detached_picture(&mut self, depth: usize, write: impl FnOnce(&mut Self)) -> String {
+        let enclosing_filter = std::mem::take(&mut self.filter_context);
+        let art = self.detached(depth, write);
+        self.filter_context = enclosing_filter;
+        art
     }
 
     /// The `x`, `y`, `width` and `height` of a mask or filter region over `nodes`, in the current
@@ -911,7 +929,7 @@ impl Writer<'_> {
             s
         };
         let anonymous = std::mem::replace(&mut self.anonymous, true);
-        let art = self.detached(2, |w| w.node(&shape));
+        let art = self.detached_picture(2, |w| w.node(&shape));
         self.anonymous = anonymous;
         let id = self.fresh_id("knockout-art");
         self.def(1, &format!("<g id=\"{id}\">"));
@@ -981,7 +999,7 @@ impl Writer<'_> {
             }
             let region = self.region_attrs(&[own]);
             let anonymous = std::mem::replace(&mut self.anonymous, true);
-            let art: Vec<String> = above.iter().map(|a| self.detached(2, |w| w.node(a))).collect();
+            let art: Vec<String> = above.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
             self.anonymous = anonymous;
             let mid = self.fresh_id("knockout");
             self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
@@ -1291,20 +1309,25 @@ impl Writer<'_> {
         if !self.symbols.contains_key(&sym.name) {
             let lookup = &self.symbol_lookup;
             let reuse = Reuse::of(self.doc, &|name| lookup.symbol(name), &sym.art);
-            self.symbols.insert(sym.name.clone(), SymbolDef { id: None, reuse, nodes: 0 });
+            self.symbols.insert(sym.name.clone(), SymbolDef { reuse, written: [None, None] });
         }
         let def = self.symbols.get(&sym.name)?;
         if !def.reuse.allows(xf) {
             return None;
         }
+        let active = self.filter_context.active;
+        let variant = usize::from(active);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(id) = def.id.clone() {
-            let nodes = def.nodes;
+        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+            let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
             }
-            return Some(id);
+            if written.filter_dependent {
+                self.filter_context.note_filter_dependent_art();
+            }
+            return Some(written.id.clone());
         }
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
         // (every instance shows it).
@@ -1313,7 +1336,13 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
+        let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let art = self.detached(3, |w| w.node(&sym.art));
+        let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
+        self.filter_context = enclosing_filter;
+        if filter_dependent {
+            self.filter_context.note_filter_dependent_art();
+        }
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
@@ -1330,7 +1359,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&sym.name) {
-            (def.id, def.nodes) = (Some(id.clone()), nodes);
+            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
         }
         Some(id)
     }
