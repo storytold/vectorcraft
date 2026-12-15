@@ -1016,29 +1016,39 @@ impl Cms {
     /// wide-gamut conversion and black-point compensation as for tagged image samples.
     /// Built-in CMYK spaces and unavailable transforms use the display sRGB separator.
     pub fn assumed_srgb_to_cmyk(&self, srgb: [f32; 3], intent: Intent) -> [f32; 4] {
+        self.assumed_srgb_to_cmyk_with_status(srgb, intent).0
+    }
+
+    /// Separate an sRGB sample and indicate whether the ICC conversion skipped requested black-point compensation.
+    pub fn assumed_srgb_to_cmyk_with_status(&self, srgb: [f32; 3], intent: Intent) -> ([f32; 4], bool) {
         if matches!(&self.cmyk, CmykSpace::Icc(_))
             && let Some(source) = builtin_rgb_cache(SRGB)
-            && let Some(inks) = self.profile_to_cmyk(&source, &srgb, intent).filter(|inks| inks.iter().all(|v| v.is_finite()))
+            && let Some(separated) = self.profile_to_cmyk_with_status(&source, &srgb, intent).filter(|(inks, _)| inks.iter().all(|v| v.is_finite()))
         {
-            return inks;
+            return separated;
         }
-        self.srgb_to_cmyk(srgb, intent)
+        (self.srgb_to_cmyk(srgb, intent), false)
     }
 
     /// Separate a tagged RGB or gray pixel into the working CMYK space with `intent`.
-    /// Returns `None` when the profile cannot convert the pixel or measure a required black point.
+    /// Returns `None` when the profile cannot convert the pixel.
     pub fn profile_to_cmyk(&self, source: &IccProfile, values: &[f32], intent: Intent) -> Option<[f32; 4]> {
+        self.profile_to_cmyk_with_status(source, values, intent).map(|(inks, _)| inks)
+    }
+
+    /// Separate a tagged pixel and indicate whether a required black point could not be measured.
+    pub fn profile_to_cmyk_with_status(&self, source: &IccProfile, values: &[f32], intent: Intent) -> Option<([f32; 4], bool)> {
         if source.kind == ProfileKind::Cmyk {
             return None;
         }
         let bpc = self.settings.bpc;
         match &self.cmyk {
             CmykSpace::Generic(g) => {
-                let lab = source.to_d50_lab(values, intent, bpc)?;
-                Some(g.from_lab(lab, intent, bpc))
+                let (lab, bpc_skipped) = source.to_d50_lab(values, intent, bpc)?;
+                Some((g.from_lab(lab, intent, bpc && !bpc_skipped), bpc_skipped))
             }
-            CmykSpace::Icc(dest) => source.to_cmyk_of(dest, values, intent, bpc),
-            CmykSpace::Device => source.to_srgb_into(values, intent).map(naive_rgb_to_cmyk),
+            CmykSpace::Icc(dest) => source.to_cmyk_of_with_status(dest, values, intent, bpc),
+            CmykSpace::Device => source.to_srgb_into(values, intent).map(|rgb| (naive_rgb_to_cmyk(rgb), false)),
         }
     }
 
@@ -1142,6 +1152,12 @@ impl Cms {
     /// displays as ([`Self::cmyk_display_lab`]), or for Absolute Colorimetric its absolute Lab. Grey
     /// and Lab colours stay as they are.
     pub fn convert_into(&self, dest: &Cms, c: &Color, intent: Intent) -> Color {
+        self.convert_into_with_status(dest, c, intent).0
+    }
+
+    /// Convert a color and indicate whether the direct CMYK conversion skipped requested
+    /// black-point compensation because a profile's black point could not be measured.
+    pub fn convert_into_with_status(&self, dest: &Cms, c: &Color, intent: Intent) -> (Color, bool) {
         match *c {
             Color::Rgb { r, g, b } => {
                 let icc = |s: &RgbSpace| match s {
@@ -1152,28 +1168,26 @@ impl Cms {
                     .zip(icc(&dest.rgb))
                     .and_then(|(s, d)| s.to_rgb_of(&d, &[r, g, b], intent, self.settings.bpc))
                     .unwrap_or_else(|| dest.srgb_to_rgb(self.rgb_to_srgb([r, g, b])));
-                Color::Rgb { r, g, b }
+                (Color::Rgb { r, g, b }, false)
             }
             Color::Cmyk { c, m, y, k } => {
                 let inks = [c, m, y, k].map(|v| v.clamp(0.0, 1.0));
-                let direct = match (&self.cmyk, &dest.cmyk) {
-                    (CmykSpace::Icc(s), CmykSpace::Icc(d)) => s.to_same_model_of(d, &inks, intent, self.settings.bpc),
-                    _ => None,
-                };
+                if let (CmykSpace::Icc(s), CmykSpace::Icc(d)) = (&self.cmyk, &dest.cmyk)
+                    && let Some(([c, m, y, k], bpc_skipped)) = s.to_cmyk_of_with_status(d, &inks, intent, self.settings.bpc)
+                {
+                    return (Color::Cmyk { c, m, y, k }, bpc_skipped);
+                }
                 // Absolute colorimetry starts from the inks' absolute Lab, paper color included and
                 // without black-point compensation; the other intents from the Lab they display as.
-                let source_lab = || match (&self.cmyk, intent) {
+                let source_lab = match (&self.cmyk, intent) {
                     (CmykSpace::Generic(g), Intent::AbsoluteColorimetric) => g.to_lab_abs(inks),
                     (_, Intent::AbsoluteColorimetric) => lab::srgb_to_lab(self.cmyk_to_srgb(inks, true)),
                     _ => self.cmyk_display_lab(inks),
                 };
-                let [c, m, y, k] = match direct.as_deref() {
-                    Some(&[c, m, y, k]) => [c, m, y, k],
-                    _ => dest.lab_to_cmyk(source_lab(), intent),
-                };
-                Color::Cmyk { c, m, y, k }
+                let [c, m, y, k] = dest.lab_to_cmyk(source_lab, intent);
+                (Color::Cmyk { c, m, y, k }, false)
             }
-            Color::Gray { .. } | Color::Lab { .. } => *c,
+            Color::Gray { .. } | Color::Lab { .. } => (*c, false),
         }
     }
 

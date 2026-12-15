@@ -41,9 +41,9 @@ type DirectKey = (u64, u64, usize, bool);
 struct SameModel {
     into: Arc<TransformF32Executor>,
     out_of: Arc<TransformF32Executor>,
-    /// The source's and the destination's black as luminance in the linear space (both 0 without
-    /// compensation).
-    black: [f32; 2],
+    /// Black-point luminances in the linear space. Both are zero when BPC is disabled.
+    /// None means BPC was requested but a black point could not be measured.
+    black: Option<[f32; 2]>,
 }
 
 /// A carried profile disappearing changes named lookups even when only numeric tables survive.
@@ -68,8 +68,8 @@ pub struct IccProfile {
     identity: OnceLock<String>,
     /// Whether the original file matches a generated CMYK profile byte for byte.
     generated_cmyk: OnceLock<bool>,
-    /// The source black in linear ProPhoto for the built-in press separator's relative BPC.
-    relative_source_black: OnceLock<Option<f32>>,
+    /// The source black in linear ProPhoto, measured with each intent's transform.
+    source_black: [OnceLock<Option<f32>>; 4],
     catalog_lifetime: CatalogLifetime,
     profile: ColorProfile,
     srgb: ColorProfile,
@@ -133,7 +133,7 @@ impl IccProfile {
             source: Vec::new(),
             identity: OnceLock::new(),
             generated_cmyk: OnceLock::new(),
-            relative_source_black: OnceLock::new(),
+            source_black: Default::default(),
             catalog_lifetime: CatalogLifetime(false),
             profile,
             srgb: ColorProfile::new_srgb(),
@@ -286,12 +286,12 @@ impl IccProfile {
     }
 
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
-    pub(super) fn to_d50_lab(&self, v: &[f32], intent: Intent, bpc: bool) -> Option<lab::Lab> {
+    pub(super) fn to_d50_lab(&self, v: &[f32], intent: Intent, bpc: bool) -> Option<(lab::Lab, bool)> {
         if v.len() != self.channels() {
             return None;
         }
         let prophoto = super::builtin_rgb_cache(super::PROPHOTO_RGB)?;
-        // The press separator maps zero to press black. Normalize the source first when asked.
+        // Normalize the source before the press separator maps zero to printable black.
         let xf = self.direct_xf(&prophoto, intent, false)?;
         let mut linear = [0.0f32; 3];
         xf.to_linear.transform(v, &mut linear).ok()?;
@@ -299,15 +299,18 @@ impl IccProfile {
             return None;
         }
         let p = &prophoto.profile;
-        if bpc && intent == Intent::RelativeColorimetric {
-            let black = (*self.relative_source_black.get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())))?;
-            linear = remap_black(linear, black, 0.0);
+        let mut bpc_skipped = false;
+        if bpc && intent != Intent::AbsoluteColorimetric {
+            match self.source_black[intent_index(intent)].get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())) {
+                Some(black) => linear = remap_black(linear, *black, 0.0),
+                None => bpc_skipped = true,
+            }
         }
         let [r, g, b] = linear.map(f64::from);
         let xyz = |component: fn(&moxcms::Xyzd) -> f64| {
             (r * component(&p.red_colorant) + g * component(&p.green_colorant) + b * component(&p.blue_colorant)) as f32
         };
-        Some(lab::xyz_to_lab([xyz(|c| c.x), xyz(|c| c.y), xyz(|c| c.z)]))
+        Some((lab::xyz_to_lab([xyz(|c| c.x), xyz(|c| c.y), xyz(|c| c.z)]), bpc_skipped))
     }
 
     fn direct_xf(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Arc<Direct>> {
@@ -360,26 +363,31 @@ impl IccProfile {
 
     /// Device values of this profile → device values of `dest`, a profile of the same model,
     /// converted with `intent` through ProPhoto RGB rather than sRGB, so colours outside sRGB
-    /// keep their place. With `bpc` (and an intent other than absolute), this profile's black
-    /// maps onto the destination's black (black-point compensation). `None` when `dest` is of
-    /// another model or no transform can be built.
+    /// keep their place. When requested and measurable, black-point compensation maps the source's
+    /// black onto the destination's black. Returns `None` for incompatible models or values, or
+    /// when the color transform fails.
     pub fn to_same_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
         if dest.kind != self.kind {
             return None;
         }
-        self.to_model_of(dest, v, intent, bpc)
+        self.to_model_of(dest, v, intent, bpc).map(|(values, _)| values)
     }
 
     /// Device values of this profile separated into `dest` through the same wide-gamut
-    /// connection space used for same-model conversions.
+    /// connection space used for same-model conversions, with compensation when measurable.
     pub fn to_cmyk_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 4]> {
+        self.to_cmyk_of_with_status(dest, v, intent, bpc).map(|(inks, _)| inks)
+    }
+
+    pub(super) fn to_cmyk_of_with_status(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<([f32; 4], bool)> {
         if dest.kind != ProfileKind::Cmyk {
             return None;
         }
-        self.to_model_of(dest, v, intent, bpc)?.try_into().ok()
+        let (values, bpc_skipped) = self.to_model_of(dest, v, intent, bpc)?;
+        Some((values.try_into().ok()?, bpc_skipped))
     }
 
-    fn to_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
+    fn to_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<(Vec<f32>, bool)> {
         if v.len() != self.channels() {
             return None;
         }
@@ -400,11 +408,11 @@ impl IccProfile {
         }?;
         let mut lin = [0.0f32; 3];
         t.into.transform(v, &mut lin).ok()?;
-        let [from, to] = t.black;
+        let [from, to] = t.black.unwrap_or_default();
         let lin = remap_black(lin, from, to).map(|x| x.clamp(0.0, 1.0));
         let mut out = vec![0.0f32; dest.channels()];
         t.out_of.transform(&lin, &mut out).ok()?;
-        Some(out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
+        Some((out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect(), t.black.is_none()))
     }
 
     fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
@@ -415,25 +423,23 @@ impl IccProfile {
         linear.cicp = None;
         let into = self.profile.create_transform_f32(self.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
         let out_of = linear.create_transform_f32(Layout::Rgb, &dest.profile, dest.layout(), Self::opts(intent)).ok()?;
-        let black_points = || {
-            let source_black = self.source_black_luminance(&linear, into.as_ref())?;
-            let rel = Intent::RelativeColorimetric;
-            let dest_black = dest.from_srgb([0.0; 3], rel)?;
-            let back = dest.profile.create_transform_f32(dest.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
-            Some([source_black, black_luminance(&dest_black, &linear, back.as_ref())?])
-        };
-        let black = if bpc
-            && self.kind != ProfileKind::Cmyk
+        let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
+        Some(SameModel { into, out_of, black })
+    }
+
+    fn model_black_points(&self, dest: &IccProfile, linear: &ColorProfile, into: &TransformF32Executor, intent: Intent) -> Option<[f32; 2]> {
+        let source_black = self.source_black_luminance(linear, into)?;
+        if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
             && matches!(intent, Intent::Perceptual | Intent::Saturation)
             && dest.has_generated_cmyk_tables()
         {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
-            [self.source_black_luminance(&linear, into.as_ref())?, 0.0]
-        } else {
-            bpc.then(black_points).flatten().unwrap_or([0.0; 2])
-        };
-        Some(SameModel { into, out_of, black })
+            return Some([source_black, 0.0]);
+        }
+        let dest_black = dest.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
+        let back = dest.profile.create_transform_f32(dest.layout(), linear, Layout::Rgb, Self::opts(intent)).ok()?;
+        Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
     }
 
     fn source_black_luminance(&self, linear: &ColorProfile, into: &TransformF32Executor) -> Option<f32> {
@@ -479,6 +485,24 @@ fn black_luminance(values: &[f32], linear: &ColorProfile, xf: &TransformF32Execu
 
 fn remap_black(linear: [f32; 3], from: f32, to: f32) -> [f32; 3] {
     if from > 0.0 || to > 0.0 { linear.map(|x| to + (x - from) * (1.0 - to) / (1.0 - from)) } else { linear }
+}
+
+#[test]
+fn generic_cmyk_separates_when_a_cached_source_black_measurement_failed() {
+    use super::{Cms, ColorSettings, DISPLAY_P3, icc_bytes};
+
+    let source = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let intent = Intent::RelativeColorimetric;
+    let sample = [0.1, 0.75, 0.4];
+    let cms = Cms::default();
+    let uncompensated = Cms::new(&ColorSettings { bpc: false, ..ColorSettings::default() }).unwrap();
+    let expected = uncompensated.profile_to_cmyk(&source, &sample, intent).unwrap();
+
+    // Exercise the cached failure without relying on the transform library to emit nonfinite black.
+    source.source_black[intent_index(intent)].set(None).unwrap();
+    assert_eq!(cms.profile_to_cmyk_with_status(&source, &sample, intent), Some((expected, true)));
+    assert_eq!(uncompensated.profile_to_cmyk_with_status(&source, &sample, intent), Some((expected, false)));
+    assert!(!cms.profile_to_cmyk_with_status(&source, &sample, Intent::Saturation).unwrap().1);
 }
 
 /// The primaries and tone curves of built-in RGB space `name`.

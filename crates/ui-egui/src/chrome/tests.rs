@@ -887,6 +887,59 @@ fn the_message_of_an_open_with_several_notes_lists_them_on_hover() {
     assert!(!described.as_deref().is_some_and(|d| d.contains("• ")) && shown.is_empty(), "one note lists nothing: {described:?} {shown:?}");
 }
 
+#[test]
+fn crowded_open_notes_keep_the_skipped_compensation_warning_visible() {
+    let mut bar = status_readout_app();
+    bar.room(egui::vec2(1400.0, 850.0));
+    let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+    let mut notes = vec!["the file's layers weren't read".to_string()];
+    notes.extend((1..32).map(|i| format!("Import diagnostic {i}")));
+    notes.push(warning.to_string());
+    crate::io::show_opened(&mut bar.app(), None, notes);
+
+    let summary = "Opened with 33 notes: the file's layers weren't read";
+    let (described, shown) = listed_on_hover(&mut bar, summary);
+    let described = described.expect("open notes are available to assistive technology");
+    assert!(described.contains(warning), "{described}");
+    let hover = shown.join("\n");
+    assert!(hover.contains(warning), "{hover}");
+    assert_eq!(hover.lines().filter(|line| line.starts_with("• ")).count(), 30, "{hover}");
+    assert!(hover.contains("… (+3)"), "{hover}");
+}
+
+#[test]
+fn document_command_status_translates_each_import_warning() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.services.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
+    let folder = vectorcraft_testkit::TempDir::new("localized-import-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, &pdf).unwrap();
+    let bytes = json!({"name": "damaged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    for (command, params) in [("document.open", bytes.clone()), ("file.newFromTemplate", bytes), ("file.revert", json!({"confirmed": true}))] {
+        if command == "file.revert" {
+            crate::io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        }
+        let reply = app.run(command, params).unwrap();
+        let notes = crate::io::notes_of(&reply);
+        assert_eq!(notes.len(), 2, "{command}: {reply}");
+        let english = notes.join("; ");
+        let german = notes.iter().map(|note| crate::i18n::message(de, note)).collect::<Vec<_>>().join("; ");
+        assert_ne!(german, english, "fixture must have a translated warning");
+        crate::i18n::set_current(de);
+        assert_eq!(super::status_bar::status_message(&app), german, "{command}");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(super::status_bar::status_message(&app), english, "{command}");
+    }
+    // Another producer can use the same text as an ordinary message.
+    let summary = app.ui.status.clone();
+    app.status(&summary);
+    crate::i18n::set_current(de);
+    assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
+}
+
 /// The status message of a failed script run shows text the script threw as it is, even when it
 /// reads like one of the app's own errors, and translates the words around it; the app's own error
 /// is translated. Both a run that ends in one call and a run the frames take to its end show it.

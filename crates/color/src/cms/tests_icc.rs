@@ -397,33 +397,35 @@ fn raised_black_rgb() -> IccProfile {
 
     let mut grid_points = [0; 16];
     grid_points[..3].fill(2);
-    let clut = (0..8)
-        .flat_map(|i| {
-            // Give the input a raised black so assuming zero luminance also fails this test.
-            let rgb = [2, 1, 0].map(|bit| if (i >> bit) & 1 == 0 { 0.35 } else { 1.0 });
-            let lab = lab::srgb_to_lab(rgb);
-            [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0].map(|v| (v * 65_535.0).round() as u16)
+    // Each intent has a different black point, so reusing another intent's measurement is visible.
+    let table = |black| {
+        let clut = (0..8)
+            .flat_map(|i| {
+                let rgb = [2, 1, 0].map(|bit| if (i >> bit) & 1 == 0 { black } else { 1.0 });
+                let lab = lab::srgb_to_lab(rgb);
+                [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0].map(|v| (v * 65_535.0).round() as u16)
+            })
+            .collect();
+        LutWarehouse::Multidimensional(LutMultidimensionalType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            grid_points,
+            clut: Some(LutStore::Store16(clut)),
+            a_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
+            b_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
+            m_curves: vec![],
+            matrix: Matrix3d::IDENTITY,
+            bias: Vector3d::default(),
         })
-        .collect();
+    };
     let mut profile = ColorProfile::default();
     profile.profile_class = ProfileClass::InputDevice;
     profile.color_space = DataColorSpace::Rgb;
     profile.pcs = DataColorSpace::Lab;
     profile.white_point = moxcms::WHITE_POINT_D50.to_xyzd();
-    let table = LutWarehouse::Multidimensional(LutMultidimensionalType {
-        num_input_channels: 3,
-        num_output_channels: 3,
-        grid_points,
-        clut: Some(LutStore::Store16(clut)),
-        a_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
-        b_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
-        m_curves: vec![],
-        matrix: Matrix3d::IDENTITY,
-        bias: Vector3d::default(),
-    });
-    profile.lut_a_to_b_perceptual = Some(table.clone());
-    profile.lut_a_to_b_saturation = Some(table.clone());
-    profile.lut_a_to_b_colorimetric = Some(table);
+    profile.lut_a_to_b_colorimetric = Some(table(0.35));
+    profile.lut_a_to_b_perceptual = Some(table(0.45));
+    profile.lut_a_to_b_saturation = Some(table(0.55));
     IccProfile::from_profile(None, profile).unwrap()
 }
 
@@ -442,7 +444,7 @@ fn a_forward_only_rgb_profiles_device_black_maps_to_the_press_black_with_bpc() {
 }
 
 #[test]
-fn tagged_raised_black_maps_to_builtin_press_black_with_relative_bpc() {
+fn tagged_raised_black_maps_to_builtin_press_black_with_intent_specific_bpc() {
     let source = raised_black_rgb();
     let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
     let with_bpc = Cms::default();
@@ -451,16 +453,67 @@ fn tagged_raised_black_maps_to_builtin_press_black_with_relative_bpc() {
     let black = [0.0; 3];
     let separate = |cms: &Cms, intent| cms.profile_to_cmyk(&source, &black, intent).unwrap();
     let lightness = |inks| with_bpc.cmyk_to_lab(inks).l;
-    let press_black = lightness(with_bpc.srgb_to_cmyk(black, rel));
-    let on = lightness(separate(&with_bpc, rel));
-    let off = lightness(separate(&without_bpc, rel));
-    assert!((on - press_black).abs() < 0.5 && off > press_black + 1.0, "with {on}, without {off}, press black {press_black}");
+    let mut previous_off = 0.0;
+    for intent in [rel, Intent::Perceptual, Intent::Saturation] {
+        let press_black = lightness(with_bpc.srgb_to_cmyk(black, intent));
+        let compensated = separate(&with_bpc, intent);
+        let on = lightness(compensated);
+        let off = lightness(separate(&without_bpc, intent));
+        assert!((on - press_black).abs() < 0.5 && off > press_black + 1.0, "{intent:?}: with {on}, without {off}, press black {press_black}");
+        assert!(off > previous_off + 1.0, "{intent:?}: the fixture should use a higher black point for each intent");
+        assert!(with_bpc.profile_to_cmyk(&source, &black[..2], intent).is_none());
+        assert_eq!(separate(&with_bpc, intent), compensated, "{intent:?}: reuse the measured black");
+        previous_off = off;
+    }
     assert_eq!(separate(&with_bpc, Intent::AbsoluteColorimetric), separate(&without_bpc, Intent::AbsoluteColorimetric));
     let shadow = [0.2; 3];
     let tagged = with_bpc.profile_to_cmyk(&srgb, &shadow, rel).unwrap();
     let assumed = with_bpc.srgb_to_cmyk(shadow, rel);
     let [c, m, y, k] = [0, 1, 2, 3].map(|i| (tagged[i] - assumed[i]).abs());
     assert!(c.max(m).max(y).max(k) < 0.005, "tagged {tagged:?}, sRGB {assumed:?}");
+}
+
+#[test]
+fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
+    let source_bytes = icc_bytes(FOGRA51_CMYK).unwrap();
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.lut_a_to_b_saturation = None;
+    let dest_bytes = icc::encode(&profile).unwrap();
+    let loaded = |bytes, bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(bytes).unwrap();
+    let source = loaded(&source_bytes, true);
+    let dest = loaded(&dest_bytes, true);
+    let uncompensated = loaded(&source_bytes, false);
+    let intent = Intent::Saturation;
+    let color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let inks = [1.0, 0.0, 0.0, 0.0];
+    let direct = uncompensated.convert_into(&dest, &color, intent);
+    let [c, m, y, k] = dest.lab_to_cmyk(source.cmyk_display_lab(inks), intent);
+    assert_ne!(direct, Color::cmyk(c, m, y, k), "the fixture distinguishes the display fallback");
+    assert_eq!(source.convert_into_with_status(&dest, &color, intent), (direct, true));
+    assert_eq!(source.convert_into(&dest, &color, intent), direct);
+    assert_eq!(uncompensated.convert_into_with_status(&dest, &color, intent), (direct, false));
+    for intent in [Intent::RelativeColorimetric, Intent::AbsoluteColorimetric] {
+        assert!(!source.convert_into_with_status(&dest, &color, intent).1);
+    }
+}
+
+#[test]
+fn cmyk_conversion_keeps_the_direct_result_when_source_black_cannot_be_measured() {
+    let bytes = icc_bytes(GENERIC_CMYK).unwrap();
+    let mut forward_only = parse(&bytes);
+    forward_only.lut_b_to_a_perceptual = None;
+    forward_only.lut_b_to_a_colorimetric = None;
+    forward_only.lut_b_to_a_saturation = None;
+    let source = IccProfile::from_profile(None, forward_only).unwrap();
+    let dest = IccProfile::from_bytes(None, &bytes).unwrap();
+    let rel = Intent::RelativeColorimetric;
+    let inks = [0.0, 0.0, 0.0, 0.5];
+    assert!(source.from_srgb([0.0; 3], rel).is_none());
+    let expected = source.to_cmyk_of(&dest, &inks, rel, false).unwrap();
+    for _ in 0..2 {
+        assert_eq!(source.to_cmyk_of_with_status(&dest, &inks, rel, true), Some((expected, true)));
+    }
+    assert!(source.to_cmyk_of_with_status(&dest, &inks[..3], rel, true).is_none());
 }
 
 #[test]

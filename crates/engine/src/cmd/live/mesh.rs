@@ -5,6 +5,7 @@ use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign};
 use vectorcraft_render::effects::stroke::is_closed;
 
+use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -42,7 +43,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         profile_warnings.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
-            let mut profile_warning = None;
+            let mut image_warnings = Vec::new();
             let m = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
@@ -52,8 +53,8 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // An embedded image: the points take the picture's colours there.
                 match image_mesh(d, im, n.extras().embedded_profile, (rows, cols), &mut last_image_samples) {
-                    Ok((mut m, warning)) => {
-                        profile_warning = warning;
+                    Ok((mut m, warnings)) => {
+                        image_warnings = warnings;
                         m.highlight(app, highlight);
                         Some(m)
                     }
@@ -130,7 +131,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
             mn.visible = n.visible;
             *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = mn;
             out.push(*id);
-            profile_warnings.extend(profile_warning);
+            profile_warnings.extend(image_warnings);
         }
         if out.is_empty() {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
@@ -151,6 +152,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !reasons.is_empty() {
         r["warning"] = json!(reasons.join("; "));
+        r["warningDetails"] = json!(reasons);
     }
     if !skipped.is_empty() {
         r["skipped"] = json!(skipped);
@@ -169,7 +171,7 @@ fn image_mesh(
     embedded_profile: bool,
     (rows, cols): (u32, u32),
     last_samples: &mut Option<PreparedImageMesh>,
-) -> std::result::Result<(GradientMesh, Option<&'static str>), &'static str> {
+) -> std::result::Result<(GradientMesh, Vec<&'static str>), &'static str> {
     if im.link.is_some() {
         return Err("a linked image can't become a gradient mesh: embed it first");
     }
@@ -193,14 +195,14 @@ fn image_mesh(
         embedded_profile,
         samples: image_mesh_samples(d, blob, embedded_profile, rows, cols),
     });
-    let (samples, warning) = prepared.samples.as_ref().map_err(|&why| why)?;
+    let (samples, warnings) = prepared.samples.as_ref().map_err(|&why| why)?;
     let cols_n = cols as usize + 1;
     let steps = |n: u32| (0..=n).map(|i| i as f64 / n as f64).collect::<Vec<_>>();
     let mesh = GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| samples[r * cols_n + c]);
-    Ok((mesh, *warning))
+    Ok((mesh, warnings.clone()))
 }
 
-type ImageMeshSamples = (Vec<(Color, f32)>, Option<&'static str>);
+type ImageMeshSamples = (Vec<(Color, f32)>, Vec<&'static str>);
 
 struct PreparedImageMesh {
     key: String,
@@ -224,35 +226,45 @@ fn image_mesh_samples(
     };
     if let Some(grid) = ink_grid {
         let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
-            let cms = super::super::colormgmt::doc_cms(d);
+            let cms = doc_cms(d);
             let same = cms.cmyk_icc_bytes().is_ok_and(|document| document.as_ref() == profile.as_slice());
             (!same && cms.with_cmyk_icc(&profile).is_ok())
                 .then_some("The mesh uses the document's CMYK profile. Keeping the image's inks may change how its colors look.")
         });
-        return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning));
+        return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
         let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
-        return Ok((grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(), recovered.then_some(RECOVERED)));
+        return Ok((
+            grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(),
+            recovered.then_some(RECOVERED).into_iter().collect(),
+        ));
     }
     let (grid, profile, model) = blob.grid_samples_with_profile(rows, cols).ok_or(UNREADABLE)?;
-    let cms = super::super::colormgmt::doc_cms(d);
+    let cms = doc_cms(d);
     let intent = cms.settings().intent;
     let source =
         profile.as_deref().filter(|_| !recovered).and_then(|bytes| IccProfile::from_bytes(None, bytes).ok()).filter(|source| source.kind == model);
     let mut fallback = profile.is_some() && source.is_none() && !recovered;
+    let mut bpc_skipped = false;
     let samples = grid
         .into_iter()
         .map(|(rgb, alpha)| {
             let profiled = source.as_ref().and_then(|source| {
                 let values = if model == ProfileKind::Gray { &rgb[..1] } else { &rgb[..] };
-                if let Some(inks) = cms.profile_to_cmyk(source, values, intent).filter(|inks| inks.iter().all(|v| v.is_finite())) {
-                    return Some(inks);
+                if let Some(separated) =
+                    cms.profile_to_cmyk_with_status(source, values, intent).filter(|(inks, _)| inks.iter().all(|v| v.is_finite()))
+                {
+                    return Some(separated);
                 }
                 fallback = true;
-                source.to_srgb_into(values, intent).filter(|rgb| rgb.iter().all(|v| v.is_finite())).map(|rgb| cms.assumed_srgb_to_cmyk(rgb, intent))
+                source
+                    .to_srgb_into(values, intent)
+                    .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+                    .map(|rgb| cms.assumed_srgb_to_cmyk_with_status(rgb, intent))
             });
-            let [c, m, y, k] = profiled.unwrap_or_else(|| cms.assumed_srgb_to_cmyk(rgb, intent));
+            let ([c, m, y, k], skipped) = profiled.unwrap_or_else(|| cms.assumed_srgb_to_cmyk_with_status(rgb, intent));
+            bpc_skipped |= skipped;
             (Color::cmyk(c, m, y, k), alpha)
         })
         .collect();
@@ -261,7 +273,7 @@ fn image_mesh_samples(
     } else {
         fallback.then_some("The image's color profile couldn't be used directly. Its colors were separated through sRGB.")
     };
-    Ok((samples, warning))
+    Ok((samples, warning.into_iter().chain(bpc_skipped.then_some(CMYK_BPC_WARNING)).collect()))
 }
 
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh
