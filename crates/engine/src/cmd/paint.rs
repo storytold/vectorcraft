@@ -373,7 +373,6 @@ impl Session {
             }
             if stroke { n.appearance.stroke_at(item).map(|s| s.opacity) } else { n.appearance.fill_at(item).map(|f| f.opacity) }
         };
-        let subjects = st.selection.subjects();
         // The command leaves out the art of a graph design in a series, which the graph draws again
         // from the design, and a series group stands for the paths directly in it
         // (graph::paint_targets).
@@ -383,7 +382,7 @@ impl Session {
         // else the topmost one of the painted leaves of the selected objects (a group's
         // contents; for a targeted layer, its editable art, ItemTarget::targets). A row of a
         // graph design's art selected first stands for nothing (item_target_at).
-        let first = subjects.first().filter(editable).and_then(|id| self.appearance_subject(*id));
+        let first = self.first_appearance_subject().filter(|node| !super::graph::is_design_art(&st.doc, node.id));
         let active = item.filter(|i| first.and_then(|n| n.appearance.items.get(*i)).is_some_and(|it| it.is_fill() == !stroke));
         if let Some(index) = active {
             // The objects whose own stacks the command edits (appearance_targets: a selected

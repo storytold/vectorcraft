@@ -31,7 +31,7 @@ use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
-use super::edit::{outermost, selected_roots};
+use super::edit::{outermost, selected_roots, selection_roots};
 use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
@@ -240,8 +240,22 @@ impl Session {
         Some(if st.selection.is_type_paths() { node } else { selected_appearance_owner(st, node) })
     }
 
-    pub(crate) fn first_appearance_subject(&self) -> Option<&Node> {
-        self.appearance_subject(*self.active()?.selection.subjects().first()?)
+    /// The distinct stacks listed by the Appearance panel, in selection order. A selected
+    /// descendant is omitted when its ancestor is also an edit target. Type paths keep their
+    /// own selected stacks.
+    pub fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
+        let st = self.active();
+        let subjects = st.map_or(&[][..], |st| st.selection.subjects());
+        let mut targets = st
+            .filter(|st| subjects.len() > 1 && !st.selection.is_type_paths())
+            .and_then(|st| appearance_owners(self, &selection_roots(st)).ok())
+            .map(|owners| owners.into_iter().collect::<HashSet<_>>());
+        subjects.iter().filter_map(|id| self.appearance_subject(*id)).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
+    }
+
+    /// The appearance owner whose stack supplies the panel's row indices.
+    pub fn first_appearance_subject(&self) -> Option<&Node> {
+        self.appearance_selection().next()
     }
 
     /// The active fill or stroke in the first subject's appearance owner or selected type path.
