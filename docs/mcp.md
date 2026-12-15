@@ -10463,6 +10463,9 @@ unit values instead of the physical save default. Pixel rulers write bare dimens
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
 
+SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
+An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
+
 ## SVG interactivity
 
 The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
