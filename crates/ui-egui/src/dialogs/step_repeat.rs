@@ -4,8 +4,8 @@
 //!
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
-//! empty for the selection itself), `cutLayer` (optional destination) and `cutStroke` (an optional
-//! solid swatch for cuts sent to that layer).
+//! empty for the selection itself), `spacing` (bounds or actual cut contour), `cutLayer` (optional
+//! destination) and `cutStroke` (an optional solid swatch for cuts sent to that layer).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -101,6 +101,14 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
         len("gapX", tl!("Horizontal Gap")),
         len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
+        Param::new(
+            "spacing",
+            tl!("Measure Gaps Between"),
+            ParamKind::choice(
+                vec![("bounds".into(), Label::from(tl!("Bounds"))), ("contour".into(), Label::from(tl!("Cut Contours")))],
+                Some("bounds".into()),
+            ),
+        ),
         // Update the condition in the staged fields so it applies to later entries in the same request.
         Param::new("cutLayer", tl!("Cut Layer"), ParamKind::text("")).on_change(|fields| {
             fields.set("__hasCutLayer", FieldValue::Bool(cut_layer(fields).is_some()));
@@ -132,6 +140,7 @@ pub fn fields() -> DialogFields {
         ("margin", FieldValue::Number(0.0)),
         ("fill", FieldValue::Bool(false)),
         ("cutId", FieldValue::Text(String::new())),
+        ("spacing", FieldValue::Text("bounds".into())),
         ("cutLayer", FieldValue::Text(String::new())),
         ("__hasCutLayer", FieldValue::Bool(false)),
         ("cutStroke", FieldValue::Text(String::new())),
@@ -154,6 +163,9 @@ fn params(f: &DialogFields) -> Value {
     p.insert("rotate".into(), json!(f.text("rotate").unwrap_or("none")));
     if let Some(id) = f.text("cutId").and_then(|t| t.parse::<u64>().ok()) {
         p.insert("cutId".into(), json!(id));
+    }
+    if f.text("spacing") == Some("contour") {
+        p.insert("spacing".into(), json!("contour"));
     }
     if let Some(layer) = cut_layer(f) {
         p.insert("cutLayer".into(), json!(layer));
@@ -232,6 +244,16 @@ mod tests {
         assert!(params(&f).get("cutId").is_none());
         f.set("cutId", FieldValue::Text("42".into()));
         assert_eq!(params(&f)["cutId"], json!(42));
+    }
+
+    #[test]
+    fn contour_spacing_is_sent_only_when_chosen() {
+        let mut f = fields();
+        assert!(params(&f).get("spacing").is_none());
+        f.set("spacing", FieldValue::Text("contour".into()));
+        assert_eq!(params(&f)["spacing"], json!("contour"));
+        f.set("spacing", FieldValue::Text("bounds".into()));
+        assert!(params(&f).get("spacing").is_none());
     }
 
     #[test]
