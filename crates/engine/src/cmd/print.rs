@@ -12,6 +12,7 @@ use vectorcraft_eps::{DataFormat, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJo
 use vectorcraft_pdf::{
     MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview, PrintSettings,
 };
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
@@ -226,6 +227,11 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    with_print_lobe_warning(|| preview_job(s, p))
+}
+
+/// Lay out the print job and collect its preview notes.
+fn preview_job(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "print.preview";
     let doc = &s.doc()?.doc;
     let postscript = to_postscript(C, p.get("format"), None)?;
@@ -256,7 +262,12 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 /// The print job counts backgrounds as artwork when finding blank pages or the bounds of all art.
 fn preview_printed_art(cmd: &str, doc: &Document, set: &PrintSettings, params: &Value, postscript: bool) -> Result<PrintPreview> {
     let filled = super::fileio::with_artboard_fills(doc, params, 0..doc.artboards.len()).map_err(|e| bad(cmd, e))?;
-    vectorcraft_pdf::preview_for_output(&filled, set, postscript).map_err(|e| pdf_error(cmd, e))
+    let (preview, fallback) = with_lobe_fallback(|| vectorcraft_pdf::preview_for_output(&filled, set, postscript));
+    let mut preview = preview.map_err(|e| pdf_error(cmd, e))?;
+    if fallback {
+        preview.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(preview)
 }
 
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
@@ -350,6 +361,24 @@ pub fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> R
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
+    with_print_lobe_warning(|| print_job(s, p))
+}
+
+/// Report a fallback during preparation or writing once, preserving a writer's existing warning.
+fn with_print_lobe_warning(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, fallback) = with_lobe_fallback(run);
+    let mut result = result?;
+    if fallback
+        && let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut)
+        && !warnings.iter().any(|w| w.as_str() == Some(STROKE_OUTLINE_LOBES))
+    {
+        warnings.push(json!(STROKE_OUTLINE_LOBES));
+    }
+    Ok(result)
+}
+
+/// Prepare the document and write the requested PDF or PostScript job.
+fn print_job(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
@@ -547,4 +576,28 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(setting_notes);
     vectorcraft_doc::cancel::check()?;
     write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
+}
+
+/// A fallback during preparation reaches the reply even if writing reports none, and is only listed once.
+#[cfg(test)]
+#[test]
+fn print_reports_a_lobe_fallback_during_preparation() {
+    use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
+
+    with_trim_inner_lobes(true, || {
+        for writer_fallback in [false, true] {
+            let reply = with_print_lobe_warning(|| {
+                note_lobe_fallback();
+                let (_, fallback) = with_lobe_fallback(|| {
+                    if writer_fallback {
+                        note_lobe_fallback();
+                    }
+                });
+                let warnings: Vec<_> = fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().collect();
+                Ok(json!({ "warnings": warnings }))
+            })
+            .unwrap();
+            assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
+        }
+    });
 }

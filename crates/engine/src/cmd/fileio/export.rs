@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use crate::DocState;
 
@@ -379,12 +380,17 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let p = with_black_output(s, C, &expanded)?;
     // The selection is written on one artboard of its own: every artboard, whatever `p` picks.
     check_linked_scripts(C, f.id, s.doc()?, &without_artboards(&p))?;
-    let (d, bounds) = selection_doc(s.doc()?, C, f.id == "txt")?;
+    let st = s.doc()?;
+    let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id == "txt"));
+    let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
     let (bytes, mut warnings) = encode_with_warnings(&d, f.id, &without_artboards(&p))?;
+    if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     for note in unused {
         if !warnings.contains(&note) {
             warnings.push(note);

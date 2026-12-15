@@ -230,12 +230,23 @@ pub fn draws_geometry(symbols: &SymbolBoxes, n: &Node) -> bool {
     Drawn::new(symbols).needs_drawn_art(n, false)
 }
 
-/// One measurement: which symbols need plain art, by name, and how many more instances can be
-/// measured by that art in the current object ([`MAX_INSTANCES`]).
+/// The checks cached for each symbol during a measurement.
+enum SymbolCheck {
+    /// Whether the placed art needs evaluation on its own.
+    Draws,
+    /// Whether live content has a stroked curve.
+    LiveCurves,
+    /// Whether an envelope can bend any stroked segment in its content.
+    LiveLines,
+}
+
+/// One measurement: cached checks for symbol art, and how many more instances can be measured
+/// by their art in the current object ([`MAX_INSTANCES`]).
 /// For [`drawn_art`], both 3D projection and stroke conversion are off.
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
-    draws: RefCell<HashMap<String, bool>>,
+    /// Results indexed by `SymbolCheck` for each symbol name.
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 3]>>,
     left: Cell<usize>,
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
@@ -244,12 +255,12 @@ struct Drawn<'s, 'd> {
 
 impl<'s, 'd> Drawn<'s, 'd> {
     fn new(symbols: &'s SymbolBoxes<'d>) -> Self {
-        Drawn { symbols, draws: RefCell::default(), left: Cell::new(MAX_INSTANCES), three_d: true, trim: stroke::trims_inner_lobes() }
+        Drawn { symbols, symbol_checks: RefCell::default(), left: Cell::new(MAX_INSTANCES), three_d: true, trim: stroke::trims_inner_lobes() }
     }
 
     /// Plain art for clicks and marquees ([`drawn_art`]), with 3D and strokes left in place.
     fn without_3d(symbols: &'s SymbolBoxes<'d>) -> Self {
-        Drawn { symbols, draws: RefCell::default(), left: Cell::new(MAX_INSTANCES), three_d: false, trim: false }
+        Drawn { symbols, symbol_checks: RefCell::default(), left: Cell::new(MAX_INSTANCES), three_d: false, trim: false }
     }
 
     /// Whether `n` has a 3D effect of its own that this measurement projects.
@@ -312,7 +323,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                             };
                             trimmable(c) || c.type_path_shape().as_ref().is_some_and(trimmable)
                         };
-                        reshapes(c) || (self.trim && (live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
+                        reshapes(c) || (self.trim && (self.live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
                     }
                 };
         });
@@ -321,19 +332,56 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// Whether the symbol named `name` needs plain art, worked out once for each name.
     fn symbol_draws(&self, name: &str) -> bool {
-        if let Some(d) = self.draws.borrow().get(name) {
-            return *d;
+        self.symbol_check(name, SymbolCheck::Draws, || {
+            (self.trim || self.symbols.has_effects(name)) && self.symbols.measure_art(name, |art| self.needs_drawn_art(art, true)).unwrap_or(false)
+        })
+    }
+
+    /// Cache each check once per symbol. Symbol art is read through `measure_art`, which rejects
+    /// cyclic and overly deep symbol references before the check can recurse into them.
+    fn symbol_check(&self, name: &str, check: SymbolCheck, measure: impl FnOnce() -> bool) -> bool {
+        let index = check as usize;
+        if let Some(result) = self.symbol_checks.borrow().get(name).and_then(|checks| checks[index]) {
+            return result;
         }
-        let d =
-            (self.trim || self.symbols.has_effects(name)) && self.symbols.measure_art(name, |art| self.needs_drawn_art(art, true)).unwrap_or(false);
-        self.draws.borrow_mut().insert(name.to_string(), d);
-        d
+        let result = measure();
+        self.symbol_checks.borrow_mut().entry(name.to_string()).or_default()[index] = Some(result);
+        result
+    }
+
+    /// Whether evaluating a live object could tighten a stroked curve or bend a stroked line.
+    fn live_strokes_can_trim(&self, n: &Node) -> bool {
+        let (children, bends_lines) = match &n.kind {
+            NodeKind::Envelope { content, .. } => (content.as_slice(), true),
+            NodeKind::Blend { children, .. } => (children.as_slice(), false),
+            NodeKind::Repeat(r) => (r.repeated(), false),
+            _ => return false,
+        };
+        children.iter().any(|child| self.live_content_has_stroke(child, bends_lines))
+    }
+
+    /// Whether live content has a trimmable stroke, including in nested symbol art.
+    fn live_content_has_stroke(&self, n: &Node, bends_lines: bool) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        n.try_walk(&mut |c| {
+            let stroked = c.appearance.items.iter().any(trimmable_stroke);
+            let symbol_stroked = || {
+                let NodeKind::SymbolInstance { symbol, .. } = &c.kind else { return false };
+                let check = if bends_lines { SymbolCheck::LiveLines } else { SymbolCheck::LiveCurves };
+                has_stroke_override(c)
+                    || self.symbol_check(symbol, check, || {
+                        self.symbols.measure_art(symbol, |art| self.live_content_has_stroke(art, bends_lines)).unwrap_or(false)
+                    })
+            };
+            if (stroked && (bends_lines || has_curve(c) || has_curved_container_stroke(c))) || symbol_stroked() { Break(()) } else { Continue(()) }
+        })
+        .is_break()
     }
 
     /// Whether the placed art needs checking, including stroke paint supplied by the instance.
     fn instance_draws(&self, n: &Node, symbol: &str) -> bool {
-        self.symbol_draws(symbol)
-            || (self.trim && n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none())))
+        self.symbol_draws(symbol) || (self.trim && has_stroke_override(n))
     }
 
     /// The plain art of `n` after geometry or 3D effects or stroke trimming, with a symbol instance's
@@ -386,7 +434,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             _ if reshapes(n) => reshape(Some(self.symbols.document()), n, None),
             NodeKind::Text(_) if self.trim => trimmed_type_path_art(n),
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if (self.trim && live_strokes_can_trim(n)) || inner() => {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if (self.trim && self.live_strokes_can_trim(n)) || inner() => {
                 Some(expanded_live_group(Some(self.symbols.document()), n))
             }
             _ => None,
@@ -452,24 +500,9 @@ fn has_curve(n: &Node) -> bool {
     }
 }
 
-/// Whether evaluating a live object could tighten a stroked curve or bend a stroked line.
-fn live_strokes_can_trim(n: &Node) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
-
-    let (children, bends_lines) = match &n.kind {
-        NodeKind::Envelope { content, .. } => (content.as_slice(), true),
-        NodeKind::Blend { children, .. } => (children.as_slice(), false),
-        NodeKind::Repeat(r) => (r.repeated(), false),
-        _ => return false,
-    };
-    children.iter().any(|child| {
-        child
-            .try_walk(&mut |c| {
-                let stroked = c.appearance.items.iter().any(trimmable_stroke);
-                if stroked && (bends_lines || has_curve(c) || has_curved_container_stroke(c)) { Break(()) } else { Continue(()) }
-            })
-            .is_break()
-    })
+/// Whether an instance supplies visible stroke paint to its symbol art.
+fn has_stroke_override(n: &Node) -> bool {
+    n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none()))
 }
 
 /// Whether a group's or layer's own stroke can trim a curve in its members.
@@ -607,6 +640,67 @@ fn path_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An envelope can bend a straight stroke inside nested symbol art enough to trim it.
+    #[test]
+    fn preview_bounds_trim_an_enveloped_symbol_stroke() {
+        use craft_geom::{BezPath, Point, Vec2};
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::live::EnvelopeKind;
+        use vectorcraft_doc::{LineCap, Symbol};
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+        let source = instance.geometric_bounds().unwrap();
+        let mut line = BezPath::new();
+        line.move_to((source.x0, source.y0));
+        line.line_to((source.x1, source.y0));
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        let line = Node::path(NodeId(2), PathData::from_bezpath(&line), appearance);
+        let nested = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(400.0, 300.0);
+        doc.symbols.push(Symbol { name: "Nested".into(), art: Arc::new(nested), dynamic: false });
+        doc.symbols.push(Symbol { name: "Line".into(), art: Arc::new(line), dynamic: false });
+        // The top mesh edge is a cubic approximation of a quarter circle of radius 30.
+        let r = 30.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let h = r * (4.0 / 3.0) * (std::f64::consts::PI / 8.0).tan();
+        let (start, end) = (Point::new(r, -r), Point::new(r, r));
+        let (across, down) = (Vec2::new(h, h), Vec2::new(10.0, 0.0));
+        let z = Vec2::ZERO;
+        let envelope = Node::new(
+            NodeId(4),
+            NodeKind::Envelope {
+                content: vec![Arc::new(instance)],
+                kind: Box::new(EnvelopeKind::Mesh {
+                    rows: 1,
+                    cols: 1,
+                    points: vec![start, end, start + down, end + down],
+                    handles: vec![
+                        [across, z, down / 3.0, z],
+                        [z, Vec2::new(h, -h), down / 3.0, z],
+                        [across, z, z, -down / 3.0],
+                        [z, Vec2::new(h, -h), z, -down / 3.0],
+                    ],
+                }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            },
+        );
+        let symbols = doc.symbol_boxes();
+        let (expanded, untrimmed, estimate) = stroke::with_trim_inner_lobes(false, || {
+            let expanded = expanded_live_group(Some(&doc), &envelope);
+            let untrimmed = visual_bounds(&symbols, &expanded).unwrap();
+            (expanded, untrimmed, visual_bounds(&symbols, &envelope))
+        });
+        stroke::with_trim_inner_lobes(true, || {
+            let trimmed = visual_bounds(&symbols, &expanded).unwrap();
+            assert!(trimmed.x0 > untrimmed.x0);
+            assert_ne!(Some(trimmed), estimate);
+            assert_eq!(visual_bounds(&symbols, &envelope), Some(trimmed));
+        });
+    }
 
     /// A trimmed type path contributes its outline alongside the text's own bounds.
     #[test]

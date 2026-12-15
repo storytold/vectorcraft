@@ -15,6 +15,7 @@ use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
@@ -1233,7 +1234,8 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     // a selection are written on a page of their own bounds, which Include Bleed doesn't grow.
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let crop = rows.iter().any(|r| r.format.id != "pdf");
-    let items = items(&doc, &o, selection, &selected, &naming.filename, crop, true)?;
+    let (items, crop_lobe_fallback) = with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true));
+    let items = items?;
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in &items {
             row.options_for(item.region, item.artboard)?;
@@ -1289,7 +1291,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, crop_lobe_fallback, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
             *slot = Some(export);
@@ -1320,6 +1322,8 @@ pub struct ScreenExport {
     items: Vec<Item>,
     /// The notes on options the files don't read ([`unused_option_notes`]).
     unused: Vec<String>,
+    /// Whether evaluating art for a crop kept a stroke's inner lobes.
+    crop_lobe_fallback: bool,
     /// The export folder and the name the request that prepared the export may see it by, when the
     /// folder came from the `exportPreset` and is outside that request's read roots: the reply and
     /// the errors of [`ScreenExport::write`] name it as [`export_for_screens`] does.
@@ -1387,7 +1391,7 @@ impl ScreenExport {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, ungrown, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, .. } = export;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
@@ -1405,6 +1409,9 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let mut notes: Vec<Note> = Vec::new();
     for text in unused {
         add_note(&mut notes, Note::setting(text));
+    }
+    if crop_lobe_fallback {
+        add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));
     }
     // The document a PDF row writes: with Include Bleed, the artboards as they are.
     let pdf_doc = ungrown.as_deref();
