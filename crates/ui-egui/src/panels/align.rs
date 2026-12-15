@@ -243,8 +243,16 @@ pub fn run_button(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> 
     }
     let to = align_to(app).param();
     let p = match b {
-        Button::Align(axis, v) => with_align_to(app, json!({axis: v})),
-        Button::AlignCenters => with_align_to(app, json!({"horizontal": "center", "vertical": "center"})),
+        Button::Align(axis, v) => {
+            let mut p = with_align_to(app, json!({axis: v}));
+            p["optical"] = json!(app.ui.align_optical);
+            p
+        }
+        Button::AlignCenters => {
+            let mut p = with_align_to(app, json!({"horizontal": "center", "vertical": "center"}));
+            p["optical"] = json!(app.ui.align_optical);
+            p
+        }
         Button::Distribute(axis, v) => {
             let mut p = json!({axis: v, "to": to});
             if let Some(g) = spacing_sent(app) {
@@ -254,9 +262,10 @@ pub fn run_button(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> 
         }
         Button::Spacing(axis) => {
             let mut p = json!({"axis": axis, "to": to});
-            if let Some(g) = spacing_sent(app) {
+            if let Some(g) = spacing_sent(app).or(app.ui.align_optical.then_some(app.ui.align_spacing)) {
                 p["spacing"] = json!(g);
             }
+            p["optical"] = json!(app.ui.align_optical);
             p
         }
     };
@@ -530,6 +539,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // around the both-axes button, and the vertical and horizontal halves of Distribute Objects.
     let align: Vec<_> = align_icons().collect();
     crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&align[..3], &align[3..4], &align[4..]]));
+    let optical_enabled = !on_artboards(app);
+    ui.add_enabled_ui(optical_enabled, |ui| {
+        ui.checkbox(&mut app.ui.align_optical, tl!("Optical Alignment")).on_hover_text(tl!(
+            "Uses supported filled outlines for centering and spacing; curves are measured within 0.001 pt. Unsupported styles are refused."
+        ));
+    });
     Divider::horizontal().show(ui);
     let distribute: Vec<_> = distribute_icons().collect();
     crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| button_groups(ui, &[&distribute[..3], &distribute[3..]]));
@@ -540,7 +555,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The Distribute Spacing value is sent while there is a key object or a key guide (#2143), or
     // for artboards while Align to Artboard is chosen.
     let spacing = app.ui.align_spacing;
-    let sent = spacing_sent(app).is_some();
+    let sent = spacing_sent(app).is_some() || app.ui.align_optical;
     // PLAN: assumed `crate::canvas::general_lengths(app) -> LengthUnits` (cv.B5b, canvas-w15).
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);

@@ -88,6 +88,113 @@ fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a
     Ok((choice(p, cmd, "horizontal", &["left", "center", "right"])?, choice(p, cmd, "vertical", &["top", "center", "bottom"])?))
 }
 
+fn optical_enabled(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("optical") {
+        None => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        _ => Err(bad(cmd, "`optical` must be a boolean")),
+    }
+}
+
+fn optical_items(d: &Document, ids: &[NodeId]) -> Result<Vec<(NodeId, effects::optical::Silhouette)>> {
+    ids.iter()
+        .map(|id| {
+            let node = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            effects::optical::silhouette(d, node)
+                .map(|s| (*id, s))
+                .map_err(|e| EngineError::Other(format!("optical alignment cannot measure the whole selection: {e:?}")))
+        })
+        .collect()
+}
+
+fn optical_center(items: &[(NodeId, effects::optical::Silhouette)]) -> Result<Point> {
+    let area: f64 = items.iter().map(|(_, s)| s.area).sum();
+    if !area.is_finite() || area <= 1e-12 {
+        return Err(EngineError::Other("optical alignment has no painted area".into()));
+    }
+    let (x, y) = items.iter().fold((0.0, 0.0), |(x, y), (_, s)| (x + s.area * s.centroid.x, y + s.area * s.centroid.y));
+    Ok(Point::new(x / area, y / area))
+}
+
+fn optical_bounds(items: &[(NodeId, effects::optical::Silhouette)]) -> Result<Rect> {
+    items
+        .iter()
+        .map(|(_, s)| s.bounds)
+        .reduce(|a, b| a.union(b))
+        .ok_or_else(|| EngineError::Other("optical alignment has no measurable objects".into()))
+}
+
+fn align_optical(s: &mut Session, p: &Value, ids: &[NodeId], h: Option<&str>, v: Option<&str>) -> Result<Value> {
+    if has_selected_points(s.doc()?) || !s.doc()?.selection.guides.is_empty() {
+        return Err(EngineError::Other("optical alignment requires whole filled objects without selected guides or anchors".into()));
+    }
+    let (items, reference, target_bounds) = {
+        let st = s.doc()?;
+        let items = optical_items(&st.doc, ids)?;
+        let selected_bounds = optical_bounds(&items)?;
+        let resolved_to = match align_to(s, p) {
+            Some("auto") => {
+                let selection = &st.selection;
+                if selection.has_key() {
+                    Some("key")
+                } else if selection.anchors.is_empty() && selection.len() == 1 {
+                    Some("artboard")
+                } else {
+                    Some("selection")
+                }
+            }
+            other => other,
+        };
+        let (reference, bounds) = match resolved_to {
+            Some("key") => {
+                let id = key_root(s, ids).ok_or_else(|| EngineError::Other("optical alignment requires a selected key object".into()))?;
+                let shape = items
+                    .iter()
+                    .find(|(item, _)| *item == id)
+                    .map(|(_, shape)| shape.clone())
+                    .or_else(|| effects::optical::silhouette(&st.doc, st.doc.node(id)?).ok())
+                    .ok_or_else(|| EngineError::Other("optical alignment cannot measure the key object".into()))?;
+                (shape.centroid, shape.bounds)
+            }
+            Some("artboard") => {
+                let mut reference_params = p.as_object().cloned().ok_or_else(|| bad("object.align", "expected an object of align parameters"))?;
+                reference_params.insert("to".into(), Value::String("artboard".into()));
+                let r = reference_rect(s, &Value::Object(reference_params), ids, measure(s, p, "object.align")?)?;
+                (r.center(), r)
+            }
+            Some("selection") | None | Some("auto") => (optical_center(&items)?, selected_bounds),
+            _ => return Err(bad("object.align", "unsupported optical reference")),
+        };
+        (items, reference, bounds)
+    };
+    let key = key_root(s, ids);
+    let key_target = match align_to(s, p) {
+        Some("key") => true,
+        Some("auto") => s.doc()?.selection.has_key(),
+        _ => false,
+    };
+    let moves: Vec<(NodeId, Vec2)> = items
+        .into_iter()
+        .filter(|(id, _)| Some(*id) != key || !key_target)
+        .map(|(id, shape)| {
+            let dx = match h {
+                Some("left") => target_bounds.x0 - shape.bounds.x0,
+                Some("center") => reference.x - shape.centroid.x,
+                Some("right") => target_bounds.x1 - shape.bounds.x1,
+                _ => 0.0,
+            };
+            let dy = match v {
+                Some("top") => target_bounds.y0 - shape.bounds.y0,
+                Some("center") => reference.y - shape.centroid.y,
+                Some("bottom") => target_bounds.y1 - shape.bounds.y1,
+                _ => 0.0,
+            };
+            (id, Vec2::new(dx, dy))
+        })
+        .collect();
+    apply_moves(s, "Optical Align", p, ids, &moves, &[])
+}
+
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
 /// when it is missing. Any other value is an error.
 fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
@@ -233,12 +340,16 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let m = measure(s, p, "object.align")?;
     let (h, v) = direction(p, "object.align")?;
     let to = choice(p, "object.align", "to", &["selection", "artboard", "key", "auto"])?;
-    check_switches(p, &["patterns"], "object.align")?;
+    let optical = optical_enabled(p, "object.align")?;
+    check_switches(p, &["patterns", "optical"], "object.align")?;
     check_numbers(p, &["artboard"], "object.align")?;
     if h.is_none() && v.is_none() {
         return Err(bad("object.align", "give horizontal or vertical"));
     }
     check_key_guide(s, p, "object.align")?;
+    if optical {
+        return align_optical(s, p, &ids, h, v);
+    }
     // Resolve only the explicit automatic target at this step, without changing the caller's
     // parameters or selection. The existing reference/anchor/guide paths receive a concrete target.
     let automatic_params = if to == Some("auto") {
@@ -695,7 +806,8 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
-    check_switches(p, &["patterns"], "object.distributeSpacing")?;
+    let optical = optical_enabled(p, "object.distributeSpacing")?;
+    check_switches(p, &["patterns", "optical"], "object.distributeSpacing")?;
     check_numbers(p, &["artboard"], "object.distributeSpacing")?;
     let ids = selected_roots(s)?;
     let horiz = choice(p, "object.distributeSpacing", "axis", &["horizontal", "vertical"])? != Some("vertical");
@@ -703,6 +815,9 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let board = distribute_to(s, p, &ids, m, "object.distributeSpacing")?;
     let spacing = spacing(p, "object.distributeSpacing")?;
     if has_selected_points(s.doc()?) {
+        if optical {
+            return Err(EngineError::Other("optical spacing requires whole objects without selected anchors".into()));
+        }
         let key = anchors_key(s, p, spacing, m, |r| if horiz { (r.x0, r.width()) } else { (r.y0, r.height()) })?;
         return distribute_anchors(s, "Distribute Spacing", horiz, spacing, key);
     }
@@ -712,6 +827,18 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected guides across the axis are spaced with the objects, as items with no size (#1597).
     let mut items = spaced_items(s, &ids, m, horiz)?;
     items.sort_by(|a, b| if horiz { a.1.x0.total_cmp(&b.1.x0) } else { a.1.y0.total_cmp(&b.1.y0) });
+    if optical {
+        if spacing.is_none_or(|gap| gap < 0.0) {
+            return Err(EngineError::Other("optical spacing requires a non-negative `spacing` value".into()));
+        }
+        if !s.doc()?.selection.guides.is_empty() {
+            return Err(EngineError::Other("optical spacing does not support selected guides".into()));
+        }
+        if s.doc()?.selection.key_guide.is_some() {
+            return Err(EngineError::Other("optical spacing does not support a key guide".into()));
+        }
+        return distribute_optical_spacing(s, p, &ids, horiz, spacing.unwrap_or_default());
+    }
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
     }
@@ -746,4 +873,64 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, &items)).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
     let deltas: Vec<(Spaced, f64)> = deltas.into_iter().map(|(it, d)| (it, d - fixed)).collect();
     apply_spaced(s, "Distribute Spacing", p, &ids, horiz, &deltas)
+}
+
+fn distribute_optical_spacing(s: &mut Session, p: &Value, ids: &[NodeId], horiz: bool, gap: f64) -> Result<Value> {
+    let mut items = {
+        let st = s.doc()?;
+        optical_items(&st.doc, ids)?
+    };
+    let along_start = |shape: &effects::optical::Silhouette| if horiz { shape.bounds.x0 } else { shape.bounds.y0 };
+    items.sort_by(|(a_id, a), (b_id, b)| along_start(a).total_cmp(&along_start(b)).then(a_id.cmp(b_id)));
+    if items.len() < 2 {
+        return Err(EngineError::Other("select two or more filled objects to optical-space".into()));
+    }
+    let key = key_root(s, ids);
+    let key_index = key.and_then(|id| items.iter().position(|(object, _)| *object == id));
+    let mut shifts = vec![0.0; items.len()];
+    if let Some(k) = key_index {
+        for i in (0..k).rev() {
+            let delta = effects::optical::clearance_shift(&items[i].1, &items[i + 1].1, horiz, gap)
+                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
+            shifts[i] = shifts[i + 1] - delta;
+            translate_silhouette(&mut items[i].1, horiz, -delta);
+        }
+        for i in (k + 1)..items.len() {
+            let delta = effects::optical::clearance_shift(&items[i - 1].1, &items[i].1, horiz, gap)
+                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
+            shifts[i] = shifts[i - 1] + delta;
+            translate_silhouette(&mut items[i].1, horiz, delta);
+        }
+    } else {
+        for i in 1..items.len() {
+            let delta = effects::optical::clearance_shift(&items[i - 1].1, &items[i].1, horiz, gap)
+                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
+            shifts[i] = shifts[i - 1] + delta;
+            translate_silhouette(&mut items[i].1, horiz, delta);
+        }
+    }
+    let moves: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, _))| {
+            let delta = shifts[i];
+            (delta.abs() > 1e-9).then_some((*id, if horiz { Vec2::new(delta, 0.0) } else { Vec2::new(0.0, delta) }))
+        })
+        .collect();
+    apply_moves(s, "Optical Spacing", p, ids, &moves, &[])
+}
+
+fn translate_silhouette(shape: &mut effects::optical::Silhouette, horiz: bool, delta: f64) {
+    for contour in &mut shape.contours {
+        for point in contour {
+            if horiz { point.x += delta } else { point.y += delta }
+        }
+    }
+    shape.centroid =
+        if horiz { Point::new(shape.centroid.x + delta, shape.centroid.y) } else { Point::new(shape.centroid.x, shape.centroid.y + delta) };
+    shape.bounds = if horiz {
+        Rect::new(shape.bounds.x0 + delta, shape.bounds.y0, shape.bounds.x1 + delta, shape.bounds.y1)
+    } else {
+        Rect::new(shape.bounds.x0, shape.bounds.y0 + delta, shape.bounds.x1, shape.bounds.y1 + delta)
+    };
 }

@@ -45,6 +45,7 @@ mod lighting;
 mod lighting_presets;
 mod live;
 mod marks;
+pub mod optical;
 pub mod pixel;
 mod placement;
 pub mod preview;
