@@ -309,6 +309,12 @@ impl Language {
         }
     }
 
+    /// A coordinate rounded to the language's device step, in millimeters.
+    fn round_coordinate_mm(self, mm: f64) -> f64 {
+        let per_mm = self.units_per_mm();
+        (mm * per_mm).round() / per_mm
+    }
+
     /// Whether the program sets the tool's speed.
     pub fn sets_speed(self) -> bool {
         matches!(self, Self::Hpgl | Self::Gpgl | Self::Silhouette(_))
@@ -486,11 +492,16 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     };
     let mut warnings = design.warnings;
     let (paths, partly) = if options.overcut_mm > 0.0 {
+        let (ox, oy) = options.print_and_cut.map_or((0.0, 0.0), |p| p.marks.origin_mm());
+        let round_x = |x| options.language.round_coordinate_mm(x) + ox;
         order::order_fitting(placed.paths, start, |path| {
             let cut = craft_plotter::overcut_path(path, options.overcut_mm);
-            let (ox, oy) = options.print_and_cut.map_or((0.0, 0.0), |p| p.marks.origin_mm());
-            craft_plotter::find_bbox(&[cut])
-                .is_none_or(|(y0, x0, y1, x1)| check_cut_bounds(&[x0 - ox, y0 - oy, x1 - ox, y1 - oy], options, &limits).is_ok())
+            craft_plotter::find_bbox(&[cut]).is_none_or(|(y0, x0, y1, x1)| {
+                let bounds = [x0 - ox, y0 - oy, x1 - ox, y1 - oy];
+                // Across the media, rounding each path uses the same origin as the whole cut.
+                // Along the feed, some languages round from the bottom of the full job.
+                check_cut_bounds(&bounds, options, &limits).is_ok() && check_media(&[round_x(bounds[0]), y0, round_x(bounds[2]), y1], &limits).is_ok()
+            })
         })
     } else {
         order(placed.paths, start)
@@ -781,7 +792,7 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// A print-and-cut plan's coordinates are rounded from the marks' origin, then placed on the page.
 pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
-    let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let q = |mm| plan.language.round_coordinate_mm(mm);
     let (right, down) = match plan.language {
         Language::Hpgl | Language::Dmpl | Language::Camm(_) => (0.0, 0.0),
         Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
