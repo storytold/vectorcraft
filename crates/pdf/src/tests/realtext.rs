@@ -1308,6 +1308,12 @@ fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     let tight = fill_under_stroke(vec![tight], 48.0, 1.0, 1.0);
     let written = ops(&tight);
     assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping lines stay outlines with invisible text");
+    // So does a glyph that holds another's later part well clear of its edges: a square over the
+    // dot of an exclamation mark, under its stem.
+    let mark = TextRun { style: CharStyle { kerning: Some(-300.0), ..unpainted("!", 100.0).style }, ..unpainted("!", 100.0) };
+    let square = TextRun { style: CharStyle { baseline_shift: -11.55, ..unpainted("\u{25A0}", 50.0).style }, ..unpainted("\u{25A0}", 50.0) };
+    let written = ops(&fill_under_stroke(vec![mark, square], 100.0, 1.0, 1.0));
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "a glyph inside another stays outlines with invisible text");
 }
 
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is

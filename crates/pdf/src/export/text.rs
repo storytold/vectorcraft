@@ -609,10 +609,10 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
 }
 
 /// Whether two glyphs of `layout` come within `reach` of each other (one's stroke would reach the
-/// other's fill), or one lies inside the other. Filled and stroked text paints glyph by glyph, so
-/// a later glyph's fill would cover an earlier one's stroke, which the style paints over every
-/// fill. Their outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs it says
-/// they do.
+/// other's fill), or a contour of one lies inside the other. Filled and stroked text paints glyph
+/// by glyph, so a later glyph's fill would cover an earlier one's stroke, which the style paints
+/// over every fill. Their outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs
+/// it says they do.
 fn glyphs_overlap(layout: &TextLayout, reach: f64) -> bool {
     let tolerance = (reach / 4.0).max(1e-3);
     let glyphs: Vec<(Rect, Vec<kurbo::Line>, &BezPath)> = layout
@@ -639,8 +639,9 @@ fn glyphs_overlap(layout: &TextLayout, reach: f64) -> bool {
             if rb.y0 > ra.y1 || ra.y0 > rb.y1 {
                 continue;
             }
-            let inside = |p: &BezPath, s: &[kurbo::Line]| s.first().is_some_and(|l| p.winding(l.p0) != 0);
-            if inside(pb, sa) || inside(pa, sb) || sa.iter().any(|x| sb.iter().any(|y| distance(x, y) <= reach + tolerance)) {
+            // A point of each contour: one wholly inside the other glyph has no edge near its edges.
+            let inside = |p: &BezPath, q: &BezPath| q.elements().iter().any(|el| matches!(el, kurbo::PathEl::MoveTo(at) if p.winding(*at) != 0));
+            if inside(pb, pa) || inside(pa, pb) || sa.iter().any(|x| sb.iter().any(|y| distance(x, y) <= reach + tolerance)) {
                 return true;
             }
         }
