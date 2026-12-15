@@ -1062,16 +1062,17 @@ fn finishing_a_new_pen_path_keeps_its_explicit_target() {
 
 #[test]
 fn finishing_a_new_pen_path_keeps_explicit_anchor_and_segment_picks() {
-    for segments in [false, true] {
+    for (command, mut pick) in [
+        ("select.anchors", json!({"anchors": [[0, 0]]})),
+        ("select.anchors", json!({"anchors": [[0, 0], [0, 1]]})),
+        ("select.segments", json!({"segments": [[0, 0]]})),
+    ] {
         let (mut s, _) = seeded(false);
         s.select_tool("pen", view()).unwrap();
         pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
         let path = newest(&s);
-        if segments {
-            s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]]})).unwrap();
-        } else {
-            s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
-        }
+        pick["id"] = json!(path.0);
+        s.execute(command, &pick).unwrap();
         let selection = s.doc().unwrap().selection.clone();
         assert_eq!(selection.objects, [path]);
 

@@ -33,7 +33,7 @@
 
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_doc::{AnchorRef, NodeId, NodeKind, Selection};
 
 use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
@@ -207,6 +207,11 @@ fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(
     Some((si, ai))
 }
 
+/// Appending selects the last anchor. Creating the path selects it whole.
+fn appended_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<AnchorRef> {
+    last_anchor(cx, id, subpath).filter(|&(_, ai)| ai > 0)
+}
+
 /// Alt held over a handle end, an anchor or a segment of a selected path (or of one inside a
 /// selected group or compound path, whose anchors show too): the Anchor Point tool's gesture,
 /// within its tolerance.
@@ -359,7 +364,8 @@ impl Tool for PenTool {
                         let end = if at_first { "first" } else { "last" };
                         let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end]});
                         params["subpaths"] = json!([si, other_si]);
-                        let reselect = self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id));
+                        let reselect =
+                            self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id, appended_anchor(cx, id, Some(si))));
                         return std::iter::once(Action::Exec("path.join".into(), params)).chain(reselect).collect();
                     }
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
@@ -488,7 +494,7 @@ impl Tool for PenTool {
                     // Closing finishes the path.
                     if let (Some(before), Some(id), Some(selection)) = (self.before.take(), place.path, selection.as_ref()) {
                         let at_press = ToolContext { selection, ..*cx };
-                        out.extend(crate::reselect_after_drawing(&at_press, before, id));
+                        out.extend(crate::reselect_after_drawing(&at_press, before, id, appended_anchor(cx, id, place.subpath)));
                     }
                 }
                 out
@@ -535,6 +541,7 @@ impl Tool for PenTool {
             (None, true) => active_path(cx).map(|a| a.0).filter(|&id| self.is_new_path(cx, id)),
             (path, _) => path,
         };
+        let subpath = self.subpath;
         let closing_selection = self.closing_selection.take();
         self.stop();
         self.snap.clear();
@@ -553,7 +560,7 @@ impl Tool for PenTool {
                 Some(Action::Reselect(Box::new(before)))
             } else {
                 let at_press = ToolContext { selection: closing_selection.as_ref().unwrap_or(cx.selection), ..*cx };
-                path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id))
+                path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id, appended_anchor(cx, id, subpath)))
             }
         });
         if let Some(reselect) = reselect {

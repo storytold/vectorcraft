@@ -526,7 +526,7 @@ impl TypeTool {
         // Type the tool made, now finished or discarded, leaves the selection from before it with
         // the preference off.
         if let (Some(before), Some(id)) = (before, self.editing) {
-            out.extend(crate::reselect_after_drawing(cx, before, id));
+            out.extend(crate::reselect_after_drawing(cx, before, id, None));
         }
         self.editing = None;
         self.story.clear();

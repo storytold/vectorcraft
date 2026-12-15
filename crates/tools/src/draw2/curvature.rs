@@ -628,7 +628,7 @@ impl CurvatureTool {
         let cx = &ToolContext { selection: restored.as_ref().unwrap_or(cx.selection), ..*cx };
         let drawn = self.active(cx);
         let before = self.before.take();
-        before.zip(drawn).and_then(|(before, id)| crate::reselect_after_drawing(cx, before, id))
+        before.zip(drawn).and_then(|(before, id)| crate::reselect_after_drawing(cx, before, id, None))
     }
 
     /// The path the next click goes on (left out of the snap targets, its anchors still pulling)
