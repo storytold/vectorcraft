@@ -15,6 +15,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes
 use vectorcraft_render::effects;
 
 mod bridges;
+mod contour;
 
 const CMD: &str = "object.stepAndRepeat";
 const DEFAULT_CUT_STROKE_WIDTH: f64 = 1.0;
@@ -39,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers and containers with active geometry-changing effects; the opened cuts lose their fills; without cutStroke, a fallback stroke is added if no local or inherited stroke supplies paint for export; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; painted patterns, freeform gradients and rasterized gradients whose alpha may round to zero alone trigger a fallback stroke; vector gradients with transparent stops must be checked on each cut when they supply the only candidate paint; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), spacing?: bounds|contour (bounds by default; contour measures nonnegative gaps between the actual sides of one closed cutId or one selected path, to 0.001 pt on curves; a contour that needs more than 2,000 edges is refused; artwork and bleed do not affect pitch, and a cut contour inside an envelope must be expanded first), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers and containers with active geometry-changing effects; the opened cuts lose their fills; without cutStroke, a fallback stroke is added if no local or inherited stroke supplies paint for export; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; painted patterns, freeform gradients and rasterized gradients whose alpha may round to zero alone trigger a fallback stroke; vector gradients with transparent stops must be checked on each cut when they supply the only candidate paint; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -511,15 +512,49 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         Alternate::Rows => Vec2::new(0.0, turn.y),
         Alternate::None => Vec2::ZERO,
     };
-    let (gx, gy) = if aligned {
-        let pitch = |v: f64| {
-            let rounded = whole(v).max(1.0);
-            if rounded < v - EPS { rounded + 1.0 } else { rounded }
-        };
-        (pitch(w + gx + clearance.x) - w, pitch(h + gy + clearance.y) - h)
-    } else {
-        (gx, gy)
+    let pitch = |v: f64| {
+        if !aligned {
+            return v;
+        }
+        let rounded = whole(v).max(1.0);
+        if rounded < v - EPS { rounded + 1.0 } else { rounded }
     };
+    let (gx, gy) = match super::given(p, "spacing") {
+        None => (gx, gy),
+        Some(mode) if mode == "bounds" => (gx, gy),
+        Some(mode) if mode == "contour" => {
+            if gx < 0.0 || gy < 0.0 {
+                return Err(bad(CMD, "contour gaps must be 0 or more"));
+            }
+            let no_contour = || bad(CMD, "choose one closed cut contour to measure");
+            let cut = cut.or_else(|| (roots.len() == 1).then(|| roots[0])).ok_or_else(no_contour)?;
+            if vectorcraft_doc::live::envelope_of(d, cut).is_some() {
+                return Err(bad(CMD, "expand the envelope before measuring contour spacing"));
+            }
+            let path = d.node(cut).and_then(Node::path_data).ok_or_else(no_contour)?;
+            let outline = contour::Contour::new(path, b.center()).map_err(|why| bad(CMD, why))?;
+            let same = [(false, false), (true, true)];
+            let turned = [(false, true), (true, false)];
+            let x = if alt == Alternate::Columns { turned } else { same };
+            let y = if alt == Alternate::Rows { turned } else { same };
+            // A whole-point turn can move the turned copy by `turn`. Reserve that distance before computing the gap.
+            let (dx, dy) = (gx + turn.hypot(), gy + turn.hypot());
+            // Two or more cells apart, the separating axis' bounding boxes already guarantee the gap.
+            let raw_y = y.into_iter().map(|pair| outline.pitch(true, pair, 0.0, dy)).fold((h + dy) / 2.0, f64::max);
+            let py = pitch(raw_y + clearance.y);
+            let mut px = x.into_iter().map(|pair| outline.pitch(false, pair, 0.0, dx)).fold((w + dx) / 2.0, f64::max);
+            if fill || (rows > 1 && cols > 1) {
+                let diagonal = if alt == Alternate::None { same } else { turned };
+                let diagonal_gap = dx.min(dy);
+                for pair in diagonal {
+                    px = px.max(outline.pitch(false, pair, py, diagonal_gap)).max(outline.pitch(false, pair, -py, diagonal_gap));
+                }
+            }
+            (px - w, raw_y - h)
+        }
+        _ => return Err(bad(CMD, "`spacing` must be `bounds` or `contour`")),
+    };
+    let (gx, gy) = if aligned { (pitch(w + gx + clearance.x) - w, pitch(h + gy + clearance.y) - h) } else { (gx, gy) };
     let origin = anchor.map_or(Vec2::ZERO, |(sh, m)| {
         let raw = Vec2::new(sh.x0 + m - b.x0, sh.y0 + m - b.y0);
         let mut origin = Vec2::new(whole(raw.x), whole(raw.y));

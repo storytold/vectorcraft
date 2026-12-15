@@ -2439,6 +2439,181 @@ fn cut_layer_copy_budget_counts_masks_and_rolls_back_extraction() {
 }
 
 #[test]
+fn alternating_tapered_contours_nest_with_the_requested_clearance() {
+    use craft_geom::kurbo::{ParamCurve as _, ParamCurveNearest as _};
+    use craft_geom::{PathData, Point, SubPath};
+
+    let (mut s, cut) = setup();
+    let contour =
+        PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 100.0), Point::new(20.0, 100.0)], true));
+    s.edit("Tapered cut fixture", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+        *path = contour;
+        *live = None;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(CMD, &json!({"rows": 2, "columns": 3, "gap": 36, "cutId": cut, "spacing": "contour", "rotate": "columns"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let cuts: Vec<_> =
+        r["ids"].as_array().unwrap().iter().map(|id| doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().to_bezpath()).collect();
+    let distance = |i: usize, j: usize| {
+        let mut near = f64::INFINITY;
+        for a in cuts[i].segments() {
+            for b in cuts[j].segments() {
+                for point in [a.start(), a.end()] {
+                    near = near.min(b.nearest(point, 1e-8).distance_sq);
+                }
+                for point in [b.start(), b.end()] {
+                    near = near.min(a.nearest(point, 1e-8).distance_sq);
+                }
+            }
+        }
+        near.sqrt()
+    };
+    assert!((distance(0, 1) - 36.0).abs() < 1e-6, "the measured contour clearance is {}", distance(0, 1));
+    assert!((distance(1, 2) - 36.0).abs() < 1e-6, "the other half-turn pair also keeps exactly 36 points");
+    assert!((distance(0, 3) - 36.0).abs() < 1e-6, "the next row keeps the vertical clearance");
+    assert!(distance(1, 3) >= 36.0 - 1e-6, "diagonal neighbors keep the clearance");
+    let box_of = |index: usize| bounds(&s, r["ids"][index].as_u64().unwrap());
+    assert!(box_of(1).0 - box_of(0).0 < 116.0, "the tapered contours nest closer than their boxes");
+}
+
+#[test]
+fn contour_spacing_rejects_an_enveloped_path_before_copying_but_allows_groups() {
+    let (mut s, cut) = setup();
+    let art = s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let params = json!({"spacing": "contour", "cutId": cut, "columns": 2, "gap": 15});
+    assert_eq!(s.execute(CMD, &params).unwrap()["count"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap();
+    for (index, y) in [(1, 0), (3, 30)] {
+        s.execute("object.envelope.setMeshPoint", &json!({"id": envelope, "index": index, "x": 100, "y": y})).unwrap();
+    }
+    let (left, _, right, _) = bounds(&s, envelope);
+    assert!(right - left > 65.0, "the deformed contour is wider than the undeformed pitch");
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_steps(&s);
+    let err = s.execute(CMD, &params).unwrap_err();
+    assert!(err.to_string().contains("expand the envelope before measuring contour spacing"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), undo);
+}
+
+#[test]
+fn contour_spacing_requires_a_closed_path_and_nonnegative_gaps() {
+    let (mut s, cut) = setup();
+    let before = s.doc().unwrap().doc.clone();
+    for (params, reason) in [
+        (json!({"spacing": "unknown"}), "`spacing` must be `bounds` or `contour`"),
+        (json!({"spacing": "contour", "gapX": -1.0}), "contour gaps must be 0 or more"),
+    ] {
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains(reason));
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+
+    s.edit("Open cut fixture", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+        path.subpaths[0].closed = false;
+        *live = None;
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute(CMD, &json!({"spacing": "contour", "columns": 2})).unwrap_err();
+    assert!(err.to_string().contains("choose one closed cut contour to measure"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.execute(CMD, &json!({"spacing": "bounds", "columns": 2})).unwrap()["count"], 2);
+}
+
+#[test]
+fn contour_spacing_accepts_long_flat_cubics() {
+    use craft_geom::PathData;
+    use craft_geom::kurbo::BezPath;
+
+    for rise in [0.0, 0.0005] {
+        let (mut s, cut) = setup();
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.curve_to((0.0, rise), (0.0, rise), (1500.0, 0.0));
+        outline.line_to((1500.0, 30.0));
+        outline.curve_to((1500.0, 30.0 - rise), (1500.0, 30.0 - rise), (0.0, 30.0));
+        outline.close_path();
+        s.edit("Flat cubic cut fixture", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+            *path = PathData::from_bezpath(&outline);
+            *live = None;
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute(CMD, &json!({"spacing": "contour", "columns": 2, "gap": 15})).unwrap();
+        let ids = r["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        let first = bounds(&s, ids[0].as_u64().unwrap());
+        let second = bounds(&s, ids[1].as_u64().unwrap());
+        assert!((15.0..15.01).contains(&(second.0 - first.2)));
+    }
+}
+
+fn assert_ellipse_contour_clearance(width: f64, height: f64, anchors: usize) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": width, "height": height, "anchors": anchors})).unwrap();
+
+    let r = s.execute(CMD, &json!({"spacing": "contour", "columns": 2, "gap": 15})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let first = bounds(&s, ids[0].as_u64().unwrap());
+    let second = bounds(&s, ids[1].as_u64().unwrap());
+    assert!((15.0..15.01).contains(&(second.0 - first.2)));
+}
+
+#[test]
+fn contour_spacing_accepts_circles_with_the_requested_clearance() {
+    for diameter in [600.0, 1400.0] {
+        assert_ellipse_contour_clearance(diameter, diameter, 4);
+    }
+}
+
+#[test]
+fn contour_spacing_accepts_an_ellipse_near_the_edge_budget() {
+    assert_ellipse_contour_clearance(1810.0, 1130.0, 4);
+}
+
+#[test]
+fn contour_spacing_accepts_an_elongated_ellipse_with_the_requested_clearance() {
+    assert_ellipse_contour_clearance(5000.0, 500.0, 4);
+}
+
+#[test]
+fn contour_spacing_accepts_a_thin_two_anchor_ellipse_with_the_requested_clearance() {
+    assert_ellipse_contour_clearance(10.0, 0.0012, 2);
+}
+
+#[test]
+fn contour_spacing_rejects_a_large_ellipse_before_copying() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let size = vectorcraft_doc::MAX_COORD / 4.0;
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": size, "height": size, "anchors": 3})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_steps(&s);
+    let err = s.execute(CMD, &json!({"spacing": "contour", "columns": 2})).unwrap_err();
+    assert!(err.to_string().contains("the cut contour is too complex"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), undo);
+}
+
+#[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();
     assert!(s.execute(CMD, &json!({"rows": 0})).is_err());
