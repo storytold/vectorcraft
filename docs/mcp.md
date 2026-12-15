@@ -11695,6 +11695,10 @@ cut layer. For placed linear and radial gradients with Classic interpolation tha
 the center check can account for transparent stops. The command checks stroke geometry for gradients that
 may be rasterized because raster sampling can paint across a transparent point. The command checks
 vector gradients with transparent stops on each retained contour when they supply the only candidate paint.
+SVG export writes opacity with three decimals and stop offsets with four. A stroke row whose opacity rounds
+to zero, or a gradient whose stop opacities all round to zero, supplies no cut paint. A gap center counts as clear only
+when it is clear both in the document and with the offsets and opacities SVG writes. The command refuses a
+cut that is hidden or fully transparent, or whose final containers are, after grouping or on the cut layer.
 If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
 to zero, the command adds a fallback stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot establish coverage.
 Stroke coverage that is too complex to check is refused. Global Edit must be off.

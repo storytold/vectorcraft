@@ -6,7 +6,7 @@ use std::hash::Hash;
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2};
-use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
 };
@@ -58,14 +58,31 @@ impl<'a> CutPaint<'a> {
                     Self::Absent
                 }
             }
-            Paint::Gradient(g) if !path_gradient => {
+            // SVG writes the slices across a stroke as linear gradients with these stops, so the
+            // stroke paints each retained cut when any stop keeps an exported opacity.
+            Paint::Gradient(g) if path_gradient => {
+                if g.gradient.stops.is_empty() || exported_stops(&g.gradient).iter().any(|&(_, opacity)| opacity > 0.0) {
+                    Self::Present
+                } else {
+                    Self::Absent
+                }
+            }
+            Paint::Gradient(g) => {
+                let exported = exported_stops(&g.gradient);
                 if g.gradient.kind == GradientKind::Freeform {
                     Self::Unverified
                 } else if g.draws_as_pixels(false) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond) {
                     // SVG can rasterize these even with Classic interpolation. Every sample
                     // must round to nonzero RGBA8 alpha for coverage to be independent of the grid.
-                    if g.gradient.stops.iter().all(|stop| stop.opacity > 0.5 / 255.0) { Self::Present } else { Self::Unverified }
-                } else if gradient_has_transparency(g) {
+                    let opaque = |opacity: f64| opacity > 0.5 / 255.0;
+                    if g.gradient.stops.iter().all(|stop| opaque(f64::from(stop.opacity)) && opaque(exported_opacity(stop.opacity))) {
+                        Self::Present
+                    } else {
+                        Self::Unverified
+                    }
+                } else if exported.iter().all(|&(_, opacity)| opacity <= 0.0) {
+                    Self::Absent
+                } else if gradient_has_transparency(g) || exported.iter().any(|&(_, opacity)| opacity <= 0.0) {
                     Self::Gradient { paint: g, follows_cut }
                 } else {
                     Self::Present
@@ -83,6 +100,42 @@ fn gradient_has_transparency(g: &GradientPaint) -> bool {
         return points.points.iter().any(|point| point.opacity <= 0.0);
     }
     g.gradient.stops.iter().any(|stop| stop.opacity <= 0.0)
+}
+
+/// The opacity that SVG export writes, which keeps three decimals.
+pub(super) fn exported_opacity(opacity: f32) -> f64 {
+    svg_number(f64::from(opacity), 3)
+}
+
+fn svg_number(value: f64, decimals: u8) -> f64 {
+    vectorcraft_svg::fmt_num(value, decimals).parse().unwrap_or(0.0)
+}
+
+/// The stops that SVG export writes: midpoints expanded, offsets kept to four decimals and
+/// made nondecreasing as SVG reads them, and opacities kept to three decimals.
+fn exported_stops(g: &Gradient) -> Vec<(f64, f64)> {
+    let mut previous = 0.0_f64;
+    g.expanded()
+        .map(|(offset, _, opacity, _)| {
+            let offset = svg_number(f64::from(offset), 4).clamp(0.0, 1.0).max(previous);
+            previous = offset;
+            (offset, exported_opacity(opacity))
+        })
+        .collect()
+}
+
+/// The opacity of exported stops at gradient parameter `t`, interpolated linearly as SVG does.
+fn exported_opacity_at_param(stops: &[(f64, f64)], t: f64) -> Option<f64> {
+    let (&(first_offset, first), &(last_offset, last)) = (stops.first()?, stops.last()?);
+    if t <= first_offset {
+        return Some(first);
+    }
+    if t >= last_offset {
+        return Some(last);
+    }
+    let next = stops.partition_point(|&(offset, _)| offset <= t);
+    let (&(start, from), &(end, to)) = (stops.get(next.checked_sub(1)?)?, stops.get(next)?);
+    Some(if end > start { from + (to - from) * (t - start) / (end - start) } else { to })
 }
 
 fn drawn_fills<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a Paint> {
@@ -117,7 +170,12 @@ pub(super) fn collect_stroke_ends<'a>(
     for stroke in strokes {
         let path_gradient = stroke.path_gradient().is_some();
         let center = (paint_follows_cut && !path_gradient).then(|| center_gradient(&stroke.paint)).flatten();
-        let paint = CutPaint::new(doc, &stroke.paint, path_gradient, paint_follows_cut);
+        // The row still draws on the canvas, but SVG writes an opacity that rounds to zero.
+        let paint = if exported_opacity(stroke.opacity) > 0.0 {
+            CutPaint::new(doc, &stroke.paint, path_gradient, paint_follows_cut)
+        } else {
+            CutPaint::Absent
+        };
         let end = stroke_end(stroke, center, paint)?;
         if end.left > 0.0 || end.right > 0.0 {
             ends.push(end);
@@ -136,41 +194,47 @@ pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placemen
     if ends.iter().any(|end| matches!(end.cut_paint, CutPaint::Present)) {
         return Ok(());
     }
-    let mut fixed = Vec::new();
+    let (mut moving, mut fixed) = (Vec::new(), Vec::new());
+    for end in ends {
+        if let CutPaint::Gradient { paint, follows_cut } = end.cut_paint {
+            if follows_cut { moving.push(paint) } else { fixed.push(paint) }
+        }
+    }
     let mut checks = PaintChecks(MAX_PAINT_CHECKS);
     let path = open.to_bezpath();
-    let mut paints = |g: &GradientPaint, place: Affine| -> Result<bool, &'static str> {
-        for seg in path.segments() {
-            for t in [0.25, 0.5, 0.75] {
-                checks.spend(g.gradient.stops.len().max(1))?;
-                if gradient_opacity_at(g, place * seg.eval(t)).is_some_and(|opacity| opacity > 0.0) {
-                    return Ok(true);
+    let spans: Vec<_> = subpaths(&path).into_iter().map(|(range, _)| BezPath::from_vec(path.elements()[range].to_vec())).collect();
+    // A sample must keep opacity on the canvas and in SVG, whose stops are rounded.
+    let mut paints = |gradients: &[&GradientPaint], span: &BezPath, place: Affine| -> Result<bool, &'static str> {
+        for g in gradients {
+            for seg in span.segments() {
+                for t in [0.25, 0.5, 0.75] {
+                    checks.spend(g.gradient.stops.len().max(1))?;
+                    let point = place * seg.eval(t);
+                    if gradient_opacity_at(g, point).is_some_and(|opacity| opacity > 0.0)
+                        && exported_gradient_opacity_at(g, point).is_some_and(|opacity| opacity > 0.0)
+                    {
+                        return Ok(true);
+                    }
                 }
             }
         }
         Ok(false)
     };
-    for end in ends {
-        if let CutPaint::Gradient { paint, follows_cut } = end.cut_paint {
-            if follows_cut {
-                if paints(paint, Affine::IDENTITY)? {
-                    return Ok(());
-                }
-            } else {
-                fixed.push(paint);
-            }
+    // Paint that follows the cut lies the same way on every copy, so check it once per span.
+    let mut unpainted = Vec::new();
+    for span in &spans {
+        if !paints(&moving, span, Affine::IDENTITY)? {
+            unpainted.push(span);
         }
     }
+    if unpainted.is_empty() {
+        return Ok(());
+    }
     for place in placements {
-        let mut visible = false;
-        for gradient in &fixed {
-            if paints(gradient, place)? {
-                visible = true;
-                break;
+        for span in &unpainted {
+            if !paints(&fixed, span, place)? {
+                return Err("cannot verify paint on every retained cut");
             }
-        }
-        if !visible {
-            return Err("cannot verify paint on every retained cut");
         }
     }
     Ok(())
@@ -501,11 +565,24 @@ impl CenterPaint<'_> {
     }
 }
 
+/// The center counts as clear only when the canvas and SVG export, with its rounded stop
+/// offsets and opacities, both leave it clear.
 fn gradient_paints_center(g: &GradientPaint, center: Point) -> bool {
     gradient_opacity_at(g, center).is_none_or(|opacity| opacity != 0.0)
+        || exported_gradient_opacity_at(g, center).is_none_or(|opacity| opacity != 0.0)
 }
 
 fn gradient_opacity_at(g: &GradientPaint, point: Point) -> Option<f32> {
+    let t = gradient_param(g, point)?;
+    Some(g.gradient.sample_with(t, |a, _, _| *a).1)
+}
+
+fn exported_gradient_opacity_at(g: &GradientPaint, point: Point) -> Option<f64> {
+    let t = gradient_param(g, point)?;
+    exported_opacity_at_param(&exported_stops(&g.gradient), f64::from(t))
+}
+
+fn gradient_param(g: &GradientPaint, point: Point) -> Option<f32> {
     let geom = g.geom?;
     let kind = g.gradient.kind;
     let period = geom.length() / f64::from(g.gradient.painted_spread().1);
@@ -518,7 +595,7 @@ fn gradient_opacity_at(g: &GradientPaint, point: Point) -> Option<f32> {
         return None;
     }
     let t = g.gradient.spread_param(geom.param_at(kind, point)) as f32;
-    t.is_finite().then(|| g.gradient.sample_with(t, |a, _, _| *a).1)
+    t.is_finite().then_some(t)
 }
 
 struct GapCenters {

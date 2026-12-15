@@ -1539,6 +1539,178 @@ fn cut_bridges_refuse_unverified_gradient_cut_paint() {
 }
 
 #[test]
+fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+
+    for (stops, accepted) in [(vec![(0.0, 1.0), (0.08, 1.0), (0.1, 0.0), (1.0, 0.0)], false), (vec![(0.0, 1.0), (0.9, 1.0), (1.0, 0.0)], true)] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let mut gradient = GradientPaint::new(Gradient {
+            stops: stops.into_iter().map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).collect(),
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Stroke the cut with a gradient that clears toward the right", |doc, _| {
+            doc.node_mut(cut).unwrap().appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), 1.0))];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut.0, "bridges": {"count": 4, "width": 2.25}}));
+        if accepted {
+            result.unwrap();
+            let node = s.doc().unwrap().doc.node(cut).unwrap();
+            assert_eq!(node.path_data().unwrap().subpaths.len(), 4);
+            assert_eq!(node.appearance.stroke_paint(), paint, "the gradient paints every span, so no fallback stroke is added");
+        } else {
+            let err = result.expect_err("a span on the right side is clear along its whole length");
+            assert!(err.to_string().contains("cannot verify paint"), "{err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::StrokeGradientMode;
+
+    let faint = |opacity: f32| {
+        let mut gradient = GradientPaint::new(Gradient {
+            stops: [0.0, 1.0].map(|offset| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).to_vec(),
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        Paint::Gradient(Box::new(gradient))
+    };
+    let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    let across = |opacity| StrokeLayer { gradient_mode: StrokeGradientMode::Across, ..StrokeLayer::new(faint(opacity), 1.0) };
+    // SVG keeps three decimals of opacity, so 0.00001 is written as 0 and 0.01 stays visible.
+    let cases = [
+        ("solid row", StrokeLayer { opacity: 0.00001, ..solid.clone() }, true),
+        ("solid row", StrokeLayer { opacity: 0.01, ..solid }, false),
+        ("gradient stops", StrokeLayer::new(faint(0.00001), 1.0), true),
+        ("gradient stops", StrokeLayer::new(faint(0.01), 1.0), false),
+        ("stops across", across(0.00001), true),
+        ("stops across", across(0.01), false),
+    ];
+    for (case, stroke, fallback) in cases {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Stroke the cut with faint paint", |doc, _| {
+            doc.node_mut(cut).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke.clone())];
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"cutId": cut.0, "bridges": {"count": 4, "width": 2.25}})).unwrap();
+        let node = s.doc().unwrap().doc.node(cut).unwrap();
+        let strokes: Vec<_> = node
+            .appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                AppearanceItem::Stroke(stroke) => Some(stroke),
+                AppearanceItem::Fill(_) => None,
+            })
+            .collect();
+        if fallback {
+            let [kept, added] = strokes.as_slice() else { panic!("{case}: expected the faint stroke and a fallback, got {strokes:?}") };
+            assert_eq!(*kept, &stroke, "{case}");
+            assert_eq!(added.paint, Paint::solid(Color::BLACK), "{case}");
+            assert_eq!(added.opacity, 1.0, "{case}");
+        } else {
+            assert_eq!(strokes, [&stroke], "{case}: the stroke stays visible in SVG, so no fallback is added");
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_check_the_gap_center_with_the_offsets_svg_writes() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::LineCap;
+
+    // The top bridge's center lies at 0.50004 along the gradient. SVG writes the offsets with four
+    // decimals: 0.500049 and 0.500149 become 0.5 and 0.5001, which leaves 40% opacity there, while
+    // 0.50006 and 0.5001 both become 0.5001 and leave it clear.
+    for (clear_until, opaque_from, accepted) in [(0.500049, 0.500149, false), (0.50006, 0.5001, true)] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let mut gradient = GradientPaint::new(Gradient {
+            stops: [(0.0, 0.0), (clear_until, 0.0), (opaque_from, 1.0), (1.0, 1.0)]
+                .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                .to_vec(),
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(-12476.0, 0.0, 12524.0, 1.0));
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Set the cut contour and its gradient stroke", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V1H0Z").unwrap());
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { cap: LineCap::Butt, ..StrokeLayer::new(paint.clone(), 3.0) })];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut.0, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
+        if accepted {
+            result.unwrap();
+            let [span] = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths.as_slice() else { panic!("expected one span") };
+            assert!(!span.closed);
+        } else {
+            let err = result.expect_err("SVG paints the retained bottom stroke at the gap center");
+            assert!(err.to_string().contains("covers the center"), "{err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_a_cut_that_its_final_container_hides() {
+    // A container on the cut's source side does not count once extraction moves the cut out of it.
+    for (owner, opacity, cut_layer, accepted) in [
+        ("layer", 0.0, true, false),
+        ("layer", 0.0004, true, false),
+        ("layer", 0.5, true, true),
+        ("cut", 0.0004, true, false),
+        ("cut", 0.5, false, true),
+        ("group", 0.0, false, false),
+        ("group", 0.0, true, true),
+    ] {
+        let (mut s, cut) = setup();
+        s.edit("Set the opacity of the cut or a container", |doc, sel| {
+            let layer = doc.add_layer(Some("Die Cut"));
+            let target = match owner {
+                "layer" => layer,
+                "group" => {
+                    let group = group_nodes(doc, &[NodeId(cut)])?;
+                    sel.set([group]);
+                    group
+                }
+                _ => NodeId(cut),
+            };
+            doc.node_mut(target).unwrap().opacity = opacity;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut params = json!({"cutId": cut, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        if cut_layer {
+            params["cutLayer"] = json!("Die Cut");
+        }
+        let result = s.execute(CMD, &params);
+        if accepted {
+            assert_eq!(result.unwrap()["ids"].as_array().unwrap().len(), 2, "{owner} at {opacity}");
+        } else {
+            let err = result.expect_err("the exported cut would be invisible");
+            assert!(err.to_string().contains("not fully transparent"), "{owner} at {opacity}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
 fn cut_bridges_fall_back_when_a_pattern_misses_its_cut() {
     use vectorcraft_doc::{FillLayer, PatternDef};
 
