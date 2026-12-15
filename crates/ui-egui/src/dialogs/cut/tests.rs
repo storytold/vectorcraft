@@ -518,6 +518,7 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
         assert_eq!(failed["sent"], 0);
         let warning = partial_text(&failed);
         if cancel_during_open {
+            assert_eq!(failed["message"], "sending was canceled");
             assert_eq!(warning, None, "no program bytes were written: {failed}");
         } else {
             assert!(warning.is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
@@ -1053,6 +1054,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+    assert!(!app.ui.status.contains("may still cut"), "{}", app.ui.status);
 }
 
 #[test]
