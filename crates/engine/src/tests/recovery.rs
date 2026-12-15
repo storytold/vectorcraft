@@ -395,6 +395,7 @@ fn canceled_restore_returns_the_copy_already_opened() {
     s.recovery.set_store(Arc::new(CancelOnRead { inner: store, entry: format!("{second}.vectorcraft"), token: token.clone() }));
     let result = scope(&token, None, || s.execute("file.recovery.restore", &json!({}))).unwrap();
     assert!(token.is_cancelled());
+    assert_eq!(result["cancelled"], true);
     assert_eq!(s.documents().len(), 1);
     assert_eq!(result["restored"].as_array().unwrap().len(), 1);
     assert_eq!(result["restored"][0]["file"], s.doc().unwrap().recovery.as_ref().unwrap().file.as_str());
@@ -403,7 +404,9 @@ fn canceled_restore_returns_the_copy_already_opened() {
     let listed = s.execute("file.recovery.list", &json!({})).unwrap();
     let pending = listed["copies"].as_array().unwrap().iter().find(|row| row["file"] == second).unwrap();
     assert_eq!(pending["open"], false);
-    assert_eq!(restored(s.execute("file.recovery.restore", &json!({"file": second})).unwrap()), 1);
+    let result = s.execute("file.recovery.restore", &json!({"file": second})).unwrap();
+    assert!(result.get("cancelled").is_none());
+    assert_eq!(restored(result), 1);
     assert_eq!(s.documents().len(), 2);
 }
 

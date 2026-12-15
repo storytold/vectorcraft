@@ -2026,9 +2026,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
     let mut image_reads = ImageReads::new();
     for g in groups(d, None) {
-        // Stop probing on cancellation because the caller discards the result.
+        // The caller discards the result on cancellation.
         if vectorcraft_doc::cancel::is_cancelled() {
-            break;
+            return out;
         }
         let row = rows(std::iter::once(&g), base.doc);
         let shows_preview = match g.document {

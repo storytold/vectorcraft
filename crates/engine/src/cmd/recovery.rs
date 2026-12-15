@@ -1624,7 +1624,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let store = need_store(s, C)?;
     let one = str_param(p, "file").is_some();
     let (mut restored, mut failed) = (vec![], vec![]);
-    'areas: for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
+    for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
         for f in files {
             match restore_one(s, &store, &f) {
                 Ok(r) => restored.push(r),
@@ -1633,7 +1633,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
                     if restored.is_empty() {
                         return Err(EngineError::Cancelled);
                     }
-                    break 'areas;
+                    return Ok(json!({ "restored": restored, "failed": failed, "cancelled": true }));
                 }
                 Err(e) if one => return Err(e),
                 // A damaged copy doesn't hold the others back.
@@ -1685,7 +1685,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Recovered Documents",
             [],
             None,
-            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command)}; under automation read roots, path is null when the original file is outside them. The copy moves to this app's area and stays until the document is saved or closed",
+            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command)}; under automation read roots, path is null when the original file is outside them. The result includes cancelled: true only when Cancel stops the batch after at least one copy opens. The copy moves to this app's area and stays until the document is saved or closed",
             has_store,
             restore
         ),
