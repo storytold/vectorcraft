@@ -801,6 +801,7 @@ fn begin_gesture_preview(app: &mut VectorcraftApp) -> Result<(), String> {
         it.dialog = true;
         it.dialog_preview = false;
         it.keep_on_switch = true;
+        it.field_preview = true;
     }
     Ok(())
 }

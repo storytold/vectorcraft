@@ -2144,10 +2144,10 @@ impl Session {
         r
     }
 
-    /// Whether the open interaction is a panel field's preview ([`crate::Interaction::keep_on_switch`]) that no tool
+    /// Whether the open interaction is a panel field's preview ([`crate::Interaction::field_preview`]) that no tool
     /// drag joined.
     pub(crate) fn field_preview_open(&self) -> bool {
-        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.keep_on_switch && !it.tool && !it.tool_joined)
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.field_preview && !it.tool && !it.tool_joined)
     }
 
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]

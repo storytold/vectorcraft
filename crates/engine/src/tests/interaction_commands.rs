@@ -119,7 +119,8 @@ fn escape_after_a_command_during_a_drag_keeps_the_command() {
 }
 
 /// A command run while a panel field previews as a dialog does is a step of its own: the field's preview shows again on
-/// top of it at once, without counting as another caller's preview, and a dialog's preview waits for its next pass.
+/// top of it at once, without counting as another caller's preview, and a dialog's preview waits for its next pass. A
+/// dialog's preview that a panel's live drag joined (which keeps it on a document switch) is still a dialog's preview.
 #[test]
 fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
     for field in [true, false] {
@@ -129,8 +130,10 @@ fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
         s.begin_interaction("Move").unwrap();
         let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
         it.dialog = true;
-        it.keep_on_switch = field;
+        it.keep_on_switch = true;
+        it.field_preview = field;
         s.preview("object.move", &json!({"ids": [target.0], "dx": 5, "dy": 0})).unwrap();
+        assert_eq!(s.field_preview_open(), field, "field {field}: only a field's gesture is a field preview");
         let count = s.preview_count();
         s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
         assert!(!visible(&s, other), "field {field}: the command hides the object");
@@ -206,6 +209,7 @@ fn a_panel_fields_text_interaction_ends_when_its_frame_reflows() {
         let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
         it.dialog = true;
         it.keep_on_switch = true;
+        it.field_preview = true;
         s.preview(cmd, &params).unwrap();
         assert!(has_preview_style(&s, b), "{cmd}: the second frame shows the preview");
         s.execute("text.reshapeArea", &json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
@@ -238,6 +242,7 @@ fn a_panel_fields_paragraph_interaction_ends_when_the_next_frame_changes() {
     let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
     it.dialog = true;
     it.keep_on_switch = true;
+    it.field_preview = true;
     s.preview("text.setFormat", &json!({"ids": [a], "start": 1, "end": 2, "leftIndent": 30})).unwrap();
     assert_eq!(frame(&s, b).1, 30.0);
 
@@ -262,6 +267,7 @@ fn a_panel_fields_text_interaction_ends_when_its_frame_is_deleted_or_locked() {
         let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
         it.dialog = true;
         it.keep_on_switch = true;
+        it.field_preview = true;
         s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
         assert_eq!(size(&s), 24.0);
         let result = s.execute(command, &json!({"ids": [id]})).unwrap();
@@ -290,6 +296,7 @@ fn typing_during_a_panel_fields_preview_keeps_the_preview_first() {
         let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
         it.dialog = true;
         it.keep_on_switch = true;
+        it.field_preview = true;
         s.preview("text.setRangeStyle", &json!({"id": id, "size": 20})).unwrap();
         s.tool_text("!", view()).unwrap();
         s.keep_typing().unwrap();
@@ -318,6 +325,7 @@ fn a_tool_key_during_a_panel_fields_preview_keeps_the_preview_first() {
     let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
     it.dialog = true;
     it.keep_on_switch = true;
+    it.field_preview = true;
     s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
 
     s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap();
@@ -346,6 +354,7 @@ fn selecting_symbol_instances_during_a_panel_fields_preview_ends_the_type_edit()
     let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
     it.dialog = true;
     it.keep_on_switch = true;
+    it.field_preview = true;
     s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
     assert_eq!(s.tool_options()["editing"], json!(id));
 

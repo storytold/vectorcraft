@@ -808,7 +808,7 @@ impl Session {
             }
             return;
         }
-        let field = it.dialog && it.keep_on_switch;
+        let field = it.dialog && it.field_preview;
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
         if renumbered(&it.selection, &it.doc, &st.doc)
@@ -829,7 +829,7 @@ impl Session {
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
-        // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::keep_on_switch`])
+        // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::field_preview`])
         // waits for another value before it previews on its own, so this code replays its shown preview.
         if it.dialog {
             if st.selection != *it.selection {
@@ -981,6 +981,7 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            field_preview: false,
             gradient_marks,
             shown_stop: None,
         });

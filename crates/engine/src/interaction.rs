@@ -93,6 +93,10 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// A Character or Paragraph panel field's gesture on the Type tool's text began it: a command from outside it runs as
+    /// its own undo step and the field's preview is applied again on that command's result, and typing or a key for the
+    /// active tool keeps the preview first as its own undo step.
+    pub field_preview: bool,
     /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
     /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
