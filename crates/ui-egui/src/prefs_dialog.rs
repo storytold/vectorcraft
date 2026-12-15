@@ -20,6 +20,7 @@ use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 
+mod controls;
 mod descriptions;
 mod model;
 mod placement;
@@ -46,6 +47,11 @@ const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os
 pub struct PrefsWindow {
     state: PreferencesState,
     draft: SettingsDraft,
+    /// The automatic thread count read on open and when Automatic Render Threads is turned off.
+    automatic_threads: i64,
+    /// The Render Threads value before Automatic Render Threads was turned off, when the row was unedited; `None` once
+    /// the row is set or read again.
+    render_threads_before_toggle: Option<i64>,
     /// The draft as it was when the window opened or last applied: Apply is enabled while the draft differs.
     opened: SettingsDraft,
     /// Each row's value as the window last read it from the preferences, the document or the UI state. For a group
@@ -129,6 +135,9 @@ impl PrefsWindow {
         self.draft.set(key, value);
         self.source.set(key, value);
         self.touched.remove(key);
+        if key == "renderThreads" {
+            self.render_threads_before_toggle = None;
+        }
     }
 
     fn explicitly_edited(&self, key: &str) -> bool {
@@ -158,6 +167,9 @@ impl PrefsWindow {
     fn set_row(&mut self, key: &str, value: &Value) {
         self.draft.set(key, value);
         self.touched.insert(key.to_string());
+        if key == "renderThreads" {
+            self.render_threads_before_toggle = None;
+        }
     }
 
     /// Reads the draft's text and choice values again, after any write to the draft.
@@ -268,6 +280,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         opened: draft.clone(),
         source,
         draft,
+        automatic_threads: controls::automatic_threads(),
+        render_threads_before_toggle: None,
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),

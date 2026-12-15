@@ -157,12 +157,12 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
     p!("showExternalScriptWarning", "General", "Options", "Show External Script Warning", bool),
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
-    p!("antiAliasedArtwork", "General", "Options", "Anti-aliased Artwork", bool),
+    p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
-    p!("showHomeScreen", "General", "Options", "Show The Home Screen When No Documents Are Open", bool),
+    p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
-    p!("doubleClickToIsolate", "General", "Options", "Double Click To Isolate", bool),
+    p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
     p!("scaleStrokes", "General", "Options", "Scale Strokes & Effects", bool),
@@ -190,44 +190,44 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
-    p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Command Click to Select Objects Behind", bool),
+    p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
     p!(
         "keepDrawingToolDuringSelectionHold",
         "Selection & Anchor Display",
         "Selection",
-        "Switch Selection Tools keeps the drawing tool during a Cmd/Ctrl hold",
+        "Switch Selection Tools Keeps the Drawing Tool During a Cmd/Ctrl Hold",
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
-    p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Size", int(1, 7)),
+    p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
-        "Handles",
+        "Handle Style",
         choice(&[("solid", "Solid"), ("hollow", "Hollow"), ("large", "Large")])
     ),
     p!(
         "highlightAnchorsOnHover",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
-        "Highlight anchors on mouse over",
+        "Highlight Anchors on Mouse Over",
         bool
     ),
     p!(
         "showHandlesMultipleAnchors",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
-        "Show handles when multiple anchors are selected",
+        "Show Handles When Multiple Anchors Are Selected",
         bool
     ),
     p!(
         "hideCornerWidgetAbove",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
-        "Hide Corner Widget for angles greater than",
+        "Hide Corner Widget for Angles Greater Than",
         num(0.0, 180.0, "°")
     ),
     p!("penRubberBand", "Selection & Anchor Display", "Enable Rubber Band for", "Pen Tool", bool),
@@ -242,8 +242,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("fontNamesInEnglish", "Type", "Options", "Show Font Names in English", bool),
     p!("autoSizeAreaType", "Type", "Options", "Auto Size New Area Type", bool),
     p!("keepPointTypeInPlace", "Type", "Options", "Keep Point Type in Place When Changing Alignment", bool),
-    p!("fontPreview", "Type", "Options", "Enable in-menu font previews", bool),
-    p!("fontSamplesOnWhite", "Type", "Options", "Show samples on white", bool),
+    p!("fontPreview", "Type", "Options", "Enable In-Menu Font Previews", bool),
+    p!("fontSamplesOnWhite", "Type", "Options", "Show Samples on White", bool),
     p!("fontPreviewSize", "Type", "Options", "Font Preview Size", choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])),
     p!("recentFontsCount", "Type", "Options", "Number of Recent Fonts", int(1, 15)),
     p!("missingGlyphProtection", "Type", "Options", "Enable Missing Glyph Protection", bool),
@@ -261,18 +261,18 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
-    p!("guideColor", "Guides & Grid", "Guides", "Color", color),
-    p!("guideStyle", "Guides & Grid", "Guides", "Style", choice(LINE_STYLE)),
+    p!("guideColor", "Guides & Grid", "Guides", "Guide Color", color),
+    p!("guideStyle", "Guides & Grid", "Guides", "Guide Style", choice(LINE_STYLE)),
     p!("lockGuidesByDefault", "Guides & Grid", "Guides", "Lock Guides by Default", bool),
     p!("cmdRulerDragArtboardGuides", "Guides & Grid", "Guides", "Artboard Guides with Cmd/Ctrl + Ruler Drag", bool),
-    p!("gridColor", "Guides & Grid", "Grid", "Color", color),
-    p!("gridStyle", "Guides & Grid", "Grid", "Style", choice(LINE_STYLE)),
-    p!("gridlineEvery", "Guides & Grid", "Grid", "Gridline every", len(1.0, 16383.0, General)),
+    p!("gridColor", "Guides & Grid", "Grid", "Grid Color", color),
+    p!("gridStyle", "Guides & Grid", "Grid", "Grid Style", choice(LINE_STYLE)),
+    p!("gridlineEvery", "Guides & Grid", "Grid", "Gridline Every", len(1.0, 16383.0, General)),
     p!("gridSubdivisions", "Guides & Grid", "Grid", "Subdivisions", int(1, 1000)),
-    p!("gridsInBack", "Guides & Grid", "Grid", "Grids In Back", bool),
-    p!("showPixelGrid", "Guides & Grid", "Grid", "Show Pixel Grid (Above 600% Zoom)", bool),
+    p!("gridsInBack", "Guides & Grid", "Grid", "Grids in Back", bool),
+    p!("showPixelGrid", "Guides & Grid", "Grid", "Show Pixel Grid Above 600% Zoom", bool),
     // Smart Guides
-    p!("smartGuideColor", "Smart Guides", "Display Options", "Color", color),
+    p!("smartGuideColor", "Smart Guides", "Display Options", "Smart Guide Color", color),
     p!("alignmentGuides", "Smart Guides", "Display Options", "Alignment Guides", bool),
     p!("objectHighlighting", "Smart Guides", "Display Options", "Object Highlighting", bool),
     p!("transformToolsGuides", "Smart Guides", "Display Options", "Transform Tools", bool),
@@ -281,7 +281,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "constructionAngles",
         "Smart Guides",
         "Display Options",
-        "Angles",
+        "Construction Guide Angles",
         choice(&[
             ("90° & 45° Angles", "90° & 45° Angles"),
             ("30° Angles", "30° Angles"),
@@ -302,7 +302,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
     // Slices
     p!("showSliceNumbers", "Slices", "", "Show Slice Numbers", bool),
-    p!("sliceLineColor", "Slices", "", "Line Color", color),
+    p!("sliceLineColor", "Slices", "", "Slice Line Color", color),
     // Hyphenation
     p!(
         "hyphenationLanguage",
@@ -352,7 +352,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("sd", "Sindhi")
         ])
     ),
-    p!("hyphenationExceptions", "Hyphenation", "", "Exceptions (comma separated)", text),
+    p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
@@ -400,7 +400,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
-    p!("regularWidthTabTitles", "User Interface", "", "Regular-width Tab Titles", bool),
+    p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
@@ -421,23 +421,24 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Read by the desktop app at startup: the window presents without vsync, capped at 240 fps (#6013).
     p!("lowLatencyDrawing", "Performance", "GPU Performance", "Low-Latency Drawing", bool),
     p!("historyStates", "Performance", "", "History States", int(5, 1000)),
-    p!("realTimeDrawing", "Performance", "", "Real-time Drawing and Editing", bool),
-    p!("renderThreads", "Performance", "", "Render Threads (-1 = Automatic)", int(-1, 64)),
+    p!("realTimeDrawing", "Performance", "", "Real-Time Drawing and Editing", bool),
+    // -1: automatic (the Preferences window's Automatic Render Threads box); 0: no worker threads.
+    p!("renderThreads", "Performance", "", "Render Threads", int(-1, 64)),
     p!("linuxDisplayServer", "Performance", "", "Linux Display Server", choice(LINUX_DISPLAY_SERVERS)),
     p!("monitorProfileDisplay", "Performance", "", "Use Monitor Profile for Canvas", bool),
     // File Handling
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
-    p!("autosaveInterval", "File Handling", "Data Recovery", "Every (minutes)", int(1, 60)),
-    p!("recoveryFolder", "File Handling", "Data Recovery", "Folder", text),
-    p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn off Data Recovery for complex documents", bool),
+    p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
+    p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
+    p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn Off Data Recovery for Complex Documents", bool),
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
-    p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use fonts embedded in imported PDFs", bool),
-    p!("svgImportStandardSizing", "File Handling", "Files", "Use standard sizing when opening SVG files", bool),
-    p!("smoothBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images", bool),
-    p!("antiAliasedBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images in Pixel Preview", bool),
+    p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use Fonts Embedded in Imported PDFs", bool),
+    p!("svgImportStandardSizing", "File Handling", "Files", "Use Standard Sizing When Opening SVG Files", bool),
+    p!("smoothBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-Aliased Images", bool),
+    p!("antiAliasedBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-Aliased Images in Pixel Preview", bool),
     p!(
         "updateLinks",
         "File Handling",
@@ -445,23 +446,23 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Update Links",
         choice(&[("automatically", "Automatically"), ("manually", "Manually"), ("askWhenModified", "Ask When Modified")])
     ),
-    p!("pdfTextAs", "File Handling", "Files", "PDF Text", choice(&[("text", "Editable"), ("outlines", "Outlines")])),
+    p!("pdfTextAs", "File Handling", "Files", "Import PDF Text As", choice(&[("text", "Editable"), ("outlines", "Outlines")])),
     // Clipboard Handling
     p!("copyAsSvg", "Clipboard Handling", "On Copy", "Include SVG Code", bool),
-    p!("copyAsPdf", "Clipboard Handling", "On Copy", "PDF", bool),
-    p!("copyAicb", "Clipboard Handling", "On Copy", "Legacy vector clipboard (no transparency)", bool),
+    p!("copyAsPdf", "Clipboard Handling", "On Copy", "Include PDF", bool),
+    p!("copyAicb", "Clipboard Handling", "On Copy", "Legacy Vector Clipboard (No Transparency)", bool),
     p!(
         "aicbMode",
         "Clipboard Handling",
         "On Copy",
-        "Legacy vector clipboard",
+        "Legacy Vector Clipboard",
         choice(&[("preservePaths", "Preserve Paths"), ("preserveAppearance", "Preserve Appearance and Overprints")])
     ),
     p!(
         "pasteTextFormatting",
         "Clipboard Handling",
         "On Paste",
-        "When pasting text",
+        "When Pasting Text",
         choice(&[("keep", "Keep Formatting"), ("plain", "Keep Plain Text")])
     ),
     // Appearance of Black
@@ -471,7 +472,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("touchWorkspace", "Devices", "", "Enable Touch Workspace", bool),
     p!("touchGestures", "Devices", "", "Enable Touch Gestures", bool),
     // Graphic Styles panel menu
-    p!("overrideCharColor", "Type", "Graphic Styles", "Override Character Color", bool),
+    p!("overrideCharColor", "Type", "Graphic Styles", "Graphic Styles Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
     p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
@@ -1047,7 +1048,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-width Tab Titles on a
+/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-Width Tab Titles on a
 /// build that does not embed the condensed tab-title face (`face_embedded` false), whose tab titles already draw in the
 /// label's semibold face.
 fn tab_title_warning(key: &str, face_embedded: bool) -> Option<&'static str> {

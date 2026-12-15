@@ -238,7 +238,7 @@ impl State {
         self.locked = false;
         self.page_count = opened.page_count();
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
-        // apart: the PDF Text preference does not apply to it, so a choice the preference started
+        // apart: the Import PDF Text As preference does not apply to it, so a choice the preference started
         // goes back to Editable.
         if self.pdf && fileio::carries_copy(&opened) {
             self.pdf = false;
@@ -623,7 +623,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         return false;
     }
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok()) } else { CropTo::default() };
-    // The PDF Text preference is for PDFs that carry neither an editor's copy of their art nor a
+    // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
     // or are placed without the dialog. An encrypted file is told apart once it is unlocked
     // ([`State::unlock`]).
