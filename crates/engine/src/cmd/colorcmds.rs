@@ -275,7 +275,9 @@ impl Scope {
 /// solid colours and gradient stops of fills, strokes and text runs, gradient-mesh points, the
 /// pixels of embedded images without a colorize paint and the art of patterns used as fills or
 /// strokes. A recoloured image becomes a new image and a recoloured pattern a new pattern swatch
-/// ("Dots 2"); the originals stay as they are for other objects. Colours that change lose their
+/// ("Dots 2"); the originals stay as they are for other objects. A CMYK image gives `f` its inks,
+/// and an image whose new colors are all CMYK is stored as a CMYK image
+/// ([`ImageBlob::map_colors`]). Colours that change lose their
 /// swatch link. Only nodes that change are kept as copies.
 pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
@@ -286,8 +288,8 @@ pub(crate) struct Recolor<'a> {
     gray_images: bool,
     /// Makes each embedded image's new copy in place of `f` (`None`: it stays as it is).
     remake: Option<&'a Remake<'a>>,
-    /// Image key → the key of its recoloured copy (`None`: unchanged).
-    images: HashMap<String, Option<String>>,
+    /// Image key and embedded-profile policy → the key of its recolored copy (`None`: unchanged).
+    images: HashMap<(String, bool), Option<String>>,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -421,8 +423,10 @@ impl<'a> Recolor<'a> {
     }
 
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes.
-    fn image(&mut self, d: &Document, key: &str) -> Option<String> {
-        if let Some(done) = self.images.get(key) {
+    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool) -> Option<String> {
+        let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
+        let cache_key = (key.to_owned(), use_embedded_profile);
+        if let Some(done) = self.images.get(&cache_key) {
             return done.clone();
         }
         let f = self.f;
@@ -432,17 +436,14 @@ impl<'a> Recolor<'a> {
         } else if self.gray_images {
             blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
         } else {
-            blob.map_rgb(|[r, g, b]| {
-                let [r, g, b, _] = f(Color::rgb8(r, g, b)).to_rgba8(1.0);
-                [r, g, b]
-            })
+            blob.map_colors(use_embedded_profile, f)
         };
         let new = new.map(|blob| {
             let k = blob.content_key();
             self.new_images.push((k.clone(), blob));
             k
         });
-        self.images.insert(key.to_string(), new.clone());
+        self.images.insert(cache_key, new.clone());
         new
     }
 
@@ -514,8 +515,8 @@ impl ColorVisitor for Visit<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         (self.pass.f)(c)
     }
-    fn image(&mut self, key: &str) -> Option<String> {
-        self.pass.image(self.d, key)
+    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String> {
+        self.pass.image(self.d, key, embedded_profile)
     }
     fn enters(&mut self, n: &Node) -> bool {
         !self.pass.skip.contains(&n.id)
@@ -575,6 +576,21 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
 /// copy. Only a changed copy becomes the document, as one undo step named `label`; otherwise the
 /// undo and redo steps and the saved state stay as they were.
 pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>) -> Result<T> {
+    let (value, doc) = prepare_edit_if_changed(s, f)?;
+    if let Some(doc) = doc {
+        s.edit(label, |d, _| {
+            *d = doc;
+            Ok(())
+        })?;
+    }
+    Ok(value)
+}
+
+/// Prepare a conditional edit for a caller that needs to commit with its own edit method.
+pub(crate) fn prepare_edit_if_changed<T>(
+    s: &mut Session,
+    f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>,
+) -> Result<(T, Option<Document>)> {
     if s.script_running() {
         return Err(EngineError::Busy);
     }
@@ -586,15 +602,7 @@ pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&D
     let before = s.doc()?.doc.clone();
     let mut doc = (*before).clone();
     let (v, changed) = f(&before, &mut doc)?;
-    // The document is shared with `before` no longer, so `s.edit` does not copy it again.
-    drop(before);
-    if changed {
-        s.edit(label, |d, _| {
-            *d = doc;
-            Ok(())
-        })?;
-    }
-    Ok(v)
+    Ok((v, changed.then_some(doc)))
 }
 
 /// Run `recolor` on `d` (it returns how many objects it changed) over `roots`, then store on their graphs what it changed
