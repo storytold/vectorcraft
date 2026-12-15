@@ -46,7 +46,9 @@ pub(crate) struct HeldTool {
 pub(super) fn choose(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     let Some(tool) = fired.command.id.strip_prefix("tool:") else { return };
     // Only a key is held: a click on a Tools button, a menu row or the palette chooses the tool and no more.
-    let hold = app.session.prefs.hold_tool_keys && fired.source == FireSource::Key;
+    // A timed Hold assignment has no event place: the key stage fires it when the deadline settles.
+    // It takes priority over this preference, so choosing a tool through that assignment is permanent.
+    let hold = app.session.prefs.hold_tool_keys && fired.source == FireSource::Key && fired.place.is_some();
     if fired.phase == FirePhase::Repeat && hold {
         return;
     }

@@ -2006,6 +2006,39 @@ fn a_hold_shortcut_takes_a_tool_key_from_hold_tool_keys() {
     assert!(app.session.active().unwrap().selection.objects.is_empty(), "and ran its command");
 }
 
+/// A Hold assignment to a tool stays chosen after release, even with temporary tool shortcuts on.
+#[test]
+fn a_hold_tool_assignment_takes_priority_over_temporary_tool_shortcuts() {
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.hold_shortcuts = true;
+    app.session.prefs.hold_tool_keys = true;
+    app.select_tool("pen");
+    bind(&mut app, "tool:selection", "L");
+    bind(&mut app, "tool:directSelection", "Hold L");
+    let ctx = ready(&mut app);
+
+    key_frame(&mut app, &ctx, press(Key::L, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "directSelection", "the timed Hold assignment wins over L's ordinary tool shortcut");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::L, physical_key: Some(Key::L), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "releasing L keeps the tool chosen by its Hold assignment");
+    assert!(app.held_tool.is_empty(), "the Hold assignment did not start a temporary tool return");
+
+    key_frame(&mut app, &ctx, press(Key::P, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "pen", "an ordinary tool shortcut is still temporary");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::P, physical_key: Some(Key::P), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "the ordinary held shortcut returns to the explicit Hold tool");
+}
+
 /// A tool key with no hold binding still starts a held tool.
 #[test]
 fn other_tool_keys_keep_hold_tool_keys() {
