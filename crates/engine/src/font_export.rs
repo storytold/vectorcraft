@@ -201,11 +201,15 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     Ok(json!({"changed":true}))
 }
 
+/// Export without a session. OpenType dates use `SOURCE_DATE_EPOCH` when valid, otherwise the
+/// system clock. Without a usable system time (including on Wasm or a system clock before 1970),
+/// both dates fall back to the Unix epoch. Use [`export_for_session`] for browser downloads.
 pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
     crate::font_formats::export(letters, family, pairs, format)
 }
 
-/// Export using the same host clock as Export for Screens, including browser downloads.
+/// Export using the same host clock as Export for Screens. A valid `SOURCE_DATE_EPOCH` takes
+/// precedence. If the host supplies no time, the same system and epoch fallbacks as [`export`] apply.
 pub fn export_for_session(session: &crate::Session, letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
     use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
 
@@ -750,7 +754,12 @@ mod tests {
     }
     #[test]
     fn font_dates_use_the_host_clock_or_the_unix_epoch() -> Result<(), String> {
-        use vectorcraft_doc::metadata::output_time_with_clock;
+        // A reproducible build would otherwise bypass the host clock entirely.
+        if !crate::tests::in_own_process_with("font_export::tests::font_dates_use_the_host_clock_or_the_unix_epoch", |child| {
+            child.env_remove("SOURCE_DATE_EPOCH");
+        }) {
+            return Ok(());
+        }
 
         let path = shapes::rectangle(Rect::new(0., 0., 500., 700.)).to_bezpath();
         let letters = Letters::from([('A', (path, 550))]);
@@ -761,8 +770,9 @@ mod tests {
         session.recovery.set_store(store);
         let hosted = export_for_session(&session, &letters, "Example", "", "ttf")?;
         let standalone = crate::font_formats::export_at(&letters, "Example", "", "ttf", None)?;
-        let seconds = output_time_with_clock(|| Some(time)).unwrap();
-        for (bytes, expected) in [(hosted, seconds.saturating_add(2_082_844_800)), (standalone, 2_082_844_800)] {
+        // The OpenType head table counts seconds from 1904.
+        let unix_epoch = 2_082_844_800_i64;
+        for (bytes, expected) in [(hosted, time + unix_epoch), (standalone, unix_epoch)] {
             let font = ttf_parser::RawFace::parse(&bytes, 0).map_err(|e| e.to_string())?;
             let head = font.table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
             assert_eq!(&head[20..28], &expected.to_be_bytes(), "created");

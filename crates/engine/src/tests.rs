@@ -304,12 +304,18 @@ pub(crate) fn key_guide(s: &Session) -> Option<usize> {
 /// → whether this is that child. For a test that changes process-wide state the tests running
 /// beside it read, such as the active color settings.
 pub(crate) fn in_own_process(path: &str) -> bool {
+    in_own_process_with(path, |_| {})
+}
+
+/// Configure the child without changing the environment of tests running beside this one.
+pub(crate) fn in_own_process_with(path: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
     const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let output =
-        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", path, "--nocapture"]).env(CHILD, "1").output().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    configure(&mut command);
+    let output = command.args(["--exact", path, "--nocapture"]).env(CHILD, "1").output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
