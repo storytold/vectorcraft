@@ -1,6 +1,11 @@
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
-use craft_geom::{Affine, FillRule, PathData, Point, Vec2};
-use vectorcraft_doc::{Document, Node, NodeKind};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Vec2};
+use vectorcraft_color::{GradientKind, Paint};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, TextObject};
 use vectorcraft_render::effects;
 
 /// The enclosed area and its center for closed vector artwork and outlined text. Unsupported
@@ -9,8 +14,10 @@ pub(super) fn of(doc: &Document, node: &Node, preview: bool) -> Option<(Point, f
     if preview && effects::preview::draws_geometry(&doc.symbol_boxes(), node) {
         return None;
     }
-    let mut shapes = Vec::new();
-    collect(doc, node, &mut shapes)?;
+    let (inherited, contents_visible) = ancestor_paint(doc, node)?;
+    let mut outlines = Outlines::default();
+    collect(doc, node, inherited, contents_visible, &mut outlines)?;
+    let mut shapes = outlines.shapes;
     let bounds = shapes.iter().filter_map(|(path, _)| path.bounds()).reduce(|a, b| a.union(b))?;
     let origin = bounds.center();
     for (path, _) in &mut shapes {
@@ -32,33 +39,192 @@ pub(super) fn of(doc: &Document, node: &Node, preview: bool) -> Option<(Point, f
     center.is_finite().then_some((center, area.abs()))
 }
 
-fn collect(doc: &Document, node: &Node, shapes: &mut Vec<(PathData, FillRule)>) -> Option<()> {
-    if !node.visible || node.opacity == 0.0 {
+/// Coincident members with the same fill rule enter the union once. Keep first-seen order
+/// and check equality on hash collisions.
+#[derive(Default)]
+struct Outlines {
+    shapes: Vec<(PathData, FillRule)>,
+    indices: HashMap<(FillRule, u64), Vec<usize>>,
+}
+
+impl Outlines {
+    fn insert(&mut self, path: PathData, rule: FillRule) {
+        if path.is_empty() {
+            return;
+        }
+        let indices = self.indices.entry((rule, outline_hash(&path))).or_default();
+        if indices.iter().any(|&index| self.shapes[index].0 == path) {
+            return;
+        }
+        indices.push(self.shapes.len());
+        self.shapes.push((path, rule));
+    }
+}
+
+fn outline_hash(path: &PathData) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for subpath in &path.subpaths {
+        subpath.closed.hash(&mut hash);
+        subpath.anchors.len().hash(&mut hash);
+        for anchor in &subpath.anchors {
+            anchor.kind.hash(&mut hash);
+            for point in [anchor.p, anchor.h_in, anchor.h_out] {
+                // Path equality treats signed zeros as equal.
+                for coord in [point.x, point.y] {
+                    (if coord == 0.0 { 0 } else { coord.to_bits() }).hash(&mut hash);
+                }
+            }
+        }
+    }
+    hash.finish()
+}
+
+/// Fill covers open subpaths too, so it takes precedence over stroke for enclosed area.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Coverage {
+    None,
+    Stroke,
+    Fill,
+}
+
+fn paint_can_draw(paint: &Paint) -> bool {
+    match paint {
+        Paint::None => false,
+        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+        Paint::Gradient(g) => {
+            if g.gradient.kind == GradientKind::Freeform
+                && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty())
+            {
+                f.points.iter().any(|p| p.opacity > 0.0)
+            } else {
+                g.gradient.stops.iter().any(|s| s.opacity > 0.0)
+            }
+        }
+    }
+}
+
+fn coverage(node: &Node) -> Coverage {
+    node.appearance
+        .items
+        .iter()
+        .filter(|item| {
+            item.opacity() > 0.0
+                && effects::paints(item)
+                && (matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()) || paint_can_draw(item.paint()))
+        })
+        .map(|item| if item.is_fill() { Coverage::Fill } else { Coverage::Stroke })
+        .max()
+        .unwrap_or(Coverage::None)
+}
+
+fn has_unsupported_silhouette(node: &Node) -> bool {
+    node.extras().mask.as_ref().is_some_and(|mask| !mask.disabled) || node.extras().perspective.is_some()
+}
+
+/// Group and layer appearance covers member geometry independently of the member's own
+/// appearance. A zero-opacity container suppresses its contents, while paint higher in the tree
+/// can still cover their geometry. Clips and other geometry changes stop inherited paint at
+/// that ancestor. Paint deeper in the tree can still contribute.
+fn ancestor_paint(doc: &Document, node: &Node) -> Option<(Coverage, bool)> {
+    let path = doc.index_path(node.id)?;
+    let (_, ancestors) = path.split_last()?;
+    let mut children = doc.children(None)?;
+    let mut inherited = Coverage::None;
+    let mut contents_visible = true;
+    for &index in ancestors {
+        let parent = children.get(index)?;
+        if !parent.visible {
+            return None;
+        }
+        contents_visible &= parent.opacity > 0.0;
+        if !matches!(parent.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+            || effects::has_pathfinder(parent)
+            || has_unsupported_silhouette(parent)
+        {
+            inherited = Coverage::None;
+        } else if contents_visible && inherited != Coverage::Fill {
+            inherited = inherited.max(coverage(parent));
+        }
+        children = parent.children()?;
+    }
+    Some((inherited, contents_visible))
+}
+
+fn collect(doc: &Document, node: &Node, inherited: Coverage, contents_visible: bool, outlines: &mut Outlines) -> Option<()> {
+    if !node.visible || node.is_guide() {
         return Some(());
     }
-    if node.extras().mask.as_ref().is_some_and(|mask| !mask.disabled) || node.extras().perspective.is_some() {
+    let draws_contents = contents_visible && node.opacity > 0.0;
+    if !draws_contents && inherited == Coverage::None {
+        return Some(());
+    }
+    if draws_contents && has_unsupported_silhouette(node) {
         return None;
     }
-    if node.is_compound_shape() {
-        let hook = |member: &Node| effects::outline_object(Some(doc), member);
-        let path = effects::compound_shape_area(Some(doc), node, Some(&hook))?;
-        shapes.push((path, FillRule::NonZero));
-        return Some(());
-    }
-    if let NodeKind::Group { children, clip: false, .. } = &node.kind {
-        for child in children {
-            collect(doc, child, shapes)?;
+    let paint = if draws_contents && inherited != Coverage::Fill { inherited.max(coverage(node)) } else { inherited };
+    let (path, rule) = match &node.kind {
+        NodeKind::Group { .. } if node.is_compound_shape() => {
+            if paint == Coverage::None {
+                return Some(());
+            }
+            let hook = |member: &Node| effects::outline_object(Some(doc), member);
+            let area = effects::compound_shape_area(Some(doc), node, Some(&hook))?;
+            (area, FillRule::NonZero)
         }
-        return Some(());
-    }
-    let (mut path, rule) = crate::cmd::pathops::node_path(node)?;
-    if !node.appearance.has_drawn_fill() {
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            return children.iter().try_for_each(|child| collect(doc, child, paint, draws_contents, outlines));
+        }
+        NodeKind::Text(text) => (painted_glyphs(text, paint), FillRule::NonZero),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if paint == Coverage::None {
+                return Some(());
+            }
+            let (mut path, rule) = crate::cmd::pathops::node_path(node)?;
+            keep_enclosed(&mut path, paint);
+            (path, rule)
+        }
+        _ if draws_contents => return None,
+        _ => {
+            // An ancestor can still paint this outline through a container at zero opacity.
+            let container = Node::group(node.id, vec![Arc::new(node.clone())]);
+            for (mut path, rule) in effects::member_shapes(Some(doc), &container) {
+                keep_enclosed(&mut path, inherited);
+                outlines.insert(path, rule);
+            }
+            return Some(());
+        }
+    };
+    outlines.insert(path, rule);
+    Some(())
+}
+
+fn keep_enclosed(path: &mut PathData, paint: Coverage) {
+    if paint == Coverage::Stroke {
         path.subpaths.retain(|subpath| subpath.closed);
     }
-    if !path.is_empty() {
-        shapes.push((path, rule));
+}
+
+/// Object or ancestor paint covers the entire outline. Character paint is local to its run.
+fn painted_glyphs(text: &TextObject, paint: Coverage) -> PathData {
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    let runs: Vec<_> = if paint == Coverage::None {
+        text.runs
+            .iter()
+            .map(|run| {
+                let style = &run.style;
+                paint_can_draw(&style.fill) || (style.has_stroke() && paint_can_draw(&style.stroke))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut outline = BezPath::new();
+    for glyph in layout.glyphs.iter().chain(&layout.ruby) {
+        if paint != Coverage::None || runs.get(glyph.run) == Some(&true) {
+            outline.extend(glyph.outline.iter());
+        }
     }
-    Some(())
+    PathData::from_bezpath(&outline).transformed(text.xf)
 }
 
 /// Green's theorem gives the signed area and its first moments from the boundary. Five-point
@@ -84,4 +250,28 @@ fn moments(path: &PathData) -> (f64, Vec2) {
         }
     }
     (area, moment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use vectorcraft_doc::{Appearance, CharStyle, NodeId};
+
+    #[test]
+    fn optical_center_outlines_nested_painted_text_once() {
+        let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Bent", CharStyle::default())))));
+        let mut inner = Node::group(NodeId(2), vec![text]);
+        inner.appearance = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0).into();
+        let mut outer = Node::group(NodeId(3), vec![Arc::new(inner)]);
+        outer.appearance = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0).into();
+
+        let doc = Document::new(100.0, 100.0);
+        let mut outlines = Outlines::default();
+        let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        collect(&doc, &outer, Coverage::None, true, &mut outlines).unwrap();
+        let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+        assert_eq!(outlines.shapes.len(), 1, "the union receives the text once");
+        assert_eq!(layouts, 1, "each text member needs one layout regardless of ancestor paint");
+    }
 }

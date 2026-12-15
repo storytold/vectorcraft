@@ -57,6 +57,18 @@ fn optical_center_aligns_the_remaining_area_of_a_live_subtract_shape() {
     assert!((center.x - 200.0).abs() < 1e-6 && (center.y - 150.0).abs() < 1e-6, "{center:?}");
 }
 
+#[test]
+fn optical_center_uses_bounds_for_an_unpainted_live_compound_shape() {
+    let (mut s, _, _) = two_squares();
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(shape).unwrap().appearance = Default::default();
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let center = node(&s, shape).geometric_bounds().unwrap().center();
+    assert!(center.distance(craft_geom::Point::new(200.0, 150.0)) < 1e-6, "{center:?}");
+}
+
 /// Make Compound Shape (Alt-clicking a Shape Mode gives its mode) keeps both squares as members in
 /// the mode, takes the paint of the topmost member not subtracting, draws the area the modes make,
 /// and Expand turns it into that area as one path; Undo brings each step back.

@@ -272,7 +272,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let items = items_bounds(&st.doc, &ids, m);
         let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview));
-        let measured = optical.then(|| items.iter().map(|&(id, _)| optical_at(id)).collect::<Vec<_>>());
+        let measured = optical.then(|| items.iter().map(|&(id, _)| if Some(id) == key { None } else { optical_at(id) }).collect::<Vec<_>>());
         let center = match (&measured, to) {
             (Some(_), Some("key")) if key_guide(s, p).is_none() => st.selection.key.and_then(optical_at).map(|(center, _)| center),
             (Some(measured), None | Some("selection")) => selection_optical_center(&items, measured, r.center()),
@@ -322,9 +322,9 @@ fn selection_optical_center(items: &[(NodeId, Rect)], measured: &[Option<(Point,
     center.is_finite().then_some(center)
 }
 
-/// The selected ruler guides that Align moves, and where: a vertical guide goes to the left edge,
-/// centre or right edge of `r` that `h` names, a horizontal one to the top, centre or bottom that
-/// `v` names. Align to the key object (or key guide) moves them too, and the key guide stays put.
+/// The selected ruler guides that Align moves, and where. Vertical guides follow `h` to an edge
+/// of `r` or to `center.x`. Horizontal guides follow `v` to an edge or to `center.y`.
+/// Align to the key object (or key guide) moves them too, and the key guide stays put.
 /// Align to the artboard moves them (#3463). Align to the selection moves them when only guides are
 /// selected; with objects in the selection they stay put.
 fn guide_moves(s: &Session, p: &Value, r: Rect, center: Point, h: Option<&str>, v: Option<&str>) -> Result<Vec<(NodeId, f64)>> {

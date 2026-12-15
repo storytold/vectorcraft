@@ -12320,11 +12320,15 @@ the active artboard.
 ## Align by Optical Center
 
 Enable `alignOpticalCenters` in General preferences or the Align panel menu to align or distribute object centers
-by area. Closed shapes use the centroid of their enclosed area, including outlined shapes and compound-path holes.
-Text uses its glyph outlines. Objects without a usable outline use their alignment bounds. The preference is off
-by default. Artboard centers, ruler guide positions, edge alignment, equal gaps and direct anchor alignment use
-their usual measurements. Aligning to the selection weights each object's center by its outline area or its
-fallback bounds area.
+by area. Filled shapes and closed stroke-only shapes use the centroid of their enclosed area, with
+compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
+is selected. Text uses the outlines of painted glyphs. Objects without a usable outline use the center of
+their alignment bounds. The preference is off by default.
+
+When aligning to the selection, if at least one object has a usable outline, the target is the average of the
+object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
+the target is the center of the collective bounds. A key object supplies its own center. An artboard or key guide
+supplies its usual reference. Edge alignment, equal gaps, and direct anchor alignment use their usual measurements.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
