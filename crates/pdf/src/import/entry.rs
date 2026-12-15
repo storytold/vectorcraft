@@ -741,8 +741,8 @@ fn reopen_with_groups_on(
     if hide {
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
             // This walk of the pages reports no steps of its own; Cancel stops it between pages.
-            vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream());
+            cancel::check().map_err(|_| PdfError::Cancelled)?;
+            let read = reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream());
             #[cfg(test)]
             if let Some(token) = tests::CANCEL_VISIBILITY_READ.take() {
                 token.cancel();
