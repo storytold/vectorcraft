@@ -153,8 +153,8 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, document (uid, revision), and external PPD state a cached preview belongs to.
-type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
+/// The settings, output format, document (uid, revision), and external PPD state of a cached preview.
+type Stamp = (String, bool, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
 /// the output and color settings, as JSON, plus the sheet's pixel orientation and copy grid.
@@ -991,7 +991,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         app.status(e);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
-    let changed = load_preview(app, open, &d.settings, doc, crate::print::PpdInstant::now());
+    let changed = load_preview(app, open, &d.settings, d.printer == POSTSCRIPT_FILE, doc, crate::print::PpdInstant::now());
     let Some(pv) = open.preview.as_ref().map(|(_, p)| p.clone()) else { return true };
     let pv: &Result<Value, String> = &pv;
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
@@ -1084,13 +1084,21 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
     }
 }
 
-/// Cache successful previews; retry failed PPD previews independently of metadata reads.
-fn load_preview(app: &mut VectorcraftApp, open: &mut Open, settings: &Value, doc: (u64, u64), now: crate::print::PpdInstant) -> bool {
-    let stamp = (settings.to_string(), doc, open.ppd_stamp.clone());
+/// Cache the preview for the selected output and retry failed PPD reads independently of metadata.
+fn load_preview(
+    app: &mut VectorcraftApp,
+    open: &mut Open,
+    settings: &Value,
+    postscript: bool,
+    doc: (u64, u64),
+    now: crate::print::PpdInstant,
+) -> bool {
+    let stamp = (settings.to_string(), postscript, doc, open.ppd_stamp.clone());
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
     if changed {
-        let result = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string());
+        let format = if postscript { "postscript" } else { "pdf" };
+        let result = app.session.execute("print.preview", &json!({ "settings": settings, "format": format })).map_err(|e| e.to_string());
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -2172,7 +2180,7 @@ mod ppd_refresh_tests {
         let now = crate::print::PpdInstant::now();
         // Metadata describes the original file, but the preview reads an intervening edit.
         std::fs::write(&path, ppd(900)).unwrap();
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert_eq!(open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
         std::fs::write(&path, ppd(600)).unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
@@ -2181,15 +2189,15 @@ mod ppd_refresh_tests {
         assert_eq!(open.ppd.1, info, "restored metadata compares equal");
         assert_eq!(settings, original_settings);
         assert_ne!(open.ppd_stamp, stamp);
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         let restored = open.preview.as_ref().unwrap().1.clone();
         assert_eq!(restored.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(Arc::ptr_eq(&restored, &open.preview.as_ref().unwrap().1));
         // A missing file also changes the stamp and must replace a successful preview.
         std::fs::remove_file(&path).unwrap();
         load_ppd(&mut app, &dialogs, &mut open, &mut settings);
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
     }
 
@@ -2210,32 +2218,37 @@ mod ppd_refresh_tests {
         let now = crate::print::PpdInstant::now();
         // The file becomes invalid after the metadata read, before the preview reads it again.
         std::fs::write(&path, "invalid").unwrap();
-        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(load_preview(&mut app, &mut open, &settings, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert!(open.ppd_failed.is_none());
         let failed = open.preview.as_ref().unwrap().1.clone();
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(!load_preview(&mut app, &mut open, &settings, false, doc, now));
+        assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, now), "a format change refreshes a failed preview immediately");
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        let failed = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, now));
         assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
         let retry = now + crate::print::PPD_RETRY;
-        assert!(load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert_eq!(open.preview_failed, Some(retry));
         std::fs::write(&path, contents).unwrap();
         let info = ppd_of(&mut app, path.to_str().unwrap());
         assert_eq!(info, open.ppd.1, "restored metadata is unchanged");
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry));
-        assert!(load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY));
         assert!(open.preview.as_ref().unwrap().1.is_ok());
         assert!(open.preview_failed.is_none());
         let successful = open.preview.as_ref().unwrap().1.clone();
-        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY * 2));
+        assert!(!load_preview(&mut app, &mut open, &settings, true, doc, retry + crate::print::PPD_RETRY * 2));
         assert!(Arc::ptr_eq(&successful, &open.preview.as_ref().unwrap().1));
         // Settings without a PPD do not repeatedly retry a persistent settings error.
         let invalid = json!({"copies": 0, "ppd": {"path": ""}});
-        assert!(load_preview(&mut app, &mut open, &invalid, doc, now));
+        assert!(load_preview(&mut app, &mut open, &invalid, false, doc, now));
         assert!(open.preview.as_ref().unwrap().1.is_err());
         assert!(open.preview_failed.is_none());
-        assert!(!load_preview(&mut app, &mut open, &invalid, doc, retry));
+        assert!(!load_preview(&mut app, &mut open, &invalid, false, doc, retry));
         std::fs::remove_file(path).unwrap();
     }
 

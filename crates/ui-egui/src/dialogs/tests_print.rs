@@ -1487,12 +1487,44 @@ fn the_summary_names_its_pages_options_and_warnings() {
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     set(&mut app, "section", json!("Summary"));
-    pump(&mut app);
-    let ctx = ctx(&app);
-    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
-    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let nodes = summary_tree(&mut app).nodes;
     for name in ["Pages", "Options", "Warnings"] {
-        assert!(nodes.iter().any(|(_, n)| n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())), "{name} has no summary");
+        assert!(
+            nodes.iter().any(|(_, n)| n.role() == Role::Label && n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())),
+            "{name} has no summary"
+        );
+    }
+}
+
+/// Lay out all the Summary rows before reading the accessibility tree.
+fn summary_tree(app: &mut VectorcraftApp) -> egui::accesskit::TreeUpdate {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    crate::testing::app_frame(app, &ctx, input.clone());
+    crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.expect("the Summary accessibility tree")
+}
+
+#[test]
+fn print_summary_warnings_follow_the_output_format() {
+    let (mut app, _) = app();
+    app.run("print.setup", json!({"settings": {"graphics": {"fonts": "complete", "autoFlatness": false}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Summary"));
+
+    for (destination, warn_about_pdf) in [("PDF File", true), ("PostScript File", false), ("PDF File", true)] {
+        set(&mut app, "printer", json!(destination));
+        let nodes = summary_tree(&mut app).nodes;
+        // A section heading shares the label with the selectable summary value.
+        let warnings = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Warnings"))
+            .find_map(|(_, n)| n.value())
+            .unwrap_or_else(|| panic!("the Warnings value for {destination} is missing"));
+        assert_eq!(warnings.contains("PDF print embeds subsets"), warn_about_pdf, "{destination}: {warnings}");
+        assert_eq!(warnings.contains("a fixed flatness is not written"), warn_about_pdf, "{destination}: {warnings}");
+        assert!(!warnings.is_empty(), "{destination}: a successful preview has a warnings summary");
     }
 }
 
