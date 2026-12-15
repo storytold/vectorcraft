@@ -1900,6 +1900,7 @@ fn a_document_that_places_itself_draws_a_few_levels_deep_then_stops() {
 #[test]
 fn the_depth_limit_draws_the_saved_preview_beside_full_bytes() {
     let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let pixels =
         craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0, 200, 0, 255])
             .unwrap();
