@@ -2002,8 +2002,9 @@ mod plate_cache_tests {
         let mut open = app.print_dialog.open.take().unwrap();
         let mut pictures = std::collections::HashMap::new();
         let mut pixels = |overprints| {
+            // Leave room for two artboards, their trim marks on all sides, and the gutter.
             let settings = json!({
-                "media": "custom", "width": 470, "height": 150, "autoRotate": false,
+                "media": "custom", "width": 530, "height": 165, "autoRotate": false,
                 "copiesPerSheet": copies_per_sheet, "gutter": 10, "advanced": {"overprints": overprints},
                 "marks": {"trim": trim_marks},
             });
@@ -2022,7 +2023,7 @@ mod plate_cache_tests {
                 Some(copies) => copies.iter().map(|copy| egui_rect(&rect_of(copy).unwrap())).collect::<Vec<_>>(),
                 None => vec![bounds],
             };
-            assert_eq!(copies.len(), if copies_per_sheet { 2 } else { 1 });
+            assert_eq!(copies.len(), if copies_per_sheet { 2 } else { 1 }, "trim marks enabled: {trim_marks}");
             let samples = copies
                 .iter()
                 .map(|copy| {
