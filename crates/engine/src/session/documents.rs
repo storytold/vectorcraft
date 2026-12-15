@@ -793,21 +793,38 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             cmd::maskedit::sync(d);
         }
     });
-    let mut sampled = st.doc.clone();
-    let sampled_changed =
-        match cmd::repeater::refresh_backdrops(&before, &mut sampled, &HashSet::new(), &mut cmd::textwrap::WrapRefreshBudget::new(), true) {
-            Ok(Some(_)) => {
-                st.change_unsaved(|doc| *doc = sampled);
-                true
-            }
-            Ok(None) => false,
-            Err(e) => {
-                log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
-                false
-            }
-        };
+    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+        false
+    });
     st.doc.type_measured.set(now);
     changed || sampled_changed
+}
+
+/// Stage sampling and everything it invalidates together, outside edit history.
+fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+    let mut sampled = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let mut inline = st.inline_resolved.clone();
+    super::edit::refresh_repeater_dependents(
+        &mut sampled,
+        &mut selection,
+        &mut inline,
+        &st.doc,
+        &HashSet::new(),
+        &mut cmd::textwrap::WrapRefreshBudget::new(),
+        true,
+    )?;
+    if Arc::ptr_eq(&sampled, &st.doc) {
+        return Ok(false);
+    }
+    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    st.change_unsaved(|doc| *doc = sampled);
+    st.selection = selection;
+    st.inline_resolved = inline;
+    Ok(true)
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

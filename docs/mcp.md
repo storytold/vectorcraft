@@ -9630,7 +9630,10 @@ copies expands to an empty group.
 Object › Expand lays out nested Repeats before turning their sampled symbol copies into editable art.
 Repeat Expand leaves nested Repeats live and keeps their placed samples through unrelated edits to other layer objects.
 If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
-Symbol copies with sampled colors become editable artwork, including nested symbol art. Repeat Expand keeps uncolored symbol copies linked.
+Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
+or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
+in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
+final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
 `object.repeat.options` refuses a selected Repeater. With `ids` absent, Radial, Grid and Mirror refuse a Repeater only when it is the sole selected Repeat. An explicit target list or multiple selected Repeats instead produces a new Repeat around the targets, including any Repeaters.

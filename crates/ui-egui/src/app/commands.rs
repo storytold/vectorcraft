@@ -105,6 +105,24 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn command_status_warning_stays_english_until_drawn() {
+    use crate::i18n::{self, Lang, LangExt};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let warning = "no document";
+    let german = Lang::from_code("de").unwrap();
+    i18n::set_current(german);
+    let translated = i18n::tr(german, warning);
+    assert_ne!(translated, warning);
+    app.set_command_warning("object.expand", "object.expand", warning);
+    assert_eq!(app.ui.status, warning);
+    assert_eq!(i18n::msg(&app.ui.status), translated);
+    i18n::set_current(Lang::EN);
+    assert_eq!(i18n::msg(&app.ui.status), warning);
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;

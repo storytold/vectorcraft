@@ -2100,6 +2100,11 @@ impl Step<'_> {
                 kept_leaves.insert(at);
                 return;
             };
+            if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
+                kept_ids.insert(leaf.id);
+                kept_leaves.insert(at);
+                return;
+            }
             took = true;
             // A Transform effect's copies of a path are subpaths of it, each with the path's anchors.
             if counts(leaf.id)
@@ -2760,6 +2765,9 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
         return Some(none);
     }
     let outer = look.blend.filter(|_| one.blend != BlendMode::Normal).map(|_| one.blend);
+    if outer.is_some() && !vectorcraft_doc::live::reserve_placement_work(|| 1) {
+        return None;
+    }
     if let Some(o) = look.opacity {
         one.opacity *= o;
     }
@@ -3103,6 +3111,10 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             transform_piece(&mut p, (ctx.seed, i, &kept), crate::raster::held_back(before), true, limit, used, doc);
             pieces.push(Arc::new(p));
             continue;
+        }
+        if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+            *used = used_before;
+            return;
         }
         let (_, copies) = crate::distort::transform_map(tb, &params, ctx.seed);
         let options = crate::distort::TransformOptions::of(&params);
@@ -3512,6 +3524,9 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     let ctx = GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage) };
     let mut carry = crate::Carry::default();
     let out = crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry));
+    if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
+        return None;
+    }
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {
@@ -4305,6 +4320,105 @@ mod review11_marks {
             .sum();
         assert_eq!(reserved, 4);
         assert_eq!(reserved, made, "each painted piece reserves its actual output");
+    }
+
+    #[test]
+    fn blend_wrappers_charge_only_when_both_blends_apply() {
+        use vectorcraft_doc::color::BlendMode;
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let look = vectorcraft_plugins::painted::Look { blend: Some(BlendMode::Screen), ..Default::default() };
+        for (base, allowance, expected) in [(BlendMode::Normal, 0, Some(1)), (BlendMode::Multiply, 0, None), (BlendMode::Multiply, 1, Some(2))] {
+            let mut leaf = Node::path(NodeId(1), shape.clone(), Appearance::default_art());
+            leaf.blend = base;
+            let mut left = allowance;
+            let dressed = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                let result = dress_piece(&mut leaf, &look, Budget::EFFECTS, None);
+                (result.map(|_| leaf.count()), 0)
+            });
+            assert_eq!(dressed.and_then(|(count, _)| count), expected);
+            if expected.is_none() {
+                assert_eq!(leaf.blend, base);
+                assert_eq!(leaf.count(), 1);
+            }
+            assert_eq!(left, 0);
+        }
+    }
+
+    #[test]
+    fn row_transform_reserves_compound_members_before_building() {
+        for (members, allowance, expanded) in [(1, 2, true), (3, 2, false), (3, 5, true)] {
+            let single = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+            let mut path = single.clone();
+            for index in 1..members {
+                path.subpaths.extend(single.transformed(Affine::translate((f64::from(index) * 10.0, 0.0))).subpaths);
+            }
+            let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK));
+            fill.effects.push(Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"patterns":true,"copies":0,"moveH":2.0}),
+                visible: true,
+            });
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut leaf = Node::path(NodeId(1), single, appearance);
+            set_geometry(&mut leaf, path.clone(), FillRule::NonZero);
+            let original = leaf.clone();
+            let cost = Budget::of(&path);
+            let mut used = cost;
+            let mut left = allowance;
+            let result = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                transform_item_leaf(&mut leaf, Budget::EFFECTS, &mut used, None);
+                ((), 0)
+            });
+            assert_eq!(result.is_some(), expanded, "{members} subpaths with {allowance} slots");
+            assert_eq!(left, 0);
+            if expanded {
+                assert!(matches!(leaf.kind, NodeKind::Group { .. }));
+            } else {
+                assert_eq!(leaf, original);
+                assert_eq!(used, cost);
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_effects_reserve_members_of_their_compound_output() {
+        let bounds = Rect::new(0.0, 0.0, 5.0, 5.0);
+        let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH":10.0,"copies":2}), visible: true };
+        let at = PieceStage {
+            j: 0,
+            from: 0,
+            outer: 0,
+            seed: 1,
+            bounds,
+            doc: None,
+            stage: vectorcraft_plugins::deferred::Stage { object: 1, effect: 0, item: Some(0) },
+        };
+        for row in [false, true] {
+            for allowance in [0, 3] {
+                let mut leaf = Node::path(
+                    NodeId(1),
+                    shapes::rectangle(bounds),
+                    Appearance::basic(
+                        vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+                        vectorcraft_doc::color::Paint::None,
+                        0.0,
+                    ),
+                );
+                let appearance = leaf.appearance.clone();
+                let mut left = allowance;
+                let result = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                    if row {
+                        let _ = piece_stage(&mut leaf, &effect, &at, (&appearance, 0), Budget::EFFECTS);
+                    } else {
+                        reshape_leaves_checked(&mut leaf, &[&effect], std::slice::from_ref(&effect), Budget::EFFECTS, (false, false), None, None);
+                    }
+                    ((), 0)
+                });
+                assert_eq!(result.is_some(), allowance == 3, "row effect: {row}");
+                assert_eq!(leaf.children().map(Vec::len), (allowance == 3).then_some(3));
+                assert_eq!(left, 0);
+            }
+        }
     }
 
     /// Wrapper and ancestor gradients measure the inner clip even when the frame comes first.

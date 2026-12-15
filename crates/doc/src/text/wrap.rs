@@ -307,6 +307,12 @@ fn same_wrap_source(before: &Node, after: &Node) -> bool {
         )
 }
 
+/// Text content and its measured bounds do not affect the contours stored in text space.
+fn same_wrap_frame(old: &Node, current: &Node) -> bool {
+    std::ptr::eq(old, current)
+        || (old.id == current.id && matches!((&old.kind, &current.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a.xf == b.xf && a.wrap == b.wrap))
+}
+
 /// The cached shapes to remove when a full rebuild is too expensive.
 fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
@@ -333,14 +339,14 @@ fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) ->
             }
             Item::Text(frame) => {
                 let Some(Item::Text(current)) = current.next() else { return None };
-                if !std::ptr::eq(frame, current) {
+                if !same_wrap_frame(frame, current) {
+                    return None;
+                }
+                let NodeKind::Text(text) = &frame.kind else { return None };
+                if text.wrap.len() != slots {
                     return None;
                 }
                 if !removed.is_empty() {
-                    let NodeKind::Text(text) = &frame.kind else { return None };
-                    if text.wrap.len() != slots {
-                        return None;
-                    }
                     remaining = remaining.checked_sub(slots)?;
                     // Obtaining the shared text node mutably clones its cached shapes.
                     // The anchors remain shared, but their chunk tables and the subpath lists are copied.
@@ -361,28 +367,18 @@ fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) ->
     Some(ReleasedWrap { remaining, frames: updates })
 }
 
-/// Reflow changed layers within one edit's shared work limit. A layer that only lost wrap
-/// sources can keep its remaining cached shapes when that costs less than rebuilding them.
+/// Reflow changed layers within one edit's shared work limit. A layer with the same wrap
+/// inputs, or with only wrap sources removed, can keep matching cached shapes.
 /// The document and work balance are updated only after every affected layer fits.
 pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
-    let costs: Vec<_> = doc
-        .layers
-        .iter()
-        .enumerate()
-        .filter(|(index, layer)| !same_layer(before, *index, layer))
-        .map(|(index, layer)| (index, stack_work([layer.as_ref()], true, true)))
-        .collect();
-    let full = costs.iter().map(|(_, units)| *units).fold(0, usize::saturating_add);
-    if let Some(remaining) = work.checked_sub(full) {
-        *work = remaining;
-        return Some(resolve_wrap(Some(before), doc));
-    }
-
     let mut remaining = *work;
     let mut rebuild = Vec::new();
     let mut releases = Vec::new();
-    for (index, units) in costs {
-        let layer = &doc.layers[index];
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if same_layer(before, index, layer) {
+            continue;
+        }
+        let units = stack_work([layer.as_ref()], true, true);
         let saved = units.checked_sub(1).and_then(|cheaper| {
             let old = before.layers.iter().find(|old| old.id == layer.id)?;
             let allowance = remaining.min(cheaper);

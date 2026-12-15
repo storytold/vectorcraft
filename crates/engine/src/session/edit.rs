@@ -45,37 +45,40 @@ fn refresh_inline_layout(
 }
 
 /// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
-fn refresh_repeater_dependents(
-    st: &mut crate::DocState,
+pub(super) fn refresh_repeater_dependents(
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    inline_resolved: &mut Option<cmd::inline::Resolved>,
     before: &Document,
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
+    fonts_changed: bool,
 ) -> Result<()> {
-    let same_symbol_editor = st.doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
+    let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
-    // Refreshed symbol and mask art can change other boundaries' paint. Settle the resulting
-    // samples and layouts in the same edit, with the draw-depth limit bounding feedback.
+    // Refreshed symbol and mask art can change other boundaries' paint, and rerouting can change
+    // their shape. Settle samples and layouts in the same edit, bounded by the draw-depth limit.
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, &mut st.doc, placed_backdrops, wrap, false)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, fonts_changed)? {
             Some(doc) => doc,
-            None if previous.is_some() => st.doc.clone(),
+            None if previous.is_some() => doc.clone(),
             None => return Ok(()),
         };
-        let before_inline = st.doc.clone();
-        let editing = same_symbol_editor || st.doc.mask_edit.is_some();
-        let (resolved, stored_inline_changed) = refresh_inline_layout(&mut st.doc, baseline, st.inline_resolved.as_ref(), wrap)?;
+        let before_inline = doc.clone();
+        let editing = same_symbol_editor || doc.mask_edit.is_some();
+        let (resolved, stored_inline_changed) = refresh_inline_layout(doc, baseline, inline_resolved.as_ref(), wrap)?;
         if resolved.is_some() {
-            st.inline_resolved = resolved;
+            *inline_resolved = resolved;
         }
         // Changing sampled scale or rotation can change the geometry of a placed
         // symbol. Refresh its dimension and connector dependents before the one
         // layout pass below, so that pass also sees any changed connector paths.
-        cmd::dimension::refresh(&laid_out, Arc::make_mut(&mut st.doc))?;
-        let _ = reroute_connectors_after_art(&mut st.doc, &mut st.selection)?;
-        let doc = Arc::make_mut(&mut st.doc);
+        cmd::dimension::refresh(&laid_out, Arc::make_mut(doc))?;
+        let route_changed = reroute_connectors_after_art(doc, selection)?.is_some();
+        let doc = Arc::make_mut(doc);
         cmd::maskedit::discard_invalid_editor(doc);
         wrap.refresh_layers(&laid_out, doc)?;
         if !doc.text_threads.is_empty() {
@@ -84,7 +87,7 @@ fn refresh_repeater_dependents(
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
         let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
-        if !mask_changed && !symbol_changed && !stored_inline_changed {
+        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed {
             return Ok(());
         }
         previous = Some(before_inline);
@@ -410,7 +413,17 @@ impl Session {
                     if !st.doc.variables.bindings.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
-                    if let Err(e) = synced_art.and_then(|()| refresh_repeater_dependents(st, &before, &placed_backdrops, &mut wrap)) {
+                    if let Err(e) = synced_art.and_then(|()| {
+                        refresh_repeater_dependents(
+                            &mut st.doc,
+                            &mut st.selection,
+                            &mut st.inline_resolved,
+                            &before,
+                            &placed_backdrops,
+                            &mut wrap,
+                            false,
+                        )
+                    }) {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.

@@ -481,9 +481,8 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// appearance changes, stain and generated color, placed through its symbol's 9-slice
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
-/// the art, or on a group around it when the art has a mask of its own. Instance effects apply
-/// to a group around the whole definition's art. A group added around the art takes the
-/// instance's box angle.
+/// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
+/// compositing, object effects and box angle.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -494,41 +493,35 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         art.turn_boxes(turn);
     }
     let mut art = d.reid_with_connectors(&art);
-    if !inst.appearance.effects.is_empty() {
+    let mask = &inst.extras().mask;
+    if inst.isolate
+        || inst.knockout_shape
+        || inst.opacity < 1.0
+        || inst.blend != vectorcraft_color::BlendMode::Normal
+        || !inst.appearance.effects.is_empty()
+        || (mask.is_some() && art.extras().mask.is_some())
+    {
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
         group.bbox_angle = inst.bbox_angle;
         group.appearance.effects = inst.appearance.effects.clone();
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;
+        group.knockout = vectorcraft_doc::Knockout::Off;
         group.knockout_shape = inst.knockout_shape;
-        group.extras_mut().mask = inst.extras().mask.clone();
+        group.extras_mut().mask = mask.clone();
         return Some(group);
     }
-    if inst.opacity < 1.0 || inst.blend != vectorcraft_color::BlendMode::Normal {
-        if !matches!(art.kind, NodeKind::Group { .. }) {
-            let id = d.alloc_id();
-            art = Node::group(id, vec![Arc::new(art)]);
-            art.bbox_angle = inst.bbox_angle;
-        }
-        art.opacity *= inst.opacity;
-        art.blend = inst.blend;
-    }
-    if let Some(mask) = &inst.extras().mask {
-        if art.extras().mask.is_some() {
-            let id = d.alloc_id();
-            art = Node::group(id, vec![Arc::new(art)]);
-            art.bbox_angle = inst.bbox_angle;
-        }
+    if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
     Some(art)
 }
 
-/// The most objects [`expanded_instance`] makes of instance `inst` in `d`: its
+/// The placement estimate for instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
-/// the group that effects, opacity, a blending mode or the instance's opacity mask adds, plus the
+/// a possible wrapper for instance compositing, effects or a mask, plus the
 /// art of the instance's opacity mask. 0 for any other object.
 fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };
@@ -574,10 +567,17 @@ fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>
     Ok(out)
 }
 
+/// A sampled symbol stays linked when expansion would lose its projection or row effects.
+pub(crate) fn sampled_instance_stays_linked(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && n.extras().repeater_color.is_some()
+        && (n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible)))
+}
+
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
 /// Repeat expansion, which must lay out their live Repeats before baking their sources.
 pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64, mut depth: usize) -> Result<usize> {
-    while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
+    while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() && !sampled_instance_stays_linked(art) {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }

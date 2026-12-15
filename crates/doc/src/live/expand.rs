@@ -559,17 +559,26 @@ pub fn expanded_group_bounded(n: &Node, hooks: Hooks, mut limit: usize) -> Optio
 /// Like [`expanded_group_bounded`], debiting generation reservations even when evaluation
 /// refuses the expansion or the caller discards the returned group.
 pub fn expanded_group_charged(n: &Node, hooks: Hooks, left: &mut usize) -> Option<(Node, usize)> {
+    with_placement_work(left, || {
+        let group = expanded_group_hooks(n, hooks);
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
+/// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
+/// and the caller's count of newly constructed nodes, even when placement is refused.
+pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
     let _budget = PlacementBudget::enter(limit);
-    let group = expanded_group_hooks(n, hooks);
+    let (art, used) = build();
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
         *left -= reserved;
         return None;
     }
-    let used = group.count_with_masks();
     *left -= reserved.max(used).min(limit);
-    (used <= limit).then_some((group, used))
+    (used <= limit).then_some((art, used))
 }
 
 /// [`expanded_group`] with [`Hooks`].

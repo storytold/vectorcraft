@@ -665,12 +665,16 @@ impl Placing {
             (self.budget > 0 && self.generation_left > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()),
         )?;
         let source_count = self.heights.source_count(symbol, &sym.art);
+        let slice = doc.symbol_slice_map(symbol, *xf);
+        if slice.is_none() {
+            self.check_limit((source_count as i128 <= self.budget).then_some(()))?;
+        }
         let generation_left = self.check_limit(self.generation_left.checked_sub(source_count))?;
         self.generation_left = generation_left;
         let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
         // Placing can split the repainted art at its slice guides. Charge the larger count
         // before cloning the placed art so a rejected instance still spends generation work.
-        let most = doc.symbol_slice_map(symbol, *xf).map_or(source_count as u64, |m| m.most_placed(&art, doc));
+        let most = slice.map_or(source_count as u64, |m| m.most_placed(&art, doc));
         let left = self.budget - i128::from(most);
         self.check_limit((left >= 0).then_some(()))?;
         let additional = usize::try_from(most.saturating_sub(source_count as u64)).ok();
@@ -1742,7 +1746,9 @@ mod repeater_review_tests {
         let mut source = square(10.0);
         source.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
         let boundary = Arc::new(square(20.0));
-        let definition = Arc::new(square(10.0));
+        let pieces: Vec<_> = (0..16).map(|_| Arc::new(square(10.0))).collect();
+        let definition = Arc::new(Node::group(doc.alloc_id(), pieces));
+        let source_count = definition.count_with_masks();
         doc.symbols.push(Symbol { name: "Ink".into(), art: definition, dynamic: true });
         doc.patterns.push(PatternDef::new("Tile", vec![tile]));
 
@@ -1761,7 +1767,12 @@ mod repeater_review_tests {
         assert!(PlacementDepth::of(&doc).definition_roots().contains(&DefinitionRoot::Pattern(0, 0)));
 
         let held = doc.layers[0].count_with_masks();
-        assert!(!place_repainted_instances_bounded(&mut doc, true, held + repeat_cost + 1));
+        assert!(source_count > held, "a failed first attempt would exhaust generation capacity");
+        let limit = held + repeat_cost + source_count;
+        let mut short = doc.clone();
+        assert!(place_repainted_instances_bounded(&mut short, true, limit - 1));
+        assert!(matches!(short.node(instance_id).unwrap().kind, NodeKind::SymbolInstance { .. }));
+        assert!(!place_repainted_instances_bounded(&mut doc, true, limit));
         assert!(matches!(doc.node(instance_id).unwrap().kind, NodeKind::Group { .. }));
         assert!(PlacementDepth::of(&doc).definition_roots().is_empty());
     }

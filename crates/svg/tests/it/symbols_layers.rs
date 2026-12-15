@@ -107,6 +107,25 @@ fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
 }
 
 #[test]
+fn sampled_inline_symbol_scaling_preserves_stroke_width() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
+
+    let mut d = symbol_doc(4.0, &[]);
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 2.0, baseline_shift: 0.0, bounds: None });
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Inline Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    d.resolve_inline_art();
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"4\"").count(), 2, "{svg}");
+}
+
+#[test]
 fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
     let mut d = symbol_doc(1.0, &[]);
     let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));

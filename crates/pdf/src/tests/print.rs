@@ -1737,6 +1737,46 @@ fn review_sampled_repeater_color_is_judged_before_black_overprint() {
 }
 
 #[test]
+fn sampled_type_path_fill_and_stroke_separate_into_plate_coverage() {
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{CharStyle, NodeId, RepeatKind, RepeatSpec, TextKind, TextObject};
+
+    let frame = shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0));
+    let mut text = TextObject::point(kurbo::Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: frame.clone() };
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 4.0)));
+    let boundary = Arc::new(Node::path(NodeId(2), frame, Appearance::default_art()));
+    let source = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+    let mut spec = RepeatSpec::repeater(vec![source], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+    grid.clipped = false;
+    grid.fixed_tile_count = true;
+    grid.backdrop.colorizer = BackdropMode::BackdropContent;
+    grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, kurbo::Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+    let doc = over_cyan(vec![Node::new(NodeId(3), NodeKind::Repeat(spec))]);
+    let set = settings(json!({"output":{"mode":"separations"}}));
+    let cyan = crate::print::plate_document(&doc, &set, "Cyan");
+    let magenta = crate::print::plate_document(&doc, &set, "Magenta");
+    let paints = |plate: &Document| {
+        let mut paints = vec![];
+        plate.walk(|node| {
+            if let NodeKind::Text(text) = &node.kind
+                && let Some(frame) = text.type_path_appearance()
+            {
+                paints.extend([frame.fill().unwrap().paint.color().unwrap(), frame.stroke().unwrap().paint.color().unwrap()]);
+            }
+        });
+        paints
+    };
+    let cyan = paints(&cyan);
+    let magenta = paints(&magenta);
+    assert!(!cyan.is_empty());
+    assert_eq!(cyan.len(), magenta.len());
+    assert_ne!(cyan, magenta);
+    assert!(cyan.into_iter().chain(magenta).all(|color| matches!(color, Color::Gray { .. })));
+}
+
+#[test]
 fn review_separation_preserves_enclosing_repeat_layout() {
     use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
     use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec, Symbol};

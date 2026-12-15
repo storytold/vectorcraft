@@ -491,7 +491,7 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
 }
 
-/// Copy the layout passes' text changes into the existing symbol tree and resolve wrap against
+/// Copy dependent text layout and connector routes into the existing symbol tree and resolve wrap against
 /// the shared artwork. The editing layer measures outlines and samples Repeater boundaries in
 /// its own coordinates.
 pub(crate) fn sync_text_layout(
@@ -500,7 +500,7 @@ pub(crate) fn sync_text_layout(
     d: &mut Document,
     wrap: &mut super::textwrap::WrapRefreshBudget,
 ) -> Result<bool> {
-    fn updated(stored: &Arc<Node>, old: &Arc<Node>, edited: &Arc<Node>) -> Option<Arc<Node>> {
+    fn updated(stored: &Arc<Node>, old: &Arc<Node>, edited: &Arc<Node>, inv: Affine) -> Option<Arc<Node>> {
         if Arc::ptr_eq(old, edited) {
             return None;
         }
@@ -520,9 +520,27 @@ pub(crate) fn sync_text_layout(
                 copy = Some(node);
             }
         }
+        if old.extras().connector.is_some()
+            && let (Some(old_path), Some(path)) = (old.path_data(), edited.path_data())
+            && (old_path != path || old.extras().connector != edited.extras().connector)
+        {
+            let node = copy.get_or_insert_with(|| (**stored).clone());
+            if let Some(stored_path) = node.path_data_mut() {
+                *stored_path = path.clone();
+                stored_path.transform(inv);
+                // Editor copies have fresh IDs. Routing can remove a binding,
+                // but a retained binding still uses the definition's target ID.
+                node.extras_mut().connector = node.extras().connector.zip(edited.extras().connector).map(|(mut stored, edited)| {
+                    stored.start = stored.start.filter(|_| edited.start.is_some());
+                    stored.end = stored.end.filter(|_| edited.end.is_some());
+                    stored.keep_copied_route = edited.keep_copied_route;
+                    stored
+                });
+            }
+        }
         if let (Some(stored_children), Some(old_children), Some(edited_children)) = (stored.children(), old.children(), edited.children()) {
             for (i, ((child, old), edited)) in stored_children.iter().zip(old_children).zip(edited_children).enumerate() {
-                if let Some(child) = updated(child, old, edited)
+                if let Some(child) = updated(child, old, edited, inv)
                     && let Some(children) = copy.get_or_insert_with(|| (**stored).clone()).children_mut()
                 {
                     children[i] = child;
@@ -530,7 +548,7 @@ pub(crate) fn sync_text_layout(
             }
         }
         if let (Some(stored_mask), Some(old_mask), Some(edited_mask)) = (&stored.extras().mask, &old.extras().mask, &edited.extras().mask)
-            && let Some(art) = updated(&stored_mask.art, &old_mask.art, &edited_mask.art)
+            && let Some(art) = updated(&stored_mask.art, &old_mask.art, &edited_mask.art, inv)
             && let Some(mask) = copy.get_or_insert_with(|| (**stored).clone()).extras_mut().mask.as_mut()
         {
             mask.art = art;
@@ -546,10 +564,11 @@ pub(crate) fn sync_text_layout(
     let old = old.iter().filter(|n| !n.is_ruler_guide());
     let edited = edited.iter().filter(|n| !n.is_ruler_guide());
     let stored = &d.symbols[index].art;
+    let inv = edit.xf.inverse();
     let new = if edit.group {
         let mut new = None;
         for (i, ((child, old), edited)) in stored.children().into_iter().flatten().zip(old).zip(edited).enumerate() {
-            if let Some(child) = updated(child, old, edited)
+            if let Some(child) = updated(child, old, edited, inv)
                 && let Some(children) = new.get_or_insert_with(|| (**stored).clone()).children_mut()
             {
                 children[i] = child;
@@ -557,7 +576,7 @@ pub(crate) fn sync_text_layout(
         }
         new.map(Arc::new)
     } else {
-        old.zip(edited).next().and_then(|(old, edited)| updated(stored, old, edited))
+        old.zip(edited).next().and_then(|(old, edited)| updated(stored, old, edited, inv))
     };
     let art_changed = new.is_some() || !previous_art.symbols.iter().any(|symbol| symbol.name == edit.symbol && Arc::ptr_eq(&symbol.art, stored));
     if !art_changed {
@@ -565,7 +584,7 @@ pub(crate) fn sync_text_layout(
     }
     let candidate = new.as_ref().unwrap_or(stored);
     // The first symbol sync already resolved this definition. A fresh wrap pass is needed
-    // only when the editing-layer layout supplied additional changes to its text.
+    // when the editing-layer layout supplied text changes or a new wrap source outline.
     let wrapped = match &new {
         Some(new) => wrap.resolve(new, edit.group)?,
         None => None,

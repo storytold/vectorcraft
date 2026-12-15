@@ -587,12 +587,28 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
 /// Give `n` and its descendants a new id wherever one was already `seen` (the pieces evaluated art
 /// copies from its source keep ids of their own).
 pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>) {
+    fresh_ids_with(d, n, seen, false, &mut |_, _| {});
+}
+
+/// Give duplicated nodes new IDs and report each reassignment, optionally including mask art.
+pub fn fresh_ids_with(
+    d: &mut Document,
+    n: &mut Node,
+    seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
+    masks: bool,
+    renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
+) {
     if !seen.insert(n.id) {
+        let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
+        renamed(old, n.id);
     }
     for c in n.children_mut().into_iter().flatten() {
-        fresh_ids(d, Arc::make_mut(c), seen);
+        fresh_ids_with(d, Arc::make_mut(c), seen, masks, renamed);
+    }
+    if masks && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        fresh_ids_with(d, Arc::make_mut(&mut mask.art), seen, masks, renamed);
     }
 }
 

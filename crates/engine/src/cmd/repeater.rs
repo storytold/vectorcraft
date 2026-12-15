@@ -96,11 +96,19 @@ struct BackdropSampler<'a> {
     source: &'a Document,
     // Build the rendering document only when a boundary actually needs a sample.
     isolated: Option<Document>,
+    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    before_fonts: Option<&'a Document>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None }
+        Self { source, isolated: None, brushes: None, before_fonts: None }
+    }
+
+    fn font_refresh_affects(&mut self, boundary: &Node) -> bool {
+        let Some(before) = self.before_fonts else { return false };
+        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(self.source));
+        font_refresh_affects_backdrop(before, self.source, brushes, boundary)
     }
 
     fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
@@ -145,19 +153,99 @@ fn backdrop_uses_resources(node: &Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| backdrop_uses_resources(child)))
 }
 
+/// Follow artwork references that can bring text or changed stored artwork into a boundary.
+fn font_refresh_affects_backdrop(before: &Document, doc: &Document, brushes: &[vectorcraft_brush::Brush], root: &Node) -> bool {
+    let mut pending = vec![root];
+    let mut symbols = HashSet::new();
+    let mut patterns = HashSet::new();
+    let mut brush_names = HashSet::new();
+    while let Some(node) = pending.pop() {
+        // Placed documents paint through a separate loader and may contain live type,
+        // even when their art has not been read or the renderer only has a preview.
+        if matches!(node.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || effect_can_paint_text(node) {
+            return true;
+        }
+        let instance = match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
+        for name in instance.into_iter().chain(vectorcraft_render::effects::graphic_symbols(node)) {
+            if symbols.insert(name.clone()) {
+                let old = before.symbols.iter().find(|def| def.name == name);
+                let current = doc.symbols.iter().find(|def| def.name == name);
+                match (old, current) {
+                    (Some(old), Some(def)) if Arc::ptr_eq(&old.art, &def.art) => pending.push(def.art.as_ref()),
+                    (None, None) => {}
+                    _ => return true,
+                }
+            }
+        }
+        let extras = node.extras();
+        let overrides = extras.symbol_overrides.iter().flat_map(|part| [part.fill.as_ref(), part.stroke.as_ref()]).flatten();
+        let paints = node.appearance.items.iter().map(AppearanceItem::paint).chain(overrides).chain(extras.repeater_color.as_deref());
+        for paint in paints {
+            if let Paint::Pattern { pattern, .. } = paint
+                && patterns.insert(pattern.as_str())
+            {
+                let old = before.patterns.iter().find(|tile| tile.name == *pattern);
+                let current = doc.patterns.iter().find(|tile| tile.name == *pattern);
+                match (old, current) {
+                    (Some(old), Some(tile)) if same_backdrop_pattern(old, tile) => pending.extend(tile.art.iter().map(Arc::as_ref)),
+                    (None, None) => {}
+                    _ => return true,
+                }
+            }
+        }
+        for item in &node.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item
+                && let Some(name) = stroke.brush.as_deref()
+                && brush_names.insert(name)
+                && let Some(brush) = brushes.iter().find(|brush| brush.name == name)
+            {
+                pending.extend(brush.art());
+            }
+        }
+        if let Some(mask) = &extras.mask {
+            pending.push(mask.art.as_ref());
+        }
+        pending.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
+}
+
+/// A painted plug-in can introduce a pattern from its result without naming that
+/// pattern in the input appearance.
+fn effect_can_paint_text(node: &Node) -> bool {
+    let appearance = &node.appearance;
+    appearance
+        .effects
+        .iter()
+        .chain(appearance.items.iter().flat_map(AppearanceItem::effects))
+        .any(|effect| effect.visible && vectorcraft_plugins::effect::plugin_id(&effect.id).is_some_and(vectorcraft_plugins::effect::paints_output))
+}
+
+#[derive(Clone, Copy)]
+struct BackdropChanges {
+    resources: bool,
+    rendering: bool,
+    fonts: bool,
+}
+
+fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
+    old.name == current.name
+        && old.tile == current.tile
+        && old.tile_type == current.tile_type
+        && old.overlap == current.overlap
+        && old.art.len() == current.art.len()
+        && old.art.iter().zip(&current.art).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
 /// Whether the boundary may paint differently through a definition it references, even when the
 /// boundary node itself is unchanged. Compare shared art roots by identity and rendering metadata by value.
 fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
     !Shared::ptr_eq(&old.swatches, &doc.swatches)
         || old.patterns.len() != doc.patterns.len()
-        || old.patterns.iter().zip(&doc.patterns).any(|(a, b)| {
-            a.name != b.name
-                || a.tile != b.tile
-                || a.tile_type != b.tile_type
-                || a.overlap != b.overlap
-                || a.art.len() != b.art.len()
-                || a.art.iter().zip(&b.art).any(|(a, b)| !Arc::ptr_eq(a, b))
-        })
+        || old.patterns.iter().zip(&doc.patterns).any(|(a, b)| !same_backdrop_pattern(a, b))
         || old.symbols.len() != doc.symbols.len()
         || old.symbols.iter().zip(&doc.symbols).any(|(a, b)| a.name != b.name || !Arc::ptr_eq(&a.art, &b.art))
         || old.images != doc.images
@@ -177,25 +265,29 @@ pub(crate) fn refresh_backdrops(
     fonts_changed: bool,
 ) -> Result<Option<Arc<Document>>> {
     let mut laid_out = None;
-    let mut resources = fonts_changed || backdrop_resources_changed(before, doc);
-    let rendering_changed =
-        before.color_mode != doc.color_mode || before.color_profiles != doc.color_profiles || before.raster_effects_ppi != doc.raster_effects_ppi;
+    let mut changes = BackdropChanges {
+        resources: !fonts_changed && backdrop_resources_changed(before, doc),
+        rendering: before.color_mode != doc.color_mode
+            || before.color_profiles != doc.color_profiles
+            || before.raster_effects_ppi != doc.raster_effects_ppi,
+        fonts: fonts_changed,
+    };
     // Stored art must settle before layers sample it. A pass can change a definition used by
     // another definition (or a nested boundary), so propagate until samples stop changing.
     // Use the drawing nesting limit to bound work even for cyclic definitions.
     for stored in [true, false] {
         for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             let refreshed = if stored {
-                refresh_stored_backdrops(before, doc, (resources, rendering_changed), placed, wrap, &mut laid_out)?
+                refresh_stored_backdrops(before, doc, changes, placed, wrap, &mut laid_out)?
             } else {
-                refresh_layer_backdrops(before, doc, (resources, rendering_changed), placed, wrap, &mut laid_out)?
+                refresh_layer_backdrops(before, doc, changes, placed, wrap, &mut laid_out)?
             };
             if !refreshed {
                 break;
             }
-            // Layer samples are local to their boundaries. Only stored art propagates
-            // through document resources to otherwise untouched Repeaters.
-            resources |= stored;
+            // During edits, changed stored art can invalidate other boundaries.
+            // Font scans follow text and changed definitions against the same baseline on every pass.
+            changes.resources |= stored && !changes.fonts;
         }
     }
     Ok(laid_out)
@@ -204,12 +296,13 @@ pub(crate) fn refresh_backdrops(
 fn refresh_layer_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
-    changes: (bool, bool),
+    changes: BackdropChanges,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
     laid_out: &mut Option<Arc<Document>>,
 ) -> Result<bool> {
     let mut sampler = BackdropSampler::new(doc);
+    sampler.before_fonts = changes.fonts.then_some(before);
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
@@ -331,13 +424,14 @@ fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut Wr
 fn refresh_stored_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
-    changes: (bool, bool),
+    changes: BackdropChanges,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
     laid_out: &mut Option<Arc<Document>>,
 ) -> Result<bool> {
     // All samples in this pass read the same document. Apply the staged results together.
     let mut sampler = BackdropSampler::new(doc);
+    sampler.before_fonts = changes.fonts.then_some(before);
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
@@ -383,7 +477,7 @@ fn refresh_tile_backdrops(
     sampler: &mut BackdropSampler<'_>,
     tile: &[Arc<Node>],
     before: &[Arc<Node>],
-    changes: (bool, bool),
+    changes: BackdropChanges,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
 ) -> Result<Option<Vec<Arc<Node>>>> {
@@ -424,13 +518,12 @@ fn refreshed_backdrop(
     sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
     old: Option<&Arc<Node>>,
-    changes: (bool, bool),
+    changes: BackdropChanges,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
 ) -> Result<Option<Arc<Node>>> {
-    let (resources, rendering_changed) = changes;
     let old = old.filter(|n| n.id == root.id);
-    if !resources && !rendering_changed && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
+    if !changes.resources && !changes.rendering && !changes.fonts && old.is_some_and(|n| Arc::ptr_eq(n, root)) {
         return Ok(None);
     }
     let mut result = None;
@@ -448,7 +541,12 @@ fn refreshed_backdrop(
             Some(NodeKind::Repeat(was)) => was.boundary().is_none_or(|node| !Arc::ptr_eq(node, boundary)),
             _ => true,
         };
-        if rendering_changed || (resources && backdrop_uses_resources(boundary)) || boundary_changed || grid.backdrop.sample.is_none() {
+        if changes.rendering
+            || (changes.resources && backdrop_uses_resources(boundary))
+            || boundary_changed
+            || grid.backdrop.sample.is_none()
+            || sampler.font_refresh_affects(boundary)
+        {
             let sample = sampler.sample(boundary).map(Arc::new);
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();

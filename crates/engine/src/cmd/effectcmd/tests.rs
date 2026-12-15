@@ -1173,13 +1173,13 @@ fn an_upper_fills_shadow_past_the_budget_leaves_the_object() {
     let images = d.images.len();
     let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0 };
     let mut out = vec![];
-    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &mut Default::default(), &mut out, &mut budget).is_none());
     assert_eq!((budget.images, budget.pixels, budget.left), (1, super::MAX_RASTER_PIXELS, 1));
     assert_eq!(d.images.len(), images);
     assert!(out.is_empty());
 
     let mut budget = super::RasterBudget { images: 2, pixels: super::MAX_RASTER_PIXELS, left: 0 };
-    let m = super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).expect("the object expands");
+    let m = super::expanded_node(&mut d, n, &[], &mut Default::default(), &mut out, &mut budget).expect("the object expands");
     assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 2));
     assert!(super::rasterfx::raster_fx(&m).is_empty());
     assert_eq!(out, [(id, 0)]);
@@ -1199,11 +1199,11 @@ fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
     let images = d.images.len();
     let mut out = vec![];
     let mut budget = super::RasterBudget { images: 0, pixels: super::MAX_RASTER_PIXELS, left: 0 };
-    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &mut Default::default(), &mut out, &mut budget).is_none());
     assert_eq!((budget.images, budget.left, d.images.len(), out.len()), (0, 1, images, 0));
 
     let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0 };
-    assert!(super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).is_some());
+    assert!(super::expanded_node(&mut d, n, &[], &mut Default::default(), &mut out, &mut budget).is_some());
     assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 1));
     assert_eq!(out, [(g, 0)]);
 }
@@ -1381,7 +1381,7 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
             ap.effects.push(effect);
         }
         t.type_path_paint = Some(Box::new(ap));
-        assert!(super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(super::holds_plugin_effect(d, &n, false, &mut Default::default(), &Default::default()));
         assert!(super::draws_plugin_effect(d, &n, &mut Default::default()));
         let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
         let ap = t.type_path_paint.as_mut().unwrap();
@@ -1390,7 +1390,7 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
         } else {
             ap.effects[0].visible = false;
         }
-        assert!(!super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(!super::holds_plugin_effect(d, &n, false, &mut Default::default(), &Default::default()));
         assert!(!super::draws_plugin_effect(d, &n, &mut Default::default()));
     }
 }

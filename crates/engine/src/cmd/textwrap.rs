@@ -436,11 +436,14 @@ mod tests {
         let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
         s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
         let other = NodeId(area_type(&mut s));
+        let extra = s.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 50, "height": 80})).unwrap()["id"].as_u64().unwrap();
         s.edit("Create a separate wrap stack", |doc, _| {
             let above = doc.add_layer(Some("Other"));
-            let mut area = std::sync::Arc::unwrap_or_clone(doc.remove(other)?);
-            area.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
-            doc.insert(Some(above), 0, area)?;
+            for id in [other, NodeId(extra)] {
+                let mut node = std::sync::Arc::unwrap_or_clone(doc.remove(id)?);
+                node.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+                doc.insert(Some(above), usize::MAX, node)?;
+            }
             Ok(())
         })
         .unwrap();
@@ -452,12 +455,43 @@ mod tests {
         let mut expected = staged.clone();
         super::refresh(&before, &mut expected);
 
-        let mut budget = super::WrapRefreshBudget(9);
+        // The first layer retains three cached records to remove one. The second
+        // rebuilds one four-anchor outline and copies it to its newly exposed frame.
+        let mut budget = super::WrapRefreshBudget(9 + 2 * (4 + 1 + 1));
         assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert!(frame.wrap.is_empty());
         budget.refresh_layers(&before, &mut staged).unwrap();
         assert_eq!(staged.node(text), expected.node(text));
         assert_eq!(staged.node(other), expected.node(other));
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(frame.wrap.len(), 1);
         assert_eq!(budget.0, 0);
+    }
+
+    #[test]
+    fn text_only_edits_keep_cached_wrap_at_zero_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":600,"height":600})).unwrap();
+        let frame = NodeId(area_type(&mut s));
+        let source = NodeId(ellipse(&mut s));
+        s.execute("object.textWrap.make", &json!({"ids":[source.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for edit in ["text", "frame", "source", "cache"] {
+            let mut staged = (*before).clone();
+            let node = staged.node_mut(frame).unwrap();
+            let NodeKind::Text(text) = &mut node.kind else { panic!("expected area type") };
+            match edit {
+                "text" => text.runs[0].text.push_str(" edited"),
+                "frame" => text.xf *= craft_geom::Affine::translate((5.0, 0.0)),
+                "cache" => text.wrap.clear(),
+                _ => staged.node_mut(source).unwrap().extras_mut().wrap.as_mut().unwrap().offset += 1.0,
+            }
+            let snapshot = staged.clone();
+            let mut budget = super::WrapRefreshBudget(0);
+            assert_eq!(budget.refresh_layers(&before, &mut staged).is_ok(), edit == "text", "{edit}");
+            assert!(std::sync::Arc::ptr_eq(&staged.layers[0], &snapshot.layers[0]));
+        }
     }
 
     fn ellipse(s: &mut Session) -> u64 {

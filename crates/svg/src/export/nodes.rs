@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
@@ -92,15 +94,25 @@ impl Reuse {
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
-    pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &Node) -> Self {
+    pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &'d Node) -> Self {
         let mut r = Self { moves: true, turns: true, scales: true };
-        r.scan(doc, find, art, 0);
+        r.scan(doc, find, art, 0, &mut HashSet::new());
         r
     }
 
     /// Narrow down to what `n` (inside symbols nested `depth` deep) allows, including its type
     /// path's stroke weights, brush orientation and visible stack and row effects.
-    fn scan<'d>(&mut self, doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, depth: u32) {
+    fn scan<'d>(
+        &mut self,
+        doc: &'d Document,
+        find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
+        n: &'d Node,
+        depth: u32,
+        seen: &mut HashSet<(&'d str, u32)>,
+    ) {
+        if !self.moves {
+            return;
+        }
         let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
         let text_patterns = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke)));
         let unlinked_mask = n.extras().mask.as_ref().is_some_and(|m| !m.linked);
@@ -133,6 +145,11 @@ impl Reuse {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => (self.turns, self.scales) = (false, false),
             NodeKind::Image(_) if n.is_distorted_image() => (self.turns, self.scales) = (false, false),
+            NodeKind::Text(text) => {
+                for inline in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                    self.scan_symbol(doc, find, &inline.symbol, depth + 1, seen);
+                }
+            }
             NodeKind::SymbolInstance { symbol, .. } => {
                 // A scale reaching an instance of a symbol with 9-slice guides changes how its
                 // cells are sized.
@@ -150,17 +167,33 @@ impl Reuse {
                     self.scales = false;
                     self.turns = false;
                 }
-                if let Some(s) = find(symbol) {
-                    self.scan(doc, find, &s.art, depth + 1);
-                }
+                self.scan_symbol(doc, find, symbol, depth + 1, seen);
             }
             _ => {}
         }
         if let Some(m) = &n.extras().mask {
-            self.scan(doc, find, &m.art, depth);
+            self.scan(doc, find, &m.art, depth, seen);
         }
         for c in n.children().into_iter().flatten() {
-            self.scan(doc, find, c, depth);
+            self.scan(doc, find, c, depth, seen);
+        }
+    }
+
+    /// Restrictions only remove reuse options, so each definition contributes once per depth.
+    /// A deeper visit still matters because its children can exceed the nesting limit.
+    fn scan_symbol<'d>(
+        &mut self,
+        doc: &'d Document,
+        find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
+        name: &'d str,
+        depth: u32,
+        seen: &mut HashSet<(&'d str, u32)>,
+    ) {
+        if self.moves
+            && seen.insert((name, depth))
+            && let Some(symbol) = find(name)
+        {
+            self.scan(doc, find, &symbol.art, depth, seen);
         }
     }
 
@@ -1355,6 +1388,48 @@ mod path_format_tests {
     use craft_geom::shapes;
     use vectorcraft_color::Color;
     use vectorcraft_doc::Appearance;
+
+    fn inline_refs(names: &[&str]) -> Node {
+        use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+        let style = CharStyle::default();
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", style.clone());
+        text.runs = names
+            .iter()
+            .map(|name| TextRun::inline(InlineArt { symbol: (*name).into(), scale: 1.0, baseline_shift: 0.0, bounds: None }, style.clone()))
+            .collect();
+        Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))
+    }
+
+    #[test]
+    fn reuse_scans_shared_inline_definitions_once_per_depth() {
+        let mut doc = Document::new(100.0, 100.0);
+        for level in 0..MAX_SYMBOL_NEST {
+            let next = (level + 1).to_string();
+            let art = if level + 1 == MAX_SYMBOL_NEST {
+                Node::path(
+                    doc.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                    Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+                )
+            } else {
+                inline_refs(&[next.as_str(); 3])
+            };
+            doc.symbols.push(vectorcraft_doc::Symbol { name: level.to_string(), art: std::sync::Arc::new(art), dynamic: false });
+        }
+        let lookups = std::cell::Cell::new(0);
+        let find = |name: &str| {
+            lookups.set(lookups.get() + 1);
+            doc.symbols.iter().find(|symbol| symbol.name == name)
+        };
+        let reuse = Reuse::of(&doc, &find, &inline_refs(&["0", "0", "missing", "missing"]));
+        assert!(reuse.allows(Affine::scale(2.0)), "shallow shared art remains reusable");
+        assert!(lookups.get() <= doc.symbols.len() + 1, "shared and missing definitions need only one lookup per depth");
+
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "deep".into(), art: std::sync::Arc::new(inline_refs(&["0"])), dynamic: false });
+        let reuse = Reuse::of(&doc, &|name| doc.symbols.iter().find(|symbol| symbol.name == name), &inline_refs(&["0", "deep"]));
+        assert!(!reuse.allows(Affine::IDENTITY), "a shallow visit must not hide a deeper branch that exceeds the limit");
+    }
 
     fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {
         let mut doc = Document::new(200., 200.);

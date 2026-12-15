@@ -703,6 +703,8 @@ fn repeat_expand_keeps_placed_samples_over_stationary_tiles() {
     assert!(p[0] > 220 && p[2] < 50 && p[3] > 235, "{p:?}");
     s.execute("object.repeat.expand", &json!({})).unwrap();
     assert_eq!(render(&s).pixels, before.pixels);
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    assert_eq!(render(&s).pixel(15, 5), p, "a font scan preserves the placed stripe sample");
     s.execute("edit.clear", &json!({"ids":[unrelated.0]})).unwrap();
     let after_removal = render(&s).pixel(15, 5);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1260,6 +1262,52 @@ fn a_connector_follows_a_symbols_resampled_repeater_in_the_same_edit() {
     assert_eq!(undo_steps(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(point_at_port(&mut s), original);
+}
+
+#[test]
+fn symbol_edit_writes_resampled_connector_route_in_definition_space() {
+    use vectorcraft_doc::Symbol;
+
+    let (mut s, _, repeater) = text_under_a_pattern_scaled_repeater();
+    let nested = s
+        .edit("Place nested symbol", |doc, _| {
+            let art = doc.remove(repeater)?;
+            doc.symbols.push(Symbol { name: "Nested Repeat".into(), dynamic: false, art });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Nested Repeat".into(), xf: Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    let wire = id_of(&s.execute("connector.create", &json!({"start":{"object":nested.0,"port":"right"},"end":[95.0,80.0]})).unwrap());
+    let xf = Affine::translate((18.0, 7.0)) * Affine::rotate(0.2);
+    let outer = s
+        .edit("Store the connector and its target together", |doc, _| {
+            let children = vec![doc.remove(nested)?, doc.remove(wire)?];
+            let art = Arc::new(Node::group(doc.alloc_id(), children));
+            doc.symbols.push(Symbol { name: "Wired Repeat".into(), dynamic: false, art });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wired Repeat".into(), xf });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?)
+        })
+        .unwrap();
+    s.execute("symbol.edit", &json!({"id":outer.0})).unwrap();
+
+    let start = |node: &Node| node.path_data().unwrap().subpaths[0].anchors[0].p;
+    let endpoints = |session: &Session| {
+        let doc = &session.doc().unwrap().doc;
+        let stored = doc.symbols.iter().find(|sym| sym.name == "Wired Repeat").unwrap();
+        let layer = doc.node(doc.symbol_edit.as_ref().unwrap().layer).unwrap();
+        (start(&stored.art.children().unwrap()[1]), start(&layer.children().unwrap()[1]))
+    };
+    let (old, _) = endpoints(&s);
+    darken_backdrop_pattern(&mut s);
+    let (stored, edited) = endpoints(&s);
+    assert_ne!(old, stored, "the stored connector must follow the larger symbol");
+    assert!((xf * stored).distance(edited) < 1e-8, "the stored route uses definition coordinates");
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let placed = doc.place_symbol_art("Wired Repeat", &doc.symbols[1].art, xf).unwrap();
+    let children = placed.children().unwrap();
+    assert!(start(&children[1]).distance(edited) < 1e-8);
+    assert_eq!(children[1].extras().connector.unwrap().start.unwrap().object, children[0].id);
 }
 
 #[test]
