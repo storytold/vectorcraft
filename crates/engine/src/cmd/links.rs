@@ -37,6 +37,7 @@ use vectorcraft_doc::{
 };
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
+use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -314,6 +315,39 @@ pub(crate) fn with_brush_art(d: &Document) -> Cow<'_, Document> {
     let mut d = d.clone();
     art.mount(&mut d);
     Cow::Owned(d)
+}
+
+/// Visit image references that are live or can be restored by canceling pattern editing.
+pub(super) fn visit_plate_images(d: &Document, mut visit: impl FnMut(&ImageObject)) {
+    let artwork = with_brush_art(d);
+    artwork.visit_images(|_, image| visit(image));
+    for art in d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()).flat_map(|pattern| &pattern.art) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+            if let NodeKind::Image(image) = &node.kind {
+                visit(image);
+            }
+        });
+    }
+}
+
+pub(super) fn mapped_plate_names(link: &LinkInfo) -> impl Iterator<Item = &str> {
+    link.plate_names.iter().filter(|(from, _)| !link.absent_plates.contains(*from)).map(|(_, to)| to.as_str())
+}
+
+pub(super) type SpotPlates = Vec<(String, [f32; 4])>;
+
+/// The stored TIFF plates and active link mappings of current and restorable image references.
+pub(super) fn document_plate_usage(d: &Document) -> (Vec<SpotPlates>, BTreeSet<String>) {
+    let mut keys = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    visit_plate_images(d, |image| {
+        keys.insert(image.key.clone());
+        if let Some(link) = &image.link {
+            names.extend(mapped_plate_names(link).map(str::to_owned));
+        }
+    });
+    let plates = keys.iter().filter_map(|key| d.images.get(key)).map(ImageBlob::spot_plates).filter(|plates| !plates.is_empty()).collect();
+    (plates, names)
 }
 
 /// `f` run on `d` with the art of its stored brushes set on it as [`with_brush_art`] sets it; the
@@ -668,11 +702,19 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
+    probe_with_plates(g, base, None)
+}
+
+/// The panel's worker supplies its most recent content checks for the same document.
+fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
     let Some(mut f) = locate(&g.link, base) else { return (Status::Missing, None) };
     let l = &g.link;
-    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
+    if !g.plate_files.is_empty()
+        && (scanned.is_some_and(|ids| g.ids.iter().any(|id| ids.contains(id)))
+            || compare_plate_files(&g.plate_files, &f.path, scanned.is_none()) == PlateComparison::Changed)
+    {
         return (Status::Modified, Some(f));
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
@@ -697,7 +739,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
     probe_gate::hold(&g.link.path);
     let Some(f) = locate(&g.link, base) else { return true };
     let l = &g.link;
-    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
+    if !g.plate_files.is_empty() && compare_plate_files(&g.plate_files, &f.path, false) == PlateComparison::Changed {
         return false;
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
@@ -817,10 +859,15 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, base: LinkBase) -> (Cow<'a
             previews.insert(key);
             continue;
         };
-        let Ok(img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
+        let Ok(mut img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
             previews.insert(key);
             continue;
         };
+        let Ok(blob) = apply_plate_names(img.blob, &g.link) else {
+            previews.insert(key);
+            continue;
+        };
+        img.blob = blob;
         let preview = d.images.get(&key).map(|b| b.bytes.clone());
         // A file read as it is keeps its own type; one turned upright by its orientation is the PNG, or CMYK TIFF, it became.
         let mime = match fileio::format_for_name(g.link.name()) {
@@ -912,6 +959,42 @@ fn linked_image(bytes: &[u8], path: Option<&str>) -> Result<RasterImage> {
     Ok(img)
 }
 
+pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, String>) -> std::result::Result<Option<ImageBlob>, &'static str> {
+    use vectorcraft_doc::separated::Separated;
+
+    if names.is_empty() || !blob.spot_plates().iter().any(|(name, _)| names.contains_key(name)) {
+        return Ok(None);
+    }
+    let mut separated = blob.separated().map(|ink| (*ink).clone()).ok_or("could not read image plates")?;
+    for plate in &mut separated.plates {
+        if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str())
+            && let Some(name) = names.get(&plate.name)
+        {
+            plate.name.clone_from(name);
+        }
+    }
+    let separated = Separated::new(separated.width, separated.height, separated.plates).ok_or("image plate names cannot be stored")?;
+    let mut renamed =
+        ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
+            .ok_or("could not store image plates")?;
+    renamed.proxy = blob.proxy.clone();
+    Ok(Some(renamed))
+}
+
+fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
+    Ok(rename_image_plates(&blob, &link.plate_names).map_err(|reason| EngineError::Other(format!("{}: {reason}", link.path)))?.unwrap_or(blob))
+}
+
+fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
+    if !link.plate_names.is_empty() {
+        let spots = img.blob.spot_plates();
+        link.absent_plates = link.plate_names.keys().filter(|from| !spots.iter().any(|(name, _)| name == *from)).cloned().collect();
+        img.blob = apply_plate_names(img.blob, &link)?;
+        img.key = format!("{}-{}", img.blob.content_key(), hash_bytes(format!("{:?}", link.plate_names).as_bytes()));
+    }
+    Ok((link, img))
+}
+
 /// The file read for a link: the link to it and its image.
 type FileRead = (LinkInfo, RasterImage);
 
@@ -942,6 +1025,15 @@ enum Read {
     /// A VectorCraft document or a PDF or `.ai` file read for placed documents: the link to it and
     /// what they show.
     Document(LinkInfo, super::place::document::Source),
+}
+
+impl Read {
+    fn with_plate_names(self) -> Result<Self> {
+        match self {
+            Self::Image(img) => rename_link_image(img).map(Self::Image),
+            read => Ok(read),
+        }
+    }
 }
 
 /// The file at `f` read for group `g`: its image, or the artboard or page `g` shows.
@@ -1933,7 +2025,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     // away from its path or read again.
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
     let mut image_reads = ImageReads::new();
-    for g in groups(d, None) {
+    let mut groups = groups(d, None).into_iter();
+    loop {
+        // The caller discards the result on cancellation.
+        if vectorcraft_doc::cancel::is_cancelled() {
+            return out;
+        }
+        let Some(g) = groups.next() else { break };
         let row = rows(std::iter::once(&g), base.doc);
         let shows_preview = match g.document {
             None => previewing(d, &g.key),
@@ -1945,7 +2043,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| install_read(d, &g.ids, read, force, Some(&g))) {
+                match read_for(&mut f, &g, "document.open", &mut image_reads)
+                    .and_then(Read::with_plate_names)
+                    .and_then(|read| install_read(d, &g.ids, read, force, Some(&g)))
+                {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -1980,6 +2081,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
                 if let Some((blob, hash)) = read_images.get(&f.path).filter(|_| preview && !eps_preview).cloned() {
+                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
+                        out.missing.extend(row);
+                        continue;
+                    };
                     store_image(d, &g.key, blob, true);
                     let link = f.link_hashed(hash, &g.link);
                     if link != g.link {
@@ -1997,6 +2102,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     };
                     let blob = img.blob;
                     read_images.insert(f.path.clone(), (blob.clone(), hash_bytes(b)));
+                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
+                        out.missing.extend(row);
+                        continue;
+                    };
                     store_image(d, &g.key, blob, true);
                 } else if let Some(b) = d.images.get(&g.key).filter(|b| b.proxy.is_none()) {
                     // Linked before links kept a preview.
@@ -2341,23 +2450,30 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
+    let mut warnings = vec![];
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
+        vectorcraft_doc::cancel::check()?;
         match probe(&g, LinkBase::of(st)) {
             (Status::Missing, _) | (_, None) => missing.extend(ids_json(&g.ids)),
             // Unchanged and showing the file: nothing to read unless asked for.
             (Status::Ok, Some(_)) if !asked && !stale(&st.doc, &g) => {}
             // Unreadable as an image (or a document) counts as missing.
             (_, Some(mut f)) => match read_for(&mut f, &g, "links.update", &mut image_reads) {
-                Ok(read) => reads.push((g, read)),
+                Ok(read) => match read.with_plate_names() {
+                    Ok(read) => reads.push((g, read)),
+                    Err(e) => warnings.push(e.to_string()),
+                },
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(_) => missing.extend(ids_json(&g.ids)),
             },
         }
     }
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
-    let mut warnings = spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read));
+    warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
         s.edit("Update Links", |d, _| {
             editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))
@@ -2472,6 +2588,19 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
     Ok(out)
 }
 
+type RelinkImageGroups = BTreeMap<BTreeMap<String, String>, Vec<NodeId>>;
+
+fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: RelinkImageGroups) -> Result<Vec<(Vec<NodeId>, FileRead)>> {
+    let Some(img) = img else { return Ok(vec![]) };
+    images
+        .into_iter()
+        .map(|(plate_names, ids)| {
+            let read = rename_link_image((LinkInfo { plate_names, ..link.clone() }, img.clone()))?;
+            Ok((ids, read))
+        })
+        .collect()
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
     // How the new file takes the image's place this time (default: its Placement Options).
@@ -2582,7 +2711,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     for (ids, path) in files {
         let bytes = read_file(&path)?;
         // Images show the file; placed documents each show their artboard or page of it.
-        let mut images = vec![];
+        let mut images = RelinkImageGroups::new();
         let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
         for id in ids {
             match stored(&doc, id).map(|n| &n.kind) {
@@ -2593,7 +2722,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                         None => documents.push((k, vec![id])),
                     }
                 }
-                _ => images.push(id),
+                Some(NodeKind::Image(im)) => {
+                    images.entry(im.link.as_ref().map(|link| link.plate_names.clone()).unwrap_or_default()).or_default().push(id)
+                }
+                _ => images.entry(BTreeMap::new()).or_default().push(id),
             }
         }
         // Read before it is copied: a file that can't be shown isn't copied.
@@ -2618,12 +2750,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The bytes are kept only to be copied, the file as it was checked.
         let link = link_info(&path, &bytes);
+        let image_reads = read_relinked_images(&link, img, images)?;
         let bytes = copy_to.is_some().then_some(bytes);
-        checked.push((path, link, bytes, images, img, sources));
+        checked.push((path, link, bytes, image_reads, sources));
     }
     let mut reads = vec![];
     let (mut copied, mut kept): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
-    for (path, link, bytes, images, img, sources) in checked {
+    for (path, link, bytes, images, sources) in checked {
         let link = match (&copy_to, bytes) {
             (Some(dir), Some(bytes)) => {
                 let (to, new) = copy_or_remove(&path, &bytes, dir, &copied)?;
@@ -2638,8 +2771,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => link,
         };
-        if let Some(img) = img {
-            reads.push((images, Read::Image((link.clone(), img))));
+        for (ids, (mapped, img)) in images {
+            let link = LinkInfo { plate_names: mapped.plate_names, absent_plates: mapped.absent_plates, ..link.clone() };
+            reads.push((ids, Read::Image((link, img))));
         }
         for (page, ids, src) in sources {
             reads.push((ids, Read::Document(LinkInfo { page: Some(page), ..link.clone() }, src)));
@@ -2826,14 +2960,56 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 /// Per linked image or placed document of `st`, wherever it is stored: its file's status, where it was found when away from
 /// its path, and whether the image shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
+    statuses_with_plates(st, None)
+}
+
+pub(crate) fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups(&st.doc, None).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = probe(g, LinkBase::of(st));
+        let (status, found) = probe_with_plates(g, LinkBase::of(st), scanned);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
         let preview = stale(&st.doc, g);
         out.extend(g.ids.iter().map(|id| (*id, (status, found.clone(), preview))));
     }
     out
+}
+
+/// A linked separated image with fingerprints for some of its external plates.
+#[derive(PartialEq)]
+pub(crate) struct PlateLink {
+    pub(crate) ids: Vec<NodeId>,
+    pub(crate) link: LinkInfo,
+    pub(crate) files: Vec<vectorcraft_doc::separated::PlateFile>,
+}
+
+/// The link fields that determine a content check. An unrelated document edit leaves these equal.
+pub(crate) fn plate_links(doc: &Document) -> Vec<PlateLink> {
+    groups(doc, None)
+        .into_iter()
+        .filter(|g| !g.ids.is_empty() && g.plate_files.iter().any(|file| file.hash.is_some()))
+        .map(|g| PlateLink { ids: g.ids, link: g.link, files: g.plate_files })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PlateChecks {
+    pub(crate) changed: BTreeSet<NodeId>,
+    pub(crate) pending: BTreeSet<NodeId>,
+}
+
+/// Check external plate contents. The background worker can carry successful hashes through a retry.
+pub(crate) fn check_plate_links(links: &[PlateLink], base: LinkBase, mut fingerprints: Option<&mut PlateFingerprints>) -> PlateChecks {
+    let mut checks = PlateChecks::default();
+    for g in links {
+        let comparison = locate(&g.link, base)
+            .map_or(PlateComparison::CouldNotRead, |main| compare_plate_files_with(&g.files, &main.path, true, fingerprints.as_deref_mut()));
+        match comparison {
+            PlateComparison::Changed => checks.changed.extend(g.ids.iter().copied()),
+            PlateComparison::CouldNotRead => checks.pending.extend(g.ids.iter().copied()),
+            PlateComparison::Unchanged => {}
+        }
+    }
+    checks
 }
 
 /// Missing placed objects, using the same file resolution as the Links panel. Hidden ones are
@@ -2996,6 +3172,10 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
+    list_with_plates(s, p, None)
+}
+
+fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
     let show = str_param(p, "show").unwrap_or("all");
@@ -3007,7 +3187,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }
     let interactions = if switch_or(p, "dcsTransparency", false, C)? { dcs_transparency(&st.doc) } else { BTreeSet::new() };
-    let statuses = statuses(st);
+    let statuses = statuses_with_plates(st, scanned);
     // The file size of each listed row's link, read only to sort by size.
     let mut sizes: BTreeMap<u64, u64> = BTreeMap::new();
     // The layer tree's objects, top first as the Layers panel lists them, then the others in the
@@ -3449,20 +3629,20 @@ fn placement_json(o: PlacementOptions) -> Value {
 }
 
 /// Link Info's fields of the linked file `l` (of object `id` of `st`) into `out`.
-fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value) {
+fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
     // Whether the path is shown is judged for the caller asking, before the opener's roots apply.
     let shown = path_shown(&l.path, LinkBase::of(st).doc);
     // A confined caller reads within its own roots; anyone else within what the caller that
     // opened the document may read (never wider than the caller asking now).
     let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
-    crate::file_access::confine(roots.as_ref(), || file_fields_here(st, id, l, shown, out));
+    crate::file_access::confine(roots.as_ref(), || file_fields_here(st, id, l, shown, out, scanned));
 }
 
 /// [`file_fields`]; without `shown`, the link's path (`path`, `link`) and folder (`location`)
 /// and the size and date the document keeps of its file are left out.
-fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value) {
+fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
     let base = LinkBase::of(st);
-    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| probe(g, base).0);
+    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| probe_with_plates(g, base, scanned).0);
     let doc_path = base.doc;
     let path = fileio::document_path(&l.path, doc_path).ok();
     let stamp = path.as_deref().and_then(file_stamp);
@@ -3527,11 +3707,15 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: 
     if let Some(o) = out.as_object_mut() {
         o.extend(fields.into_iter().map(|(k, v)| (k.to_string(), v)));
     }
-    file_fields(st, id, &pl.link, &mut out);
+    file_fields(st, id, &pl.link, &mut out, None);
     Ok(out)
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
+    info_with_plates(s, p, None)
+}
+
+fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.info";
     let metadata_only = match p.get("metadataOnly") {
         None => false,
@@ -3563,9 +3747,29 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     out["placement"] = placement_json(im.placement);
     out["status"] = json!("embedded");
     if let Some(l) = &im.link {
-        file_fields(st, id, l, &mut out);
+        file_fields(st, id, l, &mut out, scanned);
     }
     Ok(out)
+}
+
+impl Session {
+    /// List links for a desktop view using the worker’s DCS content checks.
+    pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
+        self.plate_scan_requested = true;
+        let empty = BTreeSet::new();
+        let scanned = self.plate_checks_for_links().map_or(&empty, |checks| &checks.changed);
+        list_with_plates(self, p, Some(scanned))
+    }
+
+    /// Inspect a link for a desktop view using the worker’s DCS content checks.
+    pub fn links_view_info(&mut self, p: &Value) -> Result<Value> {
+        let scanned = self.plate_checks_for_links().map(|checks| checks.changed.clone()).unwrap_or_default();
+        info_with_plates(self, p, Some(&scanned))
+    }
+
+    fn plate_checks_for_links(&self) -> Option<&PlateChecks> {
+        self.scanned_plate_links().or_else(|| self.scanned_plate_links_after_edit(&plate_links(&self.active()?.doc)))
+    }
 }
 
 fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {

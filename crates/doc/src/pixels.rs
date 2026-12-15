@@ -15,6 +15,13 @@ pub const MAX_RASTER_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } 
 /// pixels to sample from it at most, and the pixel centres to take ([`ImageBlob::sample_pixels`]).
 pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool);
 
+/// An image's width, height, darkness and alpha, one byte a pixel each; the alpha is `None` when
+/// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
+pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
+/// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
+pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
+
 /// The pixels of encoded image `bytes` as RGBA; `None` when they can't be decoded, would take
 /// more than `max` bytes as RGBA, or need more than `max` bytes to decode. The size is read from
 /// the header first: the decoder's limit is on the file's samples, and a gray image is a quarter
@@ -221,6 +228,26 @@ impl ImageBlob {
         Some((w, h, cover))
     }
 
+    /// [`Self::coverage`] with the alpha kept apart, for an opaque colorized image
+    /// ([`crate::NodeExtras::colorize_opaque`]): how dark each pixel is (255 less its Rec. 709
+    /// luma), and its alpha, row by row from the top. Returns the width, the height, the darkness
+    /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
+    /// when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn darkness_and_alpha(&self) -> Option<DarknessAndAlpha> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let dark = img
+            .pixels()
+            .map(|p| {
+                let [r, g, b, _] = p.0;
+                let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                (255.0 - luma).clamp(0.0, 255.0).round() as u8
+            })
+            .collect();
+        let alpha = img.pixels().any(|p| p.0[3] < 255).then(|| img.pixels().map(|p| p.0[3]).collect());
+        Some((w, h, dark, alpha))
+    }
+
     /// The pixels as straight RGBA, row by row from the top, with the width and the height;
     /// `None` when the image can't be decoded within [`MAX_RASTER_ALLOC`].
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
@@ -271,11 +298,22 @@ impl ImageBlob {
             return None;
         }
         let img = self.decoded()?;
-        let out = grid_average(img.width(), img.height(), rows, cols, |x, y| {
-            let [pr, pg, pb, pa] = img.get_pixel(x, y).0;
-            ([pr, pg, pb], pa)
-        })?;
-        Some(out.into_iter().map(|([r, g, b], a)| [r, g, b, a]).collect())
+        rgb_grid(&img, rows, cols)
+    }
+
+    /// As [`Self::grid_samples`], with the embedded ICC profile from the same decode, when present.
+    pub fn grid_samples_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledGrid> {
+        use vectorcraft_color::cms::ProfileKind;
+
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (image, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+        let model = match image.color() {
+            image::ColorType::L8 | image::ColorType::La8 | image::ColorType::L16 | image::ColorType::La16 => ProfileKind::Gray,
+            _ => ProfileKind::Rgb,
+        };
+        Some((profiled_grid(image, rows, cols)?, profile, model))
     }
 
     /// Whether any pixel of the image is less than fully opaque. `false` when the image can't be
@@ -309,19 +347,71 @@ impl ImageBlob {
     }
 }
 
+fn profiled_grid(image: image::DynamicImage, rows: u32, cols: u32) -> Option<Vec<([f32; 3], f32)>> {
+    use image::{DynamicImage as D, Pixel as _};
+
+    let (w, h) = (image.width(), image.height());
+    let float_level = |v: f32| {
+        let unit = if v < 1.0 { v.max(0.0) } else { 1.0 };
+        (unit * 65_535.0).round() as u16
+    };
+    // Expand each deep pixel on the stack to keep the decoded raster in its native layout.
+    match image {
+        D::ImageRgb16(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).to_rgba().0),
+        D::ImageRgba16(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).0),
+        D::ImageLuma16(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).to_rgba().0),
+        D::ImageLumaA16(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).to_rgba().0),
+        D::ImageRgb32F(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).to_rgba().0.map(float_level)),
+        D::ImageRgba32F(pixels) => unit_grid(w, h, rows, cols, 65_535.0, |x, y| pixels.get_pixel(x, y).0.map(float_level)),
+        other => {
+            let pixels = other.into_rgba8();
+            unit_grid(w, h, rows, cols, 255.0, |x, y| pixels.get_pixel(x, y).0.map(u16::from))
+        }
+    }
+}
+
+fn unit_grid(w: u32, h: u32, rows: u32, cols: u32, max: f64, pixel: impl Fn(u32, u32) -> [u16; 4]) -> Option<Vec<([f32; 3], f32)>> {
+    grid_average(
+        w,
+        h,
+        rows,
+        cols,
+        |x, y| {
+            let [r, g, b, a] = pixel(x, y);
+            ([r, g, b], a)
+        },
+        |rgb, alpha| (rgb.map(|v| (v / max) as f32), (alpha / max) as f32),
+    )
+}
+
+fn rgb_grid(img: &image::RgbaImage, rows: u32, cols: u32) -> Option<Vec<[u8; 4]>> {
+    grid_average(
+        img.width(),
+        img.height(),
+        rows,
+        cols,
+        |x, y| {
+            let [r, g, b, a] = img.get_pixel(x, y).0;
+            ([r, g, b].map(u16::from), u16::from(a))
+        },
+        |[r, g, b], a| [r, g, b, a].map(|v| v.round() as u8),
+    )
+}
+
 /// The averages behind [`ImageBlob::grid_samples`] over a `w` × `h` image whose pixel (x, y) is
 /// `pixel(x, y)`: its `K` channels and its alpha. One `(channels, alpha)` per crossing of a
 /// `rows` × `cols` grid, row-major from the top. The channels are the alpha-weighted average of
 /// the area around the crossing, one grid cell wide and high, and the alpha is the plain average.
 /// Over transparent pixels the channels are their plain average at alpha 0. `None` when `rows`,
 /// `cols`, `w` or `h` is 0.
-pub(crate) fn grid_average<const K: usize>(
+pub(crate) fn grid_average<const K: usize, T>(
     w: u32,
     h: u32,
     rows: u32,
     cols: u32,
-    pixel: impl Fn(u32, u32) -> ([u8; K], u8),
-) -> Option<Vec<([u8; K], u8)>> {
+    pixel: impl Fn(u32, u32) -> ([u16; K], u16),
+    convert: impl Fn([f64; K], f64) -> T,
+) -> Option<Vec<T>> {
     let (w, h) = (w as usize, h as usize);
     if rows == 0 || cols == 0 || w == 0 || h == 0 {
         return None;
@@ -333,7 +423,9 @@ pub(crate) fn grid_average<const K: usize>(
         let from = from.min(len - 1);
         (from, to.max(from + 1))
     };
-    let mut out = Vec::with_capacity((rows as usize + 1) * (cols as usize + 1));
+    let count = (rows as usize).checked_add(1)?.checked_mul((cols as usize).checked_add(1)?)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
     for r in 0..=rows {
         let (y0, y1) = span(r, rows, h);
         for c in 0..=cols {
@@ -353,9 +445,9 @@ pub(crate) fn grid_average<const K: usize>(
             }
             let n = n.max(1);
             out.push(if alpha == 0 {
-                (plain.map(|v| ((v + n / 2) / n) as u8), 0)
+                convert(plain.map(|v| v as f64 / n as f64), 0.0)
             } else {
-                (sum.map(|v| ((v + alpha / 2) / alpha) as u8), ((alpha + n / 2) / n) as u8)
+                convert(sum.map(|v| v as f64 / alpha as f64), alpha as f64 / n as f64)
             });
         }
     }

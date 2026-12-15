@@ -10,6 +10,143 @@ use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
+#[test]
+fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
+    let mut panel = Panel::new(app, super::transform_section::transform_section);
+    assert!(panel.shows("Segment Angle") && panel.shows("45.0°"));
+    panel
+        .app()
+        .run(
+            "path.setAnchors",
+            json!({"id": id, "subpaths": [{"closed": false, "anchors": [
+                {"x": 40, "y": 150, "out": [70, 140]},
+                {"x": 140, "y": 50, "in": [110, 80]}
+            ]}]}),
+        )
+        .unwrap();
+    panel.frame();
+    assert!(!panel.shows("Segment Angle"), "a curve has no single geometric direction");
+}
+
+#[test]
+fn selection_properties_focus_rejects_presentation_and_clears_pending_focus() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    let command = "window.focusSelectionProperties";
+    // All modes that show panels accept the request, including both full screen modes.
+    for mode in 0..3 {
+        app.run("view.screenMode", json!({"mode": mode})).unwrap();
+        app.run(command, json!({})).unwrap();
+        assert!(app.ui.properties_panel.focus_selection.is_some());
+    }
+    app.run("view.presentation", json!({})).unwrap();
+    app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
+    let layout = crate::panel_docking::layout_of(&app.ui).clone();
+    let open_panel = app.ui.open_panel.clone();
+    assert_eq!(app.run(command, json!({})).unwrap_err(), "panels can't be shown in Presentation Mode");
+    assert!(app.ui.properties_panel.focus_selection.is_none(), "rejection leaves no deferred request");
+    assert_eq!(crate::panel_docking::layout_of(&app.ui), &layout, "rejection leaves Properties closed");
+    assert_eq!(app.ui.open_panel, open_panel, "rejection opens no flyout");
+    app.run("view.screenMode", json!({"mode": 0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none(), "leaving Presentation Mode cannot revive the request");
+    assert!(!panel.focused("Rotate"), "the rejected request cannot take keyboard focus later");
+    panel.app().run(command, json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Rotate"));
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!(bounds["width"].as_f64().unwrap() < bounds["height"].as_f64().unwrap(), "a fresh request rotates the artwork: {bounds}");
+}
+
+#[test]
+fn selection_properties_focus_accepts_keyboard_input_and_discards_stale_requests() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    let other = rect(&mut app, 120.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected.clone()]})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    let command = "window.focusSelectionProperties";
+    assert_eq!(panel.app().run(command, json!({})), Ok(json!({"field": "rotate"})));
+    panel.frame();
+    panel.frame();
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+
+    panel.app().run(command, json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [other]})).unwrap();
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none());
+    panel.app().run("select.none", json!({})).unwrap();
+    assert!(panel.app().run(command, json!({})).is_err());
+}
+
+#[test]
+fn selection_properties_focus_cancels_when_properties_is_hidden() {
+    for (hide, params) in [
+        ("window.panel.close", json!({"panel": "properties"})),
+        ("window.panel.activate", json!({"panel": "layers"})),
+        ("window.collapseDock", json!({"collapsed": true})),
+        ("view.presentation", json!({})),
+    ] {
+        let mut app = new_app();
+        let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+        app.run("select.set", json!({"ids": [selected]})).unwrap();
+        app.run("window.focusSelectionProperties", json!({})).unwrap();
+        // A failed close must preserve the request while Properties remains visible.
+        assert!(app.run("window.panel.close", json!({"panel": "missing"})).is_err());
+        assert!(app.ui.properties_panel.focus_selection.is_some());
+        app.run(hide, params).unwrap();
+        assert!(app.ui.properties_panel.focus_selection.is_none(), "{hide} must cancel pending focus");
+        app.run("view.screenMode", json!({"mode": 0})).unwrap();
+        app.run("window.collapseDock", json!({"collapsed": false})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert!(!panel.focused("Rotate"), "reopening after {hide} cannot revive focus");
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "a fresh request works after {hide}");
+    }
+}
+
+#[test]
+fn selection_properties_focus_tracks_anchor_and_segment_identity() {
+    for (command, key) in [("select.anchors", "anchors"), ("select.segments", "segments")] {
+        let mut app = new_app();
+        let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+        app.run(command, json!({"id": selected, key: [[0, 0], [0, 1]]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        // A rejected selection edit leaves the original target intact.
+        assert!(panel.app().run(command, json!({"id": selected, key: [[0, 0], [0, 1]], "mode": "invalid"})).is_err());
+        assert!(panel.app().ui.properties_panel.focus_selection.is_some());
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "unchanged {key} accept focus");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.app().run(command, json!({"id": selected, key: [[0, 1], [0, 2]]})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.properties_panel.focus_selection.is_none());
+        assert!(!panel.focused("Rotate"), "different {key} must cancel focus even with the same count");
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "a fresh request accepts the changed {key}");
+    }
+}
+
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 #[test]
@@ -358,6 +495,33 @@ fn global_edit_options_groups_are_a_stack_gap_apart() {
     assert!(below >= stack - 0.5, "Results is {below} below the last option, under the stack gap {stack}");
 }
 
+/// All Artboards turns the Range field on and off in place: the field is always shown, and the options below it do not
+/// move.
+#[test]
+fn all_artboards_leaves_the_options_below_it_in_place() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, super::appearance_section::global_edit_row);
+    panel.click("Global Edit Options");
+    let canvas = |panel: &Panel| panel.rect_role("Include Objects On Canvas", Role::CHECK_BOX);
+    let all = canvas(&panel);
+    assert!(!panel.enabled_role("Range:", Role::TEXT_INPUT), "All Artboards leaves the Range field unavailable");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_some(), "All Artboards is off");
+    assert!(panel.enabled_role("Range:", Role::TEXT_INPUT), "the Range field takes a range");
+    let range = canvas(&panel);
+    assert!((range.min - all.min).length() < 0.5, "the option below Range moved: {all:?} -> {range:?}");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_none(), "All Artboards is on again");
+    assert!((canvas(&panel).min - all.min).length() < 0.5, "the option below Range moved back");
+}
+
 /// The options' Results count is found once per document revision, options and selected
 /// object, not every frame; another selected object or other options find it again.
 #[test]
@@ -423,6 +587,25 @@ fn a_lone_percentage_in_w_is_that_share_of_the_width() {
         let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
         let width = panel.app().session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().width();
         assert!((width - 15.0).abs() < 1e-6, "the width is {width}");
+    }
+}
+
+/// A fraction with a unit typed into W in Properties or the Transform panel is that part of the unit, whatever unit the
+/// document is in.
+#[test]
+fn a_fraction_of_an_inch_in_w_is_half_an_inch() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), super::super::transform::show] {
+        for units in ["Points", "Millimeters"] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            let id = rect(&mut app, 10.0, 20.0, 100.0, 40.0);
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.type_into("Width", "1/2 in");
+            let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+            let width = panel.app().session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().width();
+            assert!((width - 36.0).abs() < 1e-6, "{units}: the width is {width}");
+        }
     }
 }
 
@@ -2367,6 +2550,60 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
 }
 
+/// Releasing Rotate after an outside fill reapplies the angle to the rolled-back document.
+/// Repeated frames still skip redundant writes, and Escape keeps only the independent fill.
+#[test]
+fn a_rotate_scrub_keeps_its_angle_and_outside_fill_as_separate_steps() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+    fn show_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::FieldAndLabel);
+            },
+            |ui| objects_on_path_options(app, ui),
+        );
+    }
+    for cancel in [false, true] {
+        let mut app = new_app();
+        let other = rect(&mut app, 10.0, 10.0, 10.0, 10.0);
+        let group = objects_on_path(&mut app, 150.0, 0.0);
+        let mut panel = Panel::new(app, show_scrub);
+        let base = undo_depth(&panel.app());
+        panel.drag_hold_role("Rotate", Role::SPIN_BUTTON, egui::vec2(30.0, 0.0));
+        let angle = pivot_rotate(&panel.app(), &group).1;
+        assert_ne!(angle, 0.0, "the scrub applies an angle");
+        let journaled = panel.app().session.journal.len();
+        panel.frame();
+        assert_eq!(panel.app().session.journal.len(), journaled, "unchanged Updates do not write again");
+        panel.app().run("paint.setFill", json!({"id": other, "color": "#ff0000"})).unwrap();
+        let filled = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance.clone();
+        if cancel {
+            panel.key(Key::Escape, Modifiers::NONE);
+        } else {
+            panel.release();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, if cancel { 0.0 } else { angle }, "the final angle survives Commit only");
+        assert_eq!(undo_depth(&panel.app()), base + if cancel { 1 } else { 2 }, "the fill has its own step");
+        if !cancel {
+            panel.app().run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, 0.0, "Undo restores the angle");
+        assert_eq!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the fill survives undoing the angle"
+        );
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_ne!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the next Undo restores the fill"
+        );
+    }
+}
+
 /// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
 fn unfinished_rotate(panel: &mut Panel) {
     use craft::ui::contract::Role;
@@ -2716,6 +2953,55 @@ fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
         assert_eq!(at(&panel, b), 4.0, "{name}: an unchanged selection keeps the typed value");
         panel.app().run("type.dynamicText", json!({"ids": [b], "wordGap": 100, "lineGap": 2})).unwrap();
     }
+}
+
+/// The type follows a wheel run over Word Gap or Line Gap before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_a_dynamic_text_gap_shows_in_the_type_as_it_turns() {
+    for (name, turned) in [("Word Gap", (120.0, 2.0)), ("Line Gap", (100.0, 4.0))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, _) = dynamic_text_frames(&mut app);
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let steps = undo_depth(&app);
+        let mut panel = Panel::new(app, type_sections);
+        panel.wheel_field(name, 2);
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} shows before the run ends");
+        assert_eq!(undo_depth(&panel.app()), steps, "{name}: the run is not over");
+        panel.end_wheel();
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} keeps the value");
+        assert_eq!(undo_depth(&panel.app()), steps + 1, "{name} is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(block_gaps(&panel.app(), a), (100.0, 2.0), "{name}");
+    }
+}
+
+/// A step arrow of Word Gap takes no focus, so a click on it leaves a Line Gap typed and not yet entered in its field.
+/// Both values stay, each as its own undo step, and Enter in Line Gap adds no third one.
+#[test]
+fn stepping_word_gap_keeps_a_line_gap_being_typed() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let steps = undo_depth(&app);
+    let mut panel = Panel::new(app, type_sections);
+    panel.click_role("Line Gap", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("4");
+    let shown = |panel: &Panel| {
+        let app = panel.app();
+        (block_gaps(&app, a), undo_depth(&app))
+    };
+    assert_eq!(shown(&panel), ((100.0, 4.0), steps), "the typed gap shows");
+    panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+    let ((word, line), depth) = shown(&panel);
+    assert!(word > 100.0, "Word Gap steps up: {word}");
+    assert_eq!((line, depth), (4.0, steps + 2), "Line Gap keeps its typed value as a step of its own");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(shown(&panel), ((word, 4.0), steps + 2), "Enter changes nothing more");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(block_gaps(&panel.app(), a), (100.0, 4.0), "Undo takes back Word Gap alone");
+    assert!(!panel.app().session.in_interaction(), "no preview is open");
 }
 
 /// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a

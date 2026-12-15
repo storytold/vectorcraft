@@ -1,5 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::hit::fill_contains;
+use vectorcraft_color::cms::{IccProfile, ProfileKind};
+use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign};
+use vectorcraft_render::effects::stroke::is_closed;
+
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -25,25 +30,30 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let roots = roots_param(s, p)?;
-    // The distorted images left as they are, each with why.
-    let mut distorted = vec![];
+    // The distorted images and compound paths left as they are, each with why.
+    let mut skipped = vec![];
+    let mut profile_warnings = Vec::new();
     let (ids, index) = s.edit("Create Gradient Mesh", |d, sel| {
         let mut out = vec![];
         let mut index = None;
         let mut refused = None;
-        distorted.clear();
+        let mut last_image_samples = None;
+        skipped.clear();
+        profile_warnings.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
+            let mut profile_warning = None;
             let m = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
-                    distorted.push(json!({"id": id.0, "reason": e.to_string()}));
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
                     refused.get_or_insert(e);
                     continue;
                 }
                 // An embedded image: the points take the picture's colours there.
-                match image_mesh(d, im, rows, cols) {
-                    Ok(mut m) => {
+                match image_mesh(d, im, n.extras().embedded_profile, (rows, cols), &mut last_image_samples) {
+                    Ok((mut m, warning)) => {
+                        profile_warning = warning;
                         m.highlight(app, highlight);
                         Some(m)
                     }
@@ -54,12 +64,51 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
+                let rule = match &n.kind {
+                    NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+                    _ => continue,
+                };
+                // A gradient mesh has one outline and no holes, so an object of more than one drawn
+                // subpath stays as it is. A round or projecting cap can draw a closed one-anchor
+                // subpath as a dot. With inside alignment on a closed path, the anchor must lie
+                // in the fill area.
+                let mut bp = None;
+                let drawable_subpaths = path.subpaths.iter().filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
+                    (0, _) => false,
+                    (1, Some(anchor)) => {
+                        sp.closed
+                            && n.appearance
+                                .painted_strokes()
+                                .filter(|st| st.width > 0.0 && st.opacity > 0.0 && matches!(st.cap, LineCap::Round | LineCap::Square))
+                                .any(|st| {
+                                    if st.align != StrokeAlign::Inside {
+                                        return true;
+                                    }
+                                    let bp = bp.get_or_insert_with(|| path.to_bezpath());
+                                    !is_closed(bp) || fill_contains(bp, rule, anchor.p)
+                                })
+                    }
+                    _ => true,
+                });
+                if drawable_subpaths.take(2).count() > 1 {
+                    let e = bad(
+                        C,
+                        if matches!(n.kind, NodeKind::Compound { .. }) {
+                            "a compound path can't become a gradient mesh: release it first"
+                        } else {
+                            "a path of several subpaths can't become a gradient mesh: release it first"
+                        },
+                    );
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                    refused.get_or_insert(e);
+                    continue;
+                }
                 match n.appearance.fill_paint() {
                     // The points take the colours the gradient paints there.
                     Paint::Gradient(g) => {
                         path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight))
                     }
-                    p => GradientMesh::for_path(&path, rows, cols, p.color().unwrap_or(Color::WHITE), app, highlight),
+                    p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
                 }
             };
             let Some(mut m) = m else { continue };
@@ -81,6 +130,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
             mn.visible = n.visible;
             *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = mn;
             out.push(*id);
+            profile_warnings.extend(profile_warning);
         }
         if out.is_empty() {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
@@ -92,8 +142,18 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(i) = index {
         r["index"] = json!(i);
     }
-    if !distorted.is_empty() {
-        r["skipped"] = json!(distorted);
+    // The status bar shows both profile warnings and why any object was skipped.
+    let mut reasons = Vec::new();
+    for reason in profile_warnings.into_iter().chain(skipped.iter().filter_map(|k| k["reason"].as_str())) {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    if !reasons.is_empty() {
+        r["warning"] = json!(reasons.join("; "));
+    }
+    if !skipped.is_empty() {
+        r["skipped"] = json!(skipped);
     }
     Ok(r)
 }
@@ -101,10 +161,15 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
 /// Create Gradient Mesh on an embedded image: a `rows` × `cols` mesh over the picture's rectangle
 /// (placed with the image's transform), each point taking the average colour and opacity of the
 /// area around it. A CMYK image's points take its ink amounts as CMYK colors. Other images' points
-/// take their RGB pixels, which a CMYK document stores as CMYK through its color settings, as a
-/// paint command stores an RGB color. Linked images are refused: the documentation allows
-/// embedded ones only.
-fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: u32) -> std::result::Result<GradientMesh, &'static str> {
+/// take their RGB pixels, which a CMYK document separates through its color settings. Linked
+/// images are refused because the command requires an embedded image.
+fn image_mesh(
+    d: &Document,
+    im: &ImageObject,
+    embedded_profile: bool,
+    (rows, cols): (u32, u32),
+    last_samples: &mut Option<PreparedImageMesh>,
+) -> std::result::Result<(GradientMesh, Option<&'static str>), &'static str> {
     if im.link.is_some() {
         return Err("a linked image can't become a gradient mesh: embed it first");
     }
@@ -112,35 +177,91 @@ fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: 
     if im.width == 0 || im.height == 0 || !xf.iter().all(|k| k.is_finite()) {
         return Err("the image has no usable size or position");
     }
-    let blob = d.images.get(&im.key);
-    let samples = blob.and_then(|b| b.grid_samples(rows, cols)).ok_or("the image's pixels can't be read")?;
-    let inks = blob.and_then(|b| b.grid_cmyk_samples(rows, cols)).filter(|i| i.len() == samples.len());
-    let store = super::super::paint::StoreIn::document(d);
+    let blob = d.images.get(&im.key).ok_or("the image's pixels can't be read")?;
     let (w, h) = (im.width as f64, im.height as f64);
     let at = |u: f64, v: f64| im.xf * Point::new(u * w, v * h);
     if ![at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)].iter().all(|p| p.x.abs() < 1e15 && p.y.abs() < 1e15) {
         return Err("the image has no usable size or position");
     }
+    // Grid dimensions and destination stay fixed during the command. Keep one grid for repeated
+    // placements, whose transforms are applied below. The profile choice can affect the warning.
+    if last_samples.as_ref().is_some_and(|last| last.key != im.key || last.embedded_profile != embedded_profile) {
+        *last_samples = None;
+    }
+    let prepared = last_samples.get_or_insert_with(|| PreparedImageMesh {
+        key: im.key.clone(),
+        embedded_profile,
+        samples: image_mesh_samples(d, blob, embedded_profile, rows, cols),
+    });
+    let (samples, warning) = prepared.samples.as_ref().map_err(|&why| why)?;
     let cols_n = cols as usize + 1;
     let steps = |n: u32| (0..=n).map(|i| i as f64 / n as f64).collect::<Vec<_>>();
-    Ok(GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| {
-        let i = r * cols_n + c;
-        let [pr, pg, pb, pa] = samples.get(i).copied().unwrap_or([0; 4]);
-        let color = match inks.as_ref().and_then(|k| k.get(i)) {
-            Some(ink) => {
-                let [cyan, magenta, yellow, black] = ink.map(|v| f32::from(v) / 255.0);
-                Color::cmyk(cyan, magenta, yellow, black)
-            }
-            None => match &store {
-                Some(to) => {
-                    let [r, g, b] = to.cms().srgb_to_rgb([pr, pg, pb].map(|v| f32::from(v) / 255.0));
-                    super::super::paint::stored_color(Some(to), Color::rgb(r, g, b))
+    let mesh = GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| samples[r * cols_n + c]);
+    Ok((mesh, *warning))
+}
+
+type ImageMeshSamples = (Vec<(Color, f32)>, Option<&'static str>);
+
+struct PreparedImageMesh {
+    key: String,
+    embedded_profile: bool,
+    samples: std::result::Result<ImageMeshSamples, &'static str>,
+}
+
+fn image_mesh_samples(
+    d: &Document,
+    blob: &ImageBlob,
+    embedded_profile: bool,
+    rows: u32,
+    cols: u32,
+) -> std::result::Result<ImageMeshSamples, &'static str> {
+    const UNREADABLE: &str = "the image's pixels can't be read";
+    const RECOVERED: &str = "The image's inks couldn't be read. The mesh uses the recovered RGB pixels.";
+    let unit = |v| f32::from(v) / 255.0;
+    let (ink_grid, recovered) = match blob.grid_cmyk_samples(rows, cols) {
+        Ok(grid) => (grid, false),
+        Err(_) => (None, true),
+    };
+    if let Some(grid) = ink_grid {
+        let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
+            let cms = super::super::colormgmt::doc_cms(d);
+            let same = cms.cmyk_icc_bytes().is_ok_and(|document| document.as_ref() == profile.as_slice());
+            (!same && cms.with_cmyk_icc(&profile).is_ok())
+                .then_some("The mesh uses the document's CMYK profile. Keeping the image's inks may change how its colors look.")
+        });
+        return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning));
+    }
+    if d.color_mode == ColorMode::Rgb {
+        let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
+        return Ok((grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(), recovered.then_some(RECOVERED)));
+    }
+    let (grid, profile, model) = blob.grid_samples_with_profile(rows, cols).ok_or(UNREADABLE)?;
+    let cms = super::super::colormgmt::doc_cms(d);
+    let intent = cms.settings().intent;
+    let source =
+        profile.as_deref().filter(|_| !recovered).and_then(|bytes| IccProfile::from_bytes(None, bytes).ok()).filter(|source| source.kind == model);
+    let mut fallback = profile.is_some() && source.is_none() && !recovered;
+    let samples = grid
+        .into_iter()
+        .map(|(rgb, alpha)| {
+            let profiled = source.as_ref().and_then(|source| {
+                let values = if model == ProfileKind::Gray { &rgb[..1] } else { &rgb[..] };
+                if let Some(inks) = cms.profile_to_cmyk(source, values, intent).filter(|inks| inks.iter().all(|v| v.is_finite())) {
+                    return Some(inks);
                 }
-                None => Color::rgb8(pr, pg, pb),
-            },
-        };
-        (color, pa as f32 / 255.0)
-    }))
+                fallback = true;
+                source.to_srgb_into(values, intent).filter(|rgb| rgb.iter().all(|v| v.is_finite())).map(|rgb| cms.assumed_srgb_to_cmyk(rgb, intent))
+            });
+            let [c, m, y, k] = profiled.unwrap_or_else(|| cms.assumed_srgb_to_cmyk(rgb, intent));
+            (Color::cmyk(c, m, y, k), alpha)
+        })
+        .collect();
+    let warning = if recovered {
+        Some(RECOVERED)
+    } else {
+        fallback.then_some("The image's color profile couldn't be used directly. Its colors were separated through sRGB.")
+    };
+    Ok((samples, warning))
 }
 
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh
@@ -333,19 +454,31 @@ pub(super) fn whole(x: f64, key: &str, cmd: &str) -> Result<f64> {
     if x.fract() == 0.0 { Ok(x) } else { Err(bad(cmd, format!("`{key}` must be a whole number"))) }
 }
 
+/// The solid paint a command gives a mesh point: the color of `swatch` at `tint` (linked to it
+/// when it is a global or spot color), else `color`; `None` without either.
+fn point_paint(s: &Session, p: &Value, cmd: &str) -> Result<Option<Paint>> {
+    let color = color_param(p, "color", cmd)?.map(|c| Paint::solid(crate::cmd::paint::new_color(s, p, c)));
+    let tint = crate::cmd::paint::tint_param(p, cmd)?;
+    match crate::cmd::text_param(p, "swatch", cmd)? {
+        None if tint.is_some() => Err(bad(cmd, "`tint` goes with a global or spot `swatch`")),
+        None => Ok(color),
+        Some(name) => crate::cmd::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e)),
+    }
+}
+
 pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.setPointColor";
     check_numbers(p, &["opacity"], C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
     let items = point_items(p, C)?;
-    let color = color_param(p, "color", C)?.map(|c| crate::cmd::paint::new_color(s, p, c));
+    let paint = point_paint(s, p, C)?;
     let opacity = p.get("opacity").and_then(Value::as_f64);
-    if color.is_none() && opacity.is_none() {
+    if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
     with_points(s, &items, C, "Mesh Point Color", false, |pt| {
-        if let Some(c) = color {
-            pt.color = c;
+        if let Some(c) = &paint {
+            pt.set_paint(c);
         }
         if let Some(o) = opacity {
             pt.opacity = o.clamp(0.0, 1.0) as f32;
@@ -393,11 +526,11 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
     crate::cmd::paint::check_keep_model(p, C)?;
     check_numbers(p, &["tolerance"], C)?;
     let tol = f64_or(p, "tolerance", 0.0).max(0.0);
-    let color = color_param(p, "color", C)?.map(|c| crate::cmd::paint::new_color(s, p, c));
+    let paint = point_paint(s, p, C)?;
     let add = move |m: &mut GradientMesh| {
         let i = m.add_lines_at(q, tol).ok_or_else(|| bad(C, "point is outside the mesh"))?;
-        if let Some(c) = color {
-            m.points[i].color = c;
+        if let Some(c) = &paint {
+            m.points[i].set_paint(c);
         }
         Ok(i)
     };
@@ -442,18 +575,423 @@ pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The gradient meshes in the subtrees of `roots` of `d`, leaving out those that another live
+/// object there still draws from, such as the keys a live blend interpolates.
+pub(crate) fn meshes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    fn collect(n: &Node, out: &mut Vec<NodeId>) {
+        if is_mesh(n) {
+            out.push(n.id);
+        } else if !live::is_live(n) {
+            for c in n.children().into_iter().flatten() {
+                collect(c, out);
+            }
+        }
+    }
+    let mut meshes = vec![];
+    for n in roots.iter().filter_map(|r| d.node(*r)) {
+        collect(n, &mut meshes);
+    }
+    meshes
+}
+
+/// The status of an Expand that would make more from gradient meshes than a [`MeshBudget`] holds.
+const TOO_MANY_MESH_PIECES: &str = "Expand: the gradient meshes would make too many objects or anchor points; nothing was expanded";
+
+/// What expanding gradient meshes may still make.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshBudget {
+    objects: usize,
+    anchors: usize,
+}
+
+impl MeshBudget {
+    /// Spends a group of `pieces`, or is refused with [`TOO_MANY_MESH_PIECES`] when not enough is left.
+    fn take(&mut self, pieces: &[live::MeshPiece]) -> Result<()> {
+        let anchors = pieces.iter().map(|p| p.pts.len()).sum();
+        // The group takes the place of the mesh, so only its children add objects.
+        let left = self.objects.checked_sub(pieces.len()).zip(self.anchors.checked_sub(anchors));
+        let (objects, anchors) = left.ok_or_else(|| EngineError::Other(TOO_MANY_MESH_PIECES.into()))?;
+        *self = Self { objects, anchors };
+        Ok(())
+    }
+}
+
+/// Counts the saved art and path anchors that mesh expansion can grow.
+fn saved_size(d: &Document) -> (usize, usize) {
+    fn anchors(path: &craft_geom::PathData) -> usize {
+        path.subpaths.iter().map(|sp| sp.anchors.len()).sum()
+    }
+
+    fn appearance_anchors(appearance: &vectorcraft_doc::Appearance) -> usize {
+        appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                _ => None,
+            })
+            .flatten()
+            .map(|arrow| match arrow {
+                Some(vectorcraft_doc::Arrowhead::Custom(head)) => anchors(&head.path),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    let mut size = (0, d.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>());
+    let mut layer_wrap_anchors = 0;
+    d.visit_stored(|node, place| {
+        // Mounted art is stored in an untyped field and does not use the reader's typed budgets.
+        if matches!(place.root, vectorcraft_doc::StoredRoot::Mounted(_)) {
+            return;
+        }
+        let extras = node.extras();
+        size.0 += 1 + extras.intertwine_tiers.len() + extras.symbol_overrides.len();
+        size.1 += appearance_anchors(&node.appearance);
+        size.1 += extras.intertwine.as_deref().map_or(0, anchors) + extras.intertwine_tiers.iter().map(anchors).sum::<usize>();
+        size.1 += match &node.kind {
+            NodeKind::Path { path, live, .. } => {
+                let base = match live.as_deref() {
+                    Some(vectorcraft_doc::LiveShape::Path { base, .. }) => anchors(base),
+                    _ => 0,
+                };
+                anchors(path) + base
+            }
+            NodeKind::Text(text) => {
+                let frame = match &text.kind {
+                    vectorcraft_doc::text::TextKind::Area { frame } => anchors(frame),
+                    vectorcraft_doc::text::TextKind::OnPath { path, .. } => anchors(path),
+                    vectorcraft_doc::text::TextKind::Point => 0,
+                };
+                let wrap = text.wrap.iter().map(|shape| anchors(&shape.path)).sum::<usize>();
+                let stored_wrap = if place.in_layers() {
+                    layer_wrap_anchors += wrap;
+                    0
+                } else {
+                    wrap
+                };
+                frame + stored_wrap + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+            }
+            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, anchors),
+            NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                EnvelopeKind::TopObject { path, .. } => anchors(path),
+                _ => 0,
+            },
+            _ => 0,
+        };
+    });
+    let wrap_anchors = layer_wrap_anchors.max(vectorcraft_doc::text::wrap_work(d));
+    (size.0, size.1.saturating_add(wrap_anchors))
+}
+
+/// What expanding gradient meshes in `d` may make: at most [`live::MAX_GENERATED`] objects, and no
+/// more objects and anchor points than keep `d` ([`saved_size`]) within what a document is read
+/// back with ([`vectorcraft_doc::node::MAX_READ_NODES`], [`craft_geom::path::MAX_READ_ANCHORS`]).
+pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
+    let (objects, anchors) = saved_size(d);
+    MeshBudget {
+        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
+        anchors: craft_geom::path::MAX_READ_ANCHORS.saturating_sub(anchors),
+    }
+}
+
+/// Checks the result after expansion and any other edits in the same undo step.
+pub(crate) fn check_mesh_document_budget(d: &Document) -> Result<()> {
+    check_saved_size(d, vectorcraft_doc::node::MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)
+}
+
+fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Result<()> {
+    let (objects, anchors) = saved_size(d);
+    if objects > max_objects || anchors > max_anchors {
+        return Err(EngineError::Other(TOO_MANY_MESH_PIECES.into()));
+    }
+    Ok(())
+}
+
+/// The group of flat-colored pieces that the gradient mesh `n` of `d` expands into, with ids that
+/// are free in `d`. The pieces are cut and colored as in SVG export, and those of an opaque mesh
+/// reach under the pieces painted after them ([`GradientMesh::overlapping_pieces`]). Text wraps
+/// around the outlines of a wrap object's members together by the even-odd rule, so in a mesh that
+/// wraps text, or is in a group that does, the pieces meet without overlapping. The mesh's effects
+/// and other object attributes, including its perspective plane and text wrap, stay on the group,
+/// which is one element of a knockout group around it, as the mesh was. The pieces are taken from
+/// `left` before any path is made.
+fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node> {
+    let NodeKind::Mesh(m) = &n.kind else {
+        return Err(EngineError::NoNode(n.id));
+    };
+    if !m.is_valid() {
+        return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
+    }
+    let (mut wraps, mut knocked_out) = (false, d.page_knockout);
+    for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
+        wraps |= p.extras().wrap.is_some();
+        if p.id != n.id {
+            knocked_out = p.knocks_out(knocked_out);
+        }
+    }
+    let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
+    left.take(&pieces)?;
+    let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
+    // A mesh is one element. An explicit knockout setting on the leaf cannot become active
+    // between its pieces when it becomes a group.
+    if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
+        g.knockout = vectorcraft_doc::Knockout::Off;
+    }
+    g.appearance.effects = n.appearance.effects.clone();
+    g.extras = n.extras.clone();
+    g.bbox_angle = n.bbox_angle;
+    fix_ids(d, &mut g);
+    Ok(g)
+}
+
+/// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
+/// in its place in the stacking order and with its id. All the meshes together stay within `left`;
+/// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. Returns how many meshes
+/// were expanded.
+pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], mut left: MeshBudget) -> Result<usize> {
+    let mut groups = vec![];
+    for id in meshes {
+        let Some(n) = d.node(*id).filter(|n| is_mesh(n)).cloned() else { continue };
+        groups.push((*id, mesh_group(d, &n, &mut left)?));
+    }
+    let count = groups.len();
+    for (id, g) in groups {
+        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    }
+    Ok(count)
+}
+
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
     let ids = s.edit("Expand Gradient Mesh", |d, sel| {
         let mut out = vec![];
+        let mut left = mesh_budget(d);
         for m in &meshes {
             let Some(n) = d.node(*m).cloned() else { continue };
-            let mut g = live::expanded_group(&n, None);
-            fix_ids(d, &mut g);
+            let g = mesh_group(d, &n, &mut left)?;
             out.extend(replace_with(d, *m, vec![g])?);
         }
+        check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)
     })?;
     Ok(ids_json(&ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// A selected 2 × 2 gradient mesh on a 40 pt square at `x`, its points shading across both sides.
+    fn mesh(s: &mut Session, x: f64) -> NodeId {
+        let id = run(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap_or_default();
+        run(s, "object.mesh.create", json!({"rows": 2, "cols": 2}));
+        for k in 0..9u32 {
+            let color = format!("#{:02x}{:02x}40", (k % 3) * 120, (k / 3) * 120);
+            run(s, "object.mesh.setPointColor", json!({"id": id, "index": k, "color": color}));
+        }
+        NodeId(id)
+    }
+
+    /// The objects and anchor points that expanding the meshes `ids` takes.
+    fn need(d: &Document, ids: &[NodeId]) -> MeshBudget {
+        let mut need = MeshBudget { objects: 0, anchors: 0 };
+        for n in ids.iter().filter_map(|id| d.node(*id)) {
+            let NodeKind::Mesh(m) = &n.kind else { continue };
+            let pieces = m.overlapping_pieces(8);
+            need.objects += pieces.len();
+            need.anchors += pieces.iter().map(|p| p.pts.len()).sum::<usize>();
+        }
+        need
+    }
+
+    #[test]
+    fn meshes_under_leaves_the_keys_of_a_live_blend() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let (a, b, free) = (mesh(&mut s, 10.0), mesh(&mut s, 60.0), mesh(&mut s, 120.0));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        let blend = run(&mut s, "object.blend.make", json!({"steps": 1}))["id"].as_u64().map(NodeId).unwrap_or(a);
+        run(&mut s, "select.set", json!({"ids": [blend.0, free.0]}));
+        let group = run(&mut s, "object.group", json!({}))["id"].as_u64().map(NodeId).unwrap_or(a);
+        let d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(d.node(blend).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })));
+        assert_eq!(meshes_under(&d, &[group]), vec![free]);
+    }
+
+    #[test]
+    fn both_expand_commands_leave_valid_and_damaged_meshes_unchanged_on_error() {
+        for command in ["object.expand", "object.mesh.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let (good, damaged) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
+            run(&mut s, "select.set", json!({"ids": [good.0, damaged.0]}));
+            s.edit("Damage the second mesh", |d, _| {
+                let node = d.node_mut(damaged).ok_or(EngineError::NoNode(damaged))?;
+                if let NodeKind::Mesh(m) = &mut node.kind {
+                    m.points.pop();
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let before = s.doc().unwrap().doc.clone();
+            let selection = s.doc().unwrap().selection.objects.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains("gradient mesh is damaged"), "{command}: {error}");
+            let after = s.doc().unwrap();
+            assert_eq!(after.doc.layers, before.layers, "{command} rolls back the first mesh");
+            assert_eq!(after.selection.objects, selection, "{command}");
+            assert_eq!(after.history.undo.len(), undo, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_mesh_in_a_group_that_wraps_text_expands_without_overlap() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let group = run(&mut s, "object.group", json!({}))["id"].as_u64().map(NodeId).unwrap_or(a);
+        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let NodeKind::Mesh(m) = d.node(a).map(|n| n.kind.clone()).unwrap_or_else(|| panic!("the mesh")) else { panic!("a mesh") };
+        assert_ne!(m.pieces(8), m.overlapping_pieces(8));
+        if let Some(n) = d.node_mut(group) {
+            n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+        }
+        let budget = mesh_budget(&d);
+        expand_meshes(&mut d, &[a], budget).unwrap_or_else(|e| panic!("{e}"));
+        let outline = vectorcraft_doc::text::wrap_outline(d.node(group).unwrap_or_else(|| panic!("the group")));
+        let anchors = |pieces: Vec<live::MeshPiece>| pieces.iter().map(|p| p.pts.len()).sum::<usize>();
+        assert_eq!(outline.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>(), anchors(m.pieces(8)));
+    }
+
+    #[test]
+    fn the_saved_size_counts_masks_and_the_outlines_text_wraps_around() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}));
+        let a = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].as_u64().map(NodeId).unwrap_or(NodeId(0));
+        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let (objects, anchors) = saved_size(&d);
+        let copy = d.node(a).cloned().unwrap_or_else(|| panic!("the rectangle"));
+        if let Some(n) = d.node_mut(a) {
+            n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+        }
+        let wrapped = saved_size(&d);
+        assert_eq!(wrapped, (objects, anchors + vectorcraft_doc::text::wrap_work(&d)));
+        assert!(wrapped.1 > anchors, "the type copies the outline");
+        assert!(check_saved_size(&d, objects, wrapped.1).is_ok());
+        let err = check_saved_size(&d, objects, wrapped.1 - 1).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(TOO_MANY_MESH_PIECES), "{err}");
+        if let Some(n) = d.node_mut(a) {
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(copy, true)));
+        }
+        let masked = saved_size(&d);
+        assert_eq!(masked.0, wrapped.0 + 1, "the mask's art");
+        assert!(masked.1 > wrapped.1);
+    }
+
+    #[test]
+    fn the_saved_size_counts_graph_art_and_text_baselines() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let id = run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Curve"}))["id"].as_u64().map(NodeId).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let (objects, points) = saved_size(&d);
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 30.0));
+        let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text fixture") };
+        text.kind = vectorcraft_doc::text::TextKind::OnPath { path: path.clone(), start: 0.0, end: None };
+        assert_eq!(saved_size(&d), (objects, points + 4));
+
+        let art = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art());
+        d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Marker".into(), art: std::sync::Arc::new(art) });
+        assert_eq!(saved_size(&d), (objects + 1, points + 8));
+        assert!(check_saved_size(&d, objects, points + 8).is_err());
+        assert!(check_saved_size(&d, objects + 1, points + 7).is_err());
+        assert!(check_saved_size(&d, objects + 1, points + 8).is_ok());
+    }
+
+    #[test]
+    fn a_mesh_in_a_knockout_group_expands_into_one_element_of_it() {
+        use vectorcraft_doc::Knockout;
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let group = run(&mut s, "object.group", json!({}))["id"].as_u64().map(NodeId).unwrap_or(a);
+        let base = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        for (around, elements) in [(Knockout::On, 1), (Knockout::Neutral, need(&base, &[a]).objects)] {
+            let mut d = base.clone();
+            if let Some(n) = d.node_mut(group) {
+                n.knockout = around;
+            }
+            let budget = mesh_budget(&d);
+            expand_meshes(&mut d, &[a], budget).unwrap_or_else(|e| panic!("{e}"));
+            let members = d.node(group).and_then(|n| n.children()).unwrap_or_else(|| panic!("the group"));
+            assert_eq!(Node::knockout_elements(members).len(), elements, "{around:?}");
+        }
+    }
+
+    #[test]
+    fn expanding_meshes_past_the_limit_expands_none_of_them() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let (a, b) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
+        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let (before_objects, _) = saved_size(&d);
+        let both = need(&d, &[a, b]);
+        assert!(need(&d, &[a]).objects > 2, "the shaded mesh is cut into several pieces");
+        for short in [MeshBudget { objects: both.objects - 1, ..both }, MeshBudget { anchors: both.anchors - 1, ..both }] {
+            let err = expand_meshes(&mut d, &[a, b], short).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(TOO_MANY_MESH_PIECES), "{err}");
+            for id in [a, b] {
+                assert!(d.node(id).is_some_and(is_mesh), "the first mesh, which fits, stays a mesh too");
+            }
+        }
+        assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
+        assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
+        assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
+    }
+
+    #[test]
+    fn both_expand_commands_keep_the_mesh_groups_object_attributes() {
+        let plane = vectorcraft_doc::PerspectiveAttachment::new("right", 5.0);
+        let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
+        for command in ["object.expand", "object.mesh.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let id = mesh(&mut s, 10.0);
+            if command == "object.mesh.expand" {
+                let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100});
+                run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+            }
+            s.edit("Set fixture attributes", |d, _| {
+                let node = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+                node.bbox_angle = 0.5;
+                let mut extras = node.extras_mut();
+                extras.perspective = Some(Box::new(plane.clone()));
+                extras.wrap = Some(wrap);
+                Ok(())
+            })
+            .unwrap();
+
+            let result = run(&mut s, command, json!({}));
+            let group = NodeId(result["ids"][0].as_u64().unwrap());
+            let g = s.doc().unwrap().doc.node(group).unwrap();
+            assert!(matches!(g.kind, NodeKind::Group { .. }), "{command}");
+            assert_eq!(g.extras().perspective.as_deref(), Some(&plane), "{command}");
+            assert_eq!(g.extras().wrap, Some(wrap), "{command}");
+            assert_eq!(g.bbox_angle, 0.5, "{command}");
+            if command == "object.mesh.expand" {
+                assert_eq!(g.appearance.effects.len(), 1, "Expand Gradient Mesh keeps the shadow on the group");
+            }
+        }
+    }
 }

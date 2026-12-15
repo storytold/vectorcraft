@@ -112,10 +112,15 @@ Recovery's folder, the Templates folder) can only be pointed inside the roots by
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race.
 
+For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
+of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.
+`enabledOnly: true` excludes disabled entries, and `brief: true` omits `params`, `schema` and `inputSchema`.
+No matches return an empty array. The result retains catalogue order.
+
 | Method | Params | |
 |---|---|---|
 | `engine.execute` | `{command, params}` | run any engine or UI command (see `engine.commands`). A key of `params` that the command's params description doesn't name is an error naming it and the nearest key the command takes, before anything runs (`unknown parameter `widht`; did you mean `width`?`); see [Parameter keys](mcp.md#parameter-keys) |
-| `engine.commands` | | every command with label, shortcut, params doc, enablement |
+| `engine.commands` | `{filter?, query?, menu?, enabledOnly?, brief?}` | command catalogue with label, shortcut, params doc and enablement. Without options returns the full catalogue |
 | `document.inspect` | `{depth?, childLimit?, ids?, kind?, limit?, offset?}` | layer tree, selection, the key object (`key`, null without one; a key ruler guide as `keyGuide`), history, paint defaults; `depth` / `childLimit` slice the layer tree as `document.node {summary: true}` does; `ids`, `kind`, `limit` and `offset` list just some nodes as `nodes` (with `total`) instead of the whole tree, see [mcp.md](mcp.md). Each node reports `opacity` below 1 and `blend` when it isn't Normal; objects and compound paths report `fill`, `stroke` and `strokeWidth`, a compound path's members `compoundMember: true` instead |
 | `ui.inspect` | | tool, UI state, `screenMode` (0 normal, 1 full screen with menu bar, 2 full screen, 3 Presentation Mode), `taskBar` (`pinned`, and `rect` `[x, y, w, h]` while the Contextual Task Bar shows), `quickPenToolbar` (the same for the Quick Pen toolbar), `freeTransformWidget` (`[x, y, w, h]` while the Free Transform widget shows), view, canvas rect, window size, perf, background saves and exports still running, `nativeMenuBar` (true when the menus are in the macOS menu bar rather than the window; `ui.menu.list` lists the in-window menus either way), `fileDialog` (`"open"`, `"place"`, `"save"` or `"folder"` while a native file dialog is open, `null` otherwise; see below), `opening` (the paths of the documents still being read). Under `--automation-read-root` the reply leaves out the paths outside the read roots (see `docs/mcp.md`) |
 | `ui.menu.list` / `ui.menu.invoke` | `{command, params}` | the full menu tree / invoke an item. With an active document, `ui.menu.invoke` opens a plug-in command's own dialog (key `plugin`) when the command has parameters and the request supplies no params or only `ids`. Otherwise it runs the command as `engine.execute` does |
@@ -221,7 +226,7 @@ Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gra
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
 `apply`, the attribute trees of `eyedropper.setOptions`) whose `ui.dialog.confirm` runs `eyedropper.setOptions` (what
 `appearance.copyFrom` copies). For `hand` it fits the artboard in the window (`view.fitArtboard`) and for `zoom` it
-shows 100% (`view.actualSize`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
+shows 100% (`view.actualSize`). For `rotateView` it resets the view's rotation (`view.rotateReset`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
 Transform (`key` in `ui.inspect`: `object.<tool>`, such as `object.rotate`), or fails with `nothing selected`.
 The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respectively. For `selection`, `directSelection` and
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns
@@ -300,7 +305,7 @@ Edit or Apply Colors runs `ui.recolorDialog {colors, library?}` with the harmony
 recolours as usual; with nothing selected the colours themselves are the rows and `ui.dialog.confirm` saves them as a
 new colour group (`swatch.newGroup`, named by the `groupName` field).
 
-Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?}` picks the panel's mode as its
+Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?, popup?}` picks the panel's mode as its
 panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the active color converts to the mode's model as one
 undo step, and a rejected conversion leaves the previous mode selected), shows (`options: true`) or hides (`false`)
 the options, and checks (`recentColors: true`) or unchecks
@@ -309,13 +314,15 @@ while the row is hidden, and the Swatches panel keeps its own row. `rgbPercent: 
 in percent and `false` shows them from 0 to 255, as a double-click right of an RGB field switches them; the color does
 not change, and Web Safe RGB and the hex field stay in 0 to 255. The color mixer in the popovers of the Fill and
 Stroke chips (Control bar and Properties panel) and the gradient stop dialog show the Color panel's rows and follow
-the same setting. It answers `{mode, options, recentColors, rgbPercent,
+the same mode and `rgbPercent`. They have their own `options` and `recentColors`, shown to begin with, which
+`popup: true` sets and answers instead of the Color panel's; the gradient stop dialog has no Recent Colors row, so
+`recentColors` does not change it. `ui.colorPanel` answers `{mode, options, recentColors, rgbPercent,
 shown}`: `mode` is null until a mode is picked, and `shown` is the mode the panel shows the color in, or `tint` for a
-tint of a global or spot swatch. Another mode, `lab` included, answers an error, as does an `options`, `recentColors`
-or `rgbPercent` value that is not true or false. The desktop app keeps the four settings with its preferences, and
-`ui.inspect` reports them as `ui.color_mode`, `ui.color_hide_options`, `ui.color_show_recent_colors` and
-`ui.color_rgb_percent`. `ui.colorRgbPercent {}` (Toggle RGB Percent in the command palette and Keyboard Shortcuts)
-switches R, G and B between percent and 0 to 255 and answers true when they show in percent; a parameter answers an
+tint of a global or spot swatch. Another mode, `lab` included, answers an error, as does an `options`, `recentColors`,
+`rgbPercent` or `popup` value that is not true or false. The desktop app keeps the settings with its preferences, and
+`ui.inspect` reports the Color panel's as `ui.color_panel` (`mode`, `hideOptions`, `recentColors`, `rgbPercent`) and
+the pop-ups' as `ui.color_popup` (`hideOptions`, `recentColors`). `ui.colorRgbPercent {}` (Toggle RGB Percent in the
+command palette and Keyboard Shortcuts) switches R, G and B between percent and 0 to 255 and answers true when they show in percent; a parameter answers an
 error and changes nothing.
 
 Swatch Strip panel (`window.panel {panel: "swatchStrip"}`): a None chip, then the document's color swatches (the
@@ -597,7 +604,7 @@ selection.
 
 The Quick Pen toolbar shows while the Quick Pen tool is active and Window › Quick Pen Toolbar
 (`window.quickPenToolbar`) is on. Its handle drags it as the Contextual Task Bar's does. Its buttons set the tool's
-action and flip the last sharp-corner arc (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
+action and flip an aimed, held, or placed arc with a free starting direction (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
 (`window.quickPenToolbar`), Pin Toolbar Position (`window.quickPenToolbar.pin {pinned?}`) and Reset Toolbar Position
 (`window.quickPenToolbar.reset`). `docs/mcp.md` (Drawing with the Quick Pen tool) says where it sits.
 
@@ -807,7 +814,9 @@ Swatch Conflict: through the app, when the pasted objects' global or spot swatch
 dialog instead and answers `{dialog: "swatchConflict"}`. Fields: `conflicts` (`[{name, document, clipboard,
 spot}]`, every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one
 conflict, `applyToAll`. `ui.dialog.confirm` records the answer and asks about the next conflict (with `applyToAll`, answers the rest
-the same); the last one runs the paste with `swatchConflict`. `ui.dialog.cancel` pastes nothing.
+the same); the last one runs the paste with `swatchConflict`. A confirm that asks about the next conflict replies `null`
+and the dialog stays open with nothing pasted, so keep answering until it closes. The app refuses the
+confirm while a dialog opened from Swatch Conflict is open over it. `ui.dialog.cancel` pastes nothing.
 
 Paste placement: through the app, `edit.paste` and `edit.pasteWithoutFormatting` without `center`, `dx` or `dy`
 paste at the centre of the view. The Paste menu items are enabled while the system clipboard holds something to
@@ -952,11 +961,15 @@ center and 8 the bottom right, and `clip`; `align` and `clip` take input only wh
 `ui.dialog.confirm` runs `links.placementOptions` with them as
 one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
 reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
 `scope`: `each`/`selected`/`all`/`missingInFolder`, default `selected`, `path` and `paths`). With nothing selected and
-no `ids`, it fails with "select the images to relink, or pass ids". `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
+no `ids`, it fails with "select the images to relink, or pass ids". The web build cannot pick a file to link to, so
+there Relink… is dimmed in the Links panel and menus, the Contextual Task Bar and Production Preflight leave it out,
+and `ui.relinkDialog` fails. `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
 `links.relink {ids, path, scope}` as one undo step; without `path` a file is picked. With `scope: "each"`, each confirm
 takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
@@ -1107,10 +1120,12 @@ dialog retain their existing command results.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
-`warnings` alongside the pending fields above. Validation/start failures use the existing control
+`warnings`, and `copies` and `collate` when the print queue makes the copies (not with `directPdf`),
+alongside the pending fields above. Validation/start failures use the existing control
 reply `{ok: false, error: "…"}`; later spooler failures appear in `ui.inspect` → `ui.status`, with
 no second reply or structured backend error object. Headless MCP keeps its engine-only `file.print`
-result (`path` or `dataBase64`, plus the same print metadata); no spooler fields are added there.
+result (`path` or `dataBase64`, plus the same print metadata); by default, no spooler fields are added there.
+A headless `file.print` with `spoolerCopies` answers a one-copy PDF with `copies` and `collate`.
 
 Print presets: in the Print dialog, `preset` names the print preset whose settings were loaded last; setting it
 (`ui.dialog.set {field: "preset", value: "Posters"}`) loads that preset's settings, and the list reads `[Custom]` once
@@ -1154,8 +1169,10 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`screening`, `minDot`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one
-undo step. The `screening` field accepts `am` and `hybrid`; `minDot` (1 to 20 percent) shows only with `hybrid`.
+`screening`, `minDot`, `spread`, `seed`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the
+halftone as one undo step. The `screening` field accepts `am`, `hybrid` and `scattered`; `minDot` (1 to 20 percent) shows
+only with `hybrid`, and `spread` (0 to 100 percent) and `seed` (0 to 999999) only with `scattered`, which hides `style`,
+`shape` and `angle`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,
 `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`,
 `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides
@@ -1231,12 +1248,15 @@ Blend Options (Object › Blend › Blend Options…, `ui.blendOptions`, the Ble
 toolbar button) opens the `blendOptions` dialog on the selected blend's options: `spacing` (`smooth` | `steps` |
 `distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`; it previews live and
 `ui.dialog.confirm` keeps the change as one undo step. With no blend selected (`__target: "defaults"`) OK sets what
-new blends start with. Object › Blend › Make and its shortcut open the same dialog (`__target: "make"`) when two or
+new blends start with. Object › Blend › Make… and its shortcut open the same dialog (`__target: "make"`) when two or
 more objects are selected, on the options new blends start with (or those of a blend among the objects): with
 `preview` on, the blend of the selected objects shows live; OK makes it as one undo step and keeps its spacing and
 orientation for new blends, and Cancel makes nothing and records no undo step. `object.blend.make` run as a command
 (scripts, MCP `command_run`, the Blend panel's Make and the Blend tool's clicks) makes the blend without the dialog. The Blend tool (`ui.tool.select {tool: "blend"}`): `ui.pointer` down on an object, then on
 another, blends them; down on an anchor point blends from that point; each further object clicked joins the blend.
+Down on an anchor of one of a blend's key objects, then on an anchor of another of its keys, makes that blend start
+from those two anchors (`object.blend.options {id, starts}`, one undo step). On open paths, only endpoints
+can be picked as starts; closed paths offer every anchor.
 A selected blend shows its spine. With Direct Selection (`directSelection`) a `ui.pointer` drag from a spine point
 moves it (`object.blend.spine.moveAnchor`, one undo step) and, once a point is clicked, from one of its handles
 reshapes the curve, and a drag on a curved spine segment bends it (`object.blend.spine.reshapeSegment`); the Anchor
@@ -1298,7 +1318,7 @@ Commands (`panel` and every panel parameter take a panel id in any case or its d
 | `window.panel.activate`, `.close`, `.closeGroup`, `.closeOthers` | `{panel}` | shows and selects, or hides |
 | `window.panel.minimize` | `{panel, minimized?}` | minimizes a dock group to its tabs, or a floating window to its title bar; omitted toggles |
 | `window.panel.collapse` | `{panel, collapsed?}` | `window.panel.minimize`; returns `{panel, collapsed, layout}` |
-| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does; a panel without sizes is an error; returns `{panel, size, sizes}` |
+| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does. If the panel cannot change size in the current context, returns an error and keeps its saved size. Otherwise returns `{panel, size, sizes}` |
 | `window.panel.iconic` | `{panel, iconic?}` | collapses the panel's dock column to icons, or expands it |
 | `window.panel.layout`, `ui.dock` | `{action}` | one craft-ui `Action`, externally tagged, e.g. `{"MoveFloating":{"panel":"swatches","rect":[44,66,360,450]}}` or `{"ResizeSplit":{"path":[],"size":{"Ratio":0.35}}}`; `ui.dock` also takes craft-ui's `{operation, …}` |
 
@@ -1358,7 +1378,7 @@ app:
 |---|---|
 | `vectorcraft.request(method, params)` | any control method of this document → its `result` |
 | `vectorcraft.execute(command, params)` | `engine.execute` |
-| `vectorcraft.commands()` | `engine.commands` |
+| `vectorcraft.commands()` | `engine.commands` with no options. Use `vectorcraft.request("engine.commands", {filter: "align", brief: true})` for a smaller reply |
 | `vectorcraft.docInspect(params)` / `vectorcraft.uiInspect(params)` | `document.inspect` / `ui.inspect` |
 | `vectorcraft.inspect()` | `ui.inspect` (the name before `uiInspect`) |
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |

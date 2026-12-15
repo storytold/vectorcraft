@@ -588,6 +588,7 @@ arrowhead	Target	Céltábla
 	Changes made since it was last saved will be lost.	A legutóbbi mentés óta végzett módosítások elvesznek.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Ezek a beállítások azt határozzák meg, hogyan néznek ki a raszteres effektusok exportáláskor, lapításkor és kibontáskor.
 	Channel	Csatorna
+	Channels	Csatornák
 	Channel 1	1. csatorna
 	Channel 2	2. csatorna
 	Channel 3	3. csatorna
@@ -5514,6 +5515,8 @@ gradient-kind	Radial	Körkörös
 # Command ids
 @id	file.close	Bezárás
 @id	pathfinder.add	Egyesítés
+@id	object.pathfinder.outline	Körvonal
+@id	pathfinder.outline	Körvonal
 
 # Contextual rows
 axis	Both	Mindkettő
@@ -7782,7 +7785,7 @@ axis	Y Axis	Y tengely
 	Polar Grid Tool Options	Polárrács beállításai
 	Fill Line	Szakasz kitöltése
 	Pathfinder Options	Útvonalkezelő beállításai
-	Divide and Outline Will Remove Unpainted Artwork	A Felosztás és a Vázlat eltávolítja a festetlen grafikát
+	Divide and Outline Will Remove Unpainted Artwork	A Felosztás és a Körvonal eltávolítja a festetlen grafikát
 @msg	precision must be from 0.001 to 10 pt	a precision értéke 0,001 és 10 pt között lehet
 @msg	`pathfinder` must be an object	`pathfinder`: objektum kell
 	Add to Brushes	Hozzáadás az ecsetekhez

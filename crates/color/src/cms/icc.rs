@@ -8,6 +8,7 @@ use moxcms::{
     ColorProfile, DataColorSpace, Layout, LocalizableString, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ProfileText,
     RenderingIntent, ToneReprCurve, TransformF32Executor, TransformOptions, Vector3d,
 };
+use sha2::{Digest, Sha256};
 
 use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
 
@@ -45,6 +46,17 @@ struct SameModel {
     black: [f32; 2],
 }
 
+/// A carried profile disappearing changes named lookups even when only numeric tables survive.
+struct CatalogLifetime(bool);
+
+impl Drop for CatalogLifetime {
+    fn drop(&mut self) {
+        if self.0 {
+            super::installed_changed();
+        }
+    }
+}
+
 /// A parsed ICC profile plus lazily-built transforms to/from sRGB.
 pub struct IccProfile {
     pub name: String,
@@ -53,6 +65,12 @@ pub struct IccProfile {
     pub kind: ProfileKind,
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
+    identity: OnceLock<String>,
+    /// Whether the original file matches a generated CMYK profile byte for byte.
+    generated_cmyk: OnceLock<bool>,
+    /// The source black in linear ProPhoto for the built-in press separator's relative BPC.
+    relative_source_black: OnceLock<Option<f32>>,
+    catalog_lifetime: CatalogLifetime,
     profile: ColorProfile,
     srgb: ColorProfile,
     to_srgb: [OnceLock<Xf>; 4],
@@ -94,6 +112,11 @@ fn text(t: &Option<ProfileText>) -> Option<String> {
 }
 
 impl IccProfile {
+    /// The identity of this immutable parsed profile, independent of its registry name.
+    pub(super) fn cache_id(&self) -> u64 {
+        self.id
+    }
+
     pub fn from_profile(name: Option<String>, profile: ColorProfile) -> Result<Self, CmsError> {
         let kind = match profile.color_space {
             DataColorSpace::Rgb => ProfileKind::Rgb,
@@ -108,6 +131,10 @@ impl IccProfile {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             source: Vec::new(),
+            identity: OnceLock::new(),
+            generated_cmyk: OnceLock::new(),
+            relative_source_black: OnceLock::new(),
+            catalog_lifetime: CatalogLifetime(false),
             profile,
             srgb: ColorProfile::new_srgb(),
             to_srgb: Default::default(),
@@ -131,9 +158,36 @@ impl IccProfile {
         Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
     }
 
+    pub(super) fn with_document_lifetime(mut self) -> Self {
+        self.catalog_lifetime.0 = true;
+        self
+    }
+
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
+    }
+
+    pub(super) fn identity(&self) -> &str {
+        self.identity.get_or_init(|| {
+            let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
+            match digest {
+                Ok(digest) => format!("icc:{digest:x}"),
+                Err(_) => format!("instance:{}", self.id),
+            }
+        })
+    }
+
+    /// The generated perceptual and saturation tables already map zero to press black.
+    fn has_generated_cmyk_tables(&self) -> bool {
+        *self.generated_cmyk.get_or_init(|| {
+            self.kind == ProfileKind::Cmyk
+                && !self.source.is_empty()
+                && text(&self.profile.description).is_some_and(|name| {
+                    super::BUILTIN_CMYK.contains(&name.as_str())
+                        && super::builtin_icc_bytes(&name).is_ok_and(|generated| generated.as_ref() == self.source.as_slice())
+                })
+        })
     }
 
     fn layout(&self) -> Layout {
@@ -231,6 +285,31 @@ impl IccProfile {
         Some(out.map(|x| x.clamp(0.0, 1.0)))
     }
 
+    /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
+    pub(super) fn to_d50_lab(&self, v: &[f32], intent: Intent, bpc: bool) -> Option<lab::Lab> {
+        if v.len() != self.channels() {
+            return None;
+        }
+        let prophoto = super::builtin_rgb_cache(super::PROPHOTO_RGB)?;
+        // The press separator maps zero to press black. Normalize the source first when asked.
+        let xf = self.direct_xf(&prophoto, intent, false)?;
+        let mut linear = [0.0f32; 3];
+        xf.to_linear.transform(v, &mut linear).ok()?;
+        if !linear.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let p = &prophoto.profile;
+        if bpc && intent == Intent::RelativeColorimetric {
+            let black = (*self.relative_source_black.get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())))?;
+            linear = remap_black(linear, black, 0.0);
+        }
+        let [r, g, b] = linear.map(f64::from);
+        let xyz = |component: fn(&moxcms::Xyzd) -> f64| {
+            (r * component(&p.red_colorant) + g * component(&p.green_colorant) + b * component(&p.blue_colorant)) as f32
+        };
+        Some(lab::xyz_to_lab([xyz(|c| c.x), xyz(|c| c.y), xyz(|c| c.z)]))
+    }
+
     fn direct_xf(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Arc<Direct>> {
         if dest.kind != ProfileKind::Rgb {
             return None;
@@ -285,7 +364,23 @@ impl IccProfile {
     /// maps onto the destination's black (black-point compensation). `None` when `dest` is of
     /// another model or no transform can be built.
     pub fn to_same_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
-        if dest.kind != self.kind || v.len() != self.channels() {
+        if dest.kind != self.kind {
+            return None;
+        }
+        self.to_model_of(dest, v, intent, bpc)
+    }
+
+    /// Device values of this profile separated into `dest` through the same wide-gamut
+    /// connection space used for same-model conversions.
+    pub fn to_cmyk_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 4]> {
+        if dest.kind != ProfileKind::Cmyk {
+            return None;
+        }
+        self.to_model_of(dest, v, intent, bpc)?.try_into().ok()
+    }
+
+    fn to_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
+        if v.len() != self.channels() {
             return None;
         }
         let bpc = bpc && intent != Intent::AbsoluteColorimetric;
@@ -297,7 +392,7 @@ impl IccProfile {
             match cache.iter().find(|(k, _)| *k == key) {
                 Some((_, t)) => t.clone(),
                 None => {
-                    let t = self.build_same_model(dest, intent, bpc).map(Arc::new);
+                    let t = self.build_model_transform(dest, intent, bpc).map(Arc::new);
                     cache.push((key, t.clone()));
                     t
                 }
@@ -306,16 +401,13 @@ impl IccProfile {
         let mut lin = [0.0f32; 3];
         t.into.transform(v, &mut lin).ok()?;
         let [from, to] = t.black;
-        if from > 0.0 || to > 0.0 {
-            lin = lin.map(|x| to + (x - from) * (1.0 - to) / (1.0 - from));
-        }
-        let lin = lin.map(|x| x.clamp(0.0, 1.0));
+        let lin = remap_black(lin, from, to).map(|x| x.clamp(0.0, 1.0));
         let mut out = vec![0.0f32; dest.channels()];
         t.out_of.transform(&lin, &mut out).ok()?;
         Some(out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
     }
 
-    fn build_same_model(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
+    fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
         let mut linear = rgb_space(super::PROPHOTO_RGB)?;
         for trc in [&mut linear.red_trc, &mut linear.green_trc, &mut linear.blue_trc] {
             *trc = Some(ToneReprCurve::Parametric(vec![1.0]));
@@ -323,29 +415,70 @@ impl IccProfile {
         linear.cicp = None;
         let into = self.profile.create_transform_f32(self.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
         let out_of = linear.create_transform_f32(Layout::Rgb, &dest.profile, dest.layout(), Self::opts(intent)).ok()?;
-        let black = if bpc {
-            // Each profile's black: the darkest colour it reproduces, found as `build_direct`
-            // finds it, as luminance in the linear space.
-            let luminance = |p: &IccProfile, xf: &Arc<TransformF32Executor>| -> Option<f32> {
-                let inks = p.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
-                let mut lin = [0.0f32; 3];
-                xf.transform(&inks, &mut lin).ok()?;
-                let y = |c: &moxcms::Xyzd| c.y as f32;
-                let lum = lin[0] * y(&linear.red_colorant) + lin[1] * y(&linear.green_colorant) + lin[2] * y(&linear.blue_colorant);
-                Some(lum.clamp(0.0, 0.5))
-            };
+        let black_points = || {
+            let source_black = self.source_black_luminance(&linear, into.as_ref())?;
+            let rel = Intent::RelativeColorimetric;
+            let dest_black = dest.from_srgb([0.0; 3], rel)?;
             let back = dest.profile.create_transform_f32(dest.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
-            [luminance(self, &into)?, luminance(dest, &back)?]
+            Some([source_black, black_luminance(&dest_black, &linear, back.as_ref())?])
+        };
+        let black = if bpc
+            && self.kind != ProfileKind::Cmyk
+            && dest.kind == ProfileKind::Cmyk
+            && matches!(intent, Intent::Perceptual | Intent::Saturation)
+            && dest.has_generated_cmyk_tables()
+        {
+            // The generated table expects zero at the source endpoint. Keep the source normalization.
+            [self.source_black_luminance(&linear, into.as_ref())?, 0.0]
         } else {
-            [0.0; 2]
+            bpc.then(black_points).flatten().unwrap_or([0.0; 2])
         };
         Some(SameModel { into, out_of, black })
+    }
+
+    fn source_black_luminance(&self, linear: &ColorProfile, into: &TransformF32Executor) -> Option<f32> {
+        let rel = Intent::RelativeColorimetric;
+        let source_black = self.from_srgb([0.0; 3], rel);
+        let zero = [0.0; 3];
+        let values = match source_black.as_deref() {
+            Some(values) => values,
+            // Forward-only RGB and gray profiles define device black at zero.
+            None if matches!(self.kind, ProfileKind::Rgb | ProfileKind::Gray) && self.inverse_xf(rel).is_none() => &zero[..self.channels()],
+            None => return None,
+        };
+        black_luminance(values, linear, into)
     }
 
     /// Whether transforms can be built for this profile (checked at registration).
     pub fn usable(&self) -> bool {
         self.to_xf(Intent::RelativeColorimetric).is_some() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
     }
+
+    /// Whether it is an input, display, output or color space profile. Device link, abstract and
+    /// named color profiles are not.
+    pub fn device_or_color_space(&self) -> bool {
+        matches!(
+            self.profile.profile_class,
+            ProfileClass::InputDevice | ProfileClass::DisplayDevice | ProfileClass::OutputDevice | ProfileClass::ColorSpace
+        )
+    }
+
+    /// Whether the file carries a description, which names the profile when no name is given.
+    pub(super) fn described(&self) -> bool {
+        text(&self.profile.description).is_some()
+    }
+}
+
+fn black_luminance(values: &[f32], linear: &ColorProfile, xf: &TransformF32Executor) -> Option<f32> {
+    let mut lin = [0.0f32; 3];
+    xf.transform(values, &mut lin).ok()?;
+    let y = |c: &moxcms::Xyzd| c.y as f32;
+    let lum = lin[0] * y(&linear.red_colorant) + lin[1] * y(&linear.green_colorant) + lin[2] * y(&linear.blue_colorant);
+    lum.is_finite().then(|| lum.clamp(0.0, 0.5))
+}
+
+fn remap_black(linear: [f32; 3], from: f32, to: f32) -> [f32; 3] {
+    if from > 0.0 || to > 0.0 { linear.map(|x| to + (x - from) * (1.0 - to) / (1.0 - from)) } else { linear }
 }
 
 /// The primaries and tone curves of built-in RGB space `name`.

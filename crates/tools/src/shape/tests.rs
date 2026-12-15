@@ -3,6 +3,25 @@ use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
 #[test]
+fn a_centered_line_marks_and_measures_its_full_matching_edge() {
+    let fixed = (Point::new(70.0, 100.0), Point::new(190.0, 160.0));
+    let doc = doc_holding_paths([craft_geom::shapes::line(fixed.0, fixed.1)]);
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = ShapeTool::new("lineSegment");
+    let alt = Mods { alt: true, ..Mods::default() };
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 260.0, 220.0));
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 240.0).with_mods(alt));
+
+    let (from, to) = (Point::new(220.0, 200.0), Point::new(300.0, 240.0));
+    let overlays = tool.overlays(&cx);
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == (from, to))), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == fixed)), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+}
+
+#[test]
 fn rect_drag() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
@@ -14,6 +33,54 @@ fn rect_drag() {
     assert_eq!(a[0], Action::Begin("Rectangle".into()));
     assert_eq!(a[1], Action::Preview("shape.rectangle".into(), json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 20.0})));
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 30.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn an_upright_polygon_shows_the_vertex_gridlines_reached_by_its_constrained_radius() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let grid_guides = |tool: &ShapeTool| {
+        tool.overlays(&cx)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::GridSnapGuide { a, b, .. } => Some((a, b)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for id in ["polygon", "star"] {
+        let mut tool = ShapeTool::new(id);
+        tool.sides = 3;
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(grid_guides(&tool).len(), 2);
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 41.0, 22.0).with_mods(shift));
+        assert!(matches!(grid_guides(&tool).as_slice(), [(a, b)] if a.x == 0.0 && b.x == 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 0.0, -40.0).with_mods(shift));
+        assert_eq!(grid_guides(&tool).len(), 2);
+    }
+}
+
+#[test]
+fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
+    let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
+    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(guides(&tool), 2, "{id}");
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0).with_mods(shift));
+        assert_eq!(guides(&tool), 0, "{id}");
+    }
 }
 
 #[test]

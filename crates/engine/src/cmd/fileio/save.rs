@@ -7,6 +7,7 @@
 //! makes the file the document's own (path, format, options, saved state) for Save and Save As.
 
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -14,8 +15,8 @@ use vectorcraft_doc::Document;
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, read_file, with_compression_pref,
-    write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, encode_all, file_stem, format, format_for_name, load_with, read_file,
+    with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -162,11 +163,28 @@ fn documents_folder() -> Option<std::path::PathBuf> {
     if cfg!(all(unix, not(target_os = "macos"))) {
         let config =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-        if let Some(dir) = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| xdg_documents(&t, &home)) {
+        if let Some(dir) = read_small(&config.join("user-dirs.dirs")).and_then(|t| xdg_documents(&t, &home)) {
             return Some(dir);
         }
     }
     Some(home.join("Documents"))
+}
+
+/// Reads up to 64 KiB of text from a regular file and replaces invalid UTF-8 with replacement characters.
+/// If the file exceeds 64 KiB, only lines ending within the limit are returned.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(LIMIT as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() == LIMIT && file.metadata().ok()?.len() > LIMIT as u64 {
+        bytes.truncate(bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1));
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A Save As after a refused Save starts in Documents, else home, never the refused folder.
@@ -300,6 +318,28 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
     let mut options = if from_memory { remembered_save_options(st) } else { given };
+    if is_svg(format)
+        && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+        && use_remembered
+        && matches!(st.format, "svg" | "svgz")
+        && options.get("preserveEditing").and_then(Value::as_bool) == Some(true)
+        && !options.contains_key("units")
+        && let Some(units) = st.save_options.get("units")
+    {
+        options.insert("units".into(), units.clone());
+    }
+    // Plain Standard imports and restored physical roots default to physical sizing even
+    // when remembered presentation options are reset. Explicit sizing choices override it.
+    if is_svg(format)
+        && (st.svg_open_physical
+            || (st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+                && st.doc.units.svg_unit().is_none()
+                && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))))
+        && !options.contains_key("units")
+        && options.get("responsive").and_then(Value::as_bool) != Some(true)
+    {
+        options.insert("units".into(), json!("pt"));
+    }
     // Remember the effective choice, including the encoder's default, so another document's
     // later save cannot change what this one writes. Invalid non-null values still reach validation.
     if matches!(format.id, "vectorcraft" | "template") {
@@ -1108,7 +1148,16 @@ impl SaveJob {
     /// canceled ([`crate::cancel`]) before the first file is written returns
     /// [`crate::EngineError::Cancelled`] and writes nothing; once the first file is written, the
     /// others are written too.
-    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+        self.write_unless_with_content_names(|paths, _| stop(paths), write)
+    }
+
+    /// [`Self::write_unless`] with the range of paths whose names come from their content.
+    pub fn write_unless_with_content_names(
+        &self,
+        stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+        mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<Value> {
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1126,7 +1175,11 @@ impl SaveJob {
         if let Some(source) = &plan.lossy_source {
             super::check_files_not_lossy_overwrite(source, files.iter().map(|(p, _)| p.as_str()), plan.mode.command())?;
         }
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
+        // The SVG encoder lists generated images after the main files. Placed links are
+        // references to existing paths.
+        let generated = if is_svg(plan.format) { enc.linked.len() } else { 0 };
+        let content_named = enc.files.len()..enc.files.len() + generated;
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named) {
             return Ok(stopped);
         }
         // Every path is checked against the file access in force, and as a write target, before
@@ -1390,12 +1443,14 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 /// opened (`textAs`).
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
-    let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
-    let text_as = s.doc()?.opened_text_as;
+    let st = s.doc()?;
+    let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let svg_open_sizing = st.svg_open_sizing;
+    let text_as = st.opened_text_as;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let opts = super::LoadOptions { text_as, ..Default::default() };
-    let Loaded { mut doc, native_pdf_compatible, format, restored, editing_data, editor_copy, warnings, .. } =
-        super::load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, ..Default::default() };
+    let Loaded { mut doc, native_pdf_compatible, format, restored, svg_physical_size, editing_data, editor_copy, warnings, .. } =
+        load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
@@ -1405,13 +1460,16 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
+    st.svg_open_sizing = svg_open_sizing;
+    st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
+    st.svg_open_physical = st.svg_open_restored && svg_physical_size;
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     if policy_changed {
-        s.doc_mut()?.mark_unsaved();
+        st.mark_unsaved();
     }
     if let Some(pdf) = native_pdf_compatible {
-        s.doc_mut()?.save_options.insert("pdfCompatible".into(), json!(pdf));
+        st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
     let mut reply = json!({ "path": path });
     if !notes.is_empty() {
@@ -1564,6 +1622,25 @@ mod tests_folders {
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home), None);
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"docs\"", home), None);
         assert_eq!(super::xdg_documents("XDG_MUSIC_DIR=\"$HOME/Musica\"", home), None);
+    }
+
+    /// A `user-dirs.dirs` over 64 KiB is read up to the last complete line within 64 KiB, so a documents folder set
+    /// near its top is still used.
+    #[test]
+    fn an_oversized_user_dirs_file_keeps_complete_lines_within_the_limit() {
+        let base = std::env::temp_dir().join(format!("vc-user-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(super::read_small(&base), None);
+        let file = base.join("user-dirs.dirs");
+        let line = "XDG_DOCUMENTS_DIR=\"$HOME/Documenti\"\n";
+        std::fs::write(&file, line).unwrap();
+        assert_eq!(super::read_small(&file).as_deref(), Some(line));
+        std::fs::write(&file, format!("{line}{}", "#".repeat(64 * 1024))).unwrap();
+        let text = super::read_small(&file).unwrap();
+        assert_eq!(text, line);
+        assert_eq!(super::xdg_documents(&text, Path::new("/home/david")), Some(PathBuf::from("/home/david/Documenti")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #4122: File → Open starts in the folder of the last opened file.

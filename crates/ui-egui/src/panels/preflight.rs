@@ -74,7 +74,7 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
         if let Some(i) = board {
             params["artboards"] = json!([i]);
         }
-        let (report, error) = match app.session.execute("document.preflight", &params) {
+        let (report, error) = match app.session.preflight_panel_report(&params) {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         };
@@ -216,17 +216,19 @@ fn heading_row<'r>(check: &Value, pending: &'r Pending) -> ListRow<'r> {
     row
 }
 
-fn link_action(finding: &Value) -> Option<(&str, &'static str, u64)> {
+/// The button that repairs a finding's link: Relink… for a missing file where Relink can ask for one
+/// ([`crate::dialogs::relink::can_ask`]; `can_relink`), Update Link for a modified one.
+fn link_action(finding: &Value, can_relink: bool) -> Option<(&str, &'static str, u64)> {
     let id = finding["sourceId"].as_u64()?;
     match finding["code"].as_str()? {
-        "missingLink" => Some((tl!("Relink…"), "ui.relinkDialog", id)),
+        "missingLink" if can_relink => Some((tl!("Relink…"), "ui.relinkDialog", id)),
         "modifiedLink" => Some((tl!("Update Link"), "links.update", id)),
         _ => None,
     }
 }
 
 /// The row of one finding, with the button that repairs a link under it.
-fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'r Pending) -> ListRow<'r> {
+fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, can_relink: bool, pending: &'r Pending) -> ListRow<'r> {
     let code = finding["code"].as_str().unwrap_or_default();
     let mut detail = reason(code).to_owned();
     if let Some(ppi) = finding["effectivePpi"].as_array() {
@@ -234,7 +236,7 @@ fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'
         detail = format!("{detail}; {}", effective_ppi_line(&values));
     }
     let row = Finding::new(key, Severity::Warning, finding["name"].as_str().unwrap_or_default()).detail(detail).row(words).row_menu();
-    match link_action(finding) {
+    match link_action(finding, can_relink) {
         Some((label, command, id)) => row.below(Button::new(label.to_owned()), move |out| {
             if out.clicks == 1 {
                 pending.borrow_mut().push((command, json!({ "ids": [id] })));
@@ -321,10 +323,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value) {
     let rows = PreflightRows::new(report);
     let pending = Pending::default();
+    let can_relink = crate::dialogs::relink::can_ask(app);
     let list = FindingsList::new(tl!("Findings")).id(ui.scope_id().with(("preflight-findings", document)));
     let out = list.show_items(ui, &rows, &mut |key, icx| match rows.entries.get(*key as usize) {
         Some(Entry_::Heading(c)) => heading_row(&rows.checks[*c], &pending),
-        Some(Entry_::Finding(f)) => finding_row(*key, &rows.findings[*f], &icx.words::<FindingsWords>(), &pending),
+        Some(Entry_::Finding(f)) => finding_row(*key, &rows.findings[*f], &icx.words::<FindingsWords>(), can_relink, &pending),
         None => ListRow::new(String::new()),
     });
     let mut located = None;
@@ -350,7 +353,7 @@ fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value)
             if finding["kind"] == "fonts" && MenuItem::new(tl!("Find Font…")).show(ui).ran {
                 pending.borrow_mut().push(("type.findFont", json!({})));
             }
-            if let Some((label, command, id)) = link_action(finding)
+            if let Some((label, command, id)) = link_action(finding, can_relink)
                 && MenuItem::new(label.to_owned()).show(ui).ran
             {
                 pending.borrow_mut().push((command, json!({ "ids": [id] })));

@@ -469,16 +469,23 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
 }
 
 /// `effect.apply`: adds effect `effect` (or `id`) with `params`, its defaults filled in, to the
-/// targets' active item as one undo step. A 3D effect must fit each target, which takes only one.
+/// targets' active item as one undo step; the legacy `id` form defaults to the object itself.
+/// A 3D effect must fit each target, which takes only one.
 /// A Pathfinder effect on loose objects groups them first. → `{ids, index, item}`.
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
-    // An effect given as `id` names no objects: the targets are read with that `id` as null.
+    // An effect given as `id` names no objects: the targets are read with that `id` left out.
+    // The legacy alias has always applied to each path, even when the selection is loose.
+    let legacy_alias = str_param(p, "effect").is_none();
     let effect_as_id;
-    let p = if str_param(p, "effect").is_none() {
+    let p = if legacy_alias {
         let mut q = p.clone();
-        q["id"] = Value::Null;
+        if let Some(o) = q.as_object_mut() {
+            // Removing the effect alias must not make the active appearance row the default.
+            o.entry("item").or_insert(Value::Null);
+            o.remove("id");
+        }
         effect_as_id = q;
         &effect_as_id
     } else {
@@ -525,7 +532,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let effect = effects::new_effect(id, &params).ok_or_else(|| bad(C, format!("unknown effect `{id}`")))?;
     let label = effects::effect_info(id).map(|e| e.label.trim_end_matches('…').to_string()).unwrap_or_default();
     aligned(p, C)?;
-    if let Some(loose) = loose_for_pathfinder(s, p, id)? {
+    if let Some(loose) = if legacy_alias { None } else { loose_for_pathfinder(s, p, id)? } {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 let gid = super::object::group_nodes(d, &loose)?;
@@ -1112,7 +1119,11 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().any(|c| expandable_except(c, skip))
         }
-        NodeKind::Text(_) => !n.appearance.items.is_empty() || !n.appearance.effects.is_empty(),
+        NodeKind::Text(_) => {
+            !n.appearance.items.is_empty()
+                || !n.appearance.effects.is_empty()
+                || n.type_path_shape().is_some_and(|frame| expandable_except(&frame, skip))
+        }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
             effects::has_item_geometry(n) || effects::has_instance_row_raster(n) || !n.appearance.effects.is_empty()
         }
@@ -1160,13 +1171,13 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     }
     let n = &*lower;
     let below = fx.iter().all(effects::RasterFx::is_below);
-    let pixels = budget.take(rasterfx::raster_pixels(d, n, below, true))?;
+    let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
+    budget.take(images, pixels)?;
     let mut image = rasterfx::raster_image(d, n, below, true);
-    if image.is_none() {
-        // No image was made: it takes nothing from the budget.
-        budget.images += 1;
-        budget.pixels += pixels;
-    }
+    // Images that weren't made take nothing from the budget.
+    let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
+    budget.images += unmade;
+    budget.pixels += pixels * u64::from(unmade);
     // Rendered alone, over nothing, the shadows and glows can't blend with the art below the
     // object, so the image does, as the canvas draws them.
     let mut modes = fx.iter().filter_map(effects::RasterFx::mode);
@@ -1207,16 +1218,18 @@ impl RasterBudget {
         Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0 }
     }
 
-    /// Take an image of `pixels` ([`rasterfx::raster_pixels`]) before it is made, and return
-    /// them; `Err`, with its object counted in `left`, when it would go past what is left.
-    fn take(&mut self, pixels: u64) -> std::result::Result<u64, OverBudget> {
-        if self.images == 0 || pixels > self.pixels {
+    /// Take an object's `images` of `pixels` each ([`rasterfx::raster_images`],
+    /// [`rasterfx::raster_pixels`]) before they are made; `Err`, with the object counted in `left`,
+    /// when they would go past what is left.
+    fn take(&mut self, images: u32, pixels: u64) -> std::result::Result<(), OverBudget> {
+        let pixels = pixels.saturating_mul(u64::from(images));
+        if images > self.images || pixels > self.pixels {
             self.left += 1;
             return Err(OverBudget);
         }
-        self.images -= 1;
+        self.images -= images;
         self.pixels -= pixels;
-        Ok(pixels)
+        Ok(())
     }
 }
 
@@ -1538,7 +1551,7 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// of the expanded `n`, `n`'s first when its own does. The objects `skip` lists are not expanded.
 fn expanded_node(
     d: &mut Document,
-    mut n: Node,
+    n: Node,
     brushes: &[vectorcraft_brush::Brush],
     skip: &[NodeId],
     out: &mut Vec<Listed>,
@@ -1548,6 +1561,58 @@ fn expanded_node(
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
+    if let Some(group) = separate_expandable_type(&n) {
+        let before = out.len();
+        let images = has_seeded_frame(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
+        let budget = (raster.images, raster.pixels);
+        let left = raster.left;
+        let mut group = expanded_node(d, group, brushes, skip, out, raster)?;
+        // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
+        if raster.left > left && has_seeded_frame(&group) {
+            out.truncate(before);
+            if let Some(keys) = images {
+                d.images.retain(|key, _| keys.contains(key));
+            }
+            (raster.images, raster.pixels) = budget;
+            return None;
+        }
+        // Export preparation shares the source id between the group, frame and text. Editable
+        // art needs distinct ids, after evaluation so random effects keep their original seeds.
+        fresh_ids_listed(d, &mut group, &mut std::collections::HashSet::new(), &mut out[before..]);
+        return Some(group);
+    }
+    expanded_art(d, n, brushes, skip, out, raster)
+}
+
+/// Include live frame effects when deciding whether partial expansion can renumber its owners.
+fn has_seeded_frame(n: &Node) -> bool {
+    let mut frame = false;
+    n.walk(&mut |n| {
+        frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
+    });
+    has_seeded(n) || frame
+}
+
+/// Preserve clipping geometry before expanding a painted type frame into ordinary artwork.
+fn separate_expandable_type(n: &Node) -> Option<Node> {
+    if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
+        return n.separate_type_path();
+    }
+    let first = n.children()?.first()?;
+    first.type_path_shape().filter(expandable)?;
+    effects::separate_type_clip(n)
+}
+
+/// Expand an ordinary node after separating any expandable type-path appearance.
+fn expanded_art(
+    d: &mut Document,
+    mut n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &[NodeId],
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let id = n.id;
     // What `out` held before `n`: an object left by the raster budget lists nothing.
     let listed_before = out.len();
     // Colour adjustments: the colours inside become the adjusted ones (an embedded image a
@@ -1796,10 +1861,12 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut std::col
         })
 }
 
-/// Does `n` have a visible plug-in effect of its own, or on a visible fill or stroke?
+/// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?
 fn has_own_plugin_effect(n: &Node) -> bool {
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
-    n.appearance.effects.iter().any(plugin) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+    n.appearance.effects.iter().any(plugin)
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+        || n.type_path_shape().is_some_and(|shape| has_own_plugin_effect(&shape))
 }
 
 /// Does a group or layer in `n` with a raster effect make an image of a visible plug-in effect

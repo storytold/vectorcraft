@@ -560,6 +560,16 @@ pub struct GraphSpec {
     /// group are measured on these when present; graphs saved without them are measured on [`Self::placed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_art: Option<Rect>,
+    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn square to: 0 for a graph square to
+    /// the page, and turned with the art when the graph is rotated ([`Node::transform`](crate::Node::transform)), but not
+    /// by a change to its bounding box alone. [`Self::rect`], [`Self::placed`] and [`Self::placed_art`] are measured
+    /// along these axes.
+    #[serde(skip_serializing_if = "no_angle")]
+    pub angle: f64,
+}
+
+fn no_angle(a: &f64) -> bool {
+    *a == 0.0
 }
 
 fn at_most_one(n: &usize) -> bool {
@@ -749,6 +759,7 @@ impl Default for GraphSpec {
             edge_to_edge: false,
             placed: None,
             placed_art: None,
+            angle: 0.0,
         }
     }
 }

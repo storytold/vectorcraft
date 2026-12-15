@@ -408,6 +408,7 @@ font-technology	Variable	Variabel
 	Changes made since it was last saved will be lost.	Seit dem letzten Speichern vorgenommene Änderungen gehen verloren.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Eine Änderung dieser Einstellungen ändert das Aussehen von Rastereffekten beim Exportieren, Reduzieren oder Umwandeln.
 	Channel	Kanal
+	Channels	Kanäle
 	Character	Zeichen
 	Character Alignment	Zeichenausrichtung
 	Character / Paragraph	Zeichen / Absatz
@@ -2707,6 +2708,8 @@ file-filter	Templates	Vorlagen
 	Out Tangent Handles	Ausgehende Tangentengriffe
 	Outer Glow…	Schein nach außen…
 	Outline	Pfadansicht
+@id	object.pathfinder.outline	Kontur
+@id	pathfinder.outline	Kontur
 	Outline Object	Objekt in Pfade umwandeln
 	Outline Others	Andere in Pfadansicht
 	Outline Stroke	Konturlinie
@@ -7378,7 +7381,7 @@ axis	Y Axis	Y-Achse
 	Polar Grid Tool Options	Optionen für das Radiales-Raster-Werkzeug
 	Fill Line	Linie füllen
 	Pathfinder Options	Pathfinder-Optionen
-	Divide and Outline Will Remove Unpainted Artwork	„Fläche aufteilen“ und „Pfadansicht“ entfernen ungefärbtes Bildmaterial
+	Divide and Outline Will Remove Unpainted Artwork	„Fläche aufteilen“ und „Kontur“ entfernen ungefärbtes Bildmaterial
 @msg	precision must be from 0.001 to 10 pt	precision muss zwischen 0,001 und 10 pt liegen
 @msg	`pathfinder` must be an object	`pathfinder` muss ein Objekt sein
 	Add to Brushes	Zu Pinseln hinzufügen

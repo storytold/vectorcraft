@@ -139,7 +139,7 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
 /// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
-/// through ink planes), so a thumbnail renders again when one of those changes and stays cached when
+/// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
 /// anything else does.
 pub(crate) struct Thumbs {
     keys: HashMap<String, u64>,
@@ -157,7 +157,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, super::color_key()).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }
@@ -171,20 +171,20 @@ impl Thumbs {
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision`.
+/// [`Thumbs`] of document `doc` at `revision` and the current color context.
 pub(crate) fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision, || Thumbs::of(doc)))
+    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
 }
 
-/// [`Thumbs`] of symbol library `lib`.
+/// [`Thumbs`] of symbol library `lib` and the current color context.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<SymbolLibrary, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(lib, 0, || Thumbs::of(&lib.doc)))
+    MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
 }
 
 /// Symbol thumbnails' keys worked out and thumbnails rendered on this test thread.
