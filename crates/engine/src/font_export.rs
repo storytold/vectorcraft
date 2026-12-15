@@ -5,10 +5,10 @@ use crate::cmd::{
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_opentype::{Features, Style};
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, Document, MAX_COORD, Node, NodeKind};
+use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, MAX_COORD, Node, NodeKind, SymbolBoxes};
 
 pub const KEY: &str = "vectorcraftFontDesign";
 pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
@@ -204,22 +204,24 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
     let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
     let symbols = doc.symbol_boxes();
-    let mut nodes: Vec<_> = doc.layers.iter().collect();
-    while let Some(node) = nodes.pop() {
-        if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
+    let sources = outline_sources(doc, &symbols, |source, strokes| {
+        let mut paint = source.node.visual_bounds_with(&symbols);
+        for appearance in strokes {
+            paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
+        }
+        (source.bounds, paint)
+    });
+    for (bounds, paint) in sources {
+        if !bounds.is_finite() {
             continue;
         }
-        if matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            nodes.extend(node.drawn_children());
-        } else if let Some(bounds) = node.geometric_bounds_with(&symbols).filter(Rect::is_finite) {
-            let center = bounds.center();
-            // A line can have a zero-area geometric box and still supply artwork to the glyph.
-            let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
-            obstacles.push(bounds);
-            // Export uses half-open bounds and a center can round to the right or bottom edge.
-            if !bounds.contains(center) && canvas.contains(center) {
-                obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
-            }
+        let center = bounds.center();
+        // A line can have a zero-area geometric box and still supply artwork to the glyph.
+        let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
+        obstacles.push(paint.filter(Rect::is_finite).map_or(bounds, |paint| bounds.union(paint)));
+        // Export uses half-open bounds and a center can round to the right or bottom edge.
+        if !bounds.contains(center) && canvas.contains(center) {
+            obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
         }
     }
     obstacles
@@ -1038,7 +1040,7 @@ fn map_artboards(
 }
 
 struct OutlineSource<'a> {
-    center: Point,
+    bounds: Rect,
     rule: Option<FillRule>,
     node: &'a Node,
     clipped: bool,
@@ -1083,30 +1085,40 @@ fn has_unsupported_outline_appearance(node: &Node) -> bool {
 }
 
 /// Artwork export can assign to a glyph, including objects that would produce an export error.
-fn outline_sources(doc: &Document) -> impl Iterator<Item = OutlineSource<'_>> {
-    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
-    let symbols = doc.symbol_boxes();
+fn outline_sources<'a, T>(
+    doc: &'a Document,
+    symbols: &'a SymbolBoxes<'_>,
+    mut map: impl FnMut(OutlineSource<'a>, &[&Appearance]) -> T + 'a,
+) -> impl Iterator<Item = T> + 'a {
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
+    let mut strokes: Vec<&Appearance> = Vec::new();
     std::iter::from_fn(move || {
-        while let Some((node, clipped)) = stack.pop() {
+        while let Some((node, clipped, stroke_depth)) = stack.pop() {
+            // Restore the enclosing strokes when the traversal moves to a sibling.
+            strokes.truncate(stroke_depth);
             if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
                 continue;
             }
             let clipped = clipped || has_unsupported_outline_appearance(node);
             let filled = has_outline_fill(node);
-            if matches!(&node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
-                let unsupported = clipped || filled || node.appearance.has_drawn_stroke();
-                stack.extend(node.drawn_children().map(|child| (child, unsupported)));
+            if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                let stroked = node.appearance.has_drawn_stroke();
+                if stroked {
+                    strokes.push(&node.appearance);
+                }
+                let unsupported = clipped || filled || stroked;
+                stack.extend(node.drawn_children().map(|child| (child, unsupported, strokes.len())));
                 continue;
             }
-            let Some(bounds) = node.geometric_bounds_with(&symbols) else { continue };
+            let Some(bounds) = node.geometric_bounds_with(symbols) else { continue };
             let rule = match &node.kind {
-                vectorcraft_doc::NodeKind::Path { rule, .. } | vectorcraft_doc::NodeKind::Compound { rule, .. } => Some(*rule),
+                NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => Some(*rule),
                 _ => None,
             };
             if !clipped && rule.is_some() && !filled && !node.appearance.has_drawn_stroke() {
                 continue;
             }
-            return Some(OutlineSource { center: bounds.center(), rule, node, clipped, filled });
+            return Some(map(OutlineSource { bounds, rule, node, clipped, filled }, &strokes));
         }
         None
     })
@@ -1119,7 +1131,8 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
     let doc = &*doc.without_edit_modes();
     let (mut letters, boards) = map_artboards(doc, sequence, baseline, auto_space, sample)?;
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
-    for OutlineSource { center, rule, node, clipped, filled } in outline_sources(doc) {
+    for OutlineSource { bounds, rule, node, clipped, filled } in outline_sources(doc, &doc.symbol_boxes(), |source, _| source) {
+        let center = bounds.center();
         let Some(&(ch, _, matrix)) = boards.iter().find(|(_, r, _)| r.contains(center)) else { continue };
         if doc.artboards.iter().filter(|board| board.rect.contains(center)).nth(1).is_some() {
             return Err(format!("Overlapping artboards make the mapping ambiguous.\n{ch}"));
@@ -1534,6 +1547,72 @@ mod tests {
     }
 
     #[test]
+    fn add_glyph_artboard_avoids_strokes_on_paths_groups_and_layers() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::Appearance;
+
+        for owner in ["path", "group", "layer"] {
+            let mut doc = Document::new(100., 100.);
+            doc.artboards[0].name = "A".into();
+            let preferred_x = doc.artboards[0].rect.x1 + ARTBOARD_GAP;
+            let preferred = Rect::new(preferred_x, 0., preferred_x + 100., 100.);
+            let geometry = Rect::new(preferred.x1 + 1., 20., preferred.x1 + 11., 80.);
+            let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.);
+            let mut path = Node::path(doc.alloc_id(), shapes::rectangle(geometry), Appearance::default());
+            if owner == "path" {
+                path.appearance = stroke.clone().into();
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+            if owner == "group" {
+                group.appearance = stroke.clone().into();
+            }
+            if owner == "layer" {
+                Arc::make_mut(&mut doc.layers[0]).appearance = stroke.into();
+            }
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            OUTLINE_PATH_BUILDS.set(0);
+            let placed = glyph_artboard_room(&doc, doc.artboards[0].rect, &glyph_artwork_bounds(&doc)).unwrap();
+            assert!(preferred.intersect(geometry).area() <= 0.);
+            assert!(placed.intersect(geometry.inflate(5., 5.)).area() <= 0., "{owner} stroke reaches into {placed:?}");
+            assert_eq!(OUTLINE_PATH_BUILDS.get(), 0);
+        }
+    }
+
+    #[test]
+    fn add_glyph_artboard_ignores_unpainted_paths_but_keeps_export_errors() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let source = doc.artboards[0].rect;
+        let preferred_x = source.x1 + ARTBOARD_GAP;
+        let preferred = Rect::new(preferred_x, 0., preferred_x + source.width(), source.height());
+        let geometry = preferred.inflate(-10., -10.);
+        let mut gradient = Gradient::default();
+        for stop in &mut gradient.stops {
+            stop.opacity = 0.;
+        }
+        let transparent = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(geometry), transparent);
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        assert_eq!(glyph_artboard_room(&doc, source, &glyph_artwork_bounds(&doc)).unwrap(), preferred);
+
+        Arc::make_mut(&mut doc.layers[0]).appearance = Appearance::default_art().into();
+        let placed = glyph_artboard_room(&doc, source, &glyph_artwork_bounds(&doc)).unwrap();
+        assert!(!placed.contains(geometry.center()));
+        let mut board = doc.artboards[0].clone();
+        board.rect = preferred;
+        board.name = "B".into();
+        board.id = doc.next_artboard_id();
+        doc.artboards.push(board);
+        let Err(error) = collect(&doc, "", 800) else { panic!("The assigned layer appearance should block export") };
+        assert!(error.contains("Expand group and layer appearances"), "{error}");
+    }
+
+    #[test]
     fn glyph_artboard_copy_does_not_widen_into_artwork() {
         use craft_geom::shapes;
         use vectorcraft_doc::Appearance;
@@ -1551,7 +1630,8 @@ mod tests {
         // At this position the copied width rounds down across an advance boundary.
         let edge = copy_x + doc.artboards[0].rect.width();
         let artwork = Rect::new(edge, 20., edge + 2., 80.);
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
+        // Place the outside edge of the default 1 pt stroke at the copy edge.
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork.inflate(-0.5, -0.5)), Appearance::default_art());
         doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
         let mut session = crate::Session::new();
         session.add_document(doc, None);
@@ -1860,7 +1940,7 @@ mod tests {
         assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
         Ok(())
     }
-    use craft_geom::{Rect, Shape, shapes};
+    use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]
     fn sample_ignores_unused_advances_and_invisible_gradients() -> Result<(), String> {

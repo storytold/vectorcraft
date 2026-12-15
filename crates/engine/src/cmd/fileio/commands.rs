@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Glyph Artboard",
             [],
             None,
-            "{character} adds one missing glyph by artboard name. To switch from a saved sequence, rename each glyph artboard to its corresponding character or U+ code, then save an empty sequence with document.setFontSettings. The new artboard matches the size of the first mapped character in Unicode order (or the first artboard if none are mapped), finds canvas space clear of other artboards and the bounds of visible artwork, and returns {index}. Returns an error if no space fits or the document already maps 65,000 glyphs.",
+            "{character} adds one missing glyph by artboard name. To switch from a saved sequence, rename each glyph artboard to its corresponding character or U+ code, then save an empty sequence with document.setFontSettings. The new artboard matches the size of the first mapped character in Unicode order (or the first artboard if none are mapped) and returns {index}. Placement avoids other artboards and the geometry, assignment centers, and visual bounds, including strokes, of artwork eligible for glyph assignment during font export, including sources that would cause an export error. Returns an error if no space fits or the document already maps 65,000 glyphs.",
             has_doc,
             crate::font_export::add_glyph_artboard
         ),

@@ -165,8 +165,10 @@ corresponding character, then save an empty sequence with
 `document.setFontSettings`. The command returns the new artboard's zero-based
 `index` and reports an error if no placement fits or the document already
 maps 65,000 glyphs. The limit counts mapped glyphs only. Both Create Font and the
-command look around the existing layout before sweeping the full canvas. The new
-artboard stays clear of other artboards and the bounds of visible artwork.
+command look around the existing layout before sweeping the full canvas.
+Placement avoids other artboards and the geometry, assignment centers, and
+visual bounds, including strokes, of artwork eligible for glyph assignment
+during font export, including sources that would cause an export error.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
