@@ -989,10 +989,9 @@ pub(super) fn pixel_gradient(p: &Paint, fill: bool) -> Option<&GradientPaint> {
     }
 }
 
-/// `a` as an SVG `matrix(…)` with every digit its numbers need to read back the same, whatever
-/// the export's decimals: the transforms around a turned SVG filter ([`Writer::turned_filter_space`])
-/// and their inverses still undo each other when one holds very small numbers.
-fn exact_matrix(a: Affine) -> String {
+/// `a` as an SVG `matrix(…)` that reads back exactly, regardless of export precision. This
+/// preserves small text scales and lets the transforms around a turned filter undo each other.
+pub(super) fn exact_matrix(a: Affine) -> String {
     // (Without negative zeros.)
     let [a, b, c, d, e, f] = a.as_coeffs().map(|v| v + 0.0);
     format!("matrix({a} {b} {c} {d} {e} {f})")

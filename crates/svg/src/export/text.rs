@@ -214,11 +214,15 @@ impl Writer<'_> {
         } else {
             String::new()
         };
-        self.line(&format!("<g{id}{a}{label}>"));
-        self.depth += 1;
-        // The glyphs stay in text space; the text's transform joins the document's meanwhile.
         let saved = self.xf;
-        self.xf = saved * t.xf;
+        let xf = saved * t.xf;
+        // Transform the painted glyphs together when the transform changes stroke lengths.
+        // This keeps weights and dashes in text space, including under a nonuniform scale.
+        let scaled_stroke = changes_lengths(xf) && t.runs.iter().any(|r| r.style.has_stroke());
+        let tr = if scaled_stroke { format!(" transform=\"{}\"", super::paint::exact_matrix(xf)) } else { String::new() };
+        self.line(&format!("<g{id}{a}{label}{tr}>"));
+        self.depth += 1;
+        self.xf = if scaled_stroke { Affine::IDENTITY } else { xf };
         for ((bp, run), glyphs) in runs.iter().zip(&t.runs).zip(&run_glyphs) {
             // Colour glyphs paint themselves, under their run's paint: bitmap glyphs (emoji) as
             // their images, COLR and SVG glyphs as their art.
@@ -424,7 +428,15 @@ impl Writer<'_> {
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.
         let saved = self.xf;
-        self.xf = saved * t.xf;
+        let xf = saved * t.xf;
+        let scaled_stroke = changes_lengths(xf);
+        self.xf = if scaled_stroke {
+            self.line(&format!("<g transform=\"{}\">", super::paint::exact_matrix(xf)));
+            self.depth += 1;
+            Affine::IDENTITY
+        } else {
+            xf
+        };
         for (run, bp) in t.runs.iter().zip(&outlines).filter(|(r, _)| aligned(&r.style)) {
             if bp.elements().is_empty() {
                 continue;
@@ -435,6 +447,10 @@ impl Writer<'_> {
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
             self.suppress_identity = suppressed;
+        }
+        if scaled_stroke {
+            self.depth -= 1;
+            self.line("</g>");
         }
         self.xf = saved;
     }
@@ -668,6 +684,13 @@ impl Writer<'_> {
 /// Does a character style stroke inside or outside its glyphs (not centred)?
 fn aligned(st: &CharStyle) -> bool {
     st.has_stroke() && st.stroke_align != StrokeAlign::Center
+}
+
+/// Translation, rotation and reflection preserve both stroke weight and dash lengths.
+fn changes_lengths(xf: Affine) -> bool {
+    const EPS: f64 = 1e-9;
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    xf.is_finite() && ((a * a + b * b - 1.0).abs() > EPS || (c * c + d * d - 1.0).abs() > EPS || (a * c + b * d).abs() > EPS)
 }
 
 #[cfg(test)]

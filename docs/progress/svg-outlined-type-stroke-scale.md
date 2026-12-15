@@ -1,0 +1,1 @@
+SVG export scales character stroke weights and dashes with the outlined glyphs, including when type is stretched more in one direction than the other. Aligned character strokes that SVG draws on separate paths follow the same rule.
