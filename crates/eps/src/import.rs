@@ -387,6 +387,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     {
         return Ok(Imported { document, warnings, preview: false });
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let mut doc = Document::new(frame.width(), frame.height());
@@ -416,6 +417,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Imported { document: p.document, warnings, preview: true });

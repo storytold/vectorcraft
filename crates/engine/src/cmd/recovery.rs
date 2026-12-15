@@ -1513,7 +1513,9 @@ fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value) -> 
 /// Open copy `file` as a new document: "<name> [Recovered]", modified, with its original path
 /// (for Save As) and format. The copy moves into this session's area (another crash keeps it).
 fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> Result<Value> {
+    vectorcraft_doc::cancel::check()?;
     let bytes = store.read(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;
+    vectorcraft_doc::cancel::check()?;
     // A details entry that is missing or can't be parsed does not say whether a script's command
     // changed the document: the copy restores as one a script opened, and the details written for
     // it say so.
@@ -1534,6 +1536,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     let from = file.split_once('/').map_or("", |(a, _)| a);
     let mut blobs: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for (key, r) in &meta.images {
+        vectorcraft_doc::cancel::check()?;
         // Keys sharing an entry share its bytes: each entry is read (and written again) once.
         let read = match blobs.get(&r.blob) {
             Some(data) => Ok(data.clone()),
