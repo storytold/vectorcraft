@@ -3,7 +3,7 @@
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, MAX_COORD, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, MAX_COORD, Node, NodeKind, Selection, TextObject};
 
 use super::newart::NewArt;
 use super::{
@@ -42,6 +42,19 @@ fn subpaths_changed(before: &Document, after: &Document, id: NodeId) -> bool {
     }
 }
 
+/// Drop direct selections whose indices may refer to different points after drawing.
+pub(crate) fn drop_reshaped_picks(before: &mut Selection, doc_before: &Document, doc_after: &Document) {
+    let key_path = before.key_anchor.map(|(id, _)| id).filter(|id| !before.anchors.contains_key(id));
+    let reshaped: Vec<NodeId> = before.anchors.keys().copied().chain(key_path).filter(|id| subpaths_changed(doc_before, doc_after, *id)).collect();
+    for id in reshaped {
+        before.anchors.remove(&id);
+        before.segments.remove(&id);
+        if before.key_anchor.is_some_and(|(path, _)| path == id) {
+            before.key_anchor = None;
+        }
+    }
+}
+
 /// Runs drawing command `cmd` ([`crate::DRAWS_NEW_ART`]). With `select: false` the selection from
 /// before the command comes back once it has drawn, in the same undo step, so what it drew is left
 /// unselected; a `select` that is not true or false is an error, and nothing is drawn. The current
@@ -60,20 +73,13 @@ pub(crate) fn unselected_if_asked(s: &mut Session, p: &Value, cmd: &str, run: im
     let result = run(s)?;
     let menu = s.menu.clone();
     let st = s.document_mut(uid).ok_or(EngineError::NoDocument)?;
-    let key_path = before.key_anchor.map(|(id, _)| id).filter(|id| !before.anchors.contains_key(id));
-    let reshaped: Vec<NodeId> = before.anchors.keys().copied().chain(key_path).filter(|id| subpaths_changed(&doc_before, &st.doc, *id)).collect();
-    for id in reshaped {
-        before.anchors.remove(&id);
-        before.segments.remove(&id);
-        if before.key_anchor.is_some_and(|(path, _)| path == id) {
-            before.key_anchor = None;
-        }
-    }
+    drop_reshaped_picks(&mut before, &doc_before, &st.doc);
     let (objects, new_art) = (before.objects.clone(), before.new_art.clone());
     before.prune(&st.doc);
     crate::deselect_hidden(&menu, &st.doc, &mut before);
     let made = std::mem::replace(&mut st.selection, before);
     st.protect_locked_artboards(&objects, &new_art, None);
+    st.filter_restored_selection();
     if st.selection != made {
         st.selection_record = None;
         st.revision += 1;

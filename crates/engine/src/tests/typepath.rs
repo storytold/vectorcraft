@@ -2756,7 +2756,7 @@ fn review11_freeform_implicit_tool_colors_remain_uneditable() {
 /// Restoring frame selections filters targets that selection commands cannot replay.
 #[test]
 fn review13_restore_frame_selection_is_replayable() {
-    for state in ["visible", "hidden", "locked", "isolated", "allHidden"] {
+    for state in ["visible", "hidden", "locked", "isolated", "allHidden", "converted"] {
         let mut s = session();
         let a = area(&mut s);
         let b = area(&mut s);
@@ -2766,6 +2766,9 @@ fn review13_restore_frame_selection_is_replayable() {
         s.execute("select.none", &json!({})).unwrap();
         if state == "allHidden" {
             s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        }
+        if state == "converted" {
+            s.execute("type.convertToPointType", &json!({"ids": [a.0]})).unwrap();
         }
         let st = s.active_mut().unwrap();
         match state {
@@ -2790,6 +2793,28 @@ fn review13_restore_frame_selection_is_replayable() {
         }
         assert_eq!(s.doc().unwrap().selection.objects, selected.objects);
         assert_eq!(s.doc().unwrap().selection.is_type_paths(), state != "allHidden");
+    }
+}
+
+/// An unavailable frame should not prevent playback from restoring the remaining frame targets.
+#[test]
+fn replaying_a_type_path_restoration_keeps_the_eligible_frames() {
+    for change in ["hide", "delete", "convert"] {
+        let mut s = session();
+        let unavailable = area(&mut s);
+        let visible = area(&mut s);
+        match change {
+            "hide" => s.execute("layer.setProps", &json!({"id": unavailable.0, "visible": false})).unwrap(),
+            "delete" => s.execute("edit.clear", &json!({"ids": [unavailable.0]})).unwrap(),
+            _ => s.execute("type.convertToPointType", &json!({"ids": [unavailable.0]})).unwrap(),
+        };
+        s.execute("select.none", &json!({})).unwrap();
+        let params = json!({"ids": [unavailable.0, visible.0]});
+        assert!(s.execute("select.typePath", &params).is_err());
+        s.replay("command.batch", &json!({"commands": [{"command": "select.typePath", "params": params, "restoredSelection": true}]})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!(selection.objects, [visible]);
+        assert!(selection.is_type_paths());
     }
 }
 

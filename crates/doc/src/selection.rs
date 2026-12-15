@@ -35,8 +35,8 @@ pub struct Selection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<NodeId>,
     /// The object, group or layer targeted through its target circle in the Layers panel, which
-    /// appearance, transparency and opacity-mask commands then act on (a targeted layer has its
-    /// art selected). Any other selection change clears it.
+    /// appearance, transparency and opacity-mask commands then act on. Targeting a layer normally
+    /// selects its art. A restored target can coexist with a separately restored selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NodeId>,
     /// Slices selected with the Slice Selection tool: user slice ids and the ids of objects whose

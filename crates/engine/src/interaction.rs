@@ -30,6 +30,10 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
@@ -101,6 +105,12 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints

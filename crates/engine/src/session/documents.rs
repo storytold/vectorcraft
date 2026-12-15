@@ -150,6 +150,7 @@ impl Session {
             explicit_undo_group: None,
             batch_stash: None,
             batch_step_prefix: None,
+            restoring_selection: false,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
             swatch_renames: Default::default(),

@@ -233,7 +233,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         st.overprint = on;
     }
     let changed = look(s) != was;
-    if !changed {
+    if changed {
+        s.note_defaults_only();
+    } else {
         s.paint = before;
     }
     Ok(json!({ "changed": changed }))

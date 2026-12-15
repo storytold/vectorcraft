@@ -647,6 +647,45 @@ fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
     assert_eq!(text(&s), "Original");
 }
 
+#[test]
+fn a_perspective_arc_records_easing_only_on_the_drawing() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let id = run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original"}))["id"].clone();
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.prefs.ease_arc_ends = true;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    let start = s.journal.len();
+
+    let arc = json!({"x1": 0, "y1": 0, "x2": 20, "y2": 10, "slope": 50});
+    run(&mut s, "perspective.draw", json!({"command": "shape.arc", "params": arc, "plane": "left", "at": at, "snap": false}));
+
+    let steps = s.journal_for_action(start);
+    assert_eq!(steps[0].0, "text.editRange");
+    assert!(steps[0].1.get("easeEnds").is_none(), "{steps:?}");
+    assert_eq!(steps[1].0, "perspective.draw");
+    assert_eq!(steps[1].1["params"]["easeEnds"], true);
+}
+
+#[test]
+fn a_refused_edit_preflight_preserves_the_outer_journal_notes() {
+    let mut s = session();
+    s.note_depth = s.depth;
+    s.note_journal("outer", json!(true));
+    let error = s.check_before_edit(|s| {
+        s.note_journal("outer", json!(false));
+        s.note_journal("preflight", json!(true));
+        Err(crate::EngineError::Other("refused before editing".into()))
+    });
+    assert!(error.is_err());
+    assert_eq!(s.journal_note, serde_json::from_value(json!({"outer": true})).unwrap());
+}
+
 /// A malformed drawing request is refused before it commits deferred typing.
 #[test]
 fn a_malformed_drawing_request_leaves_deferred_typing_pending() {

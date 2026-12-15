@@ -6129,6 +6129,8 @@ selected group or compound path the same way, so the anchors given leave the sel
 `openGroups: false` leaves the group selected. `select.magicWand` with mode `subtract` also takes matching objects out
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
+With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
+It deselects a listed path if none of its listed anchors exist and leaves unselected paths alone.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -10017,7 +10019,7 @@ and `layerRows`, the rows highlighted in the panel.
 These Layers panel commands refuse a string, a number or another value that is not true or false with
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and
 the undo history as they were: `top` in `layer.new` and `layer.newSublayer`, `add` in `layer.selectAll` and
-`layer.target`, `copy` in `layer.move`, `on` in `layer.template` and `layer.pasteRemembersLayers`, and `build` in
+`layer.target`, `preserveSelection` in `layer.target`, `copy` in `layer.move`, `on` in `layer.template` and `layer.pasteRemembersLayers`, and `build` in
 `layer.releaseToLayers`. An explicit null is refused; omit the key to keep its default.
 
 ```json
@@ -10034,6 +10036,9 @@ the undo history as they were: `top` in `layer.new` and `layer.newSublayer`, `ad
 the target, so `appearance.*`, `effect.*`, `transparency.*` and the opacity-mask commands without `ids` act on the
 layer (its opacity, its own fills and effects, an opacity mask on the whole layer); a group or object is simply
 selected. `document.inspect` reports it as `target`, and any other selection change ends it.
+`layer.target {id, preserveSelection: true}` targets a single layer and keeps the current object and point picks.
+It ends editing of a selected symbol part, Objects on Path member or type path.
+Use it with a layer ID and leave `add` off.
 `appearance.transfer {source, target, copy?}` is dragging a target circle onto another: the target gets the source's
 fills, strokes, effects and transparency, and the source is cleared unless `copy` (Alt-drag). Dropping a circle on the
 panel's trash is `appearance.reduceToBasic {ids: [id]}` (Reduce to Basic Appearance; nothing is deleted). Masked objects' names have a dashed underline; while an opacity mask
@@ -11266,8 +11271,8 @@ anchor, or where the circle would reach past the canvas, the pointer shows "Stra
 "Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect, a
 change to the selected objects that leaves none of those circles selected, a switch to another tool or document, or
 an edit, Undo or Redo outside the tool. With Select Newly Drawn Objects off, the pointer skips the circles while the
-same objects stay selected. Deselect makes them reachable even when the selection is already empty. Selecting a
-circle again leaves it reachable.
+same objects stay selected. Deselect makes them reachable even when the selection is already empty. In a preview,
+Deselect takes effect when the preview commits. Selecting a circle again leaves it reachable.
 
 Curvature Circle Tool Options (`tool.options {tool: "curvatureCircle"}`, or a double-click on the tool, dialog
 `curvatureCircleOptions`) sets the tool's options, which `tool.setOption {tool: "curvatureCircle", values}` also sets
@@ -12480,8 +12485,19 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
   command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
   unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn.
+  If a command edits a live drawing preview without changing its selection, releasing the drag keeps that edit
+  and restores eligible prior picks in the same undo step. Hidden or locked art stays out of the selection.
+  Playback restores surviving picks using the document's current visibility and locks, including the exemption
+  for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
+  stays unselected. Playback restores recorded anchor picks by index and leaves additional anchors unselected.
+  A text frame that no longer has an eligible type path does not block restoration of the other frames.
+  Automatic reselection keeps the current layer and
+  Layers row highlights. If the command changes the selection, its picks stay. An explicit change to the
+  new-art paints made during the preview survives automatic reselection on release and in Actions panel and
+  script playback.
   When a document switch finishes a drawing or text edit, the recording saves the restored selection before
-  the switch. Playback skips a restoration step whose targets are unavailable and continues with the switch.
+  the switch, including any Layers target. Playback skips a restoration step whose targets are unavailable and
+  continues with the switch.
 - `highlightSimilarObjects` (on by default): while one object is selected with the Selection tool and Global Edit is
   off, the canvas outlines the other objects `select.globalEdit` would take (see Global Edit). Off, those objects are
   outlined only while Global Edit is on; `select.globalEditOptions` still counts them.

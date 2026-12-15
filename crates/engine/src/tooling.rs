@@ -2058,7 +2058,11 @@ impl Session {
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
-        if self.in_tool_actions || (!self.tool.wants_text() && !matches!(self.tool.id(), "eyedropper" | vectorcraft_tools::curvature_circle::ID)) {
+        let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        if self.in_tool_actions
+            || (circle && (self.previewing || self.in_interaction()))
+            || (!circle && !self.tool.wants_text() && self.tool.id() != "eyedropper")
+        {
             return;
         }
         if let Some(cmd @ ("edit.undo" | "edit.redo")) = cmd {
@@ -2210,7 +2214,7 @@ impl Session {
                             let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
                             it.preview_queued = true;
-                            it.preview_commands.clear();
+                            it.clear_preview_commands();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
                             st.restore_isolation(isolation, &undone, isolation_changes);
                             crate::cmd::globaledit::follow_history(st);
@@ -2304,9 +2308,7 @@ impl Session {
                 Action::Reselect(before) => {
                     let st = self.doc()?;
                     let uid = st.uid;
-                    let mut selection = before.into_selection(&st.doc);
-                    selection.prune(&st.doc);
-                    selection.deselect_uneditable(&st.doc);
+                    let selection = before.into_selection(&st.doc);
                     self.restore_tool_selection(uid, selection)?;
                 }
                 Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
@@ -2323,7 +2325,7 @@ impl Session {
     /// so the canvas can outline it. On release with auto-selection off, apply the same edit once
     /// more from the snapshot, with selection disabled, also when the drag joined a panel's open
     /// preview. A deferred edit only needs one application at commit. When another command ran
-    /// after the last preview, the document and its selection stay as that command left them.
+    /// after the last preview, keep its edits in place and settle the selection at commit.
     pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
         if !self.prefs.select_newly_drawn_objects
             && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool_joined && it.preview_commands.is_empty())
@@ -2402,6 +2404,7 @@ impl Session {
                 it.plane_placed,
                 it.preview_commands.clone(),
                 it.preview_queued,
+                it.preview_selection_changed,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2430,6 +2433,7 @@ impl Session {
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
                 it.preview_queued = interaction_fields.5;
+                it.preview_selection_changed = interaction_fields.6;
             }
         }
         self.pending_paint = paint;
@@ -2437,6 +2441,16 @@ impl Session {
         self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
     }
+}
+
+/// Commands used by drawing previews that honor Select Newly Drawn Objects.
+pub(crate) fn is_drawing_preview(command: &str, params: &Value) -> bool {
+    let draw = if command == "perspective.draw" { params["command"].as_str().unwrap_or_default() } else { command };
+    draws_selectable_art(draw) || (command == "command.batch" && crate::cmd::fileio::is_shape_trail(params))
+}
+
+fn draws_selectable_art(command: &str) -> bool {
+    crate::DRAWS_SHAPE.contains(&command) || crate::DRAWS_NEW_ART.contains(&command)
 }
 
 /// Preserve the pre-gesture selection for a single drawing command ([`crate::DRAWS_SHAPE`] or
@@ -2448,17 +2462,9 @@ pub(crate) fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> boo
         fields.insert("select".into(), Value::Bool(false)) != Some(Value::Bool(false))
     }
 
-    fn is_shape(cmd: &str) -> bool {
-        crate::DRAWS_SHAPE.contains(&cmd) || crate::DRAWS_NEW_ART.contains(&cmd)
-    }
-
-    fn step(params: &mut Value) -> bool {
-        params["command"].as_str().is_some_and(is_shape) && params.get_mut("params").is_some_and(preserve)
-    }
-
     match cmd {
-        "perspective.draw" => step(params),
-        _ => is_shape(cmd) && preserve(params),
+        "perspective.draw" => params["command"].as_str().is_some_and(draws_selectable_art) && params.get_mut("params").is_some_and(preserve),
+        _ => draws_selectable_art(cmd) && preserve(params),
     }
 }
 

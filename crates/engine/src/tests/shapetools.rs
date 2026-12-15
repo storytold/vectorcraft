@@ -536,24 +536,464 @@ fn a_rectangle_drag_joining_a_panel_preview_keeps_the_prior_selection() {
     }
 }
 
+fn rectangle_drag_in_a_panel_preview(s: &mut Session) -> NodeId {
+    use PointerKind::{Down, Drag};
+    s.prefs.real_time_drawing = true;
+    s.select_tool("rectangle", view()).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    gesture(s, NONE, &[(Down, 100.0, 100.0), (Drag, 200.0, 180.0)]);
+    newest(s)
+}
+
 #[test]
 fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
-    use PointerKind::{Down, Drag, Up};
     for select_new in [true, false] {
         let (mut s, seed) = seeded(select_new);
-        s.prefs.real_time_drawing = true;
-        s.select_tool("rectangle", view()).unwrap();
-        s.begin_interaction("Transform").unwrap();
-        s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
-        gesture(&mut s, NONE, &[(Down, 100.0, 100.0), (Drag, 200.0, 180.0)]);
-        let drawn = newest(&s);
+        let undo = undo_steps(&s);
+        let start = s.journal.len();
+        let drawn = rectangle_drag_in_a_panel_preview(&mut s);
         assert_ne!(drawn, seed);
+        let before = bounds(&s, drawn);
+        s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
         s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 30, 0]})).unwrap();
         let moved = bounds(&s, drawn);
-        gesture(&mut s, NONE, &[(Up, 200.0, 180.0)]);
+        assert!((moved.x0 - before.x0 - 30.0).abs() < 1e-6);
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        let expected = [if select_new { drawn } else { seed }];
         assert_eq!(bounds(&s, newest(&s)), moved, "select new: {select_new}");
+        assert_eq!(selected(&s), expected);
+        assert_eq!(undo_steps(&s), undo + 1);
         assert!(!s.in_interaction());
+        let fill = s.paint.fill.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((objects(&s), selected(&s)), (1, vec![seed]));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(selected(&s), expected);
+        assert_eq!(bounds(&s, drawn), moved);
+
+        let (mut replay, _) = seeded(select_new);
+        let (cmd, params) = s.journal.get(start).unwrap();
+        replay.replay(cmd, params).unwrap();
+        assert_eq!(selected(&replay), expected);
+        assert_eq!(bounds(&replay, drawn), moved);
+        assert_eq!(replay.paint.fill, fill);
     }
+}
+
+#[test]
+fn releasing_a_rectangle_drag_leaves_hidden_or_locked_opening_art_unselected() {
+    for (ancestor, locked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, seed) = seeded(false);
+        let layer = s.doc().unwrap().active_layer.unwrap();
+        let group = NodeId(s.execute("object.group", &json!({"ids": [seed.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+        s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": true})).unwrap();
+        let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+        let id = if ancestor { group } else { seed };
+        let props = if locked { json!({"id": id.0, "locked": true}) } else { json!({"id": id.0, "visible": false}) };
+        s.execute("layer.setProps", &props).unwrap();
+        assert_eq!(selected(&s), [drawn]);
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        assert!(selected(&s).is_empty(), "{props}");
+        assert_eq!(s.doc().unwrap().selection.target, Some(layer));
+    }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_drops_ineligible_opening_objects_and_points() {
+    let setup = || {
+        let (mut s, seed) = seeded(false);
+        let group = s.execute("object.group", &json!({"ids": [seed.0]})).unwrap()["id"].as_u64().unwrap();
+        (s, seed, group)
+    };
+    for points in [
+        None,
+        Some(("select.anchors", json!({"anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]}))),
+        Some(("select.anchors", json!({"anchors": [[0, 0], [0, 1]]}))),
+        Some(("select.segments", json!({"segments": [[0, 0]]}))),
+    ] {
+        let (mut s, seed, _) = setup();
+        s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+        if let Some((cmd, mut params)) = points {
+            params["id"] = json!(seed.0);
+            s.execute(cmd, &params).unwrap();
+        }
+        let start = s.journal.len();
+        rectangle_drag_in_a_panel_preview(&mut s);
+        s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        let expected = &s.doc().unwrap().selection;
+        assert_eq!(expected.objects, [seed]);
+        let (cmd, params) = s.journal.get(start).unwrap();
+        let (mut replay, _, _) = setup();
+        replay.replay(cmd, params).unwrap();
+        assert_eq!(&replay.doc().unwrap().selection, expected);
+
+        for lock_ancestor in [false, true] {
+            let (mut replay, seed, group) = setup();
+            let props = if lock_ancestor { json!({"id": group, "locked": true}) } else { json!({"id": seed.0, "visible": false}) };
+            replay.execute("layer.setProps", &props).unwrap();
+            replay.replay(cmd, params).unwrap();
+            let selection = &replay.doc().unwrap().selection;
+            assert!(selection.objects.is_empty(), "{props}: {selection:?}");
+            assert!(selection.anchors.is_empty() && selection.segments.is_empty());
+        }
+    }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_preserves_layers_when_the_last_pick_is_filtered() {
+    let setup = || {
+        let (mut s, first) = seeded(false);
+        let parent = s.doc().unwrap().active_layer.unwrap();
+        let layer = s.execute("layer.newSublayer", &json!({"parent": parent.0})).unwrap()["id"].as_u64().unwrap();
+        s.execute("layer.setCurrent", &json!({"id": layer})).unwrap();
+        let last = s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [first.0, last]})).unwrap();
+        s.execute("layer.highlight", &json!({"ids": [parent.0, layer]})).unwrap();
+        (s, first, NodeId(last))
+    };
+    let (mut s, first, last) = setup();
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(selected(&s), [first, last]);
+    let (cmd, params) = s.journal.get(start).unwrap();
+
+    for props in [None, Some(json!({"id": last.0, "visible": false})), Some(json!({"id": last.0, "locked": true}))] {
+        let (mut replay, _, _) = setup();
+        let expected = if let Some(props) = props {
+            replay.execute("layer.setProps", &props).unwrap();
+            vec![first]
+        } else {
+            vec![first, last]
+        };
+        let st = replay.doc().unwrap();
+        let (layer, rows) = (st.active_layer, st.highlighted_rows());
+        assert_eq!(rows.len(), 2);
+        replay.replay(cmd, params).unwrap();
+        let st = replay.doc().unwrap();
+        assert_eq!(st.selection.objects, expected);
+        assert_eq!(st.highlighted_rows(), rows);
+        assert_eq!(st.active_layer, layer);
+    }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_restores_surviving_objects_and_anchors_after_deletion() {
+    let setup = || {
+        let (mut s, first) = seeded(false);
+        let last = s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap();
+        let items = json!([{"id": first.0, "anchors": [[0, 0]]}, {"id": last, "anchors": [[0, 1]]}]);
+        s.execute("select.anchorsMany", &json!({"items": items})).unwrap();
+        (s, first, last, items)
+    };
+    let (mut s, first, last, items) = setup();
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    let (cmd, params) = s.journal.get(start).unwrap();
+
+    let (mut replay, _, _, _) = setup();
+    replay.execute("edit.clear", &json!({"ids": [last]})).unwrap();
+    assert!(replay.execute("select.set", &json!({"ids": [first.0, last]})).is_err());
+    assert!(replay.execute("select.anchorsMany", &json!({"items": items})).is_err());
+    replay.replay(cmd, params).unwrap();
+    let selection = &replay.doc().unwrap().selection;
+    assert_eq!(selection.objects, [first]);
+    assert_eq!(selection.anchors.len(), 1);
+    assert_eq!(selection.anchors.get(&first), s.doc().unwrap().selection.anchors.get(&first));
+    assert!(selection.anchors.contains_key(&first));
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_clears_selection_after_all_opening_objects_are_deleted() {
+    let (mut s, seed) = seeded(false);
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(selected(&s), [seed]);
+
+    let (mut replay, _) = seeded(true);
+    replay.execute("edit.clear", &json!({"ids": [seed.0]})).unwrap();
+    let (cmd, params) = s.journal.get(start).unwrap();
+    replay.replay(cmd, params).unwrap();
+    assert_eq!(objects(&replay), 1);
+    assert!(selected(&replay).is_empty());
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_only_restores_recorded_polygon_anchors() {
+    let setup = |sides| {
+        let mut s = new_doc();
+        s.prefs.select_newly_drawn_objects = false;
+        let polygon = s.execute("shape.polygon", &json!({"cx": 40, "cy": 40, "radius": 15, "sides": sides})).unwrap()["id"].as_u64().unwrap();
+        (s, NodeId(polygon))
+    };
+    for (command, refs) in [
+        ("select.anchors", json!({"anchors": [[0, 1]]})),
+        ("select.anchors", json!({"anchors": [[0, 0], [0, 1], [0, 2]]})),
+        ("select.segments", json!({"segments": [[0, 2]]})),
+    ] {
+        let (mut s, polygon) = setup(3);
+        let mut picks = refs.clone();
+        picks["id"] = json!(polygon.0);
+        s.execute(command, &picks).unwrap();
+        let start = s.journal.len();
+        rectangle_drag_in_a_panel_preview(&mut s);
+        s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        let expected = &s.doc().unwrap().selection;
+        let (cmd, params) = s.journal.get(start).unwrap();
+
+        for sides in [3, 4] {
+            let (mut replay, _) = setup(sides);
+            replay.replay(cmd, params).unwrap();
+            let selection = &replay.doc().unwrap().selection;
+            if sides == 4 && command == "select.segments" {
+                assert!(selection.objects.is_empty(), "the former closing segment has a new endpoint");
+                assert!(selection.anchors.is_empty() && selection.segments.is_empty());
+            } else {
+                assert_eq!(selection.objects, [polygon]);
+                assert_eq!(selection.anchors, expected.anchors, "{sides} sides, recorded {refs}");
+                assert_eq!(selection.segments, expected.segments);
+            }
+        }
+    }
+}
+
+#[test]
+fn releasing_a_rectangle_drag_keeps_explicit_new_art_paint_in_live_use_and_replay() {
+    let setup = |basic| {
+        let (mut s, seed) = seeded(false);
+        s.execute("paint.setFill", &json!({"ids": [seed.0], "color": "#c03020"})).unwrap();
+        s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+        (s, seed)
+    };
+    for (basic, command, params) in [
+        (true, "appearance.setNewArt", json!({"fill": {"color": "#2080c0"}})),
+        (true, "paint.setFill", json!({"defaultsOnly": true, "color": "#2080c0"})),
+        (false, "paint.setFill", json!({"defaultsOnly": true, "color": "#2080c0"})),
+    ] {
+        let (mut s, seed) = setup(basic);
+        let start = s.journal.len();
+        rectangle_drag_in_a_panel_preview(&mut s);
+        let previous = s.paint.fill.clone();
+        s.execute(command, &params).unwrap();
+        let fill = s.paint.fill.clone();
+        assert_ne!(fill, previous);
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+
+        let (mut replay, _) = setup(basic);
+        let (cmd, params) = s.journal.get(start).unwrap();
+        replay.replay(cmd, params).unwrap();
+        for session in [&mut s, &mut replay] {
+            assert_eq!(selected(session), [seed]);
+            assert_eq!(session.paint.fill, fill, "{command}");
+            let result = session.execute("shape.rectangle", &json!({"x": 250, "y": 250, "width": 30, "height": 25})).unwrap();
+            let id = NodeId(result["id"].as_u64().unwrap());
+            let node = session.doc().unwrap().doc.node(id).unwrap();
+            assert_eq!(node.appearance.fill().unwrap().paint, fill);
+        }
+    }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_restores_opening_new_art_on_a_locked_board() {
+    let setup = || {
+        let mut s = new_doc();
+        s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+        let seed = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().selection.new_art.contains(&seed));
+        s.prefs.select_newly_drawn_objects = false;
+        (s, seed)
+    };
+    let (mut s, seed) = setup();
+    let start = s.journal.len();
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    assert_eq!(selected(&s), [drawn]);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    let expected = s.doc().unwrap().selection.clone();
+    assert_eq!(expected.objects, [seed]);
+    assert!(expected.new_art.contains(&seed));
+
+    let (cmd, params) = s.journal.get(start).unwrap();
+    for lock_object in [false, true] {
+        let (mut replay, _) = setup();
+        if lock_object {
+            replay.execute("layer.setProps", &json!({"id": seed.0, "locked": true})).unwrap();
+        }
+        replay.replay(cmd, params).unwrap();
+        if lock_object {
+            assert!(selected(&replay).is_empty());
+        } else {
+            assert_eq!(replay.doc().unwrap().selection, expected);
+            replay.execute("transparency.set", &json!({"opacity": 45})).unwrap();
+            let doc = &replay.doc().unwrap().doc;
+            assert!(doc.node(seed).unwrap().opacity < doc.node(drawn).unwrap().opacity);
+            replay.execute("select.none", &json!({})).unwrap();
+            replay.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+            assert!(selected(&replay).is_empty());
+        }
+    }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_restores_a_fresh_symbol_part_on_a_locked_board() {
+    let setup = || {
+        let (mut s, _) = seeded(false);
+        s.execute("symbol.new", &json!({"name": "Example", "type": "dynamic"})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+        let instance = s.execute("symbol.place", &json!({"name": "Example", "x": 40, "y": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": []})).unwrap();
+        assert!(s.doc().unwrap().selection.new_art.contains(&NodeId(instance)));
+        (s, instance)
+    };
+    let (mut s, instance) = setup();
+    let start = s.journal.len();
+    s.prefs.real_time_drawing = true;
+    s.select_tool("rectangle", view()).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.transform", &json!({"ids": [instance], "matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0)]);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    let expected = &s.doc().unwrap().selection;
+    assert_eq!(expected.symbol_part.as_ref().unwrap().instance, NodeId(instance));
+
+    let (mut replay, _) = setup();
+    let (cmd, params) = s.journal.get(start).unwrap();
+    replay.replay(cmd, params).unwrap();
+    assert_eq!(&replay.doc().unwrap().selection, expected);
+    assert_eq!(replay.paint.fill, s.paint.fill);
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_clears_a_missing_symbol_part_selection() {
+    let setup = || {
+        let (mut s, _) = seeded(false);
+        let id = s.execute("symbol.new", &json!({"name": "Example", "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("symbol.instance.selectPart", &json!({"id": id, "path": []})).unwrap();
+        assert!(s.doc().unwrap().selection.new_art.is_empty());
+        (s, id)
+    };
+    let (mut s, id) = setup();
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(s.doc().unwrap().selection.symbol_part.as_ref().unwrap().instance, NodeId(id));
+
+    let (cmd, params) = s.journal.get(start).unwrap();
+    let (mut replay, _) = setup();
+    replay.replay(cmd, params).unwrap();
+    assert_eq!(replay.doc().unwrap().selection, s.doc().unwrap().selection);
+    let (mut replay, _) = setup();
+    replay.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    replay.replay(cmd, params).unwrap();
+    assert!(selected(&replay).is_empty());
+    assert_eq!(objects(&replay), 1);
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_clears_a_missing_type_path_selection() {
+    let setup = || {
+        let mut s = new_doc();
+        s.prefs.select_newly_drawn_objects = false;
+        let id = s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Frame", "area": {"width": 50, "height": 50}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+        (s, id)
+    };
+    let (mut s, id) = setup();
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+
+    let (cmd, params) = s.journal.get(start).unwrap();
+    let (mut replay, _) = setup();
+    replay.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    replay.replay(cmd, params).unwrap();
+    assert!(selected(&replay).is_empty());
+    assert_eq!(objects(&replay), 1);
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_keeps_highlighted_rows_with_a_parent_layer_target() {
+    for highlight_sublayer in [Some(false), Some(true), None] {
+        let setup = || {
+            let mut s = new_doc();
+            s.prefs.select_newly_drawn_objects = false;
+            let parent = s.doc().unwrap().active_layer.unwrap();
+            let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": parent.0})).unwrap()["id"].as_u64().unwrap());
+            s.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
+            let seed = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 25})).unwrap()["id"].as_u64().unwrap());
+            let rows: Vec<_> = highlight_sublayer.map(|sub_row| if sub_row { sub } else { parent }).into_iter().collect();
+            s.execute("layer.highlight", &json!({"ids": rows.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+            s.execute("layer.target", &json!({"id": parent.0, "preserveSelection": true})).unwrap();
+            (s, parent, rows, seed)
+        };
+        let (mut s, parent, rows, seed) = setup();
+        let start = s.journal.len();
+        rectangle_drag_in_a_panel_preview(&mut s);
+        s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        let (mut replay, _, _, _) = setup();
+        let (cmd, params) = s.journal.get(start).unwrap();
+        replay.replay(cmd, params).unwrap();
+        for st in [s.doc().unwrap(), replay.doc().unwrap()] {
+            assert_eq!(st.selection.objects, [seed]);
+            assert_eq!(st.selection.target, Some(parent));
+            assert_eq!(st.active_layer, Some(parent));
+            assert_eq!(st.highlighted_rows(), rows);
+        }
+    }
+}
+
+#[test]
+fn releasing_a_rectangle_drag_drops_picks_on_paths_reshaped_in_its_preview() {
+    let (mut s, seed) = seeded(false);
+    s.execute("select.segments", &json!({"id": seed.0, "segments": [[0, 0]]})).unwrap();
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    let before = s.doc().unwrap().doc.node(seed).unwrap().path_data().unwrap().subpaths.clone();
+    assert_eq!(s.execute("path.reverse", &json!({"ids": [seed.0]})).unwrap()["changed"], 1);
+    assert_eq!(selected(&s), [drawn]);
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    let st = s.doc().unwrap();
+    assert_ne!(st.doc.node(seed).unwrap().path_data().unwrap().subpaths, before);
+    assert_eq!(st.selection.objects, [seed]);
+    assert!(st.selection.anchors.is_empty());
+    assert!(st.selection.segments.is_empty());
+}
+
+#[test]
+fn releasing_a_rectangle_drag_keeps_a_deliberate_selection_change() {
+    let (mut s, _) = seeded(false);
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [drawn.0]})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(selected(&s), [drawn]);
+}
+
+#[test]
+fn a_failed_edit_during_a_rectangle_drag_leaves_its_selection_restoration_intact() {
+    let (mut s, seed) = seeded(false);
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 30, 0]})).unwrap();
+    assert!(s.execute("select.set", &json!({"ids": [999_999]})).is_err());
+    let moved = bounds(&s, drawn);
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(bounds(&s, drawn), moved);
+    assert_eq!(selected(&s), [seed]);
 }
 
 /// The Spiral, Arc, Pencil, Blob Brush and Rectangular Grid tools (drags that preview a drawing command, a
@@ -756,49 +1196,102 @@ fn deselect_makes_curvature_circles_reachable_with_an_empty_selection() {
     assert_eq!(params["id"], json!(first.0));
 }
 
-/// A successful batch with Deselect lets the pointer reach the circles the tool drew.
-/// A failed batch or a canceled batch preview leaves those circles skipped.
 #[test]
-fn only_a_successful_batch_deselect_makes_curvature_circles_reachable() {
+fn only_a_kept_deselect_preview_makes_curvature_circles_reachable() {
     use PointerKind::{Down, Move, Up};
     let mut s = new_doc();
     s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
     let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
     let source = NodeId(result["id"].as_u64().unwrap());
     s.select_tool("curvatureCircle", view()).unwrap();
-    assert!(selected(&s).is_empty());
-
     let shift = Mods { shift: true, ..NONE };
     gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
     assert_eq!(objects(&s), 2);
     let first = newest(&s);
     let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    let hit = |s: &mut Session| {
+        gesture(s, NONE, &click);
+        let (cmd, params) = s.journal.last().unwrap();
+        assert_eq!(cmd, "shape.curvatureCircle");
+        params["id"].as_u64().unwrap()
+    };
+
+    for (id, params) in [("select.none", json!({})), ("select.set", json!({"ids": [source.0]}))] {
+        s.begin_interaction("Selection Preview").unwrap();
+        s.preview(id, &params).unwrap();
+        gesture(&mut s, NONE, &click[..1]);
+        s.cancel_interaction().unwrap();
+        assert_eq!(hit(&mut s), source.0, "canceled {id}");
+    }
+    s.begin_interaction("Selection Preview").unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(hit(&mut s), source.0, "canceled direct Deselect");
+
+    s.begin_interaction("Selection Preview").unwrap();
+    s.preview("select.none", &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(hit(&mut s), first.0, "committed Deselect");
+}
+
+/// A successful batch with Deselect lets the pointer reach the circles the tool drew.
+/// A failed batch or a discarded preview leaves those circles skipped.
+#[test]
+fn only_a_successful_batch_deselect_makes_curvature_circles_reachable() {
+    for preview in [false, true] {
+        check_batch_deselect_hit(preview);
+    }
+}
+
+fn check_batch_deselect_hit(preview: bool) {
+    use PointerKind::{Down, Move, Up};
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+    let source = result["id"].as_u64().unwrap();
+    s.select_tool("curvatureCircle", view()).unwrap();
+    assert!(selected(&s).is_empty());
+
+    let shift = Mods { shift: true, ..NONE };
+    gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 2);
+    let first = newest(&s).0;
+    let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    let hit = |s: &mut Session| {
+        let before = objects(s);
+        gesture(s, NONE, &click);
+        assert_eq!(objects(s), before + 1);
+        let (cmd, params) = s.journal.last().unwrap();
+        assert_eq!(cmd, "shape.curvatureCircle");
+        params["id"].as_u64().unwrap()
+    };
     let deselect = json!({"command": "select.none"});
     let failed = json!({"commands": [deselect, {"command": "shape.rectangle", "params": {}}]});
     let error = s.execute("command.batch", &failed).unwrap_err();
     assert!(error.to_string().contains("batch step 1"), "{error}");
-    gesture(&mut s, NONE, &click);
-    assert_eq!(objects(&s), 3);
-    let (cmd, params) = s.journal.last().unwrap();
-    assert_eq!(cmd, "shape.curvatureCircle");
-    assert_eq!(params["id"], json!(source.0));
+    assert_eq!(hit(&mut s), source);
 
     let batch = json!({"commands": [deselect]});
     s.begin_interaction("Batch Preview").unwrap();
     s.preview("command.batch", &batch).unwrap();
     s.cancel_interaction().unwrap();
-    gesture(&mut s, NONE, &click);
-    assert_eq!(objects(&s), 4);
-    let (cmd, params) = s.journal.last().unwrap();
-    assert_eq!(cmd, "shape.curvatureCircle");
-    assert_eq!(params["id"], json!(source.0));
+    assert_eq!(hit(&mut s), source);
 
-    s.execute("command.batch", &batch).unwrap();
-    gesture(&mut s, NONE, &click);
-    assert_eq!(objects(&s), 5);
-    let (cmd, params) = s.journal.last().unwrap();
-    assert_eq!(cmd, "shape.curvatureCircle");
-    assert_eq!(params["id"], json!(first.0));
+    for (command, params, fails) in [("select.set", json!({"ids": []}), false), ("command.batch", failed, true)] {
+        s.begin_interaction("Batch Preview").unwrap();
+        s.preview("command.batch", &batch).unwrap();
+        assert_eq!(s.preview(command, &params).is_err(), fails);
+        s.commit_interaction().unwrap();
+        assert_eq!(hit(&mut s), source);
+    }
+    if preview {
+        s.begin_interaction("Batch Preview").unwrap();
+        s.preview("command.batch", &batch).unwrap();
+        s.commit_interaction().unwrap();
+    } else {
+        s.execute("command.batch", &batch).unwrap();
+    }
+    assert_eq!(hit(&mut s), first);
 }
 
 /// `connector.create` with `select: false` keeps the selection; a `select` that is not true or
@@ -973,7 +1466,7 @@ fn pen_clicks(s: &mut Session, points: &[(f64, f64)]) {
 #[test]
 fn the_pen_selects_the_prior_selection_again_when_a_new_path_is_finished() {
     for select_new in [true, false] {
-        for close in [false, true] {
+        for finish in ["escape", "reselect", "close"] {
             let (mut s, seed) = seeded(select_new);
             s.select_tool("pen", view()).unwrap();
             pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
@@ -981,13 +1474,15 @@ fn the_pen_selects_the_prior_selection_again_when_a_new_path_is_finished() {
             assert_eq!(selected(&s), [path], "select new {select_new}: the path being drawn is selected");
             pen_clicks(&mut s, &[(200.0, 200.0)]);
             assert_eq!(s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).map(|p| p.anchor_count()), Some(3), "the path goes on");
-            if close {
-                pen_clicks(&mut s, &[(100.0, 100.0)]);
-            } else {
-                s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+            match finish {
+                "close" => pen_clicks(&mut s, &[(100.0, 100.0)]),
+                "reselect" => s.select_tool("pen", view()).unwrap(),
+                _ => {
+                    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+                }
             }
             let picked = if select_new { path } else { seed };
-            assert_eq!(selected(&s), [picked], "select new {select_new}, close {close}");
+            assert_eq!(selected(&s), [picked], "select new {select_new}, finish {finish}");
             assert_eq!(objects(&s), 2);
         }
     }
@@ -1505,6 +2000,26 @@ fn a_recorded_batch_switch_skips_missing_restoration_targets() {
 }
 
 #[test]
+fn a_recorded_batch_switch_skips_incompatible_symbol_part_targets() {
+    let (mut s, rect) = seeded_two_documents(true);
+    let step = |id: u64| json!({"command": "symbol.instance.selectPart", "params": {"id": id, "path": []}, "restoredSelection": true});
+    let activate = json!({"command": "document.activate", "params": {"index": 1}});
+    let incompatible = step(rect.0);
+    assert!(s.execute("symbol.instance.selectPart", &incompatible["params"]).is_err());
+    let result = s.replay("command.batch", &json!({"commands": [incompatible, activate]})).unwrap();
+    assert_eq!(result["results"][0]["skipped"], true);
+    assert_eq!(s.active_index(), Some(1));
+    assert_eq!(s.documents()[0].selection.objects, [rect]);
+
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let symbol = s.execute("symbol.new", &json!({"name": "Symbol", "ids": [rect.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    let result = s.replay("command.batch", &json!({"commands": [step(symbol), activate]})).unwrap();
+    assert!(result["results"][0].get("skipped").is_none());
+    assert_eq!(s.documents()[0].selection.symbol_part.as_ref().unwrap().instance, NodeId(symbol));
+    assert!(crate::cmd::fileio::skipped_restoration(&crate::EngineError::Other("unrelated error".into())).is_none());
+}
+
+#[test]
 fn canceling_a_group_inside_a_batch_drops_its_pending_selection_restoration() {
     for restored_selection in [None, Some(true), Some(false)] {
         let (mut s, _) = seeded_two_documents(false);
@@ -1874,6 +2389,7 @@ fn finishing_area_type_restores_the_target_of_the_consumed_paths_layer() {
     assert_eq!(selected(&s), [path]);
     assert_eq!(s.doc().unwrap().selection.target, Some(layer));
 
+    let start = s.journal.len();
     let frame = bounds(&s, path);
     let (x, y) = (frame.center().x, frame.y0);
     s.select_tool("areaType", view()).unwrap();
@@ -1887,6 +2403,74 @@ fn finishing_area_type_restores_the_target_of_the_consumed_paths_layer() {
     let selection = &s.doc().unwrap().selection;
     assert!(selection.objects.is_empty());
     assert_eq!(selection.target, Some(layer));
+
+    let (mut replay, _) = seeded(false);
+    replay.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    for (command, params) in s.journal_for_action(start) {
+        replay.replay(&command, &params).unwrap();
+    }
+    assert_eq!(replay.doc().unwrap().selection.target, Some(layer));
+    assert!(selected(&replay).is_empty());
+    assert!(matches!(replay.doc().unwrap().doc.node(newest(&replay)).map(|n| &n.kind), Some(NodeKind::Text(_))));
+}
+
+#[test]
+fn targeting_a_layer_can_preserve_existing_object_and_anchor_picks() {
+    let (mut s, path) = seeded(false);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    for params in [
+        json!({"id": path.0, "preserveSelection": true}),
+        json!({"id": layer.0, "add": true, "preserveSelection": true}),
+        json!({"range": [layer.0], "preserveSelection": true}),
+        json!({"id": layer.0, "preserveSelection": "yes"}),
+    ] {
+        assert!(s.execute("layer.target", &params).is_err(), "{params}");
+        assert_eq!(s.doc().unwrap().selection, before);
+    }
+    s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": true})).unwrap();
+    let actual = &s.doc().unwrap().selection;
+    assert_eq!(actual.objects, before.objects);
+    assert_eq!(actual.anchors, before.anchors);
+    assert_eq!(actual.target, Some(layer));
+    s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": false})).unwrap();
+    assert!(s.doc().unwrap().selection.anchors.is_empty());
+}
+
+#[test]
+fn targeting_a_layer_ends_part_editing_and_transparency_changes_the_layer() {
+    let (mut s, _) = seeded(false);
+    let layer = s.doc().unwrap().active_layer.unwrap();
+    let symbol = s.execute("symbol.new", &json!({"name": "Example", "type": "dynamic"})).unwrap();
+    let instance = NodeId(symbol["id"].as_u64().unwrap());
+    let part = json!({"id": instance.0, "path": []});
+    s.execute("symbol.instance.selectPart", &part).unwrap();
+    s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": true})).unwrap();
+    assert_eq!(selected(&s), [instance]);
+    s.execute("transparency.set", &json!({"opacity": 45})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(layer).unwrap().opacity < doc.node(instance).unwrap().opacity);
+    assert!(doc.node(instance).unwrap().extras().symbol_overrides.is_empty());
+    s.execute("symbol.instance.selectPart", &part).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 60})).unwrap();
+    assert!(!s.doc().unwrap().doc.node(instance).unwrap().extras().symbol_overrides.is_empty());
+    s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": true})).unwrap();
+    assert_eq!(s.execute("transparency.makeOpacityMask", &json!({})).unwrap()["id"], layer.0);
+}
+
+#[test]
+fn targeting_a_layer_takes_precedence_over_a_selected_type_path() {
+    let (mut s, _) = seeded(false);
+    let layer = s.doc().unwrap().active_layer.unwrap();
+    let text =
+        s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.typePath", &json!({"ids": [text]})).unwrap();
+    s.execute("layer.target", &json!({"id": layer.0, "preserveSelection": true})).unwrap();
+    assert_eq!(selected(&s), [NodeId(text)]);
+    s.execute("transparency.set", &json!({"opacity": 45})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(layer).unwrap().opacity < doc.node(NodeId(text)).unwrap().opacity);
 }
 
 /// The Eyedropper samples into new type's highlighted range, and the resumed edit restores the

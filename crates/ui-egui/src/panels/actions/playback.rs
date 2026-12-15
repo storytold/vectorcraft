@@ -89,7 +89,7 @@ pub(crate) fn add_script_actions(app: &VectorcraftApp, id: &str, params: &mut Va
                     Some(p) => p.clone(),
                 };
                 let mut one = json!({"command": s.command.get("command").cloned().unwrap_or(Value::Null), "params": params});
-                for key in ["fileAccess", "requireSavePath", "standalonePaints", "restoredSelection"] {
+                for key in ["fileAccess", "requireSavePath", "standalonePaints", "restoredSelection", "keepNewArtPaints"] {
                     if let Some(value) = s.command.get(key) {
                         one[key] = value.clone();
                     }

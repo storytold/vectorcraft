@@ -199,7 +199,9 @@ impl Tool for CurvatureCircleTool {
         if !ev.pos.is_finite() {
             return vec![];
         }
-        self.forget_unselected(cx);
+        if cx.interaction_doc.is_none() {
+            self.forget_unselected(cx);
+        }
         let (o, tol) = (self.options, reach(cx, &self.options));
         match ev.kind {
             PointerKind::Move => {

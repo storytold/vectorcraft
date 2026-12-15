@@ -940,6 +940,45 @@ fn a_recorded_tab_switch_survives_a_missing_selection_in_panel_and_script_playba
 }
 
 #[test]
+fn a_script_playing_a_recorded_drawing_keeps_its_explicit_new_art_paint() {
+    use vectorcraft_doc::NodeId;
+
+    for (script, keep_paint) in [(false, true), (true, true), (true, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("appearance.setNewArtBasic", json!({"on": true})).unwrap();
+        let rect = |x| json!({"x": x, "y": 20, "width": 30, "height": 25});
+        let seed = app.run("shape.rectangle", rect(20)).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [seed], "color": "#c03020"})).unwrap();
+        let original = app.session.active().unwrap().doc.node(NodeId(seed)).unwrap().appearance.fill().unwrap().paint.clone();
+
+        let new_art = json!({"fill": {"color": "#2080c0"}});
+        app.run("appearance.setNewArt", new_art.clone()).unwrap();
+        let explicit = app.session.paint.fill.clone();
+        assert_ne!(explicit, original);
+        let batch = json!({"commands": [
+            {"command": "shape.rectangle", "params": rect(70), "standalonePaints": true},
+            {"command": "appearance.setNewArt", "params": new_art, "standalonePaints": true},
+            {"command": "select.set", "params": {"ids": [seed]}, "standalonePaints": true,
+                "restoredSelection": true, "keepNewArtPaints": keep_paint}
+        ]});
+        app.ui.actions.replace(ActionList::new());
+        push_set(&mut app, "Test", vec![action("Draw", &[("command.batch", batch)])]);
+
+        if script {
+            app.session.script_frames = false;
+            app.run("script.run", json!({"source": "app.doScript('Draw', 'Test');", "name": "draw.js"})).unwrap();
+        } else {
+            play(&mut app, 0, 0).unwrap();
+        }
+        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(seed)]);
+        let next = app.run("shape.rectangle", rect(120)).unwrap()["id"].as_u64().unwrap();
+        let fill = &app.session.active().unwrap().doc.node(NodeId(next)).unwrap().appearance.fill().unwrap().paint;
+        assert_eq!(*fill, if keep_paint { explicit } else { original }, "script={script}");
+    }
+}
+
+#[test]
 fn review_playback_rejects_malformed_outer_options_before_saving() {
     for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
         for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
