@@ -2,8 +2,10 @@
 //! widgets, the blend widgets and the Objects on Path widgets. They are display only: the Selection and shape
 //! tools take the presses and drag them, so every control here declares no part and takes no key.
 
+use std::collections::HashMap;
+
 use craft::behavior::geometry::quad::BoxState;
-use craft::behavior::kurbo::{Point, Rect};
+use craft::behavior::kurbo::{Affine, Point, Rect};
 use craft::behavior::{Input, Metrics};
 use craft::draw::ui::corner::{CornerPoint, CornerTarget};
 use craft::draw::ui::transform::TransformReach;
@@ -16,7 +18,8 @@ use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
-use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, OrientedBox};
+use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, OrientedBox};
+use vectorcraft_tools::corners::CornerWidgetGeometry;
 use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
@@ -97,27 +100,21 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
     Some(ShownBox { obox, color: data_color(color?) })
 }
 
-/// The corners of path `id` listed at `indices` (anchor indices of its uncut outline), as the framework's
-/// target: each with its neighbours along the sharp outline, in the document.
-fn corner_target(doc: &Document, id: NodeId, indices: &[usize]) -> Option<CornerTarget> {
+/// The path's painter target in the corners' own space and the transform that maps that space to the document, so
+/// the painter draws the widgets where the tool takes the press. Singular transforms are skipped.
+fn corner_target(doc: &Document, id: NodeId, mut geometry: impl Iterator<Item = CornerWidgetGeometry>) -> Option<(Affine, CornerTarget)> {
     let node = doc.node(id)?;
-    let lc = LiveCorners::of(node)?;
-    let anchors: Vec<_> = lc.base.anchors().map(|(_, _, a)| doc_point(lc.xf * a.p)).collect();
-    let corners: Vec<_> = indices
-        .iter()
-        .filter_map(|&i| {
-            let c = lc.corner(i)?;
-            Some(CornerPoint::new(
-                doc_point(lc.xf * c.at),
-                *anchors.get(c.before)?,
-                *anchors.get(c.after)?,
-                lc.drawn_radius(i),
-                corner_kind(lc.kind(i)),
-            ))
-        })
+    let first = geometry.next()?;
+    let xf = first.xf;
+    if xf.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let corners = std::iter::once(first)
+        .chain(geometry)
+        .map(|c| CornerPoint::new(doc_point(c.vertex), doc_point(c.prev), doc_point(c.next), c.placed, corner_kind(c.kind)))
         .collect();
     let individual = matches!(&node.kind, NodeKind::Path { live, .. } if matches!(live.as_deref(), Some(LiveShape::Rectangle { .. })));
-    (!corners.is_empty()).then(|| CornerTarget::new(id.0, corners, individual))
+    Some((xf, CornerTarget::new(id.0, corners, individual)))
 }
 
 /// The tool's Live Corners widgets `tool` shows at `zoom`: Selection and the shape tools on a live rectangle or polygon
@@ -133,34 +130,26 @@ fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcr
     vectorcraft_tools::corners::CornerWidgets::showing(&st.doc, &st.selection, zoom, direct, on, app.session.prefs.hide_corner_widget_above)
 }
 
-/// The Live Corners widgets of the picked corners on show, one group per layer color so each draws in its
-/// object's color, with a dot at its center. Every corner on show is picked, except with Direct Selection while
-/// some corners are picked: the widgets of the others are [`hollow_corners`]. `tool` is the tool whose widgets the
-/// canvas shows ([`super::shown_tool`]).
+/// The picked Live Corners widgets grouped by layer color and object transform, in first-seen order. Each draws
+/// in its object's color with a dot at its center. Direct Selection can also show [`hollow_corners`] for unpicked
+/// corners. `tool` is the tool whose widgets the canvas shows ([`super::shown_tool`]).
 // PLAN: the decision's `(.., f64)` is dropped: the corners listed are already those within the angle, so no
 // angle is left to hand on.
-pub(super) fn corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<Vec<(DataColor, Vec<CornerTarget>)>> {
+pub(super) fn corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<Vec<(DataColor, Affine, Vec<CornerTarget>)>> {
     let shown = shown_corners(app, tool, zoom)?;
     let st = app.session.active()?;
-    // `visible_on` and `corners` list the same corners in the same order: path after path.
-    let mut per_path: Vec<(NodeId, Vec<usize>)> = vec![];
-    for ((id, _, picked), index) in shown.visible_on().zip(shown.corners()) {
-        if !picked {
-            continue;
-        }
-        match per_path.last_mut() {
-            Some((last, indices)) if *last == id => indices.push(index),
-            _ => per_path.push((id, vec![index])),
-        }
-    }
-    let mut groups: Vec<(DataColor, Vec<CornerTarget>)> = vec![];
-    for (id, indices) in per_path {
-        let Some(target) = corner_target(&st.doc, id, &indices) else { continue };
-        let color = data_color(st.doc.layer_color(id));
-        match groups.iter_mut().find(|(c, _)| *c == color) {
-            Some((_, targets)) => targets.push(target),
-            None => groups.push((color, vec![target])),
-        }
+    let mut groups: Vec<(DataColor, Affine, Vec<CornerTarget>)> = vec![];
+    let mut group_indices = HashMap::new();
+    for (id, geometry) in shown.picked_geometry() {
+        let Some((xf, target)) = corner_target(&st.doc, id, geometry) else { continue };
+        let rgb = st.doc.layer_color(id);
+        let key = (rgb, xf.as_coeffs().map(f64::to_bits));
+        let index = *group_indices.entry(key).or_insert_with(|| {
+            let index = groups.len();
+            groups.push((data_color(rgb), xf, Vec::new()));
+            index
+        });
+        groups[index].2.push(target);
     }
     Some(groups)
 }
@@ -532,8 +521,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &craft::u
         if let Some((color, cut)) = corner_hover(app, tool, space.view.zoom, at, button_down) {
             CornerHover::new(cut, color).show_at(ui, rect);
         }
-        for (at, (color, targets)) in corners(app, tool, space.view.zoom).into_iter().flatten().enumerate() {
-            CornerWidgets::new("Live Corners", Bind::given(targets)).id_salt(at).reach(TransformReach::Shown).color(color).show_at(ui, rect);
+        for (at, (color, xf, targets)) in corners(app, tool, space.view.zoom).into_iter().flatten().enumerate() {
+            CornerWidgets::new("Live Corners", Bind::given(targets))
+                .id_salt(at)
+                .reach(TransformReach::Shown)
+                .color(color)
+                .object_transform(xf)
+                .show_at(ui, rect);
         }
         if let Some(b) = &shown {
             let side = super::selection::box_handle_side(&app.session.prefs, Env::of(ui).tokens.tokens().size.handle.md);

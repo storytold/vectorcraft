@@ -66,6 +66,43 @@ fn widgets_sit_inside_each_corner() {
     assert!(CornerWidgets::of(&d, &Selection::default(), 1.0, true).is_none());
 }
 
+/// A rectangle sheared flat shows no corner widgets while its sides leave no room for the inset on screen, even
+/// though each side is long enough on screen; zoomed in, its four widgets show apart.
+#[test]
+fn a_sheared_rectangles_corner_widgets_hide_until_there_is_room_for_the_inset() {
+    let (d, id) = live_rect(0.0, Affine::new([1.0, 0.0, 1.0, 0.1, 0.0, 0.0]));
+    let s = selected(id);
+    assert!(CornerWidgets::of(&d, &s, 0.35, true).is_none());
+
+    let points = pts(&CornerWidgets::of(&d, &s, 1.0, true).unwrap());
+    assert_eq!(points.len(), 4);
+    assert!(points.iter().any(|p| p.distance(points[0]) > 1e-6));
+}
+
+#[test]
+fn a_corner_rounded_past_half_a_side_keeps_its_widget_apart() {
+    let live = LiveShape::Rectangle {
+        w: 100.0,
+        h: 100.0,
+        radii: [0.0, 0.0, 90.0, 0.0],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Affine::translate((100.0, 100.0)),
+    };
+    let (d, id) = doc_with(live.to_path(), Some(live));
+    let s = selected(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let points = pts(&CornerWidgets::for_tool(&cx, true).unwrap());
+    assert_eq!(points.len(), 4);
+    let hit_reach = cx.tol(5.0);
+    for (i, &a) in points.iter().enumerate() {
+        for &b in &points[i + 1..] {
+            assert!(a.distance(b) >= hit_reach, "widgets at {a:?} and {b:?} are closer than the hit reach of {hit_reach}");
+        }
+    }
+}
+
 #[test]
 fn dragging_a_widget_inward_rounds_all_corners_in_one_step() {
     let (d, id) = live_rect(0.0, Affine::translate((100.0, 100.0)));
@@ -946,6 +983,121 @@ fn a_live_polygon_rounds_with_either_tool() {
         .into_iter()
         .any(|o| matches!(o, Overlay::Path { color, path, .. } if color == crate::builder::HIGHLIGHT_RED && path.elements().len() == 12));
     assert!(red, "six arcs at the limit");
+}
+
+/// A rounded polygon corner whose tangent points stay within half of each side keeps its widget
+/// at the arc center, where a press starts a radius drag.
+#[test]
+fn a_large_round_on_a_polygon_keeps_its_widget_at_the_arcs_center() {
+    use craft_geom::ParamCurve;
+    let live =
+        LiveShape::Polygon { radius: 80.0, sides: 6, xf: Affine::translate((200.0, 200.0)), radii: vec![], kinds: vec![], radii_relative: false };
+    let (mut d, id) = doc_with(live.to_path(), Some(live));
+    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+        vectorcraft_doc::corners::set_corners(path, live, &[1].into(), Some(50.0), None);
+    }
+    let s = selected(id);
+    let w = CornerWidgets::of(&d, &s, 1.0, true).unwrap();
+    let at = pts(&w)[1];
+    let (_, cut) = w.hovered_cut(&d, at, 0.5).unwrap();
+    let arc: Vec<Point> = cut.segments().flat_map(|seg| [seg.eval(0.0), seg.eval(0.5), seg.eval(1.0)]).collect();
+    assert_eq!(arc.len(), 3, "one arc");
+    for p in arc {
+        assert!((p.distance(at) - 50.0).abs() < 0.1, "{p:?} is the radius from the widget at {at:?}");
+    }
+    let p = paint();
+    let mut t = crate::create("directSelection");
+    let cx = cx(&d, &s, &p);
+    assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty());
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, at.x - 6.0, at.y + 6.0));
+    assert_eq!(a[0], Action::Begin("Corner Radius".into()), "the press is on the widget");
+}
+
+/// On a hexagon rounded until every arc has the same center, the widgets stay apart, so each one can be picked and
+/// dragged.
+#[test]
+fn fully_rounded_polygon_corner_widgets_can_be_picked_and_dragged_individually() {
+    let center = Point::new(200.0, 200.0);
+    let live = LiveShape::Polygon {
+        radius: 80.0,
+        sides: 6,
+        xf: Affine::translate(center.to_vec2()),
+        radii: vec![1.0; 6],
+        kinds: vec![],
+        radii_relative: true,
+    };
+    let (d, id) = doc_with(live.to_path(), Some(live));
+    let whole = selected(id);
+    let p = paint();
+    let whole_cx = cx(&d, &whole, &p);
+    let widgets = CornerWidgets::for_tool(&whole_cx, true).unwrap();
+    let points = pts(&widgets);
+    assert_eq!(points.len(), 6);
+    let reach = whole_cx.tol(HIT_REACH_PX);
+    for (i, at) in points.iter().enumerate() {
+        for other in &points[i + 1..] {
+            assert!(at.distance(*other) >= reach, "widgets at {at:?} and {other:?} are closer than the hit reach");
+        }
+    }
+    for at in [points[0], points[3]] {
+        let mut tool = crate::create("directSelection");
+        assert!(tool.pointer(&whole_cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty());
+        let end = at + (at - center).normalize() * (2.0 * reach);
+        let actions = tool.pointer(&whole_cx, &PointerEvent::new(PointerKind::Drag, end.x, end.y));
+        assert_eq!(actions.first(), Some(&Action::Begin("Corner Radius".into())));
+    }
+
+    let lc = LiveCorners::of(d.node(id).unwrap()).unwrap();
+    let mut partial = selected(id);
+    partial.anchors.insert(id, lc.anchors_of(&[0].into()));
+    let partial_cx = cx(&d, &partial, &p);
+    let widgets = CornerWidgets::for_tool(&partial_cx, true).unwrap();
+    assert_eq!(widgets.picked(), [0]);
+    let (at, picked) = widgets.visible_on().zip(widgets.corners()).find_map(|((_, at, picked), k)| (k == 3).then_some((at, picked))).unwrap();
+    assert!(!picked);
+    let mut tool = crate::create("directSelection");
+    assert!(tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty());
+    let actions = tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+    let anchors: Vec<_> = lc.anchors_of(&[3].into()).into_iter().collect();
+    assert_eq!(actions, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": anchors, "mode": "set"}))]);
+}
+
+/// Rounding all six corners together moves each widget inward smoothly and leaves room to press it at the limit.
+#[test]
+fn a_hexagon_corner_widget_moves_continuously_as_the_corners_round() {
+    let center = Point::new(200.0, 200.0);
+    let zoom = 1.0;
+    let widget = |fraction| {
+        let live = LiveShape::Polygon {
+            radius: 80.0,
+            sides: 6,
+            xf: Affine::translate(center.to_vec2()),
+            radii: vec![fraction; 6],
+            kinds: vec![],
+            radii_relative: true,
+        };
+        let (d, id) = doc_with(live.to_path(), Some(live));
+        let widgets = CornerWidgets::of(&d, &selected(id), zoom, true).unwrap();
+        *widgets.widget(0, 0).unwrap()
+    };
+    let first = widget(0.0);
+    let vertex = first.geometry.xf * first.geometry.vertex;
+    let mut previous = first.at;
+    let mut previous_arc = vertex;
+    let tolerance = 1e-6;
+    let steps = 100;
+    for i in 1..=steps {
+        let fraction = f64::from(i) / f64::from(steps);
+        // The arc center follows the bisector from the vertex to the hexagon's center.
+        let arc = vertex + (center - vertex) * fraction;
+        let at = widget(fraction).at;
+        assert!(at.distance(vertex) + tolerance >= previous.distance(vertex), "the widget moved toward the vertex at {fraction}");
+        assert!(at.distance(previous) <= arc.distance(previous_arc) + tolerance, "the widget moved farther than the arc center at {fraction}");
+        previous = at;
+        previous_arc = arc;
+    }
+    assert!(previous.distance(vertex) > first.at.distance(vertex), "rounding the hexagon moved the widget away from its vertex");
+    assert!(previous.distance(center) >= HIT_REACH_PX / zoom, "at full rounding the widget is within hit reach of the hexagon's center");
 }
 
 /// A pen path's corners show widgets, curved ones too (#1144); its ends don't.
