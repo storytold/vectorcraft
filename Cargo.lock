@@ -8831,6 +8831,7 @@ dependencies = [
 name = "vectorcraft-plugin-worker"
 version = "0.25.3"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "vectorcraft-plugins",
  "wasm-bindgen",
@@ -9059,6 +9060,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "egui_kittest",
+ "getrandom 0.4.3",
  "image",
  "log",
  "rustix 1.1.6",
@@ -9098,6 +9100,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "getrandom 0.4.3",
  "js-sys",
  "log",
  "serde_json",

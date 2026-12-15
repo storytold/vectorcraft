@@ -963,6 +963,41 @@ mod tests {
     use super::*;
     use shards::{Group, Split, Targets};
 
+    /// Trunk builds the two binaries separately. Checking the whole workspace at once
+    /// would let one browser target borrow the other's random source.
+    #[test]
+    fn wasm_randomness_is_selected_by_each_binary() {
+        for (package, browser) in [("vectorcraft-engine", false), ("vectorcraft-web", true), ("vectorcraft-plugin-worker", true)] {
+            let mut cmd = cargo();
+            cmd.args([
+                "tree",
+                "--locked",
+                "-p",
+                package,
+                "--target",
+                "wasm32-unknown-unknown",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ]);
+            if !browser {
+                cmd.arg("--no-default-features");
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{package}: {}", String::from_utf8_lossy(&output.stderr));
+            let tree = String::from_utf8(output.stdout).unwrap();
+            let mut sources = tree.lines().filter(|line| line.starts_with("getrandom v0.4.")).peekable();
+            assert!(sources.peek().is_some(), "{package}: expected a random source");
+            for line in sources {
+                let (_, features) = line.split_once('|').unwrap();
+                assert_eq!(features.trim_end_matches(" (*)").split(',').any(|f| f == "wasm_js"), browser, "{package}: {line}");
+            }
+        }
+    }
+
     #[test]
     fn one_build_compiles_every_shard_s_tests_and_each_archive_selects_what_it_built() {
         let m =
