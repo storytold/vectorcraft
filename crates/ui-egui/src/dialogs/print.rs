@@ -2414,6 +2414,40 @@ mod plate_cache_tests {
         assert_eq!(downloads.get(), 1, "confirming the new preview prints it");
     }
 
+    #[test]
+    fn print_dialog_can_retry_after_link_verification_stops() {
+        use super::super::tests_print::{confirm, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-dialog-link-worker-stops");
+        reopen_linked_print_preview(&mut app, &dir);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        confirm(&mut app);
+
+        let (tx, stopped) = mpsc::channel();
+        drop(tx);
+        app.print_dialog.open.as_mut().unwrap().submission.as_mut().unwrap().changed = stopped;
+        pump(&mut app);
+        assert!(is_open(&app));
+        assert_eq!(downloads.get(), 0, "a stopped check cannot submit the job");
+
+        assert!(jobs.run_next(), "drain the abandoned result");
+        confirm(&mut app);
+        assert!(jobs.run_next(), "Print starts a fresh check");
+        pump(&mut app);
+        assert_eq!(downloads.get(), 1, "a successful retry submits the job once");
+    }
+
     const LINKED_INK: &str = "Recovered Press Spot";
 
     fn linked_print_preview_fixture(dir: &vectorcraft_testkit::TempDir) -> (VectorcraftApp, Open, std::path::PathBuf, Vec<u8>) {

@@ -3531,6 +3531,36 @@ fn svg_link_export_reports_nested_placed_previews_only_when_rasterized_and_writt
 }
 
 #[test]
+fn svg_link_export_reports_a_saved_preview_beside_unreadable_placed_bytes() {
+    let dir = Folder::new("svg-rasterized-held-placement-preview");
+    let source = dir.file("drawing.vectorcraft");
+    let mut child = session();
+    child.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
+    save(&mut child, &source);
+
+    let mut s = session();
+    let id = place(&mut s, &source);
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+    let params = json!({"format": "svg", "images": "link"});
+    let warning = "placed document output as its preview";
+    assert!(!s.execute("document.serialize", &params).unwrap()["warnings"].to_string().contains(warning));
+
+    std::fs::remove_file(&source).unwrap();
+    s.edit("Damage the held placed artwork", |d, _| {
+        let NodeKind::PlacedDocument(p) = &d.node(id).unwrap().kind else { panic!("expected a placed document") };
+        let key = p.key.clone();
+        let blob = d.images.get_mut(&key).unwrap();
+        assert!(blob.proxy.is_some() && !blob.is_proxy());
+        blob.bytes = std::sync::Arc::new(b"invalid placed document".to_vec());
+        Ok(())
+    })
+    .unwrap();
+    let baked = s.execute("document.serialize", &params).unwrap();
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+}
+
+#[test]
 fn svg_link_export_checks_the_pixels_shown_by_a_color_mask() {
     let dir = Folder::new("svg-rasterized-color-mask-preview");
     let photo = dir.file("photo.png");
