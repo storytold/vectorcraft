@@ -117,12 +117,11 @@ pub enum Part {
 impl Annotator {
     /// The first selected gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let (ids, row) = active_row(cx);
-        ids.iter().find_map(|id| {
-            let n = paint_node(cx, *id)?;
-            let (g, geom) = n.proxy_gradient(!cx.fill_active, row(&n))?;
+        first_paint(cx, |n, item| {
+            let (g, geom) = n.proxy_gradient(!cx.fill_active, item)?;
             (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
         })
+        .map(|(_, _, annotator)| annotator)
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).
     fn with(geom: GradientGeom, stops: &[GradientStop]) -> Self {
@@ -373,27 +372,6 @@ pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a,
     Some(Cow::Borrowed(if cx.selection.target == Some(id) { n } else { cx.doc.appearance_owner(n) }))
 }
 
-/// The objects whose paint the annotators show. An active row edit goes to the outermost selected appearance owners.
-fn paint_ids<'a>(cx: &ToolContext<'a>, item: Option<usize>) -> Cow<'a, [NodeId]> {
-    if let Some(id) = active_target(cx) {
-        return Cow::Borrowed(std::slice::from_ref(id));
-    }
-    let objects = &cx.selection.objects;
-    if item.is_none() || cx.selection.is_type_paths() {
-        return Cow::Borrowed(objects);
-    }
-    let mut owners = HashSet::new();
-    let mut ids: Vec<_> = objects
-        .iter()
-        .filter_map(|id| cx.doc.node(*id))
-        .map(|n| cx.doc.appearance_owner(n))
-        .filter(|n| owners.insert(n.id) && !n.is_layer())
-        .map(|n| n.id)
-        .collect();
-    ids.retain(|id| cx.doc.ancestry(*id).is_some_and(|up| up.iter().all(|a| a == id || !owners.contains(a))));
-    Cow::Owned(ids)
-}
-
 /// The targeted object or layer while one of its own rows of the active kind is the active Appearance row.
 fn active_target<'a>(cx: &ToolContext<'a>) -> Option<&'a NodeId> {
     let own_row = |id: &NodeId| cx.doc.node(*id).is_some_and(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active).is_some());
@@ -457,21 +435,66 @@ fn click_row(cx: &ToolContext, n: &Node) -> Option<usize> {
     match_row(first.as_deref(), item, n)
 }
 
-/// The annotator targets and their active Appearance row. The row must be of the edited kind in the first
-/// selected object's stack. If that object is dropped, the same index applies to the first target in paint
-/// order. In each other stack, use the matching row or the same index. Type paths share one index ([`paint_item`]).
-pub(super) fn active_row<'a>(cx: &ToolContext<'a>) -> (Cow<'a, [NodeId]>, impl Fn(&Node) -> Option<usize> + 'a) {
-    let mut first = (!cx.selection.is_type_paths()).then(|| first_selected_paint(cx)).flatten();
-    let item = if cx.selection.is_type_paths() {
-        paint_item(cx)
-    } else {
-        first.as_ref().and_then(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active))
+/// The first matching paint in selection order, with its owner and active Appearance row. If the first
+/// selected object is excluded from the active-row edit, match rows against the first eligible owner in
+/// paint order. Type paths share one index ([`paint_item`]).
+pub(super) fn first_paint<T>(cx: &ToolContext, get: impl Fn(&Node, Option<usize>) -> Option<T>) -> Option<(NodeId, Option<usize>, T)> {
+    let objects = &cx.selection.objects;
+    let annotate = |n: &Node, row| Some((n.id, row, get(n, row)?));
+    let find = |ids: &[NodeId], row| {
+        let mut seen = HashSet::new();
+        ids.iter().find_map(|&id| {
+            let n = paint_node(cx, id)?;
+            if !seen.insert(n.id) {
+                return None;
+            }
+            annotate(&n, row)
+        })
     };
-    let ids = paint_ids(cx, item);
-    if item.is_some() && first.as_ref().is_some_and(|n| !ids.contains(&n.id)) {
-        first = ids.iter().filter_map(|id| Some((cx.doc.index_path(*id)?, *id))).min().and_then(|(_, id)| paint_node(cx, id));
+    if cx.selection.is_type_paths() {
+        return find(active_target(cx).map_or(objects.as_slice(), std::slice::from_ref), paint_item(cx));
     }
-    (ids, move |n: &Node| match_row(first.as_deref(), item, n))
+    let first = cx.appearance_item.and_then(|_| first_selected_paint(cx));
+    let Some((first, item)) = first.as_deref().and_then(|n| Some((n, n.appearance.item_of_kind(cx.appearance_item, cx.fill_active)?))) else {
+        return find(objects, None);
+    };
+    let item = Some(item);
+    if cx.selection.target.is_some() {
+        return annotate(first, item);
+    }
+
+    let mut selected = None;
+    let mut eligible = |id| {
+        objects.len() == 1
+            || cx.doc.ancestry(id).is_some_and(|up| {
+                // A proper ancestor of the outermost paint owner is its own owner.
+                let selected = selected.get_or_insert_with(|| objects.iter().copied().collect::<HashSet<_>>());
+                up.iter().all(|a| *a == id || !selected.contains(a))
+            })
+    };
+    let mut candidates =
+        objects.iter().skip(1).filter_map(|&id| cx.doc.node(id)).map(|n| cx.doc.appearance_owner(n)).filter(|n| n.id != first.id && !n.is_layer());
+    let reference = if !first.is_layer() && eligible(first.id) {
+        if let Some(found) = annotate(first, item) {
+            return Some(found);
+        }
+        // The first owner can supply the row reference even when its paint does not match.
+        first
+    } else {
+        candidates
+            .clone()
+            .filter(|n| eligible(n.id))
+            .filter_map(|n| Some((cx.doc.index_path(n.id)?, n)))
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, n)| n)?
+    };
+    let mut seen = HashSet::new();
+    candidates.find_map(|n| {
+        if !seen.insert(n.id) || !eligible(n.id) {
+            return None;
+        }
+        annotate(n, match_row(Some(reference), item, n))
+    })
 }
 
 /// The vector a click applies to `n`: the current gradient of its `row`, else the default fit on its box.

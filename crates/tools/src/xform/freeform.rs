@@ -45,13 +45,8 @@ pub(super) struct Annotator {
 
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let (ids, row) = super::gradient::active_row(cx);
-        ids.iter().find_map(|id| {
-            let n = super::gradient::paint_node(cx, *id)?;
-            let item = row(&n);
-            let (freeform, scale) = n.proxy_freeform(!cx.fill_active, item)?;
-            Some(Self { id: n.id, item, freeform, scale })
-        })
+        let (id, item, (freeform, scale)) = super::gradient::first_paint(cx, |n, item| n.proxy_freeform(!cx.fill_active, item))?;
+        Some(Self { id, item, freeform, scale })
     }
 
     /// The point under `p` (the topmost chip where chips overlap).

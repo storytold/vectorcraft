@@ -368,6 +368,29 @@ fn annotator_follows_the_active_appearance_item() {
     assert_eq!(exec(&a[0]).1["item"], 1);
 }
 
+#[test]
+fn active_row_resolves_only_the_first_object_with_a_matching_gradient() {
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let p = paint();
+    let lookups = |d: &Document, s: &Selection| {
+        let mut context = cx(d, s, &p);
+        context.appearance_item = Some(0);
+        let before = vectorcraft_doc::path_lookups();
+        assert!(Annotator::of(&context).is_some());
+        vectorcraft_doc::path_lookups() - before
+    };
+    let single = lookups(&d, &s);
+    for _ in 0..64 {
+        let id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, Node::path(id, path.clone(), vectorcraft_doc::Appearance::default_art())).unwrap();
+        s.add(id);
+    }
+    // With other objects selected, the first paint owner can need one additional ancestry lookup.
+    assert!(lookups(&d, &s) <= single + 1);
+}
+
 fn select_parent(d: &mut Document, s: &mut Selection) -> NodeId {
     let child = d.remove(s.objects[0]).unwrap();
     let group = d.alloc_id();

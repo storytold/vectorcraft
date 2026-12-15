@@ -8280,6 +8280,7 @@ linked:
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
 style the Appearance panel's object is linked to. `select.same.graphicStyle` selects an object's fellow users.
 In isolation within a compound shape, members match by the graphic style that draws them.
+In isolation within a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 
