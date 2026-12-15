@@ -11095,10 +11095,11 @@ and three points give four to six; with `center`, the one point gives an anchor 
 turn apart. Any other `anchors` value is an error (`` `anchors` must be one of standard, points ``), and nothing
 is drawn.
 
-The Circle tool, after the Ellipse tool in its toolbar group, draws with this command. A drag from one point to
-another, or a click on each, draws the circle with the two points as the ends of a diameter. A click on a first point,
-then a press on a second point dragged to a third, draws the circle through the three. Shift keeps the second point at
-45° steps from the first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
+The Circle tool draws with this command. In the shipped toolbars, its button follows the Ellipse tool in Basic
+and the group that holds the Ellipse tool in Advanced. A drag from one point to another, or a click
+on each, draws the circle with the two points as the ends of a diameter. A click on a first point, then a press on a
+second point dragged to a third, draws the circle through the three. Shift keeps the second point at 45° steps from the
+first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
 to the nearest tick of the rulers at the current zoom, in the General unit (every 5 pt at 100% in points); the three
 points of a circle through three are not rounded. Each point snaps to Smart Guides. Until
 the release, the tool shows the circle as a dashed outline (solid once it is more than 50,000 screen points around)
@@ -11212,7 +11213,7 @@ radius of 100 screen points draws 20-point teeth at any zoom. The comb draws abo
 the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
 segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
 
-The Curvature Circle tool, after the Circle tool in the Ellipse tool's toolbar group, draws with this command. The
+The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
@@ -19973,8 +19974,13 @@ refuses a guide, a compound path, type, a path without length, a path already in
 clipping path, and a path inside a compound path, blend, envelope, repeat or Intertwine group. As objects, it skips
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
 envelope, repeat or Intertwine group; a member of a compound path attaches as its whole compound path. The tool
-does not highlight a clipping path or a path inside a blend, envelope, repeat or Intertwine group, and a click on one
-attaches nothing.
+does not highlight a clipping path, a path inside a blend, envelope, repeat or Intertwine group, or a path inside
+one of the selected objects, and a click on one attaches nothing. A click that misses an eligible path gives status
+bar guidance. It asks the user to select objects if the selection is empty or contains only the clicked path, and
+to click a path otherwise. A successful attachment clears the guidance if it is still visible. If the command
+refuses the attachment, the status bar shows the error. Dragging past the click threshold cancels the attachment
+for that press, even if the pointer returns to its starting point. Arrow keys stay with the gesture until release
+or cancellation.
 
 The group stays live: after every edit its objects go back on its path. Editing the path moves them, an object moved
 on its own goes back to its place, an object moved into the group (`layer.move` with `place: "inside"`) joins the end
