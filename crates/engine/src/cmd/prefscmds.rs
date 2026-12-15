@@ -819,6 +819,7 @@ impl Session {
         if p.trace_presets != self.prefs.trace_presets {
             self.trace_preset_changes.replaced();
         }
+        self.note_export_presets(&p);
         self.prefs = p;
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is

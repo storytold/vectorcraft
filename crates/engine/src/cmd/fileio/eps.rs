@@ -376,6 +376,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     }
     let original = doc;
     let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
     // Include available bytes while retaining missing, relinkable objects in the attachment.
     let editing = if set.include_linked {

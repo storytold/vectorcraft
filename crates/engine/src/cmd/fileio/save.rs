@@ -16,7 +16,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, encode_all, file_stem, format, format_for_name, load_with, read_file,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, load_with, read_file,
     with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
@@ -673,6 +673,8 @@ pub struct SaveJob {
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
+    /// The original document's link bases, retained when the save runs in the background.
+    link_paths: (Option<String>, Option<String>),
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
@@ -928,6 +930,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     } else {
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
+    let _reads = pages.use_prepared_placed_reads();
     let native = || super::native::ai_native(cmd, doc, &native_options);
     let other_apps: AiEditingData = super::encode::options(f, &params)?;
     let carries_editing = std::cell::Cell::new(false);
@@ -944,6 +947,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
             resolved = d;
             (&resolved, w)
         };
+        let _reads = art.use_prepared_placed_reads();
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
         let o = vectorcraft_eps::AiEditingOptions {
@@ -1046,7 +1050,8 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
-    Ok(SaveJob { plan, doc, params, recording_options, snapshot, trim_inner_lobes, source: st.doc.clone(), stamped, boards, redact_paths })
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    Ok(SaveJob { plan, doc, params, recording_options, snapshot, trim_inner_lobes, source: st.doc.clone(), link_paths, stamped, boards, redact_paths })
 }
 
 impl SaveJob {
@@ -1131,7 +1136,12 @@ impl SaveJob {
         let enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),
-            _ => encode_all(doc, f.id, &self.params),
+            _ => super::encode::encode_all_with_base(
+                doc,
+                f.id,
+                &self.params,
+                crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
+            ),
         })
         .map_err(|e| named_for_save(cmd, e))?;
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use

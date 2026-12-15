@@ -497,7 +497,12 @@ fn baked_art(doc: &Document) -> Option<Document> {
     let patterns = d.patterns.iter().map(|p| Arc::new(Node::group(vectorcraft_doc::NodeId(0), p.art.clone())));
     art.layers = symbols.chain(patterns).collect();
     // The copy keeps what baking adds to the document (the images color adjustments make).
-    let Some(mut out) = vectorcraft_effects::bake_document(&art) else { return baked };
+    let Some(mut out) = ({
+        let _reads = art.use_prepared_placed_reads();
+        vectorcraft_effects::bake_document(&art)
+    }) else {
+        return baked;
+    };
     let layers = std::mem::replace(&mut out.layers, d.layers.clone());
     let mut members = layers.iter().map(|l| l.children().cloned().unwrap_or_default());
     for s in out.symbols.iter_mut() {
@@ -535,7 +540,12 @@ fn baked_masks(doc: &Document) -> Option<Document> {
         // Each art baked as a layer of a copy of the document, as [`baked_art`] bakes symbols.
         let mut copy = d.clone();
         copy.layers = arts.iter().map(|a| Arc::new(Node::group(vectorcraft_doc::NodeId(0), vec![a.clone()]))).collect();
-        let Some(mut next) = vectorcraft_effects::bake_document(&copy) else { break };
+        let Some(mut next) = ({
+            let _reads = copy.use_prepared_placed_reads();
+            vectorcraft_effects::bake_document(&copy)
+        }) else {
+            break;
+        };
         let layers = std::mem::replace(&mut next.layers, d.layers.clone());
         let mut baked = layers.iter().map(|l| l.children().and_then(|c| c.first().cloned()));
         for l in next.layers.iter_mut() {

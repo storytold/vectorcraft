@@ -11,6 +11,7 @@ use vectorcraft_svg::ExportOptions;
 
 use super::encode::{ARTBOARD_PARAMS, ArtboardPick, Encoded};
 use super::{ARTBOARD, ARTBOARDS, FormatOption, RANGE};
+use crate::cmd::links::LinkBase;
 
 /// The options `document.formats` lists for SVG (the defaults are [`ExportOptions::default`]'s).
 pub const OPTIONS: &[FormatOption] = &[
@@ -204,20 +205,33 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
-pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Encoded, String> {
+pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
     use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
 
-    let encode = || encode_flattening(doc, p, compressed, crate::cmd::rasterfx::flatten_pixel_effects_for);
+    let encode = || encode_flattening(doc, p, compressed, base, crate::cmd::rasterfx::flatten_pixel_effects_for);
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
-fn encode_flattening(doc: &Document, p: &Value, compressed: bool, flatten: impl Fn(&Document, bool) -> Option<Document>) -> Result<Encoded, String> {
+fn encode_flattening(
+    doc: &Document,
+    p: &Value,
+    compressed: bool,
+    base: LinkBase<'_>,
+    flatten: impl Fn(&Document, bool) -> Option<Document>,
+) -> Result<Encoded, String> {
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
-    let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+    let links = opts.images == vectorcraft_svg::ImageMode::Link;
+    let checks = super::super::links::SvgLinkChecks::default();
+    let (full, warnings) = if links {
+        crate::cmd::place::document::full_documents_for_svg_links(doc, base, &checks)
+    } else {
+        crate::cmd::place::document::full_documents(doc)
+    };
+    let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let doc = &*filled;
@@ -227,10 +241,18 @@ fn encode_flattening(doc: &Document, p: &Value, compressed: bool, flatten: impl 
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback, without_lobe_fallback};
 
-    let flatten = |source: &Document| flatten(source, opts.profile != vectorcraft_svg::Profile::Tiny12);
+    // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
+    let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    let flatten = |source: &Document| {
+        if links {
+            crate::cmd::rasterfx::flatten_svg_link_effects(source, filters)
+        } else {
+            (flatten(source, filters), None)
+        }
+    };
     // Preparation attaches fallbacks to the artwork or image pixels it produced.
     // Check any remaining preparation warning against the selected source art.
-    let (flat, fallback) = without_lobe_fallback(|| with_lobe_fallback(|| flatten(doc)));
+    let ((flat, previews), fallback) = without_lobe_fallback(|| with_lobe_fallback(|| flatten(doc)));
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if fallback {
         let artwork = without_lobe_fallback(|| warning_art(doc, regions.as_deref().unwrap_or_default(), &opts));
@@ -241,11 +263,21 @@ fn encode_flattening(doc: &Document, p: &Value, compressed: bool, flatten: impl 
     let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
+    let observe = |source: &Document, key: &str, image: vectorcraft_svg::ImageSource<'_>| match image {
+        vectorcraft_svg::ImageSource::External { link, blob: Some(blob) } => checks.href_written(blob, link),
+        vectorcraft_svg::ImageSource::External { blob: None, .. } => {}
+        vectorcraft_svg::ImageSource::Pixels(blob) => {
+            if let Some(previews) = &previews {
+                previews.image_written(source, key, blob);
+            }
+        }
+    };
+    let observer = links.then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let file = ExportOptions { artboard, artboard_title: chosen, ..opts.clone() };
-        let mut out = vectorcraft_svg::export_full(over.as_ref().unwrap_or(doc), &file, native.as_deref());
+        let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
         for l in out.linked {
             if !enc.linked.iter().any(|e| e.name == l.name) {
@@ -259,6 +291,10 @@ fn encode_flattening(doc: &Document, p: &Value, compressed: bool, flatten: impl 
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
+    }
+    checks.warn(&mut enc.warnings);
+    if let Some(previews) = previews {
+        previews.warn(&mut enc.warnings);
     }
     // Live type names its fonts; outlines and embedded fonts are the fallback font's.
     if (opts.outline_text || opts.embed_fonts)
@@ -316,7 +352,14 @@ fn tiny_reports_fallbacks_in_rasterized_child_masks() {
         art.insert(Some(doc.layers[0].id), 0, group).unwrap();
         let out = with_raster_lobe_fallbacks(|| {
             record_raster_lobe_fallback(&blob.bytes);
-            encode_flattening(&art, &json!({"profile": "tiny12", "artboard": board}), false, crate::cmd::rasterfx::flatten_pixel_effects_for).unwrap()
+            encode_flattening(
+                &art,
+                &json!({"profile": "tiny12", "artboard": board}),
+                false,
+                LinkBase::default(),
+                crate::cmd::rasterfx::flatten_pixel_effects_for,
+            )
+            .unwrap()
         });
         let svg = std::str::from_utf8(&out.files[0].1).unwrap();
         assert_eq!(svg.contains("<image"), rasterized && board == 1, "{enabled}, {rasterized}, {board}");
@@ -345,7 +388,7 @@ fn svg_and_emf_report_baked_fallback_only_when_its_raster_padding_is_written() {
         let emf = with_trim_inner_lobes(true, || super::metafile::encode(&doc, &json!({}), None, vectorcraft_metafile::Kind::Emf)).unwrap();
         assert_eq!(emf.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(baked_fallback && writes_image), "EMF, x={x}");
         for profile in ["svg11", "tiny12"] {
-            let out = with_trim_inner_lobes(true, || encode(&doc, &json!({"artboard": 0, "profile": profile}), false)).unwrap();
+            let out = with_trim_inner_lobes(true, || encode(&doc, &json!({"artboard": 0, "profile": profile}), false, LinkBase::default())).unwrap();
             let svg = std::str::from_utf8(&out.files[0].1).unwrap();
             assert_eq!(svg.contains("<image"), writes_image, "{profile}, source x={x}");
             assert_eq!(
@@ -385,7 +428,7 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
         art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
         doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
         with_trim_inner_lobes(true, || {
-            let svg = encode(&doc, &json!({"artboard": 0}), false).unwrap();
+            let svg = encode(&doc, &json!({"artboard": 0}), false, LinkBase::default()).unwrap();
             let emf = super::metafile::encode(&doc, &json!({}), None, vectorcraft_metafile::Kind::Emf).unwrap();
             assert!(std::str::from_utf8(&svg.files[0].1).unwrap().contains("<image"));
             for warnings in [svg.warnings, emf.warnings] {
@@ -438,11 +481,11 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
     };
     with_trim_inner_lobes(true, || {
         for (p, expected) in [(json!({"artboard": 0}), false), (json!({"artboard": 1}), true), (json!({"artboards": [0, 1]}), true)] {
-            let (svg, propagated) = with_lobe_fallback(|| encode_flattening(&doc, &p, false, |d, _| flatten(d)).unwrap());
+            let (svg, propagated) = with_lobe_fallback(|| encode_flattening(&doc, &p, false, LinkBase::default(), |d, _| flatten(d)).unwrap());
             assert_eq!(propagated, expected, "{p}");
             assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(expected), "{p}");
         }
-        assert!(encode_flattening(&doc, &json!({"artboard": 2}), false, |_, _| panic!("validation precedes flattening")).is_err());
+        assert!(encode_flattening(&doc, &json!({"artboard": 2}), false, LinkBase::default(), |_, _| panic!("validation precedes flattening")).is_err());
 
         let mut shape = doc.node(bad).unwrap().clone();
         shape.id = doc.alloc_id();
@@ -456,7 +499,7 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
             None
         };
         for (board, included) in [(0, false), (1, true)] {
-            let svg = encode_flattening(&doc, &json!({"artboard": board}), false, flatten_symbol).unwrap();
+            let svg = encode_flattening(&doc, &json!({"artboard": board}), false, LinkBase::default(), flatten_symbol).unwrap();
             assert_eq!(svg.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), included);
         }
     });

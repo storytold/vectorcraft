@@ -22,8 +22,8 @@ use super::encode::{add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, encode_with_notes, merge,
-    note_texts, unique_file_names_keeping_dots, with_black_output, writable, write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
+    unique_file_names_keeping_dots, with_black_output, writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -1281,23 +1281,15 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let rows = rows
         .into_iter()
         .map(|mut r| {
-            // Include Bleed: a PDF row that sets no bleed of its own, and whose preset gives none,
-            // puts the document's bleed around the artboard, and is the same file as a row that
-            // asks for the document's bleed. A saved preset's bleed values stay, as they do in
-            // that row.
-            if ungrown.is_some() && r.format.id == "pdf" && !r.bleed_given && !pdf_bleeds(&r.options) {
-                match r.options.get_mut("bleed").and_then(Value::as_object_mut) {
-                    Some(b) => {
-                        b.insert("useDocument".into(), json!(true));
-                    }
-                    None => r.options["bleed"] = json!({ "useDocument": true }),
-                }
-                r.key = r.file_key();
+            if ungrown.is_some() {
+                use_document_bleed(&mut r);
             }
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown };
+    let st = s.doc()?;
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown, link_paths };
     match &mut s.screens_hand_off {
         Some(slot) => {
             *slot = Some(export);
@@ -1313,6 +1305,66 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
 fn pdf_bleeds(options: &Value) -> bool {
     super::pdf::settings(C, options)
         .map_or(true, |s| s.bleed.use_document || [s.bleed.top, s.bleed.bottom, s.bleed.left, s.bleed.right].iter().any(|b| *b > 0.0))
+}
+
+/// Include Bleed with artboards: a PDF row `r` that sets no bleed of its own, and whose preset
+/// gives none, puts the document's bleed around the artboard, and is the same file as a row that
+/// asks for the document's bleed. A saved preset's bleed values stay, as they do in that row.
+fn use_document_bleed(r: &mut Row) {
+    if r.format.id == "pdf" && !r.bleed_given && !pdf_bleeds(&r.options) {
+        match r.options.get_mut("bleed").and_then(Value::as_object_mut) {
+            Some(b) => {
+                b.insert("useDocument".into(), json!(true));
+            }
+            None => r.options["bleed"] = json!({ "useDocument": true }),
+        }
+        r.key = r.file_key();
+    }
+}
+
+/// Export PDFs As › Single file: with several artboards, a PDF row writes them all as the pages of
+/// one file, named as the document, with the first of them → those artboards.
+fn single_pdf_artboards(naming: &Naming, items: &[Item]) -> Option<Vec<usize>> {
+    items.iter().map(|i| i.artboard).collect::<Option<Vec<_>>>().filter(|a| naming.single_pdf && a.len() > 1)
+}
+
+/// Names the files of an export, item by item and row by row, as the export writes them.
+struct FileNamer<'a> {
+    naming: &'a Naming,
+    /// Export PDFs As › Single file with several artboards.
+    single: bool,
+    /// The files named so far.
+    files: u64,
+}
+
+impl<'a> FileNamer<'a> {
+    fn new(naming: &'a Naming, items: &[Item]) -> Self {
+        Self { naming, single: single_pdf_artboards(naming, items).is_some(), files: 0 }
+    }
+
+    /// The relative name of the file row `r` writes of `item`, the `index`th item, or `None` when
+    /// it writes none: a file another row wrote already, or a single-file PDF past its first
+    /// artboard. `out` holds the names taken before and takes this one.
+    fn next(&mut self, out: &mut Output, index: usize, item: &Item, r: &Row) -> Option<String> {
+        let single = self.single && r.format.id == "pdf";
+        if single && index > 0 {
+            return None;
+        }
+        let naming = self.naming;
+        let document = single.then(|| Item {
+            name: naming.filename.clone(),
+            stem: naming.filename.clone(),
+            doc: item.doc.clone(),
+            artboard: None,
+            region: item.region,
+            every_artboard: None,
+        });
+        let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, self.files, r);
+        let name = sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}"));
+        let name = out.claim(&name, &format!("{}|{}", item.stem, r.key));
+        self.files += u64::from(name.is_some());
+        name
+    }
 }
 
 /// An export as `document.exportForScreens` and `assets.export` take it from the session: the
@@ -1339,6 +1391,7 @@ pub struct ScreenExport {
     /// Include Bleed with artboards: the document with the artboards as they are, which PDF rows
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
+    link_paths: (Option<String>, Option<String>),
 }
 
 impl Session {
@@ -1400,7 +1453,8 @@ impl ScreenExport {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, .. } = export;
+    let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
@@ -1430,7 +1484,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let artboard_page = o.assets.is_none() && o.layers.is_none() && o.selection.is_none();
     let mut write = |doc: &Document, format: &str, options: &Value| -> Result<Vec<u8>> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
-        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| encode_with_notes(doc, format, options))?;
+        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_notes_and_base(doc, format, options, base))?;
         for n in given.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }
@@ -1439,33 +1493,18 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     // A whole-document copy of an artboard of an item's document, for the formats that write
     // documents to edit.
     let mut board_docs: std::collections::HashMap<(usize, usize), Arc<Document>> = std::collections::HashMap::new();
-    let mut files = 0u64;
+    let mut namer = FileNamer::new(&naming, &items);
     // One step per item and row, the files a name collision skips included.
     let steps = (items.len() * rows.len()) as u64;
     let mut step = 0u64;
-    // Export PDFs As › Single file: with several artboards, a PDF row writes them all as the pages
-    // of one file, named as the document, with the first of them.
-    let artboards: Option<Vec<usize>> = items.iter().map(|i| i.artboard).collect::<Option<Vec<_>>>().filter(|a| naming.single_pdf && a.len() > 1);
+    let artboards = single_pdf_artboards(&naming, &items);
     for (index, item) in items.iter().enumerate() {
         for r in &rows {
             vectorcraft_doc::cancel::check()?;
             vectorcraft_doc::cancel::progress(step, steps, &format!("Exporting file {} of {steps}", step + 1));
             step += 1;
+            let Some(name) = namer.next(&mut out, index, item, r) else { continue };
             let single = artboards.as_ref().filter(|_| r.format.id == "pdf");
-            if single.is_some() && index > 0 {
-                continue;
-            }
-            let document = single.map(|_| Item {
-                name: naming.filename.clone(),
-                stem: naming.filename.clone(),
-                doc: item.doc.clone(),
-                artboard: None,
-                region: item.region,
-                every_artboard: None,
-            });
-            let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, files, r);
-            let name = sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}"));
-            let Some(name) = out.claim(&name, &format!("{}|{}", item.stem, r.key)) else { continue };
             let bytes = if let Some(boards) = single {
                 let mut options = r.options.clone();
                 options["range"] = json!(boards.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join(", "));
@@ -1492,7 +1531,6 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 write(doc, r.format.id, &r.options_for(item.region, item.artboard)?)?
             };
             out.put(folder, o.zip, name, bytes, writer)?;
-            files += 1;
         }
     }
     if !o.zip {
@@ -1579,6 +1617,43 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
     });
     let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
+}
+
+/// The path, relative to the export folder, of every file `document.exportForScreens` with params
+/// `p` writes, in the order it writes them, named as [`export`] names them: rows that make the same
+/// file write it once. It encodes and writes nothing and cuts no art out of the document. Like
+/// [`first_file`], it does not refuse what the export refuses for drawing nothing. The Export for
+/// Screens dialog counts these files, and its web build downloads one file as itself and several as
+/// one ZIP.
+pub fn file_names(s: &Session, p: &Value) -> Result<Vec<String>> {
+    file_names_of(s, &with_preset(s, p)?)
+}
+
+/// [`file_names`] for params `p` that name no `exportPreset`, as [`export`] takes them (the
+/// `assets.export` command's params among them).
+pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
+    let o = ScreenParams::of(p)?;
+    let mut rows = rows_of(s, p, o.preset.as_deref())?;
+    o.one_source()?;
+    let selection = o.selection_mode()?;
+    let st = s.doc()?;
+    let doc = &st.doc;
+    let mut selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
+    // A file per object: objects that draw nothing write no file.
+    if selection == Some(true) {
+        selected.retain(|id| export_crop(doc, &[*id]).is_some());
+    }
+    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
+    let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
+    if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
+        rows.iter_mut().for_each(use_document_bleed);
+    }
+    let (mut out, mut namer) = (Output::default(), FileNamer::new(&naming, &items));
+    let mut names = vec![];
+    for (index, item) in items.iter().enumerate() {
+        names.extend(rows.iter().filter_map(|r| namer.next(&mut out, index, item, r)));
+    }
+    Ok(names)
 }
 
 /// What `o` exports a file of per row ([`Item`]): the whole document, the assets, the layers, the

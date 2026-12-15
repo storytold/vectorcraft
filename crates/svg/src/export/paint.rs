@@ -230,6 +230,12 @@ impl Writer<'_> {
             href
         };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG colorizes a linked image using its saved preview");
+        }
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
                 Some(id.clone())
@@ -299,22 +305,29 @@ impl Writer<'_> {
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
-        if let Some(href) = self.linked_image_href(im) {
-            return Some(href.to_owned());
+        if let Some(link) = self.external_image_link(im) {
+            if let Some(observe) = self.observe_image {
+                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
+            }
+            return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 
-    fn linked_image_href<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a str> {
+    fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
-        external.then_some(link.path.as_str())
+        external.then_some(link)
     }
 
     pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
-        (im.key.clone(), im.width, im.height, self.linked_image_href(im).map(str::to_owned))
+        let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
+        (im.key.clone(), im.width, im.height, link)
     }
 
     /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs

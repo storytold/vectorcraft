@@ -404,7 +404,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
         }
     }
     if modes.len() < 2 {
-        let mut image = raster_image_with_compression(d, n, true, false, compression, cache)?;
+        let mut image = raster_image_with_compression(d, n, true, false, compression, cache, None)?;
         image.blend = modes.first().copied().unwrap_or_default();
         return Some(vec![image]);
     }
@@ -413,7 +413,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
         .map(|mode| {
             let mut only = n.clone();
             retain_effects(&mut only, false, &|e| effect_mode(e).is_none_or(|m| m == mode));
-            let mut image = raster_image_with_compression(d, &only, true, false, compression, None)?;
+            let mut image = raster_image_with_compression(d, &only, true, false, compression, None, None)?;
             image.blend = mode;
             Some(image)
         })
@@ -427,7 +427,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
 /// shadows and outer glows) the image holds just them; with `members` too, a group's or layer's
 /// image leaves out its members' raster effects (they get images of their own).
 pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: bool) -> Option<Node> {
-    raster_image_with_compression(d, n, below, members, PngCompression::default(), None)
+    raster_image_with_compression(d, n, below, members, PngCompression::default(), None, None)
 }
 
 fn raster_image_with_compression(
@@ -437,10 +437,11 @@ fn raster_image_with_compression(
     members: bool,
     compression: PngCompression,
     cache: Option<&mut ShadowCache>,
+    report: Option<&mut FlattenReport>,
 ) -> Option<Node> {
     use effects::stroke::{record_raster_lobe_fallback, tracks_raster_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
 
-    let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache);
+    let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache, report);
     if !tracks_raster_lobe_fallbacks() {
         return make(d);
     }
@@ -464,14 +465,19 @@ fn make_raster_image(
     members: bool,
     compression: PngCompression,
     cache: Option<&mut ShadowCache>,
+    mut report: Option<&mut FlattenReport>,
 ) -> Option<Node> {
-    if !below && let Some(image) = rasterize_effect_image(d, n) {
+    if !below && let Some(image) = rasterize_effect_image(d, n, report.as_deref_mut()) {
         return Some(image);
     }
     let whole = effect_art(n, below, members);
     let scale = image_scale(d, n);
     if !below {
-        return effect_image(d, &whole, Holds::Everything, scale, compression);
+        let image = effect_image(d, &whole, Holds::Everything, scale, compression)?;
+        if let Some(report) = report {
+            report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
+        }
+        return Some(image);
     }
     if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
         let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
@@ -486,14 +492,19 @@ fn make_raster_image(
 /// `n` without its transparency, a group's or layer's members without their raster effects when
 /// both are set.
 fn effect_art(n: &Node, below: bool, members: bool) -> Node {
-    let mut whole = n.clone();
-    (whole.opacity, whole.blend) = (1.0, Default::default());
-    whole.extras_mut().mask = None;
+    let mut whole = effect_source(n);
     if below && members && is_container(&whole) {
         for c in whole.children_mut().into_iter().flatten() {
             strip_raster(Arc::make_mut(c), true);
         }
     }
+    whole
+}
+
+/// Object transparency is applied to the generated image by its wrapper.
+fn effect_source(n: &Node) -> Node {
+    let mut whole = n.clone().with_mask(None);
+    (whole.opacity, whole.blend) = (1.0, Default::default());
     whole
 }
 
@@ -558,7 +569,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
 /// draws it: with copies, a group of the placements with the lowest first. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
-fn rasterize_effect_image(d: &mut Document, n: &Node) -> Option<Node> {
+fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
@@ -572,13 +583,13 @@ fn rasterize_effect_image(d: &mut Document, n: &Node) -> Option<Node> {
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
     let mut image = match rasterize_in_spots(d, &whole, &p) {
         Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole], &p, "object.rasterize", false).ok()?.into_node(d),
+        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false).ok()?.into_node(d),
     };
-    match maps.as_deref() {
-        None => Some(image),
+    let image = match maps.as_deref() {
+        None => image,
         Some([map]) => {
             image.transform(*map, false);
-            Some(image)
+            image
         }
         Some(maps) => {
             // Each placement is an object of its own on the one image's pixels.
@@ -590,9 +601,13 @@ fn rasterize_effect_image(d: &mut Document, n: &Node) -> Option<Node> {
                     Arc::new(copy)
                 })
                 .collect();
-            Some(Node::group(d.alloc_id(), placed))
+            Node::group(d.alloc_id(), placed)
         }
+    };
+    if let Some(report) = report {
+        report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
     }
+    Some(image)
 }
 
 /// The images Effect › Rasterize makes of `whole` with the params `p`, keeping the spot inks it is
@@ -641,10 +656,8 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
     };
     let n = stage.as_ref().unwrap_or(n);
     let at = n.appearance.effects.iter().position(|e| e.visible && e.id == effects::RASTERIZE)?;
-    let mut whole = n.clone();
+    let mut whole = effect_source(n);
     whole.appearance.effects.remove(at);
-    (whole.opacity, whole.blend) = (1.0, Default::default());
-    whole.extras_mut().mask = None;
     Some((whole, r, maps))
 }
 
@@ -973,6 +986,9 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     strip_raster(&mut v, false);
     let mut m = if below {
         let images = below_images(out, n, report.png_compression, report.shadow_cache.as_mut())?;
+        if report.svg_previews.is_some() {
+            report.record_svg_previews(out, &effect_source(n), &images);
+        }
         for image in &images {
             report.record(n, image);
         }
@@ -983,7 +999,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         m
     } else {
-        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None)?;
+        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
         report.record(n, &image);
         replace_with_image(v, image)
     };
@@ -1045,7 +1061,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
             v.kind = NodeKind::Group { children: vec![], clip: false };
             return Some(v);
         }
-        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None)?;
+        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
         // The placements share one image: its resolution is the first one's.
         let first = match &image.kind {
             NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
@@ -1173,6 +1189,14 @@ pub fn flatten_pixel_effects(doc: &Document) -> Option<Document> {
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image.
 pub fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> Option<Document> {
     flatten(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+}
+
+/// SVG Images: Link still uses saved pixels when effects turn artwork into generated images.
+pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>) {
+    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+    report.track_svg_previews(doc);
+    let flat = flatten(doc, &mut report);
+    (flat, report.svg_previews)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
