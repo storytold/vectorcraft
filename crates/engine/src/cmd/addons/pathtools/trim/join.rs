@@ -307,11 +307,12 @@ fn after_join(new: &mut HashSet<End>, keep: End, other: End) {
     // Joined within one path, the result takes the lower index once the other subpath is gone.
     let at = if keep.0 == other.0 && keep.1 > other.1 { keep.1 - 1 } else { keep.1 };
     *new = new.drain().map(|(id, si, first)| if id == other.0 && si > other.1 { (id, si - 1, first) } else { (id, si, first) }).collect();
+    // The joined subpath runs as `keep`'s did: its far end stays on the side it was.
     if far_keep {
-        new.insert((keep.0, at, true));
+        new.insert((keep.0, at, !keep.2));
     }
     if far_other {
-        new.insert((keep.0, at, false));
+        new.insert((keep.0, at, keep.2));
     }
 }
 
@@ -478,6 +479,17 @@ pub(super) fn weld(
                     (true, std::cmp::Ordering::Equal) => (keep.1, 0),
                     (true, std::cmp::Ordering::Greater) => (keep.1 - 1, keep_len.saturating_sub(1)),
                     _ => (keep.1, keep_len.saturating_sub(1)),
+                };
+                // Join turned `keep`'s subpath round to meet at its first anchor: turned back, it runs as
+                // before, so its untouched end (and an arrowhead there) stays where it was.
+                let junction = if keep.2 && (keep.0, keep.1) != (other.0, other.1) {
+                    let sp = path_mut(d, keep.0)?.subpaths.get_mut(junction.0);
+                    sp.map_or(junction, |sp| {
+                        sp.reverse();
+                        (junction.0, sp.anchors.len().saturating_sub(keep_len))
+                    })
+                } else {
+                    junction
                 };
                 settle_kind(d, keep.0, junction)?;
                 ends.remove(keep.0);

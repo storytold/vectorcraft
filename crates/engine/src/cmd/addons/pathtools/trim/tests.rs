@@ -1799,6 +1799,21 @@ fn selection_follows_only_the_subpath_that_carries_it() {
 }
 
 #[test]
+fn a_join_at_a_kept_path_s_first_anchor_keeps_that_path_s_direction() {
+    // Arrowheads go by direction: the kept path's untouched end must stay its last anchor.
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let k = line(&mut s, &[(100.0, 100.0), (100.0, 300.0)], false);
+    s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"rect": [150, 90, 10, 20], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(!exists(&s, h), "{r}");
+    let pd = path(&s, k);
+    let pts: Vec<(f64, f64)> = pd.subpaths[0].anchors.iter().map(|a| (a.p.x, a.p.y)).collect();
+    assert_eq!(pts, [(0.0, 100.0), (100.0, 100.0), (100.0, 300.0)]);
+}
+
+#[test]
 fn a_path_whose_selected_subpath_moves_on_is_not_selected() {
     let mut s = session();
     let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
