@@ -133,7 +133,7 @@ impl Control {
 
     fn begin_program_write(&self) -> Result<(), SendError> {
         self.flags
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |flags| (flags & CANCELED == 0).then_some(flags | PROGRAM_WRITE_ATTEMPTED))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |flags| (flags & CANCELED == 0).then_some(flags | PROGRAM_WRITE_ATTEMPTED))
             .map(|_| ())
             .map_err(|_| SendError::Canceled)
     }
