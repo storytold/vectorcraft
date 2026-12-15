@@ -9,7 +9,7 @@ description = "VectorCraft engine: sessions, history, selection, the command reg
 workspace = true
 
 [features]
-default = ["bundled-fonts", "heif", "word-doc"]
+default = ["bundled-fonts", "heif"]
 # The fonts vectorcraft-text bundles (see its `bundled-fonts`). Embedders that supply every font at
 # run time (`vectorcraft_text::FontDb::add_font`) build with `default-features = false`.
 bundled-fonts = ["vectorcraft-text/bundled-fonts"]
@@ -17,12 +17,6 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
 heif = ["dep:heic-rs", "dep:rayon"]
-# Word 97-2003 documents placed as type (place/doc.rs), read through cfb. On wasm32 cfb keeps its
-# clock in JavaScript (web-time, wasm-bindgen), so an embedder without JavaScript (a module with no
-# imports, run by a WebAssembly host) builds without it; such a build recognizes a compound file
-# named `.doc` and refuses to place it. vectorcraft-ui-egui and vectorcraft-mcp pass it through,
-# on by default.
-word-doc = ["dep:cfb"]
 
 [dependencies]
 craft-codepage = { workspace = true }
@@ -78,7 +72,7 @@ chrono = { workspace = true }
 # The XML parts of Word documents placed as type (place/docx.rs).
 craft-xml = { workspace = true }
 # The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
-cfb = { version = "0.15", optional = true }
+craft-cfb = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
 # Cargo.lock (vectorcraft-eps), so this adds no new crate.
 encoding_rs = { workspace = true }
@@ -131,6 +125,8 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# Generate independent Word fixtures and damaged compound files for the reader tests.
+cfb = "0.15"
 # DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.

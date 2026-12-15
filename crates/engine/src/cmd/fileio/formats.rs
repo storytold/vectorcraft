@@ -721,30 +721,15 @@ pub const RTF_EXTS: &[&str] = &["rtf"];
 /// Word documents: File → Place sets them as area type with their formatting.
 pub const DOCX_EXTS: &[&str] = &["docx"];
 
-/// Word 97-2003 documents: File → Place sets them as area type with their formatting. None in a
-/// build without the engine's `word-doc` feature, which refuses them.
-pub const DOC_EXTS: &[&str] = &[
-    #[cfg(feature = "word-doc")]
-    "doc",
-];
+/// Word 97-2003 documents: File → Place sets them as area type with their formatting.
+pub const DOC_EXTS: &[&str] = &["doc"];
 
-/// The Open and Place dialogs' Word filter: Word documents, and Word 97-2003 documents where the
-/// engine can read them.
-const WORD_EXTS: &[&str] = &[
-    "docx",
-    #[cfg(feature = "word-doc")]
-    "doc",
-];
+/// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
+const WORD_EXTS: &[&str] = &["docx", "doc"];
 
 /// Text, RTF and Word files: File › Open makes a new document of their text, set as File › Place
 /// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
-pub const TEXT_DOCUMENT_EXTS: &[&str] = &[
-    "txt",
-    "rtf",
-    "docx",
-    #[cfg(feature = "word-doc")]
-    "doc",
-];
+pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
 
 /// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
 fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
@@ -822,7 +807,6 @@ pub const PLACE_EXTS: &[&str] = &[
     "txt",
     "rtf",
     "docx",
-    #[cfg(feature = "word-doc")]
     "doc",
 ];
 
