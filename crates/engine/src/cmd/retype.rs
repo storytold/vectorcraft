@@ -1828,11 +1828,10 @@ fn candidates(indexes: &[&RetypeIndex], path: &BezPath, part: bool, near: bool, 
 }
 
 /// Joins whole shape `pc`, whose matches `ms` are near ones in faces other than `l`'s alone, to line
-/// `l` by its near matches among the glyphs of `l`'s face in `indexes`: the 256 glyphs closest to a
-/// shape in proportion can all be glyphs of other faces drawn alike (a period, a dot). Those
-/// matches when the shape joins, `None` when it does not (`l` unchanged). `tolerance` is the
-/// shape's own: for a letter traced from an image, its glyphs must paint its ink as
-/// [`traced_painted`] checks.
+/// `l` by its near matches among the glyphs of `l`'s face in `indexes`: the 256 outlines closest to
+/// a shape in proportion can all belong to other faces. Returns those matches when the shape
+/// joins and `None` when the line stays unchanged. `tolerance` is the shape's own: for a letter
+/// traced from an image, its glyphs must paint its ink as [`traced_painted`] checks.
 fn join_in_line_face(l: &mut Line, pc: &Piece, ms: &[GlyphMatch], indexes: &[RetypeIndex], tolerance: f64) -> Option<Vec<GlyphMatch>> {
     let face = l.face.id();
     if ms.iter().any(|m| m.exact || m.face.id() == face) {
@@ -1869,7 +1868,7 @@ const MAX_SHARED_FACES: usize = 4;
 fn face_votes(found: &[Vec<Vec<GlyphMatch>>]) -> Vec<(u32, usize, f64)> {
     let mut votes: Vec<(u32, usize, f64)> = vec![];
     for ms in found.iter().flatten() {
-        // Each shape votes once for each face it fits, with the leftover distance of its
+        // Each part votes once for each face it fits, with the leftover distance of its
         // closest glyph in that face.
         let mut faces: Vec<(u32, f64)> = vec![];
         for m in ms {

@@ -16893,29 +16893,41 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
 proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
-outline and are fitted once. It takes at
-most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
-as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
-can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
-matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
-line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits.
-Retype skips this retry in the preceding line's font for a shape with an exact match, a shape split into several
-glyphs, or a shape after an unmatched shape. After the font search, Retype retries unmatched shapes with a positive
-tolerance. It compares each eligible shape as a whole with the glyphs of the 256 outlines closest to it in each of
-up to 4 fonts. It ranks those fonts the same way it ranks fonts for a line. It skips shapes that cannot be looked up
-for near matches, including those with more than 8 contours. Retype indexes those fonts separately using the
-first 1,024 distinct near keys from eligible unmatched shapes. Once that limit is reached, the retry skips a
-later shape with a new key and still compares a shape whose key is already in the index. You can retry skipped
-shapes in a smaller selection that includes nearby recognized letters.
-The index has its own budget of 2 billion point comparisons, and each comparison of a shape with one of the fonts
-takes at most 50 million. A shape with a match from this pass can join the preceding line in that line's font when
-its glyph fits there. It can also start a new line after an unmatched shape, using the highest-ranked font it matches.
-Outside this retry, Retype looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
-letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
-limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
-are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
+outline and are fitted once. Each near-match lookup for a shape takes up to 50 million point comparisons. All
+near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
+per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
+element. The search leaves out glyphs it has yet to rank or compare when it runs out of comparisons.
+
+The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
+preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
+outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
+shape or an intervening unmatched shape prevents this lookup.
+
+After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
+highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
+it compares the whole shape with the glyphs of up to 256 outlines closest to it. It skips shapes that cannot
+be looked up for near matches, including those with more than 8 contours. Retype builds a separate index for these
+fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
+and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
+reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
+The retry index has its own budget of 2 billion point comparisons, and each lookup in one font takes at most 50
+million. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
+highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
+above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
+
+- For a skipped outline, undo the first Retype call if it created live text. Reselect the skipped outline and a few
+  nearby outlines that Retype recognized, then retry with a positive tolerance so those outlines can supply font votes.
+- For a skipped image letter, undo the first Retype call if it created live text. Retype traces the whole selected
+  image. If a linked image shows its stored preview, first update the link if its file is readable or relink it to
+  a readable file. Use Crop Image or `object.cropImage` with a `rect` to make a smaller image that includes the skipped
+  letter and nearby recognized letters, then select only that image and retry. Crop a copy to keep the original intact.
+
+For the main near-match search, Retype indexes at most 1,024 distinct near keys per command. It collects keys from
+outlines and image letters separately, taking whole shapes in piece order before runs of compound path groups. If
+the outlines and image letters both supply more than 512 distinct keys, each initially gets room for 512. Either
+can use room the other leaves, and overlapping keys can leave room for more outline keys. A glyph must be close to
+an indexed key to be looked up for near matching. At most 262,144 glyphs are drawn to check whether they could near
+match, and at most 32,768 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
 (see Retype installed fonts). When Retype finds fonts past the first 96, every shape is matched again with all the fonts
 found, and the limits start again for that match.

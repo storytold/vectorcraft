@@ -3136,8 +3136,7 @@ const MIRRORED_LETTER_FAMILY: &str = "Retype Mirrored Crowd";
 
 /// A face of `count` glyphs, each `letter` (in document space, y down) turned by another angle and
 /// mirrored, mapped to the Yi syllables from U+A000 on (private-use characters are not matched). A
-/// mirror image is no turn of the letter, so none of them fits it, and each is exactly as close to
-/// it in proportion.
+/// mirror image is no turn of the letter, so these glyphs are close in proportion but do not fit.
 fn mirrored_letter_font(letter: &kurbo::BezPath, count: usize) -> Vec<u8> {
     use kurbo::{Affine, Shape};
     let bb = letter.bounding_box();
@@ -3185,6 +3184,11 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
     let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
         vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
     };
+    let mut no_votes = vec![vec![]; letters.len()];
+    assert!(super::matched_in_shared_faces(&letters, &mut no_votes, |_, _| panic!("no faces to index"), 0.0, tolerance).is_empty());
+    let mut empty_index = found.clone();
+    assert!(super::matched_in_shared_faces(&letters, &mut empty_index, |_, _| Default::default(), 0.0, tolerance).is_empty());
+    assert!(empty_index[1].is_empty(), "a failed retry leaves the shape unmatched");
     let rescued = super::matched_in_shared_faces(&letters, &mut found, build_shared, 0.0, tolerance);
     assert!(
         rescued.contains(&1) && found[1].iter().flatten().any(|m| m.face.id() == source.id() && m.ch == 'y'),
@@ -3205,6 +3209,52 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
     found[2].clear();
     let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
     assert!(rescued.is_empty());
+}
+
+#[test]
+fn shared_face_retry_only_indexes_the_highest_ranked_faces() {
+    use vectorcraft_text::{FontDb, FontFace, retype::RetypeIndex};
+
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Typ", "size": 36}));
+    let (pieces, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(g)], None).unwrap();
+    let db = FontDb::global();
+    let faces = [
+        ("Source Sans 3", "Regular"),
+        ("Source Sans 3", "Bold"),
+        ("Source Sans 3", "Semibold"),
+        ("Source Sans 3", "Italic"),
+        ("Source Serif 4", "Regular"),
+    ]
+    .map(|(family, style)| db.face(family, style).unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(pieces.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(db, [faces[0].clone()], &keys, &near);
+    let t = index.all_matches(&pieces[0].path).into_iter().find(|m| m.ch == 'T').unwrap();
+    // All five faces match one part. The last one also matches a second part. Two matches of the
+    // bold face on the same part count as one vote, using that part's closest match.
+    let candidate = |face: usize, residual: f64| {
+        let mut m = t.clone();
+        m.face = faces[face].clone();
+        m.residual = residual;
+        m.exact = false;
+        m
+    };
+    let mut found = vec![
+        vec![vec![candidate(0, 0.01), candidate(1, 0.04), candidate(1, 0.02), candidate(2, 0.03), candidate(3, 0.02), candidate(4, 0.04)]],
+        vec![vec![candidate(4, 0.04)]],
+        vec![],
+    ];
+    let build_calls = std::cell::Cell::new(0);
+    let build = |ranked: Vec<std::sync::Arc<FontFace>>, near: &[vectorcraft_text::retype::NearKey]| {
+        build_calls.set(build_calls.get() + 1);
+        assert_eq!(ranked.iter().map(|f| f.id()).collect::<Vec<_>>(), [4, 0, 1, 3].map(|i| faces[i].id()));
+        assert_eq!(near, &[vectorcraft_text::retype::near_key(&pieces[2].path).unwrap()]);
+        RetypeIndex::default()
+    };
+    assert!(super::matched_in_shared_faces(&pieces, &mut found, build, tolerance, 0.0).is_empty());
+    assert_eq!(build_calls.get(), 1);
+    assert!(found[2].is_empty());
 }
 
 #[test]
