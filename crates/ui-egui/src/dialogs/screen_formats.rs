@@ -19,6 +19,7 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout::{RowAlign, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::Menu;
@@ -390,10 +391,10 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     let one = rows.len() == 1;
     let first = settings_format(&rows);
     let shown = Stack::new().show(ui, |ui, _| {
-        // The buttons end at the right edge; a column too narrow for them puts them on more lines.
-        Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
-            Text::new(tl!("Formats:")).shade(Shade::Muted).show(ui);
-            Row::new().wrap(true).show(ui, |ui, _| {
+        // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
+        // them on more lines.
+        Field::new(tl!("Formats:")).id_salt("efs-formats").show(ui, |ui, _| {
+            Row::new().fill_width().wrap(true).align(RowAlign::End).show(ui, |ui, _| {
                 for (id, label) in PLATFORMS {
                     if Button::new(tl!(label)).selected(preset == id).id_salt(id).show(ui).clicked() {
                         platform = Some(id);
@@ -470,15 +471,8 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     if open_settings {
         fields.insert("__settings".into(), json!(first));
     }
-    if let Some(id) = platform
-        && let Some(preset_rows) = fileio::screen_preset_rows(id)
-    {
-        rows = preset_rows;
-        fields.insert("subfolders".into(), json!(true));
-        fields.insert("subfolderBy".into(), json!("scale"));
-        fields.remove("__itemFolders");
-        fields.insert("formats".into(), json!(rows));
-        fields.insert("preset".into(), json!(id));
+    if let Some(rows_of) = platform.and_then(|id| apply_platform(fields, id)) {
+        rows = rows_of;
     }
     if let Some(i) = remove.filter(|i| *i < rows.len()) {
         rows.remove(i);
@@ -504,6 +498,20 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     }
     shown.output
 }
+
+/// Sets `fields` to the rows of platform preset `id` (`mobile` or `density`), as the iOS and Android buttons do:
+/// those rows, sub-folders by scale, and `preset` set to `id` → the rows, or `None` (nothing changed) when `id` is not
+/// a platform preset.
+pub(crate) fn apply_platform(fields: &mut Map<String, Value>, id: &str) -> Option<Vec<Value>> {
+    let rows = fileio::screen_preset_rows(id)?;
+    fields.insert("subfolders".into(), json!(true));
+    fields.insert("subfolderBy".into(), json!("scale"));
+    fields.remove("__itemFolders");
+    fields.insert("formats".into(), json!(rows));
+    fields.insert("preset".into(), json!(id));
+    Some(rows)
+}
+
 /// The format Format Settings opens on for format rows `rows`: the first row's format when it has
 /// settings of its own, else PNG. Row spellings (`jpeg`, `tif`) give the canonical id.
 pub(crate) fn settings_format(rows: &[Value]) -> &'static str {
@@ -603,6 +611,14 @@ mod tests {
 
     fn set(panel: &Panel, key: &str, value: Value) {
         super::super::tests_export::set(&mut panel.app(), key, value);
+    }
+
+    /// "Formats:" stands on the line of the platform buttons after it.
+    #[test]
+    fn the_formats_label_is_centered_on_its_buttons() {
+        let panel = export_panel();
+        let (label, button) = (panel.painted("Formats:")[0], panel.rect_role("iOS", Role::BUTTON));
+        assert!((label.center().y - button.center().y).abs() <= 1.5, "the label {label:?}, the button {button:?}");
     }
 
     #[test]

@@ -93,7 +93,12 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
+    visible_edge_near_where(group, p, tol, |_| true)
+}
+
+/// The nearest visible edge among candidates accepted by `takes`.
+pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
 }
 
 /// The edges of `group` that are not hidden and that the polyline through the points of each chunk

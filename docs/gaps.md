@@ -167,7 +167,7 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 | 7 | [G12 Preferences and panels that don't act yet](#g12-preferences-and-panels-that-dont-act-yet) | 13–20 | yes | [ui-parity.md](ui-parity.md) |
 | 8 | [G2 Photoshop-style raster effects and the Effect Gallery](#g2-photoshop-style-raster-effects-and-the-effect-gallery) | 0 | no | [effects-parity.md](effects-parity.md) |
 | 9 | [G13 Illustrator 2026 (30.x) additions](#g13-illustrator-2026-30x-additions) | 13–23 | no | [target-app-parity.md](target-app-parity.md) |
-| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | Wayland pressure | [hardware-parity.md](hardware-parity.md) |
+| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | no | [hardware-parity.md](hardware-parity.md) |
 | 11 | [G5 Brushes, symbols and libraries](#g5-brushes-symbols-and-libraries) | 2–12 | no | [target-app-parity.md](target-app-parity.md) |
 | 12 | [G3 3D and Materials](#g3-3d-and-materials) | 25–45 | no | [effects-parity.md](effects-parity.md) |
 | 13 | [G7 Views and windows](#g7-views-and-windows) | 15–25 | no | [ui-parity.md](ui-parity.md) |
@@ -181,8 +181,8 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 **Alpha blockers:** none. Every core workflow passes the [alpha gate](roadmap.md#alpha-gate); G9 is the only
 partial one, and it blocks beta, not alpha.
 
-**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4, native Wayland pen pressure
-from G14 and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
+**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4
+and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
 
 ## G1 Interaction fidelity
 
@@ -245,12 +245,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Improved:** Curvature uses circular point markers without direction handles or duplicate markers
   (#1236, in part); real egui frames cover creation, existing paths, Anchor Size and Hide Edges.
-  The request to change interpolation of existing paths remains open.
+  Dragging on an ordinary path also reflows the neighboring smooth points (#9762).
 - **Improved:** the Curvature tool's curve: each stretch of three points follows the circle through
   them (handles along its tangent, `chord / (3 cos²(α/2))` long) and the ends of an open path mirror
   their neighbour's tangent, so a J or a U curves evenly, a turn tighter than 30° comes to a point,
   and uneven spacing doesn't loop (#1236, in part). The rubber band, dragged, inserted and converted
-  points use the same rule. Re-curving a dragged point's neighbours on an existing path remains open.
+  points use the same rule. Authored neighboring handles transition smoothly on ordinary path drags. Live shapes retain neighboring tangents.
 - **Improved:** Eyedropper has an original pipette cursor at its sampling tip; Use Precise
   Cursors keeps the crosshair. Bitmap/DPI and preference checks cover the distinction (#1269).
   OS cursor display and Caps Lock remain unverified.
@@ -340,6 +340,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-04):** a large font library no longer keeps the window from opening (#5483). The menu bar's Type › Font, drawn in the first frame, waited for the scan of every installed font; when that took longer than the 20 s first-frame watchdog (thousands of fonts on a slow disk, or with each file checked by antivirus) the app took the graphics adapter for hung and started again without it until none was left. The menu now lists the fonts already loaded until the scan ends, then all of them (`the_menu_family_list_now_does_not_wait_for_the_scan`; checked on Linux with 3,923 extra font files, each open delayed 8 ms: the window opened in 1.5 s, where it never did before). Estimate unchanged.
 - **Done (2026-10-29):** the Linux Flatpak on GNOME no longer reconnects to the compositor and logs a warning every 250 ms when arboard has neither data-control nor X11 (267k warnings in 18 h filled the 16 MB log in 3 h): a clipboard that can't be opened is retried with a wait growing to a minute and logged once. Copy and Paste of text with other apps work there through the core Wayland protocol.
 - **Unconfirmed (2026-11-13):** pictures and SVG on the clipboard of the Flatpak on GNOME. Copy there offers the PNG as `image/png`, the SVG as `image/svg+xml` (with Include SVG Code on) and the text, all from one Copy; Paste takes SVG, then text, then the PNG (blank text, or text that only names a picture, gives way to the PNG), and the Paste menu item is enabled by the types offered. A read takes 64 MiB at most (`clipboard::wayland` tests; not yet run in the Flatpak on a GNOME session).
+- **Done (2026-12-12):** a launch after a panic says so. The panic hook appends each panic with its backtrace to `logs/crash-<day>.log`; the next launch finds the entries no earlier launch reported (where they end is kept in `logs/crash-reported.txt`), says in the status bar that an earlier session recorded an internal error, and Help › Copy Troubleshooting Info copies those entries and this session's after the platform and graphics summary (`crash_notice` tests). A native crash that ends the process without a panic (SEH, signals, minidumps) is still not recorded.
 - **Missing:** the app not starting or staying in the background on some Windows 11 machines (#858, #964 fixed
   2026-10-10, #620, #818), macOS paste from other apps (#954), a
   web-free crash/hang reporter, a field record.
@@ -408,13 +409,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G11 Correctness bugs in core tools
 
 - **Resolved redraw-bounds defect (#5179):** a curved-spine blend's renderer bounds include its rotated keys and steps after Replace Spine; `crates/engine/tests/it/blend_render_consistency.rs` keeps the straight-blend control and checks all changed pixels against the advertised area. Both focused CPU regressions pass; broader G11 scope and estimates unchanged.
-- **Improved (#6582), fill-only scope:** the Eraser subtracts its swept area or Alt-drag marquee from filled open contours with no visible painted stroke, preserving fill outside the sweep. Fill-only open compound members are cut together under their compound fill rule so holes stay empty. The result keeps the existing path/compound piece structure and whole appearance. Bounds-fitted gradients on ordinary paths, compounds, groups and layers keep their original evaluated placement when it can be reproduced in the stored paint. Effects that draw replacement artwork, effect plug-ins, Rasterize, gradients along or across a stroke, and flattened placements or placements that cannot reproduce the original appearance keep their existing fitted behavior. Hidden Rasterize rows and hidden strokes with gradients along or across their paths do not block preserving a visible gradient. Already placed gradients and live-effect settings are retained; changes to a live effect's geometry can still move its paint. Path or Compound clipping masks keep every surviving contour in the same mask node; full erasure leaves an empty mask without promoting clipped contents. The mask identity, fill rule, appearance and parent child order are retained. Path Eraser uses the same preservation of the clipping role. Filled-and-stroked open paths deliberately retain the outline-splitting behavior from main. Public reference semantics for those stroked paths were not established, and their fill behavior is not claimed fixed here. Focused engine integration tests cover fixed and varied tips and Alt-drag marquees on fill-only open/closed geometry and pixels, compound holes and self-crossing fill, plus painted-stroke paths that keep the outline route and clipping-mask split, empty-mask and Path Eraser controls. `crates/engine/tests/it/eraser_open_fill.rs` also includes container-own paint and evaluated-placement regression cases. Scores and estimates unchanged.
+- **Improved (#6582), filled open paths:** the Eraser subtracts its swept area or Alt-drag marquee from filled open contours with no visible painted stroke, preserving fill outside the sweep. Fill-only open compound members are cut together under their compound fill rule so holes stay empty. The result keeps the existing path/compound piece structure and whole appearance. Bounds-fitted gradients on ordinary paths, compounds, groups and layers keep their original evaluated placement when it can be reproduced in the stored paint. Effects that draw replacement artwork, effect plug-ins, Rasterize, gradients along or across a stroke, and flattened placements or placements that cannot reproduce the original appearance keep their existing fitted behavior. Hidden Rasterize rows and hidden strokes with gradients along or across their paths do not block preserving a visible gradient. Already placed gradients and live-effect settings are retained; changes to a live effect's geometry can still move its paint. Path or Compound clipping masks keep every surviving contour in the same mask node; full erasure leaves an empty mask without promoting clipped contents. The mask identity, fill rule, appearance and parent child order are retained. Path Eraser uses the same preservation of the clipping role. Filled open paths with a painted stroke also keep their fill outside the sweep or marquee; each cut piece stays open along the longest straight run of an implicit closing edge, unless an explicit segment overlaps that edge. Other closing runs take the stroke. Stroked open paths whose combined fill cancels or that include a subpath enclosing no area keep the outline route, as do members of stroked compounds and paths in stroked groups or layers. Focused engine integration tests cover fixed and varied tips and Alt-drag marquees on fill-only and stroked open/closed geometry and pixels, compound holes and self-crossing fill, plus group-stroked paths that keep the outline route and clipping-mask split, empty-mask and Path Eraser controls. `crates/engine/tests/it/eraser_open_fill.rs` also includes container-own paint and evaluated-placement regression cases. Scores and estimates unchanged.
 
 - **Implemented (#6470):** Scissors hover and cuts use the Pen's path, alignment, intersection and anchor snapping, following the existing Smart Guides, Snap to Point, Snap to Pixel and Snap to Grid options. Alt still adds an anchor without cutting, and a cut still leaves one new endpoint selected. Headless regressions are in `crates/tools/src/draw2/anchor/tests.rs`; broader G11 scope and estimates unchanged.
 
 - **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), with cross-line/style layout limits; separately styled or differently rotated clusters and external viewer search/copy remain outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
 
-- **Done, deletion only (#3380):** deleting anchors or segments that disconnect an ordinary contour creates independent selected path objects, preserving appearance, baked transforms, sibling order and one-step Undo/Redo. Existing multi-subpath paths and compound members stay intact. A second Delete removes all selected survivors. Bounds-fitted gradients keep their original placement on the new objects; already placed gradients stay unchanged. Segment endpoint highlighting remains open; broader G11 scope, scores and estimates are unchanged. Evidence: `crates/engine/tests/it/delete_path_pieces.rs` and the Delete/Backspace frame regression in `crates/ui-egui/src/tests/removeanchors.rs`.
+- **Done (#3380):** selecting a path segment draws filled endpoint markers and represents the selection as segment-only in the canvas overlay. The document's editable anchor selection includes both endpoints (`select.segments`), so anchor-only edits can consume them. Deleting anchors or segments that disconnect an ordinary contour creates independent selected path objects, preserving appearance, baked transforms, sibling order and one-step Undo/Redo. Existing multi-subpath paths and compound members stay intact. A second Delete removes all selected survivors. Bounds-fitted gradients keep their original placement on the new objects; already placed gradients stay unchanged. Broader G11 scope, scores and estimates are unchanged. Evidence: `selected_segments_render_endpoint_markers_without_overlay_anchor_selection`, `clicking_a_segment_selects_its_endpoint_anchors_in_the_document` and `the_anchor_marks_paint_what_the_bezier_overlay_paints` in `crates/ui-egui/src/canvas/selection/tests.rs`, `crates/engine/tests/it/delete_path_pieces.rs` and the Delete/Backspace frame regression in `crates/ui-egui/src/tests/removeanchors.rs`.
 
 - **Live trace result bounds and selection highlights exclude the retained bitmap except in source-image views:** `live_trace_result_bounds_exclude_the_retained_bitmap_at_any_angle` checks every TraceView, geometric and visual bounds and rotated result bounds. `live_trace_selection_highlight_excludes_the_retained_source_rectangle` checks result highlights and the existing ordinary-group policy. Shared editing-child traversal also preserves Shaper handling. Broader scope and estimates unchanged.
 
@@ -555,7 +556,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** CJK vertical
   composition (custom mojikumi sets and the Mojikumi Settings dialog), Middle Eastern
   features beyond bidi, digit types, Character Direction and Kashidas (a split caret; the Middle Eastern & South Asian composers are done, #4935),
-  Retype beyond exact matches of available fonts (phase 1 is in, #4934, the Retype panel lists the exactly matching fonts, installed fonts not yet loaded included, and `type.retype` takes near matches within a tolerance and words outlined as one compound path, in installed fonts not yet loaded too; glyphs fused into one contour, near matches in the panel's list and text in images remain); optional preservation of font sizes during group scaling (#1034 enhancement).
+  Retype beyond exact matches of available fonts (phase 1 is in, #4934, the Retype panel lists the exactly matching fonts, installed fonts not yet loaded included, and `type.retype` takes near matches within a tolerance and words outlined as one compound path, in installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a light background; glyphs fused into one contour, near matches and images in the panel's list, the broad installed-font search for text in images, and image text whose letters touch remain); optional preservation of font sizes during group scaling (#1034 enhancement).
   Itemized in [type-parity.md](type-parity.md).
 - **Impact:** professional typography and Japanese/Chinese publishing.
 - **Estimate:** 34–47 h (type core 14–19 h blocks beta).
@@ -592,7 +593,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (2026-11-14, #7645):** Edit › Keyboard Shortcuts lists Switch Selection Tools (`tool.switchSelectionTools`) with no default key. Selection goes to Direct Selection; Direct Selection and other tools go to Selection through the existing explicit tool-choice path. The choice remains after key release; V/A defaults and Touch mode are unchanged. Estimate unchanged.
 - **Done (2026-11-14):** Symbols panel context menu: right-click on a symbol in thumbnail or list view displays a context menu with Place Symbol Instance, Edit Symbol, Duplicate Symbol, Delete Symbol, Break Link to Symbol (enabled when canvas selection includes instances of the symbol), and Select All Instances, selecting the symbol if unselected. Estimate unchanged.
-- **Done (2026-10-29, #4522):** the Pathfinder panel menu's Make, Release and Expand Compound Shape, which were dimmed placeholders, and the panel's Expand button act on live compound shapes ([Create compound shapes with Pathfinder](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-compound-shapes-with-pathfinder.html)): Alt-clicking a Shape Mode makes one in that mode, a Shape Mode sets the mode of the members selected, and the compound shape draws, exports and saves as the area its members' modes make (`object.compoundShape.*`, `crates/engine/src/tests/compound_shape.rs`). Left: blends, envelopes and warps as members, clicks that hit the area rather than the members. Estimate unchanged.
+- **Done (2026-10-29, #4522):** the Pathfinder panel menu's Make, Release and Expand Compound Shape, which were dimmed placeholders, and the panel's Expand button act on live compound shapes ([Create compound shapes with Pathfinder](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-compound-shapes-with-pathfinder.html)): Alt-clicking a Shape Mode makes one in that mode, a Shape Mode sets the mode of the members selected, and the compound shape draws, exports and saves as the area its members' modes make (`object.compoundShape.*`, `crates/engine/src/tests/compound_shape.rs`). Left: blends, envelopes and warps as members. Estimate unchanged.
+- **Done (2026-12-12):** in Preview a click hits a compound shape only where its area is drawn: the selection tools pass through the parts of members that a Subtract, Intersect or Exclude mode leaves out, Direct Selection picks the member under the click inside the area, and Select Behind and the locked-object list skip members outside it (`crates/engine/src/tests/compound_shape.rs`). With Object Selection by Path Only, a member's path inside the area is still hit where the area has no edge. Outline view and an isolated compound shape still hit each member by its own path. Estimate unchanged.
 - **Done (2026-10-25, #3426):** Pathfinder panel › Pathfinder Options… ([Pathfinder panel overview](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/pathfinder-panel-overview.html)): Precision (0.001–10 pt; results are refit to within it and pieces thinner than it are dropped), Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork (pieces of objects with no fill), kept in the preferences (`object.pathfinder.options`, group `pathfinder`) and used by every Shape Mode and Pathfinder button and Repeat; the page gives no defaults, so ours (0.01 pt, both off) keep the earlier results byte for byte. Trap is left as it was. Estimate unchanged.
 - **Done (2026-10-25):** Artboards panel › Delete Empty Artboards ([Delete artboards](https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/add-edit-artboards/delete-artboards.html), [artboard context menu](https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/use-artboard-context-menu.html)): `artboard.deleteEmpty` deletes every unlocked artboard with no artwork, with its guides, in one undo step, and keeps artboard 1 when every artboard is empty and none is locked; an artboard is empty when no object (hidden, locked and template art included; guides not) has visual bounds that meet or touch it, a group counting by its members and a clip group or clipping layer by its members inside the clip (our reading of "no artwork"; the pages give no finer rule). The Artboard tool's canvas context menu lists it too. Estimate unchanged.
 - **Done (2026-10-25):** the Transform panel menu's Transform Object Only, Transform Pattern Only and Transform Both
@@ -610,20 +612,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-10-21, #394):** General › Constrain Angle turns the arrow keys' axes (guides stay on the page's), holds Shift drags of the Selection, Direct Selection, Free Transform, Slice Selection, Reshape and Measure tools and the Pen's handles to the turned axes, and new rectangles, rounded rectangles, ellipses, grids, point and area type, Shift-drawn polygons and stars and the shape size dialogs are drawn along it with their bounding box turned; 0° and whole turns are exactly as before, quarter turns exact (<https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/rotate-objects-by-specific-angles.html>). Flares and the Pen's new paths are not turned yet. Estimate unchanged. **2026-10-24:** General › Corner Radius is the Rounded Rectangle tool's radius: the tool takes the preference when chosen and when it changes while the tool is active (or lent a selection tool for a drag), and the radius ↑/↓ set while drawing one, or a Tool Options value, becomes the preference, clamped to its 0–1296 pt range (<https://helpx.adobe.com/illustrator/using/drawing-simple-lines-shapes.html>). Estimate unchanged.
 - **Done (2026-10-17):** Background Export shows its progress in a dialog with Cancel and Continue in Background (#2564), on the shared cancel token (#2546); a cancelled export writes no file. Save As, Export for Screens and Export Selection don't show it yet. Estimate unchanged. **2026-11-06:** opening a file that takes longer than 0.4 s shows a progress window too, with a moving bar, Cancel and Continue in Background (part of #5930); Save and Place still show only the status bar's spinner. Estimate unchanged. **2026-11-15:** a save that runs in the background shows in that window too, with a moving bar, Cancel (the file stays as it was and the document stays modified) and Continue in Background (`file.cancelSave`, `file.saveInBackground`); Place still shows only the spinner. Estimate unchanged. **2026-11-19:** placing a file that takes longer than 0.4 s shows a progress window too, with the file name, an indeterminate moving bar and Cancel (Esc; `file.cancelPlace`: the file isn't placed and the document stays unmodified; part of #5930). Estimate unchanged.
 - **Done:** quick Image Trace presets trace at once and leave the panel as it was; the Image Trace button (Control bar, Properties) opens the controls with Threshold and Advanced (Paths, Corners, Noise), as the public documentation describes (<https://helpx.adobe.com/illustrator/using/image-trace-results-optimization.html>). Other context-specific Properties gaps remain.
-- **Done (2026-10-31, #394):** Units › East Asian Type is read, and Q and Ha are units. 1 Q and 1 Ha are each a
-  quarter of a millimetre (0.709 pt), the Japanese typesetting units: the [Illustrator Scripting Guide's
-  Measurement Units table](https://ai-scripting.docsforadobe.dev/scripting/measurementUnits/) gives 0.709 pt per Q
-  (its "0.23 millimeter" is a slip: 0.709 pt is 0.25 mm, [the metric quart](https://en.wikipedia.org/wiki/Metric_typographic_units)),
-  [InDesign's unit notation table](https://helpx.adobe.com/in/indesign/desktop/layout-and-grid-tools/rulers-and-measure-tools/change-ruler-measurement-units.html)
-  lists `q` and `h` as the Q and Ha suffixes a field takes, and Ha is the same length as Q, used for spacing
-  instead of type size ([Toshi Omagari on Q and Ha](https://tosche.net/jp/blog/font-size-in-the-metric-system)). The
-  public pages do not say which fields follow East Asian Type, so no field uses it yet (that waits for a source). It offers Points,
-  Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters, Yards, Feet, Q and Ha (`unitsAsianType`,
-  Points by default); only
-  it lists Q and Ha, not the rulers, Document Setup or
-  the other Units preferences. The model stays in points; any length field reads `13q` or `13h` (`Ha`, `H`) with or
-  without a space. Not done: no field shows in it (it waits for a source). Tests `east_asian_*` and `q_and_ha_*` in
-  `crates/doc` and `crates/engine`. Estimate unchanged.
+- **Units for Japanese typography (#394):** Preferences › Units › Type offers Q for the font size field in Character, Properties,
+  the Control bar and the contextual task bar. A workspace Type override takes precedence when set.
+  East Asian Type sets Leading in Character and Properties and offers Q and Ha. Type sizes and leading are stored
+  in points. Both Q and Ha are a quarter of a millimeter.
+  [Japanese typography guide, pp. 4 and 6](https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf#page=4).
 - **Audited (2026-10-30, #394):** every Preferences dialog option but four is read by shipped code,
   by its field or its key; Highlight Alternate Glyphs (the canvas's render options), Real-time Drawing and Editing
   (tool previews wait for the commit), Show Tool Tips, Anti-aliased Artwork, Use Precise Cursors and Devices ›
@@ -644,7 +637,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** 2 Preferences options stored but not acted on (#394), each waiting on a subsystem of its own:
   Plug-ins & Scratch Disks › Primary and Secondary (documents are kept in memory; nothing pages to
   disk), and Clipboard Handling › Legacy vector clipboard with its Preserve Paths / Preserve Appearance and
-  Overprints choice (Illustrator's own clipboard flavour, which has no public specification). Also Properties
+  Overprints choice (Illustrator's own clipboard flavour, which has no public specification). The Preferences
+  window does not show them, and its Reset Section leaves them as they are; `prefs.set` and `prefs.get` still
+  read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
+  scratch disk choices `Startup` and `None` (a folder path there is an error). Also Properties
   panel per context, and context menus in the panels that have none.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.
@@ -729,10 +725,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   existing view commands, checkmarks and localized labels; top-level View toggles and shortcuts remain.
   Headless menu tests cover the hierarchy, clicks and painted checkmarks. Public reference:
   [snapping and alignment](https://www.adobe.com/learn/illustrator/web/snapping-for-perfect-alignment).
-- **Missing:** the rest of the snapping enhancements (29.8.1): forced snapping to the grid, showing guides while
-  snapping, and limiting snapping to the active artboard or to isolated objects; floating-panel parity is unverified (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
+- **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures
+  when Smart Guides › Alignment Guides is on. The canvas announces changes to the snapped axes. Force Snap to Grid
+  chooses between the nearest gridline and gridlines within two screen pixels.
+- **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
+  (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects, and the reworked Snap to Grid and Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
+  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
   managing artboards from the canvas other than locking and unlocking them from the Artboard tool's right-click
   menu (30.0). The Blend panel's easing (30.7) is partial, see above. The Dimension tool (28.x)
   is done ([dimensions.md](dimensions.md)).
@@ -751,11 +750,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   pen. On Linux under X11 and XWayland and on macOS, the Paintbrush records a pen's tilt, bearing and barrel
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
-  tried with a pen).
-- **Missing:** pen pressure on native Wayland (#491, #764) — winit 0.30 reports none there; tilt, bearing and
-  barrel rotation on native Wayland and the web, and for Pattern and Bristle brushes (6D Art Pen, #372);
-  the eraser end on native Wayland.
-- **Estimate:** 4–10 h, partly waiting on winit 0.31; needs pen hardware to verify.
+  tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
+  as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
+  Native floating panels become reachable after the first pen motion or button event over the main window.
+- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
 
@@ -777,7 +777,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   ([public source](https://helpx.adobe.com/vn_vi/illustrator/how-to/modern-logo-design.html); reflected copies are not
   taken, VectorCraft's own rule);
   with one such object or group selected with the Selection tool, the objects Start Global Edit would take are
-  highlighted on the canvas before it starts (`selecting_one_object_highlights_the_similar_objects_before_global_edit_starts`);
+  highlighted on the canvas before it starts (`selecting_one_object_highlights_the_similar_objects_before_global_edit_starts`),
+  unless Preferences › Selection & Anchor Display › Highlight Similar Objects is off;
   dynamic symbols (#4938): Symbol Options › Symbol Type (Dynamic Symbol / Static Symbol; `type` on
   `symbol.new` / `symbol.options` / `symbol.list`), an instance's own fill, stroke, opacity and blend for an
   object of a dynamic symbol's art (`symbol.instance.setAppearance`, by child-index path), drawn and exported
@@ -1037,8 +1038,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G19 Accessibility
 
-- **Missing:** AccessKit is on by default, so egui widgets reach screen readers, but custom panels, the canvas and its objects aren't described and nothing has been tested with VoiceOver, Narrator or Orca; keyboard-only canvas operation; high
-  contrast. Illustrator's own accessibility is limited, so this is mostly beyond parity.
+- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation and high contrast.
+  Illustrator's own accessibility is limited, so this is mostly beyond parity.
 - **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). Tagged PDF (structure tree, `/MarkInfo`) is still missing (#3643).
 - **Estimate:** 15–25 h.
 

@@ -55,6 +55,10 @@ pub struct Services {
     /// The system clipboard (desktop). Without it (tests, the web before its host sets one) copies
     /// stay inside the app.
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
+    /// Takes a clipboard snapshot whose data can be read on the paste worker.
+    pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
+    /// The clipboard sequence recorded by the last successful write on this host.
+    pub clipboard_written_sequence: Option<fn() -> Option<u32>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
@@ -83,6 +87,8 @@ pub struct Services {
     pub page_inbox: Option<Inbox>,
     /// Web: trigger a browser download instead of writing a path.
     pub download: Option<DownloadFn>,
+    /// Web: saves go to a hosting page that keeps files by name.
+    pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).

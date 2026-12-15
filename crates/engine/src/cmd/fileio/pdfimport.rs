@@ -13,9 +13,10 @@ use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
 use super::{err, source};
+use crate::EngineError;
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
-/// layers) and the DXF ones are ignored by other formats.
+/// layers) and the DXF and SVG options are ignored by other formats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadOptions {
     /// 1-based pages to import, such as `"2-3, 5"`; `None` = every page.
@@ -46,6 +47,8 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// Sizing of SVG art read through the standard SVG parser.
+    pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
     /// layers, hidden objects and the art outside its artboards); else only what its page or PDF
     /// part prints comes in.
@@ -86,6 +89,7 @@ impl Default for LoadOptions {
             hidden_layers: false,
             import_slices: true,
             dxf: Default::default(),
+            svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
             legacy_names: vectorcraft_eps::NameEncoding::default(),
@@ -104,7 +108,7 @@ impl LoadOptions {
     /// is given), `layers` (true | false), `hiddenLayers` (true | false),
     /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
-    /// false) and `dxf` (the DXF import options).
+    /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
         let pages = match p.get("pages").filter(|v| !v.is_null()).or_else(|| p.get("page").filter(|v| !v.is_null())) {
             None => None,
@@ -162,6 +166,12 @@ impl LoadOptions {
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
+        use vectorcraft_svg::ImportSizing;
+        let svg_sizing = match text_param(p, "svgSizing", cmd)?.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("legacy") => ImportSizing::Legacy,
+            Some("standard") => ImportSizing::Standard,
+            Some(_) => return Err(bad(cmd, "svgSizing must be legacy or standard")),
+        };
         let embedded_fonts = match p.get("embeddedFonts").filter(|v| !v.is_null()) {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "embeddedFonts must be true or false"))?,
@@ -179,6 +189,7 @@ impl LoadOptions {
             hidden_layers,
             import_slices,
             dxf,
+            svg_sizing,
             editing_data,
             trust_editing_data,
             embedded_fonts,
@@ -264,18 +275,27 @@ pub(super) fn import(
     editor_document: bool,
 ) -> Result<vectorcraft_pdf::ImportReport> {
     let options = o.import_options(opened, editor_document)?;
-    vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(err)
+    vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
+}
+
+/// An import error as an engine error: a cancelled import is [`EngineError::Cancelled`], so the
+/// callers that fall back to another reading of the file stop instead.
+fn import_error(e: PdfError) -> EngineError {
+    match e {
+        PdfError::Cancelled => EngineError::Cancelled,
+        e => err(e),
+    }
 }
 
 /// Page `page` (0-based) of a PDF as a document of one artboard (its `o.crop` box) and one
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
-    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(err)
+    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
-    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(err)
+    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// The import options of [`page_document`].
@@ -327,7 +347,13 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         return Err(bad(C, format!("linkPages: `{file}` is over {} MB", document::MAX_FILE >> 20)));
     }
     // The file is read once: every page is read from it.
-    let opened = vectorcraft_pdf::open_pdf(bytes, None).map_err(err)?;
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    if super::load::editing_only_attachment(&opened).is_some() {
+        return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
+    }
     let count = opened.page_count();
     let picked = match &o.pages {
         None => (0..count).collect(),
@@ -351,7 +377,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     // Each page as read, with its bleed (top, bottom, left, right). The pages are laid out once
     // the document's bleed is known.
     let mut read_pages = Vec::with_capacity(picked.len());
-    for &index in &picked {
+    for (done, &index) in picked.iter().enumerate() {
+        // Cancel stops between pages, and each page is a step, as when the pages open as art.
+        vectorcraft_pdf::page_step(done, picked.len()).map_err(import_error)?;
         let page = index as u32 + 1;
         let file_once = document::SharedFile { bytes: &shared, hash: &hash, opened: &opened };
         // On its trim box, a page shows its bleed box, the artboard on the trim box inside it, so
@@ -360,10 +388,13 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         let page_box = if bleed.is_some() { vectorcraft_doc::PageBox::Bleed } else { document::page_box(crop) };
         let read = |bounding| document::shared_source(name, file_once, Some(path), page, bounding, page_box, C);
         // A blank page has no art's bounds: it keeps its crop box, as opening it as art does.
-        let (mut s, bounding) = match read(bounding) {
-            Err(e) if bounding && e.to_string().contains("has no art to place") => (read(false)?, false),
-            s => (s?, bounding),
-        };
+        let read_page = vectorcraft_doc::cancel::quiet(|| match read(bounding) {
+            Err(e) if bounding && e.to_string().contains("has no art to place") => read(false).map(|s| (s, false)),
+            s => s.map(|s| (s, bounding)),
+        });
+        // A page read that Cancel cut short fails as cancelled, whatever error the read gave.
+        vectorcraft_doc::cancel::check()?;
+        let (mut s, bounding) = read_page?;
         // A page that is only a placeholder (a `.ai` saved without PDF compatibility) shows the
         // file's editing data, not a page of the file.
         if s.editing_data {
@@ -382,6 +413,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         }
         read_pages.push((page, s, bounding, sides));
     }
+    vectorcraft_pdf::page_step(picked.len(), picked.len()).map_err(import_error)?;
     // Each artboard is the gap from the one before plus the bleed on both sides of it: the
     // document's bleed, which export adds round every artboard, or a page's own bleed box where it
     // reaches farther. Neither page then shows or exports the other's art.

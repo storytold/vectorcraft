@@ -495,6 +495,812 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+/// The paint shown by the fill (or stroke) proxy.
+fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
+    let (fill, line) = crate::panels::current_paints(app);
+    if stroke { line } else { fill }
+}
+
+fn set_cmd(stroke: bool) -> &'static str {
+    if stroke { "paint.setStroke" } else { "paint.setFill" }
+}
+
+/// [`app`] with global swatch "Ink" (a spot color with `spot`).
+fn app_with_ink(spot: bool) -> (VectorcraftApp, egui::Context) {
+    let (mut app, ctx) = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "global": true, "spot": spot})).unwrap();
+    (app, ctx)
+}
+
+/// OK with the color left as it opened keeps a fill's or stroke's global or spot swatch, its tint
+/// and the document's undo history, and the paint still follows its swatch.
+#[test]
+fn unchanged_picker_ok_keeps_the_swatch_link_and_tint() {
+    for (spot, stroke, tint) in [(false, false, 100), (false, true, 40), (true, false, 40), (true, true, 100)] {
+        let (mut app, ctx) = app_with_ink(spot);
+        app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": tint})).unwrap();
+        let (paint, before) = (paint_of(&app, stroke), undo_len(&app));
+        assert!(matches!(&paint, Paint::Solid { swatch: Some(n), .. } if n == "Ink"));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, stroke), paint, "spot {spot} stroke {stroke} tint {tint}");
+        assert_eq!(undo_len(&app), before);
+        assert_eq!(app.ui.color_guide_spot.is_some(), spot, "the Color Guide's base is the spot color's tint");
+        app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
+        assert_ne!(paint_of(&app, stroke).color(), paint.color(), "the paint follows its swatch");
+        if spot {
+            assert_eq!(crate::panels::color_guide::base_color(&app), paint_of(&app, stroke).color().unwrap());
+        }
+    }
+}
+
+/// OK with the color left as it opened keeps an unlinked paint's own color model: gray, and RGB in
+/// a CMYK document.
+#[test]
+fn unchanged_picker_ok_keeps_the_color_model() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        for color in [Color::gray(0.4), Color::rgb(1.0, 0.5, 0.0)] {
+            app.run(set_cmd(stroke), json!({"color": color_json(&color), "keepModel": true})).unwrap();
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color));
+            let before = undo_len(&app);
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "stroke {stroke}");
+            assert_eq!(undo_len(&app), before);
+        }
+    }
+}
+
+/// A color changed and then set back to the one the picker opened with is unchanged: OK rolls the
+/// preview back, and the swatch link of the fill, the stroke or the gradient stop stays.
+#[test]
+fn a_color_set_back_before_ok_keeps_the_swatch_link() {
+    let gradient = json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]}});
+    for (stroke, params) in [(false, json!({"swatch": "Ink"})), (true, json!({"swatch": "Ink"})), (false, gradient)] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run(set_cmd(stroke), params).unwrap();
+        let (paint, before) = (paint_of(&app, stroke), undo_len(&app));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        set_hex(&mut app, &ctx, "#ff0000");
+        assert_ne!(paint_of(&app, stroke), paint, "the preview shows the new color");
+        set_hex(&mut app, &ctx, "#0066cc");
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, stroke), paint);
+        assert_eq!(undo_len(&app), before);
+        assert!(!app.session.in_interaction());
+    }
+}
+
+/// CMYK inks picked over an RGB fill are a change, also when they show the fill's own color.
+#[test]
+fn ok_writes_inks_that_show_the_color_it_opened_with() {
+    let (mut app, ctx) = app();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let (id, start) = (id(&app), app.color_dialogs.pickers.last().unwrap().start);
+    let inks = PickedColor::cmyk(start, [0.0, 0.0, 0.0, 100.0]);
+    app.dialogs().unwrap().with(|h| h.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(inks));
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false).color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}
+
+/// With several objects of different fills, OK on the color shown gives them all that paint, its
+/// swatch and tint included.
+#[test]
+fn unchanged_picker_ok_gives_a_mixed_selection_the_whole_paint() {
+    let (mut app, ctx) = app_with_ink(true);
+    let a = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let paint = paint_of(&app, false);
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let b = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(paint_of(&app, false), paint, "the proxy shows the first object's fill");
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    ok(&mut app, &ctx);
+    let doc = &app.session.doc().unwrap().doc;
+    for id in [a, b] {
+        assert_eq!(doc.node(id).unwrap().appearance.paint_at(None, true), Some(&paint));
+    }
+}
+
+/// Objects of one color that differ in their swatch link or tint take the whole paint too.
+#[test]
+fn unchanged_picker_ok_links_an_object_of_the_same_color_to_the_swatch() {
+    let (mut app, ctx) = app_with_ink(false);
+    let a = app.session.doc().unwrap().selection.objects[0];
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let b = app.session.doc().unwrap().selection.objects[0];
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    for stroke in [false, true] {
+        app.run(set_cmd(stroke), json!({"ids": [a.0], "swatch": "Ink"})).unwrap();
+        app.run(set_cmd(stroke), json!({"ids": [b.0], "color": "#0066cc"})).unwrap();
+        let paint = paint_of(&app, stroke);
+        assert!(matches!(&paint, Paint::Solid { swatch: Some(n), .. } if n == "Ink"));
+        let before = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        for id in [a, b] {
+            assert_eq!(app.session.doc().unwrap().doc.node(id).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+        }
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(undo_len(&app), before + 1, "both objects have the paint now");
+    }
+}
+
+/// An empty group can put the defaults behind the proxy while later objects remain paint targets.
+/// Both paint kinds assign a differing complete paint and skip an edit once every target matches.
+/// Uses two fresh documents and dialog confirmation passes to check assignment and undo history.
+#[test]
+fn unchanged_picker_ok_compares_targets_with_the_shown_default() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app_with_ink(true);
+        let rect = app.session.doc().unwrap().selection.objects[0];
+        app.run(set_cmd(stroke), json!({"color": "#ff0000"})).unwrap();
+        let group = app
+            .session
+            .edit("Empty group", |doc, _| {
+                let id = doc.alloc_id();
+                doc.insert(doc.default_layer(), 0, vectorcraft_doc::Node::group(id, vec![]))?;
+                Ok(id)
+            })
+            .unwrap();
+        app.run("select.set", json!({"ids": [group.0, rect.0]})).unwrap();
+        app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40, "defaultsOnly": true})).unwrap();
+        let paint = paint_of(&app, stroke);
+        assert_eq!(app.session.proxy_source_id(stroke), None);
+        assert!(!app.session.proxy_shows_all(stroke));
+        let before = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+        assert_eq!(undo_len(&app), before + 1);
+        assert!(app.session.proxy_shows_all(stroke));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(undo_len(&app), before + 1, "matching targets add no undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_ne!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+    }
+}
+
+/// Each target resolves the active row independently. Missing and wrong-kind rows paint all
+/// characters; an existing aligned row leaves differing characters alone. Both paint kinds also
+/// keep matching rows and runs without an undo step. Uses eight documents and two confirmations each.
+#[test]
+fn unchanged_picker_ok_resolves_each_text_appearance_row() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, NodeId, NodeKind, StrokeLayer};
+    for stroke in [false, true] {
+        for row in ["missing", "wrong kind", "aligned", "matching runs"] {
+            let (mut app, ctx) = app_with_ink(true);
+            let rect = app.session.doc().unwrap().selection.objects[0];
+            let text = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap());
+            app.run("select.set", json!({"ids": [rect.0]})).unwrap();
+            app.run(if stroke { "appearance.addStroke" } else { "appearance.addFill" }, json!({})).unwrap();
+            let index =
+                app.session.doc().unwrap().doc.node(rect).unwrap().appearance.items.iter().rposition(|item| item.is_fill() != stroke).unwrap();
+            app.run("appearance.setActiveItem", json!({"index": index})).unwrap();
+            app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+            let paint = paint_of(&app, stroke);
+            let stack = app.session.doc().unwrap().doc.node(rect).unwrap().appearance.clone();
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let n = doc.node_mut(text).unwrap();
+            if row == "aligned" {
+                n.appearance = stack;
+                // An extra row shifts the matching row away from its index in the rectangle.
+                n.appearance.items.insert(
+                    0,
+                    if stroke {
+                        AppearanceItem::Fill(FillLayer::new(Paint::None))
+                    } else {
+                        AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))
+                    },
+                );
+            } else {
+                n.appearance.items.clear();
+                if row == "wrong kind" {
+                    n.appearance.items.resize(
+                        index + 1,
+                        if stroke {
+                            AppearanceItem::Fill(FillLayer::new(Paint::None))
+                        } else {
+                            AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))
+                        },
+                    );
+                }
+            }
+            let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+            let mut second = t.runs[0].clone();
+            t.runs[0].text = "A".into();
+            second.text = "B".into();
+            *if stroke { &mut t.runs[0].style.stroke } else { &mut t.runs[0].style.fill } = paint.clone();
+            *if stroke { &mut second.style.stroke } else { &mut second.style.fill } =
+                if row == "matching runs" { paint.clone() } else { Paint::solid(Color::BLACK) };
+            t.runs.push(second);
+            let original = t.runs.clone();
+            app.run("select.set", json!({"ids": [rect.0, text.0]})).unwrap();
+            app.run("appearance.setActiveItem", json!({"index": index})).unwrap();
+            let changes = row == "missing" || row == "wrong kind";
+            assert_eq!(app.session.proxy_shows_all(stroke), !changes, "{row}, stroke={stroke}");
+            let before = undo_len(&app);
+            for _ in 0..2 {
+                app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                frame(&mut app, &ctx);
+                ok(&mut app, &ctx);
+                let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected type") };
+                assert_eq!(t.runs.len(), original.len());
+                if changes {
+                    assert!(t.runs.iter().all(|r| (if stroke { &r.style.stroke } else { &r.style.fill }) == &paint));
+                } else {
+                    assert_eq!(t.runs, original, "row edits leave character paints alone");
+                }
+                assert_eq!(undo_len(&app), before + usize::from(changes));
+                assert!(app.session.proxy_shows_all(stroke));
+            }
+            if changes {
+                app.run("edit.undo", json!({})).unwrap();
+                let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected type") };
+                assert_eq!(t.runs, original);
+            }
+        }
+    }
+}
+
+/// Synthetic two-run type in a dynamic symbol. The runs look alike but may differ in link or tint.
+fn symbol_type_picker(stroke: bool, second_tint: Option<f32>) -> (VectorcraftApp, egui::Context, vectorcraft_doc::NodeId) {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    let (mut app, ctx) = app();
+    let text = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap());
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ffffff", "spot": true})).unwrap();
+    app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(text).unwrap().kind else { panic!("expected type") };
+    let mut second = t.runs[0].clone();
+    t.runs[0].text = "A".into();
+    second.text = "B".into();
+    let paint = if stroke { &mut second.style.stroke } else { &mut second.style.fill };
+    *paint = second_tint.map_or_else(|| Paint::solid(Color::WHITE), |tint| Paint::Solid { color: Color::WHITE, swatch: Some("Ink".into()), tint });
+    t.runs.push(second);
+    let instance = NodeId(app.run("symbol.new", json!({"name": "Type", "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+    app.run("symbol.instance.selectPart", json!({"id": instance.0, "path": []})).unwrap();
+    (app, ctx, instance)
+}
+
+/// Unchanged OK assigns the complete first paint to every symbol text run, but matching runs add no edit.
+/// Uses six fresh documents and dialog confirmation passes to cover both paint kinds and link/tint differences.
+#[test]
+fn unchanged_picker_ok_compares_all_symbol_text_runs() {
+    use vectorcraft_doc::{NodeKind, symbol_overrides};
+    for stroke in [false, true] {
+        for second_tint in [None, Some(0.8), Some(0.4)] {
+            let (mut app, ctx, instance) = symbol_type_picker(stroke, second_tint);
+            let paint = paint_of(&app, stroke);
+            let matches = second_tint == Some(0.4);
+            assert_eq!(app.session.proxy_shows_all(stroke), matches);
+            let art = app.session.doc().unwrap().doc.symbols[0].art.clone();
+            let NodeKind::Text(original) = &art.kind else { panic!("expected symbol type") };
+            let before = undo_len(&app);
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            let doc = &app.session.doc().unwrap().doc;
+            let resolved = symbol_overrides::dynamic_art(&art, doc.node(instance).unwrap());
+            let NodeKind::Text(t) = &resolved.kind else { panic!("expected resolved type") };
+            assert_eq!(t.runs.len(), original.runs.len(), "all original text runs survive");
+            assert!(t.runs.iter().all(|r| (if stroke { &r.style.stroke } else { &r.style.fill }) == &paint));
+            assert_eq!(doc.symbols[0].art, art, "the definition keeps its original runs");
+            assert_eq!(undo_len(&app), before + usize::from(!matches));
+            assert!(app.session.proxy_shows_all(stroke), "existing overrides count");
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            assert_eq!(undo_len(&app), before + usize::from(!matches), "matching resolved runs add no undo step");
+            if !matches {
+                app.run("edit.undo", json!({})).unwrap();
+                assert!(!app.session.proxy_shows_all(stroke), "Undo restores the differing runs");
+            }
+        }
+    }
+}
+
+/// A stale symbol part cannot establish that all paints match or silently accept an unchanged OK.
+/// Checks both paint kinds through dialog confirmation so a command error cannot update history or the guide.
+#[test]
+fn unchanged_picker_ok_refuses_a_missing_symbol_part() {
+    for stroke in [false, true] {
+        let (mut app, ctx, _) = symbol_type_picker(stroke, None);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        let selection = &mut app.session.doc_mut().unwrap().selection;
+        selection.symbol_part.as_mut().unwrap().instance = vectorcraft_doc::NodeId(u64::MAX);
+        assert!(!app.session.proxy_shows_all(stroke));
+        let doc = app.session.doc().unwrap().doc.clone();
+        let before = undo_len(&app);
+        let base = app.ui.color_guide_base;
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc, doc);
+        assert_eq!(undo_len(&app), before);
+        assert_eq!(app.ui.color_guide_base, base);
+        assert!(app.ui.status.contains("no such object"), "{}", app.ui.status);
+    }
+}
+
+/// When the swatch is edited while the picker is open, OK with the color unchanged keeps the fill
+/// in the swatch's new color, which becomes the Color Guide's base.
+#[test]
+fn unchanged_picker_ok_follows_a_swatch_edited_meanwhile() {
+    let (mut app, ctx) = app_with_ink(false);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let opened = paint_of(&app, false);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
+    let (edited, before) = (paint_of(&app, false), undo_len(&app));
+    assert_ne!(edited, opened);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), edited);
+    assert_eq!(undo_len(&app), before);
+    assert_eq!(app.ui.color_guide_base, edited.color());
+}
+
+/// Renames keep the opening color for comparison while OK resolves the current linked paint.
+/// Twelve fresh documents exercise both paint kinds and swatch kinds through three command routes.
+#[test]
+fn unchanged_picker_ok_follows_committed_swatch_renames() {
+    for stroke in [false, true] {
+        for spot in [false, true] {
+            for route in ["command", "batch", "session"] {
+                let (mut app, ctx) = app_with_ink(spot);
+                app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+                app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                frame(&mut app, &ctx);
+                let start = app.color_dialogs.pickers.last().unwrap().start;
+                let params = json!({"name": "Ink", "newName": "Renamed", "color": "#cc2200"});
+                match route {
+                    "batch" => {
+                        app.run(
+                            "command.batch",
+                            json!({"commands": [
+                                {"command": "swatch.edit", "params": params},
+                                {"command": "swatch.edit", "params": {"name": "Renamed", "newName": "Final"}}
+                            ]}),
+                        )
+                        .unwrap();
+                    }
+                    "session" => {
+                        app.session.execute("swatch.edit", &params).unwrap();
+                        frame(&mut app, &ctx);
+                    }
+                    _ => {
+                        app.run("swatch.edit", params).unwrap();
+                    }
+                }
+                let expected = paint_of(&app, stroke);
+                let before = undo_len(&app);
+                assert_ne!(expected.color().map(|c| srgba(&c)), Some(start));
+                assert_eq!(app.color_dialogs.pickers.last().unwrap().start, start);
+                ok(&mut app, &ctx);
+                assert_eq!(paint_of(&app, stroke), expected, "{route}, stroke {stroke}, spot {spot}");
+                assert_eq!(app.ui.color_guide_base, expected.color());
+                assert_eq!(undo_len(&app), before);
+            }
+        }
+    }
+}
+
+/// Unrelated and rolled-back renames must not redirect the remembered link.
+/// Three fresh picker confirmations cover name isolation, document isolation and batch rollback.
+#[test]
+fn unchanged_picker_ok_ignores_unrelated_and_failed_swatch_renames() {
+    for scenario in ["other swatch", "other document", "failed batch"] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let expected = paint_of(&app, false);
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        match scenario {
+            "other document" => {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("swatch.new", json!({"name": "Ink", "color": "#112233", "global": true})).unwrap();
+                app.run("swatch.edit", json!({"name": "Ink", "newName": "Renamed"})).unwrap();
+                app.run("document.activate", json!({"index": 0})).unwrap();
+            }
+            "failed batch" => {
+                assert!(
+                    app.run(
+                        "command.batch",
+                        json!({"commands": [
+                            {"command": "swatch.edit", "params": {"name": "Ink", "newName": "Renamed"}},
+                            {"command": "swatch.edit", "params": {"name": "Missing", "newName": "Never"}}
+                        ]})
+                    )
+                    .is_err()
+                );
+            }
+            _ => {
+                app.run("swatch.new", json!({"name": "Other", "color": "#112233", "global": true})).unwrap();
+                app.run("swatch.edit", json!({"name": "Other", "newName": "Renamed"})).unwrap();
+            }
+        }
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), expected, "{scenario}");
+        assert_eq!(app.ui.color_guide_base, expected.color());
+        assert_eq!(undo_len(&app), before);
+    }
+}
+
+/// History restores the swatch's former name without detaching an unchanged picker.
+/// Five fresh confirmations cover Undo, Redo, a partial chain, a batch and direct session edits.
+#[test]
+fn unchanged_picker_ok_follows_swatch_rename_history() {
+    for route in ["undo", "redo", "chain", "batch", "session"] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let opened = paint_of(&app, false);
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        let rename = json!({"name": "Ink", "newName": "Renamed", "color": "#cc2200"});
+        if route == "batch" {
+            app.run(
+                "command.batch",
+                json!({"commands": [
+                    {"command": "swatch.edit", "params": rename},
+                    {"command": "edit.undo", "params": {}}
+                ]}),
+            )
+            .unwrap();
+        } else {
+            app.run("swatch.edit", rename).unwrap();
+            if route == "chain" {
+                app.run("swatch.edit", json!({"name": "Renamed", "newName": "Final"})).unwrap();
+            }
+            if route == "session" {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+            } else {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            if route == "redo" {
+                app.run("edit.redo", json!({})).unwrap();
+            }
+        }
+        let current = paint_of(&app, false);
+        // Here Undo cancels the batch's pending rename and removes the earlier paint assignment.
+        // OK must reapply the whole opening paint to the now-differing target.
+        let expected = if route == "batch" {
+            assert_ne!(current, opened);
+            opened
+        } else {
+            current.clone()
+        };
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), expected, "{route}");
+        assert_eq!(app.ui.color_guide_base, expected.color());
+        assert_eq!(undo_len(&app), before + usize::from(current != expected));
+    }
+}
+
+/// Deletion is not an Undo: reusing an earlier name must not reconnect the captured paint.
+#[test]
+fn unchanged_picker_ok_does_not_relink_a_deleted_renamed_swatch() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let opened = paint_of(&app, false).color();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("swatch.edit", json!({"name": "Ink", "newName": "Renamed"})).unwrap();
+    app.run("swatch.delete", json!({"name": "Renamed"})).unwrap();
+    // Restoring unrelated art cannot find a former swatch name or reconnect the paint.
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(matches!(paint_of(&app, false), Paint::Solid { swatch: None, .. }));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false).color(), opened);
+    assert!(matches!(paint_of(&app, false), Paint::Solid { swatch: None, .. }));
+    assert!(app.ui.color_guide_spot.is_none());
+}
+
+/// Undo and Redo of a replacement swatch cannot restore the deleted swatch's identity.
+/// Both paint kinds and both the last and an intermediate name exercise unchanged confirmation.
+#[test]
+fn unchanged_picker_ok_does_not_relink_a_redone_replacement_swatch() {
+    for (stroke, grouped) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (reused, replacement) in [("Middle", "#cc2200"), ("Final", "#cc2200"), ("Final", "#0066cc")] {
+            let (mut app, ctx) = app_with_ink(true);
+            if grouped {
+                app.run("swatch.newGroup", json!({"name": "Palette", "swatches": ["Ink"]})).unwrap();
+            }
+            app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+            let color = paint_of(&app, stroke).color();
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            app.run("swatch.edit", json!({"name": "Ink", "newName": "Middle"})).unwrap();
+            app.run("swatch.edit", json!({"name": "Middle", "newName": "Final"})).unwrap();
+            app.run("swatch.delete", json!({"name": "Final"})).unwrap();
+            app.run("swatch.new", json!({"name": reused, "color": replacement, "spot": true})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("edit.redo", json!({})).unwrap();
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke).color(), color, "{reused}, stroke {stroke}");
+            assert!(matches!(paint_of(&app, stroke), Paint::Solid { swatch: None, .. }));
+            assert_eq!(app.ui.color_guide_base, color);
+            assert!(app.ui.color_guide_spot.is_none());
+        }
+    }
+}
+
+/// Each confirmation checks that a batch's intermediate removal survives name reuse, including
+/// group deletion and merging. Undo restores the original; Redo restores only the replacement.
+#[test]
+fn unchanged_picker_ok_tracks_swatch_removal_inside_batches() {
+    check_swatch_removal_inside_batches(&["delete", "group", "merge", "unrenamed", "identical"]);
+}
+
+/// Both truncating a group and explicitly removing its swatch must end the captured identity.
+#[test]
+fn unchanged_picker_ok_tracks_edit_group_removal_inside_batches() {
+    check_swatch_removal_inside_batches(&["editGroup empty", "editGroup null"]);
+}
+
+/// Recolor's group rewrite must deliver the same removal events as direct group edits.
+#[test]
+fn unchanged_picker_ok_tracks_recolor_group_removal_inside_batches() {
+    check_swatch_removal_inside_batches(&["recolor empty", "recolor null"]);
+}
+
+fn check_swatch_removal_inside_batches(removals: &[&str]) {
+    for stroke in [false, true] {
+        for &removal in removals {
+            for route in ["app", "session"] {
+                for history in ["current", "undo", "redo", "failed"] {
+                    let (mut app, ctx) = app_with_ink(true);
+                    if matches!(removal, "group" | "editGroup empty" | "editGroup null" | "recolor empty" | "recolor null") {
+                        app.run("swatch.newGroup", json!({"name": "Palette", "swatches": ["Ink"]})).unwrap();
+                    }
+                    app.run("swatch.new", json!({"name": "Other", "color": "#00cc66", "spot": true})).unwrap();
+                    app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+                    let opened = paint_of(&app, stroke);
+                    app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                    frame(&mut app, &ctx);
+                    let name = if removal == "unrenamed" { "Ink" } else { "Renamed" };
+                    let replacement = if removal == "identical" { "#0066cc" } else { "#cc2200" };
+                    let remove = match removal {
+                        "group" => json!({"command": "swatch.delete", "params": {"name": "Palette"}}),
+                        "merge" => json!({"command": "swatch.merge", "params": {"names": ["Other", "Renamed"]}}),
+                        "editGroup empty" => json!({"command": "swatch.editGroup", "params": {"group": "Palette", "colors": []}}),
+                        "editGroup null" => json!({"command": "swatch.editGroup", "params": {"group": "Palette", "colors": [null]}}),
+                        "recolor empty" => json!({"command": "recolor.apply", "params": {"map": [], "group": "Palette", "groupColors": []}}),
+                        "recolor null" => json!({"command": "recolor.apply", "params": {"map": [], "group": "Palette", "groupColors": [null]}}),
+                        _ => json!({"command": "swatch.delete", "params": {"name": name}}),
+                    };
+                    let mut steps = vec![];
+                    if removal != "unrenamed" {
+                        steps.push(json!({"command": "swatch.edit", "params": {"name": "Ink", "newName": name}}));
+                    }
+                    steps.extend([remove, json!({"command": "swatch.new", "params": {"name": name, "color": replacement, "spot": true}})]);
+                    if history == "redo" {
+                        // A rename of the replacement must not make it the captured swatch either.
+                        steps.push(json!({"command": "swatch.edit", "params": {"name": name, "newName": "Replacement"}}));
+                    }
+                    if history == "failed" {
+                        steps.push(json!({"command": "swatch.edit", "params": {"name": "Missing", "newName": "Nope"}}));
+                    }
+                    let params = json!({"commands": steps});
+                    let result = if route == "app" {
+                        app.run("command.batch", params)
+                    } else {
+                        app.session.execute("command.batch", &params).map_err(|e| e.to_string())
+                    };
+                    assert_eq!(result.is_err(), history == "failed");
+                    if history == "undo" || history == "redo" {
+                        app.run("edit.undo", json!({})).unwrap();
+                    }
+                    if history == "redo" {
+                        app.run("edit.redo", json!({})).unwrap();
+                    }
+                    ok(&mut app, &ctx);
+                    let expected = if history == "undo" || history == "failed" { opened } else { Paint::solid(opened.color().unwrap()) };
+                    assert_eq!(paint_of(&app, stroke), expected, "{removal}, {route}, {history}, stroke {stroke}");
+                    assert_eq!(app.ui.color_guide_base, expected.color());
+                    assert_eq!(app.ui.color_guide_spot.is_some(), history == "undo" || history == "failed");
+                }
+            }
+        }
+    }
+}
+
+/// A real Undo between session commands restores identity before a later rename is delivered.
+#[test]
+fn unchanged_picker_ok_follows_a_restored_swatch_before_the_next_frame() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    app.session.execute("swatch.delete", &json!({"name": "Middle"})).unwrap();
+    app.session.execute("swatch.new", &json!({"name": "Middle", "color": "#cc2200", "spot": true})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Restored", "color": "#00cc66"})).unwrap();
+    let expected = paint_of(&app, false);
+    let before = undo_len(&app);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), expected);
+    assert_eq!(app.ui.color_guide_base, expected.color());
+    assert_eq!(undo_len(&app), before);
+}
+
+/// Undo, Redo and canceled groups restore a link before an unrelated edit changes collection identity.
+#[test]
+fn unchanged_picker_ok_tracks_history_before_unrelated_swatch_edits() {
+    for stroke in [false, true] {
+        for restore in ["undo rename", "redo rename", "undo deletion", "cancel group", "cancel scope"] {
+            for unrelated in ["new", "edit", "group"] {
+                let (mut app, ctx) = app_with_ink(true);
+                app.run("swatch.new", json!({"name": "Other", "color": "#cc2200"})).unwrap();
+                app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+                app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                frame(&mut app, &ctx);
+                if matches!(restore, "cancel group" | "cancel scope") {
+                    app.session.begin_undo_group();
+                }
+                let scope = (restore == "cancel scope").then(|| app.session.begin_undo_scope().unwrap());
+                app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Temporary"})).unwrap();
+                match restore {
+                    "cancel group" => app.session.end_undo_group(true),
+                    "cancel scope" => app.session.end_undo_scope(scope.unwrap(), true),
+                    "undo deletion" => {
+                        app.session.execute("swatch.delete", &json!({"name": "Temporary"})).unwrap();
+                        app.session.execute("edit.undo", &json!({})).unwrap();
+                    }
+                    _ => {
+                        app.session.execute("edit.undo", &json!({})).unwrap();
+                        if restore == "redo rename" {
+                            app.session.execute("edit.redo", &json!({})).unwrap();
+                        }
+                    }
+                }
+                let expected = paint_of(&app, stroke);
+                assert!(matches!(&expected, Paint::Solid { swatch: Some(_), .. }));
+                let (command, params) = match unrelated {
+                    "new" => ("swatch.new", json!({"name": "Unrelated", "color": "#00cc66"})),
+                    "edit" => ("swatch.edit", json!({"name": "Other", "color": "#00cc66"})),
+                    _ => ("swatch.newGroup", json!({"name": "Unrelated", "swatches": ["Other"]})),
+                };
+                app.session.execute(command, &params).unwrap();
+                let before = undo_len(&app);
+                ok(&mut app, &ctx);
+                assert_eq!(paint_of(&app, stroke), expected, "{restore}, {unrelated}, stroke {stroke}");
+                assert_eq!(app.ui.color_guide_base, expected.color());
+                assert!(app.ui.color_guide_spot.is_some());
+                assert_eq!(undo_len(&app), before);
+            }
+        }
+    }
+}
+
+/// Removal events queued before opening belong to older dialogs, not a picker on the replacement.
+#[test]
+fn unchanged_picker_ok_keeps_a_replacement_link_when_opened_after_session_edits() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.session.execute("swatch.delete", &json!({"name": "Ink"})).unwrap();
+    app.session.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+    app.session.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let expected = paint_of(&app, false);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let before = undo_len(&app);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), expected);
+    assert_eq!(app.ui.color_guide_base, expected.color());
+    assert!(app.ui.color_guide_spot.is_some());
+    assert_eq!(undo_len(&app), before);
+}
+
+/// A real history restore reattaches the original, including after a replacement used its name.
+#[test]
+fn unchanged_picker_ok_restores_the_original_after_undoing_name_reuse() {
+    for (reuse, grouped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, ctx) = app_with_ink(true);
+        if grouped {
+            app.run("swatch.newGroup", json!({"name": "Palette", "swatches": ["Ink"]})).unwrap();
+        }
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        app.run("swatch.edit", json!({"name": "Ink", "newName": "Middle"})).unwrap();
+        app.run("swatch.edit", json!({"name": "Middle", "newName": "Final"})).unwrap();
+        let original = paint_of(&app, false);
+        app.run("swatch.delete", json!({"name": "Final"})).unwrap();
+        if reuse {
+            app.run("swatch.new", json!({"name": "Middle", "color": "#cc2200", "spot": true})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("edit.redo", json!({})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        // Cross both rename directions while the original exists again.
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.redo", json!({})).unwrap();
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), original);
+        assert_eq!(app.ui.color_guide_base, original.color());
+        assert_eq!(undo_len(&app), before);
+    }
+}
+
+/// Rename operation states remain identifiable when several session edits run before a frame.
+#[test]
+fn unchanged_picker_ok_follows_unpumped_rename_history() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    app.session.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    let expected = paint_of(&app, false);
+    let before = undo_len(&app);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), expected);
+    assert_eq!(app.ui.color_guide_base, expected.color());
+    assert_eq!(undo_len(&app), before);
+}
+
+/// A paint already unlinked by deletion remains completely unchanged when its picker opens later.
+#[test]
+fn unchanged_picker_ok_keeps_a_paint_unlinked_before_opening() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    app.run("swatch.delete", json!({"name": "Ink"})).unwrap();
+    let expected = paint_of(&app, false);
+    let before = undo_len(&app);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), expected);
+    assert_eq!(undo_len(&app), before);
+    assert_eq!(app.ui.color_guide_base, expected.color());
+}
+
+/// A deleted swatch cannot be reapplied by an unchanged OK; its visible color becomes an unlinked base.
+/// Uses a fresh document and dialog confirmation to delete the swatch between opening and OK.
+#[test]
+fn unchanged_picker_ok_keeps_the_color_after_its_swatch_is_deleted() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let color = paint_of(&app, false).color();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("swatch.delete", json!({"name": "Ink"})).unwrap();
+    ok(&mut app, &ctx);
+    let paint = paint_of(&app, false);
+    assert_eq!(paint.color(), color);
+    assert!(matches!(paint, Paint::Solid { swatch: None, .. }));
+    assert_eq!(app.ui.color_guide_base, color);
+    assert!(app.ui.color_guide_spot.is_none());
+    assert!(app.color_dialogs.pickers.is_empty(), "the missing swatch does not leave a failed confirmation open");
+}
+
 #[test]
 fn unchanged_gradient_picker_ok_leaves_gradient_unchanged() {
     let (mut app, ctx) = app();
@@ -532,6 +1338,128 @@ fn freeform_gradient_picker_edits_selected_point() {
     let sel = app.session.selected_freeform_point().unwrap();
     assert_eq!(pts.points[sel].color.to_hex(), "#abcdef");
     assert_eq!(undo_len(&app), before + 1);
+}
+
+/// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
+/// takes the color.
+fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
+    app.run("paint.toggleActive", json!({"fill": !stroke})).unwrap();
+    let before = undo_len(app);
+    app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+    frame(app, ctx);
+    assert_eq!(app.color_dialogs.pickers.last().unwrap().start, srgba(&Color::WHITE), "opens on the first stop");
+    set_hex(app, ctx, "#123456");
+    ok(app, ctx);
+    assert_eq!(gradient_stop_hexes(app, stroke), vec!["#123456", "#000000"], "the default's first stop takes the color");
+    assert_eq!(undo_len(app), before, "a default is not a document edit");
+}
+
+/// With nothing selected, the picker recolors a freeform gradient that is the default for new art, and the next object is
+/// drawn with the color.
+#[test]
+fn freeform_default_takes_the_picked_color() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        app.run(cmd, json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+        recolor_freeform_default(&mut app, &ctx, stroke);
+
+        app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+        let st = app.session.doc().unwrap();
+        let drawn = st.doc.node(st.selection.objects[0]).unwrap().appearance.paint_at(None, !stroke).cloned();
+        let Some(Paint::Gradient(g)) = drawn else { panic!("expected a gradient, got {drawn:?}") };
+        assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform);
+        let hexes: Vec<_> = crate::panels::gradient::shown_points(&g).points.iter().map(|p| p.color.to_hex()).collect();
+        assert!(hexes.contains(&"#123456".to_string()) && !hexes.contains(&"#ffffff".to_string()), "drawn with {hexes:?}");
+    }
+}
+
+/// A targeted layer without art leaves the default for new art behind the proxy, and the picker recolors it.
+#[test]
+fn freeform_default_behind_an_empty_layer_takes_the_picked_color() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    let layer = app.session.doc().unwrap().active_layer.unwrap();
+    app.run("layer.target", json!({"id": layer.0})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.subjects(), [layer], "the empty layer is targeted");
+    recolor_freeform_default(&mut app, &ctx, false);
+}
+
+#[test]
+fn freeform_default_behind_an_empty_group_leaves_the_selected_rectangle_unchanged() {
+    let (mut app, ctx) = app();
+    let rect = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+    let group = app
+        .session
+        .edit("Empty group", |doc, _| {
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, vectorcraft_doc::Node::group(id, vec![]))?;
+            Ok(id)
+        })
+        .unwrap();
+    app.run("select.set", json!({"ids": [group.0, rect.0]})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}, "defaultsOnly": true})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, [group, rect]);
+    assert_eq!(app.session.proxy_source_id(false), None);
+    let before = st.doc.node(rect).unwrap().appearance.clone();
+    let steps = undo_len(&app);
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { owner: None, index: 0, .. }));
+    set_hex(&mut app, &ctx, "#123456");
+    assert!(!app.session.in_interaction());
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#ffffff", "#000000"]);
+    ok(&mut app, &ctx);
+
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#123456", "#000000"]);
+    assert_eq!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance, before);
+    assert_eq!(undo_len(&app), steps);
+}
+
+/// A picker opened on a gradient default closes without a change when a selection puts art behind the proxy.
+#[test]
+fn a_gradient_default_picker_leaves_art_selected_later_unchanged() {
+    for kind in ["linear", "freeform"] {
+        let (mut app, ctx) = app();
+        let id = app.session.doc().unwrap().selection.objects[0];
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": kind}})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let before = app.session.doc().unwrap().doc.node(id).unwrap().appearance.clone();
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#ff0000");
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc.node(id).unwrap().appearance, before, "{kind}: the art is as it was");
+        assert_eq!(undo_len(&app), steps, "{kind}");
+        assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
+    }
+}
+
+/// The picker for the proxy behind opens on its gradient's first stop, whichever stop of the active proxy's is selected.
+#[test]
+fn the_active_proxys_selected_stop_is_not_the_other_proxys() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        app.run(cmd, json!({"gradient": {"kind": "freeform"}})).unwrap();
+    }
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": true})).unwrap();
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { stroke: true, index: 0, .. }));
 }
 
 #[test]
@@ -675,7 +1603,7 @@ fn the_canvas_stays_open_under_the_picker() {
         step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
     }
     assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
-    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
+    // The dialog owns clicks on the canvas, so they do not clear the selection.
     let selected = app.session.doc().unwrap().selection.clone();
     let press =
         |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
@@ -683,6 +1611,107 @@ fn the_canvas_stays_open_under_the_picker() {
     step(&mut app, &ctx, vec![press(false)]);
     step(&mut app, &ctx, vec![]);
     assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+}
+
+#[test]
+fn the_color_picker_samples_exposed_artboard_paper_without_screen_capture() {
+    let (mut app, ctx) = app();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#336699"})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 1200, "center": [100, 100]})).unwrap();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let before = fill_hex(&app);
+    assert_ne!(before, "#336699");
+    let selected = app.session.doc().unwrap().selection.clone();
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.rect.left_bottom() + egui::vec2(30.0, -40.0);
+    let on_art = at + egui::vec2(72.0, 0.0);
+    let point = canvas.to_doc(on_art);
+    app.run("shape.rectangle", json!({"x": point.x - 2.0, "y": point.y - 2.0, "width": 4, "height": 4})).unwrap();
+    app.run("paint.setFill", json!({"color": "#bf5544"})).unwrap();
+    let ids: Vec<_> = selected.objects.iter().map(|id| id.0).collect();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let point = canvas.to_doc(at);
+    assert!(app.session.doc().unwrap().doc.artboards[0].rect.contains(point) && point.y > 60.0, "on blank paper: {point:?}");
+    let click = |app: &mut VectorcraftApp, pos| {
+        let press =
+            |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        step(app, vec![egui::Event::PointerMoved(pos)]);
+        step(app, vec![press(true)]);
+        step(app, vec![press(false)]);
+        step(app, vec![]);
+    };
+    click(&mut app, at);
+    assert_eq!(fill_hex(&app), "#336699", "the selected fill previews the sampled paper");
+    click(&mut app, on_art);
+    assert_eq!(fill_hex(&app), "#bf5544", "art takes precedence over the paper under it");
+    assert_eq!(app.session.doc().unwrap().selection, selected);
+    cancel(&mut app, &ctx);
+    assert_eq!(fill_hex(&app), before);
+}
+
+fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+}
+
+fn click_canvas(app: &mut VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) {
+    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    canvas_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+    canvas_frame(app, ctx, vec![press(true)]);
+    canvas_frame(app, ctx, vec![press(false)]);
+    canvas_frame(app, ctx, vec![]);
+}
+
+#[test]
+fn the_color_picker_samples_screen_checker_cells_with_pixel_preview() {
+    for (angle, colors) in [(0, ["#884422", "#cceeff"]), (90, ["#cceeff", "#884422"])] {
+        let (mut app, ctx) = app();
+        app.run(
+            "prefs.set",
+            json!({"values": {
+                "canvasColor": "darkGray",
+                "displayPrintSize": false,
+                "transparencyGridOverride": true, "transparencyGridSize": "medium",
+                "transparencyGridColor1": "#cceeff", "transparencyGridColor2": "#884422"
+            }}),
+        )
+        .unwrap();
+        app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+        app.run("view.pixelPreview", json!({})).unwrap();
+        app.run("view.rotate", json!({"angle": angle})).unwrap();
+        app.run("view.setZoom", json!({"zoom": 1200})).unwrap();
+        canvas_frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let origin = app.session.doc().unwrap().doc.artboards[0].rect.abs().origin();
+        let exposed = view.rect.left_center() + egui::vec2(90.0, 0.0);
+        let center = origin + view.unmap_vec(view.rect.center() - exposed);
+        app.run("view.setZoom", json!({"zoom": 1200, "center": [center.x, center.y]})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        for _ in 0..3 {
+            canvas_frame(&mut app, &ctx, vec![]);
+        }
+        let view = app.canvas_view().unwrap();
+        // Both clicks lie in the same document pixel but on opposite sides of a screen checker edge.
+        for (x, expected) in [1.05, 1.5].into_iter().zip(colors) {
+            let pos = view.to_screen(origin + craft_geom::Vec2::new(x, 1.4));
+            assert!(view.rect.contains(pos), "the checker cell is visible at {angle} degrees");
+            click_canvas(&mut app, &ctx, pos);
+            assert_eq!(fill_hex(&app), expected, "checker cell at x={x}, view rotation {angle}");
+        }
+        let outside = view.to_screen(origin + craft_geom::Vec2::new(-0.25, 1.4));
+        click_canvas(&mut app, &ctx, outside);
+        assert_eq!(fill_hex(&app), "#5a5a5a", "the checker stops at the artboard edge");
+    }
 }
 
 #[test]
@@ -850,5 +1879,411 @@ fn cancel_after_a_selection_change_rolls_back_the_gradient_pickers_preview() {
     if let Some(Paint::Gradient(g)) = doc.node(id_a).and_then(|n| n.appearance.paint_at(None, true)) {
         let hexes: Vec<_> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
         assert_eq!(hexes, vec!["#ffffff", "#000000"], "Cancel puts A's stop 1 back");
+    }
+}
+
+/// History made before opening must deliver identity in both directions.
+#[test]
+fn unchanged_picker_ok_tracks_rename_before_opening() {
+    for stroke in [false, true] {
+        for finish in ["rename", "redo"] {
+            let (mut app, ctx) = app_with_ink(true);
+            app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+            app.run("swatch.edit", json!({"name": "Ink", "newName": "Renamed"})).unwrap();
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            app.run("edit.undo", json!({})).unwrap();
+            if finish == "redo" {
+                app.session.execute("edit.redo", &json!({})).unwrap();
+            } else {
+                app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Renamed"})).unwrap();
+            }
+            let expected = paint_of(&app, stroke);
+            let before = undo_len(&app);
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke), expected, "{finish}, stroke {stroke}");
+            assert_eq!(app.ui.color_guide_base, expected.color());
+            assert!(app.ui.color_guide_spot.is_some());
+            assert_eq!(undo_len(&app), before);
+        }
+    }
+}
+
+/// The same step can cross the picker boundary, with or without a draw between changes.
+/// Fresh documents and confirmation frames isolate the history paths and check the resulting paint.
+#[test]
+fn unchanged_picker_ok_tracks_identity_steps_across_opening() {
+    for stroke in [false, true] {
+        for operation in ["rename", "delete", "merge", "editGroup", "recolor"] {
+            for timing in ["before", "after"] {
+                for draw in [false, true] {
+                    let (mut app, ctx) = app_with_ink(true);
+                    app.run("swatch.new", json!({"name": "Other", "color": "#cc2200", "spot": true})).unwrap();
+                    app.run("swatch.newGroup", json!({"name": "Palette", "swatches": ["Ink"]})).unwrap();
+                    app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+                    let (command, params) = match operation {
+                        "rename" => ("swatch.edit", json!({"name": "Ink", "newName": "Renamed"})),
+                        "delete" => ("swatch.delete", json!({"name": "Ink"})),
+                        "merge" => ("swatch.merge", json!({"names": ["Other", "Ink"]})),
+                        "editGroup" => ("swatch.editGroup", json!({"group": "Palette", "colors": [null]})),
+                        _ => ("recolor.apply", json!({"map": [], "group": "Palette", "groupColors": []})),
+                    };
+                    if timing == "before" {
+                        app.session.execute(command, &params).unwrap();
+                        app.session.execute("edit.undo", &json!({})).unwrap();
+                    }
+                    app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                    frame(&mut app, &ctx);
+                    if timing == "before" {
+                        app.session.execute("edit.redo", &json!({})).unwrap();
+                    } else {
+                        app.session.execute(command, &params).unwrap();
+                    }
+                    if draw {
+                        frame(&mut app, &ctx);
+                    }
+                    app.session.execute("edit.undo", &json!({})).unwrap();
+                    // Reusing the removed name and undoing that creation must not change its identity.
+                    app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Final"})).unwrap();
+                    app.session.execute("swatch.new", &json!({"name": "Ink", "color": "#00cc66", "spot": true})).unwrap();
+                    app.session.execute("edit.undo", &json!({})).unwrap();
+                    let expected = paint_of(&app, stroke);
+                    let before = undo_len(&app);
+                    ok(&mut app, &ctx);
+                    assert_eq!(paint_of(&app, stroke), expected, "{operation}, {timing}, draw {draw}, stroke {stroke}");
+                    assert_eq!(app.ui.color_guide_base, expected.color());
+                    assert!(app.ui.color_guide_spot.is_some());
+                    assert_eq!(undo_len(&app), before);
+                }
+            }
+        }
+    }
+}
+
+/// Group extensions and nested scope cancellation must keep the surviving step's identity edits.
+/// Each case confirms a fresh picker so group state cannot leak between the cancellation paths.
+#[test]
+fn unchanged_picker_ok_tracks_joined_identity_steps() {
+    for route in ["group", "cancel group", "scope", "joined scope", "empty scope", "batch"] {
+        for draw in [false, true] {
+            let (mut app, ctx) = app_with_ink(true);
+            app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+            app.session.begin_undo_group();
+            if route != "empty scope" {
+                app.session.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+            }
+            app.run("ui.colorPicker", json!({})).unwrap();
+            frame(&mut app, &ctx);
+            let scope = matches!(route, "scope" | "joined scope" | "empty scope").then(|| app.session.begin_undo_scope().unwrap());
+            let name = if route == "empty scope" { "Ink" } else { "Middle" };
+            if route == "batch" {
+                app.session
+                    .execute(
+                        "command.batch",
+                        &json!({"commands": [
+                            {"command": "swatch.edit", "params": {"name": name, "newName": "Final"}},
+                            {"command": "swatch.delete", "params": {"name": "Final"}}
+                        ]}),
+                    )
+                    .unwrap();
+            } else {
+                app.session.execute("swatch.edit", &json!({"name": name, "newName": "Final"})).unwrap();
+                app.session.execute("swatch.delete", &json!({"name": "Final"})).unwrap();
+            }
+            if draw {
+                frame(&mut app, &ctx);
+            }
+            if let Some(scope) = scope {
+                app.session.end_undo_scope(scope, true);
+                if route == "joined scope" {
+                    app.session.execute("swatch.edit", &json!({"name": "Middle", "newName": "Survivor"})).unwrap();
+                }
+            }
+            app.session.end_undo_group(route == "cancel group");
+            if !matches!(route, "cancel group" | "empty scope") {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                app.session.execute("edit.redo", &json!({})).unwrap();
+                app.session.execute("edit.undo", &json!({})).unwrap();
+            }
+            let expected = paint_of(&app, false);
+            let before = undo_len(&app);
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, false), expected, "{route}, draw {draw}");
+            assert_eq!(app.ui.color_guide_base, expected.color());
+            assert!(app.ui.color_guide_spot.is_some());
+            assert_eq!(undo_len(&app), before);
+        }
+    }
+}
+
+/// Undoing creation detaches the original until that exact creation is redone.
+#[test]
+fn unchanged_picker_ok_tracks_undo_of_linked_swatch_creation() {
+    for restore in [false, true] {
+        let (mut app, ctx) = app();
+        app.run(
+            "command.batch",
+            json!({"commands": [
+                {"command": "swatch.new", "params": {"name": "Ink", "color": "#0066cc", "spot": true}},
+                {"command": "paint.setFill", "params": {"swatch": "Ink", "tint": 40}}
+            ]}),
+        )
+        .unwrap();
+        let opened = paint_of(&app, false);
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        frame(&mut app, &ctx);
+        if restore {
+            app.session.execute("edit.redo", &json!({})).unwrap();
+        } else {
+            app.session.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+        }
+        ok(&mut app, &ctx);
+        let expected = if restore { opened.clone() } else { Paint::solid(opened.color().unwrap()) };
+        assert_eq!(paint_of(&app, false), expected, "restore {restore}");
+        assert_eq!(app.ui.color_guide_base, expected.color());
+        assert_eq!(app.ui.color_guide_spot.is_some(), restore);
+    }
+}
+
+/// A batch history restore includes the pending interaction, even when it made no step of its own.
+#[test]
+fn unchanged_picker_ok_tracks_both_batch_history_edges() {
+    for direction in ["edit.undo", "edit.redo"] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        if direction == "edit.redo" {
+            app.run("swatch.edit", json!({"name": "Ink", "newName": "Future"})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        app.session
+            .execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "swatch.edit", "params": {"name": "Ink", "newName": "Pending"}},
+                    {"command": direction, "params": {}}
+                ]}),
+            )
+            .unwrap();
+        if direction == "edit.redo" {
+            app.session.execute("edit.undo", &json!({})).unwrap();
+        }
+        app.session.execute("edit.redo", &json!({})).unwrap();
+        let expected = paint_of(&app, false);
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), expected, "{direction}");
+        assert_eq!(app.ui.color_guide_base, expected.color());
+        assert!(app.ui.color_guide_spot.is_some());
+        assert_eq!(undo_len(&app), before);
+    }
+}
+
+/// Reusing a generated name inside one rewrite is replacement, including across history.
+/// Fresh confirmations cover both rewrite callers and each final history state.
+#[test]
+fn unchanged_picker_ok_tracks_group_name_reuse_in_one_edit() {
+    for route in ["swatch.editGroup", "recolor.apply"] {
+        for history in ["current", "undo", "redo"] {
+            let (mut app, ctx) = app_with_ink(true);
+            let swatch = app.run("swatch.new", json!({"color": "#0066cc", "spot": true})).unwrap();
+            let name = swatch["name"].as_str().unwrap();
+            app.run("swatch.newGroup", json!({"name": "Palette", "swatches": [name]})).unwrap();
+            app.run("paint.setFill", json!({"swatch": name, "tint": 40})).unwrap();
+            let opened = paint_of(&app, false);
+            app.run("ui.colorPicker", json!({})).unwrap();
+            frame(&mut app, &ctx);
+            let params = if route == "swatch.editGroup" {
+                json!({"group": "Palette", "colors": [null, "#0066cc"]})
+            } else {
+                json!({"map": [], "group": "Palette", "groupColors": [null, "#0066cc"]})
+            };
+            app.session.execute(route, &params).unwrap();
+            app.session.execute("swatch.edit", &json!({"name": name, "spot": true})).unwrap();
+            if history != "current" {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                if history == "redo" {
+                    app.session.execute("edit.redo", &json!({})).unwrap();
+                    app.session.execute("edit.redo", &json!({})).unwrap();
+                }
+            }
+            ok(&mut app, &ctx);
+            let expected = if history == "undo" { opened.clone() } else { Paint::solid(opened.color().unwrap()) };
+            assert_eq!(paint_of(&app, false), expected, "{route}, {history}");
+            assert_eq!(app.ui.color_guide_base, expected.color());
+            assert_eq!(app.ui.color_guide_spot.is_some(), history == "undo");
+        }
+    }
+}
+
+/// Runs a generated plug-in and confirms the dialog to cover rollback end to end.
+#[test]
+fn unchanged_picker_ok_keeps_its_link_after_a_failed_plugin_call() {
+    check_picker_link_after_plugin_call(true);
+}
+
+/// A rejected status must not reach the fixture's intentional trap.
+#[test]
+fn rejected_swatch_delete_does_not_reach_the_rollback_fixture_trap() {
+    check_picker_link_after_plugin_call(false);
+}
+
+fn check_picker_link_after_plugin_call(delete: bool) {
+    use vectorcraft_plugins::wat as tpl;
+
+    let (mut app, ctx) = app_with_ink(true);
+    app.session.allow_plugin_grants_from_requests();
+    let plugin = if delete { "test.picker.rollback" } else { "test.picker.rejected" };
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = json!({"id": plugin, "name": "Picker rollback", "kind": "filter", "api": 2,
+        "permissions": grant, "commandAllowlist": ["swatch.delete"]});
+    let args = r#"{"name":"Ink"}"#;
+    let imports = if delete {
+        format!(
+            r#"(import "env" "vc_call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (data (i32.const 8192) "swatch.delete") (data (i32.const 8448) "{}")"#,
+            tpl::string(args)
+        )
+    } else {
+        // A real failed call overrides any later trap in the reported error. Return its status
+        // from a local stub so this case observes whether the fixture itself reaches the trap.
+        format!("(func $call (param i32 i32 i32 i32) (result i32) i32.const {})", vectorcraft_plugins::host::CALL_BAD_JSON)
+    };
+    let first = format!(
+        "(if (i32.eq (call $call (i32.const 8192) (i32.const 13) (i32.const 8448) (i32.const {})) (i32.const {})) (then unreachable))",
+        args.len(),
+        vectorcraft_plugins::host::CALL_OK
+    );
+    let run = format!("{first} {}", tpl::ECHO);
+    let wasm = wat::parse_str(tpl::module(&manifest.to_string(), &run, &imports, 1)).unwrap();
+    app.session.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let expected = paint_of(&app, false);
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    let result = app.session.execute("plugin.run", &json!({"id": plugin}));
+    if delete {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("unreachable"), "expected the intentional trap after deletion: {error}");
+    } else {
+        assert!(result.is_ok(), "a rejected call must return before the intentional trap: {result:?}");
+    }
+    assert!(app.session.doc().unwrap().doc.swatch("Ink").is_some());
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), expected);
+    app.session.execute("plugin.remove", &json!({"id": plugin})).unwrap();
+}
+
+/// Real edits exceed the delivery window before a dialog frame drains it.
+#[test]
+fn unchanged_picker_ok_drops_unverified_links_after_notification_overflow() {
+    for reuse in [false, true] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let color = paint_of(&app, false).color().unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        if reuse {
+            app.session.execute("swatch.delete", &json!({"name": "Ink"})).unwrap();
+            app.session.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+        }
+        let names = import_unrelated_palette(&mut app, 4097);
+        app.session.execute("swatch.delete", &json!({"names": names})).unwrap();
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), Paint::solid(color), "reuse: {reuse}");
+        assert_eq!(app.ui.color_guide_base, Some(color));
+        assert!(app.ui.color_guide_spot.is_none());
+    }
+}
+
+/// A script's consolidated step must replay each identity edit in order.
+#[test]
+fn unchanged_picker_ok_tracks_script_swatch_history() {
+    for (source, final_name) in [
+        ("vc.run('swatch.edit', {name:'Ink', newName:'Final'});", Some("Final")),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); }",
+            Some("Final"),
+        ),
+        ("for (var i=0; i<600; i++) { vc.run('swatch.edit', {name:i ? 'Ink '+i : 'Ink', newName:'Ink '+(i+1)}); }", Some("Ink 600")),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); } \
+         vc.run('swatch.edit', {name:'Final', newName:'Later'}); vc.run('edit.undo'); \
+         try { vc.run('command.batch', {commands:[{command:'swatch.edit', params:{name:'Final', newName:'Wrong'}}, {command:'no.such', params:{}}]}); } catch(e) {} \
+         vc.run('edit.redo'); vc.run('edit.undo'); vc.run('shape.rectangle', {x:50,y:0,width:1,height:1});",
+            Some("Final"),
+        ),
+        ("vc.run('swatch.delete', {name:'Ink'});", None),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Middle'}); vc.run('swatch.delete', {name:'Middle'}); vc.run('swatch.new', {name:'Ink', color:'#cc2200', spot:true});",
+            None,
+        ),
+    ] {
+        for redo in [false, true] {
+            let (mut app, ctx) = app_with_ink(true);
+            app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+            let original = *app.session.doc().unwrap().selection.objects.first().unwrap();
+            let opened = paint_of(&app, false);
+            app.run("ui.colorPicker", json!({})).unwrap();
+            frame(&mut app, &ctx);
+            app.session.doc_mut().unwrap().history.limit = 8;
+            app.session.script_frames = false;
+            app.session.execute("script.run", &json!({"source": source})).unwrap();
+            frame(&mut app, &ctx);
+            app.session.execute("edit.undo", &json!({})).unwrap();
+            frame(&mut app, &ctx);
+            if redo {
+                app.session.execute("edit.redo", &json!({})).unwrap();
+            }
+            let name = if redo { final_name } else { Some("Ink") };
+            let mut expected = opened.clone();
+            if let Paint::Solid { swatch, tint, .. } = &mut expected {
+                *swatch = name.map(str::to_owned);
+                if name.is_none() {
+                    *tint = 1.0;
+                }
+            }
+            assert_eq!(app.session.doc().unwrap().doc.node(original).unwrap().appearance.fill_paint(), expected, "{source}, redo {redo}");
+            app.session.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+            let linked = name.is_some();
+            let before = undo_len(&app);
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, false), expected, "{source}, redo {redo}");
+            assert_eq!(app.ui.color_guide_spot.is_some(), linked);
+            assert_eq!(undo_len(&app), before);
+        }
+    }
+}
+
+fn import_unrelated_palette(app: &mut VectorcraftApp, count: usize) -> Value {
+    let mut data = String::from("GIMP Palette\nName: Unrelated\n");
+    for i in 0..count {
+        data.push_str(&format!("10 20 30 Unrelated {i}\n"));
+    }
+    let library = app.session.execute("swatch.library.load", &json!({"data": data, "name": "unrelated.gpl"})).unwrap()["library"].clone();
+    app.session.execute("swatch.library.add", &json!({"library": library})).unwrap()["added"].clone()
+}
+
+/// Undoing an unrelated palette import must leave the open picker's link verified.
+#[test]
+fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
+    for count in [300, 700, 4096] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let expected = paint_of(&app, false);
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        let names = import_unrelated_palette(&mut app, count);
+        assert_eq!(names.as_array().unwrap().len(), count);
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, false), expected, "palette size {count}");
+        assert!(app.ui.color_guide_spot.is_some());
+        assert_eq!(undo_len(&app), before);
     }
 }

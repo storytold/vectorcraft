@@ -337,17 +337,24 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     let mut out = vec![];
     if is_plane(&fx.id) {
         for s in shapes {
+            let excluded = s.scopes.iter().any(|s| s.exclude_effect_paint);
             for item in &s.items {
                 let (area, rule) = region(&s.path, s.rule, item);
-                out.extend(facets(ROTATE, &area, rule, b, &p)?.iter().map(face));
+                let built = facets(ROTATE, &area, rule, b, &p)?;
+                if !excluded {
+                    out.extend(built.iter().map(face));
+                }
             }
         }
         return Ok(out);
     }
     let (parts, bounds) = solid_parts(shapes, b);
     // The solids the art draws, each past the limits of the object's solids together as it is.
-    for f in built_solids(&fx.id, &p, &parts, bounds, object_face_limit()) {
-        out.extend(f?.iter().flatten().map(face));
+    for (part, f) in parts.iter().zip(built_solids(&fx.id, &p, &parts, bounds, object_face_limit())) {
+        let f = f?;
+        if !part.4.iter().any(|s| s.exclude_effect_paint) {
+            out.extend(f.iter().flatten().map(face));
+        }
     }
     Ok(out)
 }

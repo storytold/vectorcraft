@@ -397,3 +397,27 @@ fn cmyk_to_cmyk_compensates_the_black_point() {
     let white = generic.to_same_model_of(&device, &[0.0; 4], rel, true).unwrap();
     assert!(white.len() == 4 && white.iter().all(|v| *v < 0.01), "{white:?}");
 }
+
+/// A CMYK profile taken from bytes (an image's embedded profile) shows CMYK as that profile does
+/// as a loaded working space, without registering it; other profiles are refused.
+#[test]
+fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
+    let bytes = icc_bytes(FOGRA52_CMYK).unwrap();
+    let working = Cms::new(&ColorSettings::default()).unwrap();
+    let own = working.with_cmyk_icc(&bytes).unwrap();
+    let registered = || USER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.bytes().is_ok_and(|b| b[..] == bytes[..]));
+    assert!(!registered(), "nothing registered");
+    let name = register_icc(&bytes, Some("Embedded Source Test CMYK".into())).unwrap().name;
+    let loaded = Cms::new(&ColorSettings { cmyk: name, ..ColorSettings::default() }).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    assert_eq!(own.cmyk_to_srgb(magenta, false), loaded.cmyk_to_srgb(magenta, false));
+    assert_eq!(own.cmyk_display_lab(magenta), loaded.cmyk_display_lab(magenta));
+    // The working CMYK shows the same inks differently: the profile is in use.
+    let de = delta_e2000(lab::srgb_to_lab(own.cmyk_to_srgb(magenta, false)), lab::srgb_to_lab(working.cmyk_to_srgb(magenta, false)));
+    assert!(de > 3.0, "ΔE {de}");
+    // The settings themselves are kept.
+    assert_eq!(own.settings(), working.settings());
+    let rgb = icc::builtin_rgb_bytes(PROPHOTO_RGB).unwrap();
+    assert!(matches!(working.with_cmyk_icc(&rgb), Err(CmsError::Unsupported(_))));
+    assert!(matches!(working.with_cmyk_icc(b"not a profile"), Err(CmsError::BadProfile(_))));
+}

@@ -294,7 +294,8 @@ fn prepare_paragraph<'a, 'text>(
     }
     // Japanese composition (the paragraph's Mojikumi set): every punctuation mark set half width,
     // or consecutive punctuation sharing one half-em space…
-    let rules = MojikumiRules::of(para.mojikumi);
+    let (before_roman, after_roman) = para.mojikumi_roman_spacing();
+    let rules = MojikumiRules { wakan: before_roman != 0 || after_roman != 0, ..MojikumiRules::of(para.mojikumi) };
     let mut compressed = if rules.half {
         halve_punctuation(&mut sg)
     } else if rules.share {
@@ -302,8 +303,8 @@ fn prepare_paragraph<'a, 'text>(
     } else {
         vec![]
     };
-    // …and a quarter em between Japanese and Latin text.
-    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg) } else { vec![] };
+    // The preset can also add space between Japanese and Latin text, with independent overrides on each side.
+    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg, before_roman, after_roman) } else { vec![] };
     // Justification…: the glyphs at Desired word and letter spacing and glyph scaling, and how
     // far a justified line may move each one from it (Dynamic Text's Block on area type sets the
     // Desired word spacing to its word gap).
@@ -500,7 +501,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                     let hyphen = if hyphenated { end.checked_sub(1).and_then(|k| glyphs.get(k)).map_or(0.0, |g| hyphen_glyph(g).adv) } else { 0.0 };
                     // The last glyph's end trim comes off where it is drawn, before the tabs after it.
                     let credit = trimmed.checked_sub(1).filter(|&k| k >= start).and_then(|k| line_end.get(k).map(|&trim| (k, trim)));
-                    drawn_width(glyphs, &drawn, &para.tabs, ind_l, credit) + hyphen <= width + EPS
+                    drawn_width(glyphs, &drawn, &para.tabs, para.tab_interval(), ind_l, credit) + hyphen <= width + EPS
                 };
                 let fits: Option<&dyn Fn(usize, bool) -> bool> = (!cx.vertical && bidi.is_some_and(|b| b.has_rtl())).then_some(&drawn_fits);
                 let line = |ty| {
@@ -510,6 +511,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                         start,
                         width,
                         &para.tabs,
+                        para.tab_interval(),
                         ind_l,
                         hyphenate,
                         // A right-to-left paragraph draws a burasagari mark inside its line
@@ -748,7 +750,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
         trimmed -= 1;
     }
     let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
-    let rules = MojikumiRules::of(para.mojikumi).at_line_end(paragraph.rtl);
+    let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
     let end_trim = trimmed
         .checked_sub(1)
         .filter(|&k| k >= index && rules.trims_line_end())
@@ -761,7 +763,8 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
     // trim taken off where it is drawn.
     let measured: Vec<usize> = order.iter().map(|&offset| index + offset).filter(|&j| j < trimmed).collect();
     let trim_at = trimmed.checked_sub(1).filter(|&k| k >= index).map(|k| (k, end_trim));
-    let measured_width = drawn_width(sg, &measured, &para.tabs, position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
+    let measured_width =
+        drawn_width(sg, &measured, &para.tabs, para.tab_interval(), position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
     // The glyphs before `stop` in visual order, each with the advance it is set with. A list
     // marker does not hang: it is counted with no width.
     let visible = |stop: usize| -> (Vec<usize>, Vec<(&SGlyph, f64)>) {
@@ -1067,7 +1070,7 @@ fn tabbed_natural_width(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, 
     for (k, &j) in measured.iter().enumerate().filter(|&(_, &j)| j < line.body) {
         let Some(g) = sg.get(j) else { continue };
         x += if g.ch == '\t' && g.len > 0 && is_tab_fixed(fixed, line.index, j) {
-            tab_advance(&paragraph.para.tabs, line.position.x0, x + line.opt_l, drawn_after_tab(sg, &measured, k)).0
+            tab_advance(&paragraph.para.tabs, paragraph.para.tab_interval(), line.position.x0, x + line.opt_l, drawn_after_tab(sg, &measured, k)).0
         } else if j + 1 == line.trimmed {
             g.adv - line.end_trim
         } else {
@@ -1267,7 +1270,7 @@ fn tab_glyph<'p>(
         return (advance, "");
     }
     let rest = measured_tab_remainder(line.order.iter().skip(order_index + 1).copied(), line.index, line.trimmed).filter_map(|j| sg.get(j));
-    let (advance, leader) = tab_advance(&paragraph.para.tabs, tab_origin, x - tab_shift, rest);
+    let (advance, leader) = tab_advance(&paragraph.para.tabs, paragraph.para.tab_interval(), tab_origin, x - tab_shift, rest);
     if justification.last_tab != Some(glyph_index) {
         return (advance, leader);
     }

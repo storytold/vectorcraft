@@ -129,7 +129,9 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     }
     let web = downloads(app);
     if web {
-        params["folder"] = Value::Null;
+        if let Some(o) = params.as_object_mut() {
+            o.remove("folder");
+        }
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }
@@ -227,8 +229,9 @@ fn packaged(app: &mut VectorcraftApp, r: Result<Value, String>, web: bool, later
     let folder = r["folder"].as_str().unwrap_or_default().to_string();
     // A package written at once asks, over the dialog that is still closing. A dialog open now while one written
     // in the background ends (another one) stays, and no dialog names the fonts left out, so the status line
-    // names every one of them. Otherwise the dialog names them all, and the status line may cut the list short.
-    let asks = !later || !app.any_dialog_open();
+    // names every one of them. Otherwise the dialog names them all, and the status line may cut the list short. A panel
+    // in an icon column's flyout is not a dialog, and the question asks over it.
+    let asks = !later || !app.dialog_has_keys();
     let listed = if asks { status_fonts(&fonts) } else { fonts.clone() };
     app.status(package_status(n, Some(&folder), &package_status_note(missing, &listed)));
     let shown_note = package_dialog_note(missing, &fonts);

@@ -8,7 +8,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextObject,
 };
 use vectorcraft_render::{Rendered, Renderer, effects};
 
@@ -108,13 +108,13 @@ fn assert_written(what: &str, d: &Document) {
 
 #[test]
 fn raster_pass_keeps_layers_and_a_previously_generated_image() {
-    use crate::cmd::rasterfx::effect_image;
+    use crate::cmd::rasterfx::{Holds, effect_image};
 
     let mut d = Document::new(200.0, 200.0);
     let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
     let original_layer = Arc::clone(&d.layers[0]);
-    let first = effect_image(&mut d, &art, None, 1.0).unwrap();
-    let second = effect_image(&mut d, &first, None, 1.0).unwrap();
+    let first = effect_image(&mut d, &art, Holds::Everything, 1.0, Default::default()).unwrap();
+    let second = effect_image(&mut d, &first, Holds::Everything, 1.0, Default::default()).unwrap();
 
     assert_eq!(d.layers.len(), 1);
     assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
@@ -125,6 +125,84 @@ fn raster_pass_keeps_layers_and_a_previously_generated_image() {
     let at = (60 * rendered.width as usize + 60) * 4;
     let pixel = &rendered.pixels[at..at + 4];
     assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
+}
+
+fn shadow_passes(d: &Document) -> usize {
+    use crate::cmd::rasterfx::SHADOW_RENDER_PASSES;
+
+    SHADOW_RENDER_PASSES.with(|count| count.set(0));
+    let pdf = crate::cmd::rasterfx::export_pdf(d, &Default::default()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    SHADOW_RENDER_PASSES.with(std::cell::Cell::get)
+}
+
+#[test]
+fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
+    let mut d = Document::new(240.0, 100.0);
+    for x in [10.0, 60.0, 110.0, 160.0] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+        add(&mut d, with(n, shadow()));
+    }
+    assert_eq!(shadow_passes(&d), 1);
+    d.raster_effects_ppi = 300.0;
+    assert_eq!(shadow_passes(&d), 4);
+}
+
+fn live_rectangle_shadow_passes(radius: f64) -> usize {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 240, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#4080BF", "defaultsOnly": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+    let ids = [10, 60, 110, 160].map(|x| {
+        let mut params = json!({"x": x, "y": 10, "width": 24, "height": 24});
+        if radius > 0.0 {
+            params["radius"] = json!(radius);
+        }
+        let result = s.execute("shape.rectangle", &params).unwrap();
+        result["id"].as_u64().unwrap()
+    });
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null, "ids": ids, "params": shadow().params})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    for id in ids {
+        let node = d.node(NodeId(id)).unwrap();
+        let NodeKind::Path { live: Some(live), .. } = &node.kind else { panic!("expected a live rectangle") };
+        assert!(matches!(live.as_ref(), LiveShape::Rectangle { radii, .. } if radii == &[radius; 4]));
+    }
+    shadow_passes(d)
+}
+
+#[test]
+fn pdf_reuses_shadows_of_live_square_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(0.0), 1);
+}
+
+#[test]
+fn pdf_does_not_reuse_shadows_of_live_rounded_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(4.0), 4);
+}
+
+#[test]
+fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
+    let mut d = Document::new(340.0, 100.0);
+    for (x, fill, blur) in [
+        (10.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (60.0, Color::rgb(0.75, 0.5, 0.25), 3.0),
+        (110.5, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (160.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (210.0, Color::rgb(0.25, 0.5, 0.75), 4.0),
+    ] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), fill);
+        let mut effect = shadow();
+        effect.params["blur"] = json!(blur);
+        add(&mut d, with(n, effect));
+    }
+    let n = rect(&mut d, Rect::new(260.0, 10.0, 284.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+    let mut effect = shadow();
+    effect.params["color"] = json!("#B23F1F");
+    effect.params["shade"] = json!("color");
+    add(&mut d, with(n, effect));
+    assert_eq!(shadow_passes(&d), 5);
 }
 
 #[test]
@@ -421,4 +499,51 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
 
     assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// The group a shadow's image and an image go into does not take the image's embedded-profile
+/// flag; the image inside keeps it.
+#[test]
+fn the_group_under_an_images_shadow_does_not_take_its_embedded_profile() {
+    let mut d = Document::new(200.0, 200.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png(40, 30)));
+    let image = ImageObject {
+        key: "pic".into(),
+        width: 40,
+        height: 30,
+        xf: Affine::translate((40.0, 50.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut im = with(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))), shadow());
+    im.extras_mut().embedded_profile = true;
+    let id = im.id;
+    add(&mut d, im);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let outer = flat.node(id).unwrap();
+    assert!(matches!(outer.kind, NodeKind::Group { clip: false, .. }), "the shadow and the image are grouped");
+    assert!(!outer.extras().embedded_profile, "a group has no embedded profile");
+    let inner: Vec<_> = outer.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Image(_))).collect();
+    assert_eq!(inner.len(), 2, "the shadow's image and the image");
+    let (pic, shadow): (Vec<&&Arc<Node>>, Vec<_>) = inner.iter().partition(|c| matches!(&c.kind, NodeKind::Image(im) if im.key == "pic"));
+    assert_eq!((pic.len(), shadow.len()), (1, 1), "the image and the shadow's image");
+    assert!(pic[0].extras().embedded_profile, "the image keeps its embedded profile");
+    assert!(!shadow[0].extras().embedded_profile, "the shadow's image has none");
+}
+
+/// Checks that PDF export preserves the shadow on a group fill below its members.
+#[test]
+fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
+    let mut d = Document::new(100.0, 100.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let a = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), red);
+    let b = rect(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0), red);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+    add(&mut d, g);
+
+    assert_written("a group's fill below its members", &d);
 }

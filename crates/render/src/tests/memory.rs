@@ -146,16 +146,16 @@ fn renderers_share_one_decode_of_an_image() {
     // Another document holding the same image under another key (its own copy of the bytes).
     let b = doc_with_image("photo", bytes, 16, 16);
     let (mut r1, mut r2) = (Renderer::new(), Renderer::new());
-    let (k1, p1) = r1.image_pixmap(&a, "img", None, false, true).unwrap();
-    let (k2, p2) = r2.image_pixmap(&b, "photo", None, false, true).unwrap();
+    let (k1, p1) = r1.image_pixmap(&a, "img", None, false, false, true).unwrap();
+    let (k2, p2) = r2.image_pixmap(&b, "photo", None, false, false, true).unwrap();
     assert_eq!(k1, k2);
     assert!(Arc::ptr_eq(&p1, &p2), "decoded once for both renderers");
     // Drawing goes through the store too: the pixels stay the ones decoded.
     let _ = r2.render(&b, 16, 16, Affine::IDENTITY, &RenderOptions::default());
-    assert!(Arc::ptr_eq(&r1.image_pixmap(&b, "photo", None, false, true).unwrap().1, &p1));
+    assert!(Arc::ptr_eq(&r1.image_pixmap(&b, "photo", None, false, false, true).unwrap().1, &p1));
     // A document using the same key for other pixels gets its own.
     let c = doc_with_image("img", png(16, 16, 102), 16, 16);
-    let (k3, p3) = r1.image_pixmap(&c, "img", None, false, true).unwrap();
+    let (k3, p3) = r1.image_pixmap(&c, "img", None, false, false, true).unwrap();
     assert!(k3 != k1 && !Arc::ptr_eq(&p3, &p1));
     assert!(
         r1.render(&c, 16, 16, Affine::IDENTITY, &RenderOptions::default()).pixels
@@ -191,6 +191,70 @@ fn node_renders_sweep_stale_cache_entries() {
     assert!(r.geom.len() <= 1025, "{} geometry entries", r.geom.len());
 }
 
+#[test]
+fn flat_layer_culling_preserves_pan_reentry_and_releases_old_geometry() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 100.0);
+    let layer = d.layers[0].id;
+    let shapes: Vec<_> = (0..2_050)
+        .map(|i| {
+            let x = if i < 2 { 5.0 + f64::from(i) * 6.0 } else { 205.0 + f64::from(i % 16) * 4.0 };
+            let y = 5.0 + f64::from(i % 16) * 4.0;
+            let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 7.0, y + 7.0));
+            let paint = Paint::solid(if i % 2 == 0 { Color::BLACK } else { Color::rgb(0.4, 0.6, 0.8) });
+            Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0)))
+        })
+        .collect();
+    let first = shapes[0].id;
+    let offscreen = Arc::as_ptr(&shapes[2]) as usize;
+    d.children_mut(Some(layer)).unwrap().extend(shapes);
+    let old_layer = Arc::downgrade(&d.layers[0]);
+
+    let opts = RenderOptions::default();
+    // A hidden ID with no node exercises the old traversal without changing what is drawn.
+    let mut fallback = opts.clone();
+    fallback.hidden.insert(d.alloc_id());
+    let mut compact = Renderer::new();
+    let mut ordinary = Renderer::new();
+    let compare = |compact: &mut Renderer, ordinary: &mut Renderer, doc: &Document, view: Affine| {
+        let actual = compact.render(doc, 100, 100, view, &opts);
+        let expected = ordinary.render(doc, 100, 100, view, &fallback);
+        assert!(actual.pixels == expected.pixels);
+        assert_eq!((compact.stats.drawn, compact.stats.culled), (ordinary.stats.drawn, ordinary.stats.culled));
+        actual.pixels
+    };
+    let original = compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY);
+    for _ in 0..5 {
+        compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY);
+    }
+    assert!(!compact.geom.contains_key(&offscreen) && ordinary.geom.contains_key(&offscreen));
+
+    let panned = compare(&mut compact, &mut ordinary, &d, Affine::translate((-200.0, 0.0)));
+    assert!(panned != original && compact.geom.contains_key(&offscreen));
+    for _ in 0..6 {
+        compare(&mut compact, &mut ordinary, &d, Affine::translate((-600.0, 0.0)));
+    }
+    assert!(!compact.geom.contains_key(&offscreen));
+    assert!(compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY) == original);
+
+    let mut edited = d.clone();
+    edited.node_mut(first).unwrap().visible = false;
+    assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
+    assert!(compact.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_none()));
+    assert!(compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY) == original);
+    assert!(
+        compact.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_some()),
+        "undo restores compact bounds even when the old parent geometry is still warm"
+    );
+    assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
+    drop(ordinary);
+    drop(d);
+    for _ in 0..5 {
+        compact.render(&edited, 100, 100, Affine::IDENTITY, &opts);
+    }
+    assert!(old_layer.upgrade().is_none());
+}
+
 /// With `image_mips` off (the default; exports) an image draws from its full pixels whatever the
 /// store holds; on, a reduced image draws from a box-filtered half (quarter…) instead, and at
 /// more than half size from the full pixels as before.
@@ -209,7 +273,7 @@ fn image_mips_are_opt_in_and_change_nothing_off() {
     // On, the quarter-size image samples the quarter-size mip: close to the full pixels' average
     // but not the same pixels.
     assert!(mipped.pixels != cold.pixels);
-    let (key, _) = warm.image_pixmap(&d, "img", None, false, true).unwrap();
+    let (key, _) = warm.image_pixmap(&d, "img", None, false, false, true).unwrap();
     let mip = images::store().peek(&images::ImageKey { mip: 2, ..key }).expect("quarter mip kept");
     assert_eq!((mip.width(), mip.height()), (16, 16));
     // Above half size, mips on draw the full pixels.
@@ -229,7 +293,7 @@ fn kept_mips_draw_without_decoding_the_full_pixels_again() {
     let quarter = Affine::scale(0.25);
     let mut r = Renderer::new();
     let _ = r.render(&d, 32, 16, quarter, &on);
-    let full = r.image_pixmap(&d, "img", None, false, false).unwrap().0;
+    let full = r.image_pixmap(&d, "img", None, false, false, false).unwrap().0;
     images::store().remove(&full);
     // The image dragged 4 pt (a device pixel) right.
     let mut moved = d.clone();

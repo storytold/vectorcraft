@@ -13,10 +13,213 @@ fn session() -> (Session, u64) {
     (s, id)
 }
 
-/// `file.print {p}` → (PDF bytes, its answer).
+/// `file.print {p}` returns the output bytes and its answer.
 fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
     let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     (vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap(), v)
+}
+
+#[test]
+fn print_preview_uses_output_format_for_graphics_and_ink_warnings() {
+    let (mut s, _) = session();
+    let settings = json!({
+        "graphics": {"fonts": "complete", "autoFlatness": false},
+        "output": {"mode": "separations", "inks": [{"name": "Cyan", "frequency": 75}]}
+    });
+    let default = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let pdf = s.execute("print.preview", &json!({"settings": settings, "format": "pdf"})).unwrap();
+    let ps = s.execute("print.preview", &json!({"settings": settings, "format": "postscript"})).unwrap();
+    assert_eq!(default, pdf);
+    assert_eq!(pdf["sheets"], ps["sheets"]);
+    let pdf_notes = pdf["warnings"].as_array().unwrap();
+    let ps_notes = ps["warnings"].as_array().unwrap();
+    for note in ["PDF print embeds subsets", "a fixed flatness", "halftone screens"] {
+        assert!(pdf_notes.iter().filter_map(Value::as_str).any(|w| w.contains(note)), "{pdf_notes:?}");
+        assert!(!ps_notes.iter().filter_map(Value::as_str).any(|w| w.contains(note)), "{ps_notes:?}");
+    }
+    assert!(ps_notes.iter().filter_map(Value::as_str).any(|w| w.contains("the document is RGB")), "{ps_notes:?}");
+}
+
+#[test]
+fn print_formats_reject_invalid_values() {
+    let (mut s, _) = session();
+    for command in ["print.preview", "file.print"] {
+        for value in [json!("svg"), json!(42)] {
+            let err = s.execute(command, &json!({"format": value})).expect_err("the print format must be PDF or PostScript");
+            assert!(matches!(&err, EngineError::BadParams { cmd, msg } if cmd == command && msg.contains("pdf or postscript")), "{err}");
+        }
+    }
+    // Count the sheets without writing a file. An explicit format takes precedence over the suffix.
+    for (format, expected) in [(Value::Null, "postscript"), (json!("pdf"), "pdf")] {
+        let params = json!({"path": "job.ps", "format": format, "maxPages": 1, "settings": {"copies": 2}});
+        assert_eq!(s.execute("file.print", &params).unwrap()["format"], expected);
+    }
+}
+
+#[test]
+fn print_preview_reports_when_postscript_ignores_a_printer_profile() {
+    let (mut s, _) = session();
+    for (format, mode, profile, ignored) in [
+        ("postscript", "composite", vectorcraft_color::cms::SRGB, true),
+        ("postscript", "composite", "", false),
+        ("postscript", "separations", vectorcraft_color::cms::SRGB, false),
+        ("pdf", "composite", vectorcraft_color::cms::SRGB, false),
+    ] {
+        let params = json!({"format": format, "settings": {"color": {"profile": profile}, "output": {"mode": mode}}});
+        let preview = s.execute("print.preview", &params).unwrap();
+        let warnings = preview["warnings"].as_array().unwrap();
+        let ignores_profile = warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("the printer profile converts"));
+        assert_eq!(ignores_profile, ignored, "{format} {mode} {profile}: {warnings:?}");
+    }
+
+    let params = json!({"format": "postscript", "settings": {"color": {"profile": "unavailable printer profile"}}});
+    let err = s.execute("print.preview", &params).expect_err("an unknown profile is invalid");
+    assert!(err.to_string().contains("color.profile"), "{err}");
+
+    let (_, printed) = print(&mut s, json!({"format": "postscript", "settings": {"color": {"profile": vectorcraft_color::cms::SRGB}}}));
+    let warnings = printed["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter_map(Value::as_str).filter(|w| w.starts_with("the printer profile converts")).count(), 1);
+}
+
+#[test]
+fn print_preview_counts_an_artboard_background_as_printed_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+
+    for settings in [json!({"skipBlank": true}), json!({"artboards": "ignore"})] {
+        let params = json!({"settings": settings});
+        let (_, pdf) = print(&mut s, params.clone());
+        let (_, ps) = print(&mut s, json!({"settings": settings, "format": "postscript"}));
+        assert_eq!(pdf["pages"], 1);
+        assert_eq!(ps["pages"], pdf["pages"]);
+
+        for format in ["pdf", "postscript"] {
+            let preview =
+                s.execute("print.preview", &json!({"settings": settings, "format": format})).unwrap_or_else(|e| panic!("{format} {settings}: {e}"));
+            assert_eq!(preview["pages"], pdf["pages"]);
+            assert_eq!(preview["sheets"][0]["area"], json!([0.0, 0.0, 300.0, 200.0]));
+        }
+    }
+
+    s.execute("print.setup", &json!({"settings": {"skipBlank": true}})).unwrap();
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    assert_eq!(preflight["artboards"], json!([0]));
+
+    for format in ["pdf", "postscript"] {
+        let exclude = json!({"settings": {"skipBlank": true}, "includeArtboardFill": false, "format": format});
+        let blank = s.execute("print.preview", &exclude).expect_err("a preview excluding the only background fill is blank");
+        assert!(blank.to_string().contains("every artboard picked is blank"), "{blank}");
+        assert!(s.execute("file.print", &exclude).is_err(), "the blank job is also rejected by file.print");
+    }
+
+    s.execute("artboard.setProps", &json!({"index": 0, "color": null})).unwrap();
+    let blank = s.execute("print.preview", &json!({"settings": {"skipBlank": true}})).unwrap_err();
+    assert!(blank.to_string().contains("every artboard picked is blank"));
+}
+
+#[test]
+fn canceled_print_page_limit_does_not_return_or_record_a_count() {
+    for format in ["pdf", "postscript"] {
+        let (mut s, _) = session();
+        let params = json!({"format": format, "maxPages": 1, "settings": {"copies": 2}});
+        let count = s.execute("file.print", &params).unwrap();
+        assert_eq!(count, json!({"format": format, "pages": 2}));
+        let journal = s.journal.clone();
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let result = vectorcraft_doc::cancel::scope(&token, None, || s.execute("file.print", &params));
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+        assert_eq!(s.journal, journal);
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
+    for (format, with_path, stage) in [
+        ("pdf", true, "Reading image plates"),
+        ("pdf", false, "Reading image plates"),
+        ("postscript", true, "Reading image plates"),
+        ("postscript", false, "Reading image plates"),
+        ("postscript", true, "Drawing PostScript sheets"),
+        ("postscript", false, "Drawing PostScript sheets"),
+    ] {
+        std::thread::spawn(move || {
+            let (mut s, _) = session();
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let planes = vectorcraft_doc::separated::Separated::new(
+                2,
+                1,
+                vec![
+                    vectorcraft_doc::separated::InkPlate { name: "Cyan".into(), cmyk: [0.0; 4], data: vec![255, 0] },
+                    vectorcraft_doc::separated::InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![0, 255] },
+                ],
+            )
+            .unwrap();
+            doc.images.insert("cancel-plates".into(), vectorcraft_doc::ImageBlob::separated_tiff(&planes, None, &[]).unwrap());
+            let image = vectorcraft_doc::ImageObject {
+                key: "cancel-plates".into(),
+                width: 2,
+                height: 1,
+                xf: craft_geom::Affine::scale(50.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let node = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+            doc.insert(doc.default_layer(), 0, node).unwrap();
+            let before_doc = s.doc().unwrap().doc.clone();
+            let before_journal = s.journal.clone();
+            let before_undo = s.doc().unwrap().history.undo.len();
+            let path = std::env::temp_dir().join(format!("vc-canceled-native-print-{}-{with_path}.{format}", std::process::id()));
+            let sentinel = b"keep original print";
+            std::fs::write(&path, sentinel).unwrap();
+            let mut params = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
+            if with_path {
+                params["path"] = json!(path.to_string_lossy());
+            }
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            let cancel = token.clone();
+            let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, what| {
+                if what == stage {
+                    cancel.cancel();
+                }
+            });
+            let result = vectorcraft_doc::cancel::scope(&token, Some(sink), || s.execute("file.print", &params));
+            assert!(token.is_cancelled());
+            assert!(matches!(result, Err(EngineError::Cancelled)), "canceled {format} print returned {result:?} with path={with_path}");
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), sentinel);
+            assert_eq!(s.journal, before_journal);
+            assert_eq!(s.doc().unwrap().doc, before_doc);
+            assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
+            params.as_object_mut().unwrap().remove("path");
+            let (bytes, report) = print(&mut s, params);
+            assert_eq!(report["format"], format);
+            let recorded = s.journal.last().unwrap().clone();
+            assert_eq!(recorded.0, "file.print");
+            let replayed = s.replay(&recorded.0, &recorded.1).unwrap();
+            let replayed_bytes = vectorcraft_format::base64_decode(replayed["dataBase64"].as_str().unwrap()).unwrap();
+            if format == "pdf" {
+                let artboards = vectorcraft_pdf::import(&bytes).unwrap().artboards;
+                assert_eq!(report["pages"].as_u64(), Some(artboards.len() as u64));
+                assert_eq!(vectorcraft_pdf::import(&replayed_bytes).unwrap().artboards, artboards);
+            } else {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let replayed_text = std::str::from_utf8(&replayed_bytes).unwrap();
+                assert!(text.starts_with("%!PS-Adobe-3.0\n"));
+                assert_eq!(report["pages"], 4);
+                assert!(text.lines().any(|line| line == "%%Pages: 4"));
+                assert_eq!(text.lines().filter(|line| line.starts_with("%%Page: ")).count(), 4);
+                let stable = |text: &str| text.lines().filter(|line| !line.starts_with("%%CreationDate:")).map(str::to_owned).collect::<Vec<_>>();
+                assert_eq!(stable(replayed_text), stable(text));
+            }
+            std::fs::remove_file(&path).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[test]
@@ -329,6 +532,49 @@ fn type_in_a_missing_family_warns_as_pdf_export_does() {
     }
 }
 
+#[test]
+fn print_warnings_include_art_visible_in_a_later_copy_on_the_sheet() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let font = "Nonexistent Copy Sheet Probe";
+    s.execute("text.create", &json!({"x": 30, "y": 55, "text": "Ab", "font": font})).unwrap();
+    for (case, repeated, x, warns) in [
+        ("only a clipped repeat is visible", true, -105, true),
+        ("a clipped first copy precedes a complete repeat", true, -65, true),
+        ("a clipped repeat leaves the text off the sheet", true, -185, false),
+        ("all copies are off the sheet", true, -205, false),
+        ("a single copy is visible", false, 0, true),
+    ] {
+        let settings = json!({
+            "media": "custom", "width": 220, "height": 120, "autoRotate": false,
+            "copiesPerSheet": repeated, "placement": {"origin": "topLeft", "x": x}
+        });
+        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        if x == -105 {
+            let copies = preview["sheets"][0]["copies"].as_array().unwrap();
+            assert_eq!(copies.len(), 2);
+            assert!(copies[0][2].as_f64().unwrap() < 0.0);
+            assert!(copies[1][2].as_f64().unwrap() > 30.0);
+        }
+        for (path, reply) in [
+            ("preview", preview),
+            ("PDF", print(&mut s, json!({"settings": settings})).1),
+            ("PostScript", print(&mut s, json!({"settings": settings, "format": "postscript"})).1),
+        ] {
+            assert_eq!(reply["warnings"].to_string().contains(font), warns, "{case}, {path}: {}", reply["warnings"]);
+        }
+
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let missing = preflight["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "missingFont" && item["name"].as_str().is_some_and(|name| name.contains(font)));
+        assert_eq!(missing, warns, "{case}, preflight: {}", preflight["findings"]);
+    }
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]
@@ -390,6 +636,61 @@ fn for_a_printer_a_landscape_page_is_written_upright() {
     let (spooled, v) = print(&mut s, json!({"settings": settings, "forPrinter": true}));
     assert_eq!(size(&spooled), [(612.0, 792.0)]);
     assert_eq!(v["pages"], 1);
+}
+
+#[test]
+fn for_a_queue_that_makes_the_copies_the_pdf_holds_one() {
+    let (mut s, _) = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 200, "height": 100})).unwrap();
+    let pages = |pdf: &[u8]| vectorcraft_pdf::info(pdf, None).unwrap().pages.len();
+    for (collate, reverse) in [(true, false), (true, true), (false, false), (false, true)] {
+        let settings = json!({"copies": 5, "collate": collate, "reverse": reverse});
+        let (one, v) = print(&mut s, json!({"settings": settings, "spoolerCopies": true}));
+        assert_eq!((v["pages"].clone(), v["copies"].clone(), v["collate"].clone()), (json!(10), json!(5), json!(collate)));
+        assert_eq!(pages(&one), 2, "one copy of the two artboards");
+        // A file holds every copy, and its reply names none for a queue.
+        let (all, v) = print(&mut s, json!({"settings": settings}));
+        assert_eq!((pages(&all), v["pages"].clone(), v.get("copies")), (10, json!(10), None));
+    }
+    // One copy of a separated job is every plate of it, and copies per sheet stay on their sheet.
+    let separations = json!({"copies": 3, "output": {"mode": "separations"}});
+    let (plates, v) = print(&mut s, json!({"settings": separations, "spoolerCopies": true}));
+    assert_eq!(v["pages"], 3 * pages(&plates));
+    let grid = json!({"copies": 3, "copiesPerSheet": true});
+    let (sheets, v) = print(&mut s, json!({"settings": grid, "spoolerCopies": true}));
+    assert_eq!((pages(&sheets), v["pages"].clone()), (2, json!(6)));
+    // The page limit still counts every copy.
+    let v = s.execute("file.print", &json!({"settings": {"copies": 5}, "spoolerCopies": true, "maxPages": 9})).unwrap();
+    assert_eq!(v, json!({"pages": 10, "format": "pdf"}));
+    // Only a PDF for a queue leaves the copies out.
+    for p in
+        [json!({"spoolerCopies": true, "path": "job.pdf"}), json!({"spoolerCopies": true, "format": "postscript"}), json!({"spoolerCopies": "yes"})]
+    {
+        assert!(matches!(s.execute("file.print", &p), Err(EngineError::BadParams { .. })), "{p}");
+    }
+}
+
+#[test]
+fn print_preview_shows_reversed_sheets_in_actual_print_order() {
+    let (mut s, _) = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 100, "height": 200})).unwrap();
+    for reverse in [false, true] {
+        let settings = json!({"reverse": reverse, "copies": 3, "collate": false, "media": "letter"});
+        let (ps, printed) = print(&mut s, json!({"settings": settings, "format": "postscript"}));
+        let pages: Vec<_> = std::str::from_utf8(&ps).unwrap().lines().filter_map(|line| line.strip_prefix("%%PageBoundingBox: 0 0 ")).collect();
+        let expected = if reverse { ["612 792", "792 612"] } else { ["792 612", "612 792"] };
+        assert_eq!(pages, [expected[0]; 3].into_iter().chain([expected[1]; 3]).collect::<Vec<_>>());
+
+        for format in ["pdf", "postscript"] {
+            let preview = s.execute("print.preview", &json!({"settings": settings, "format": format})).unwrap();
+            assert_eq!(preview["pages"], printed["pages"]);
+            let sheets = preview["sheets"].as_array().unwrap();
+            assert_eq!(sheets.len(), 2, "preview lists each sheet only once");
+            let sizes: Vec<_> =
+                sheets.iter().map(|sheet| format!("{} {}", sheet["width"].as_f64().unwrap(), sheet["height"].as_f64().unwrap())).collect();
+            assert_eq!(sizes, expected, "{format}: preview should start with the first printed sheet (reverse={reverse})");
+        }
+    }
 }
 
 #[test]

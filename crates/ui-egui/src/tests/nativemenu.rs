@@ -401,6 +401,22 @@ fn fonts_that_load_read_the_menus_again() {
     assert!(m.fake.synced() > synced, "the menus were read again");
 }
 
+/// A font used for the first time is in Type › Recent Fonts at the end of the frame that used it.
+#[test]
+fn a_font_used_first_is_listed_the_same_frame() {
+    let mut m = Mac::new(true);
+    m.app.ui.recent_fonts = vec!["Font A".into()];
+    m.frame(vec![]);
+    let lists = |m: &Mac, id: &str| m.fake.last().items().into_iter().any(|it| it.command.id == id);
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font A");
+    assert!(!lists(&m, "type.recentFont2"));
+    // The font is used after the frame's menus were built, and the native menu is brought up to date after it.
+    m.app.ui.recent_fonts.insert(0, "Font B".into());
+    menus::native::sync(&mut m.app, &m.ctx);
+    assert!(lists(&m, "type.recentFont2"), "the new row is listed");
+    assert_eq!(find(&m.fake.last(), "type.recentFont1").label, "Font B");
+}
+
 /// The font menu previews each font it highlights on the selected type, in one interaction: the
 /// menus are read as the preview begins and as it ends, and not for the fonts between.
 #[test]
@@ -469,9 +485,7 @@ fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
     let id = vectorcraft_doc::NodeId(id);
     m.frame(vec![]);
     for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
-        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
-        modifiers.command = true;
-        modifiers.shift = shift;
+        let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&m.ctx));
         m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
         m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
         assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");

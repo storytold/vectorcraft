@@ -621,6 +621,38 @@ fn a_move_drag_of_every_anchor_of_a_path_after_a_selection_command_replays_its_a
     }
 }
 
+/// The journal of a move drag of a group selected with some anchors of one of its squares, with a
+/// command during it that selects the other square, replays with the group and those anchors
+/// selected.
+#[test]
+fn a_move_drag_of_a_group_and_a_members_anchors_after_a_selection_command_replays_both() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let setup = || {
+            let (mut s, target, other) = two_squares(real_time);
+            s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+            s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            (s, target, other, group)
+        };
+        let (mut s, target, other, group) = setup();
+        let start = s.journal.len();
+        drag_with(&mut s, &[(120.0, 120.0), (140.0, 130.0), (170.0, 150.0)], |s| {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        });
+        let state = |s: &Session| {
+            let d = s.doc().unwrap();
+            (d.selection.objects.clone(), d.selection.anchors.clone(), d.doc.bounds_of(&[group], false))
+        };
+        assert_eq!(state(&s).0, [group, target], "{at}");
+        let (mut replayed, ..) = setup();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(state(&replayed), state(&s), "{at}: {:?}", journaled(&s, start));
+    }
+}
+
 /// The journal of a move drag of a targeted layer's art, with a duplicate made on that layer
 /// during it, replays with the drag moving its own objects, not the duplicates.
 #[test]

@@ -15,8 +15,10 @@ pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
+pub mod connector;
 pub mod corners;
 pub mod decode;
+pub mod dependencies;
 pub mod depth;
 pub mod dimension;
 pub mod flare;
@@ -62,7 +64,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -72,6 +74,7 @@ pub mod range;
 pub mod rastersettings;
 mod reach;
 pub mod recolor;
+pub mod repeater;
 pub mod resample;
 pub mod selection;
 pub mod separated;
@@ -99,8 +102,8 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PressureProfile,
-    ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
+    PressureProfile, ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -142,7 +145,7 @@ pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
     ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
-    TextObject, TextRun, TextStyleDef, TextWrap, VerticalAlign, WrapShape,
+    TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
 pub use trace::{TraceMade, TraceView};
@@ -172,15 +175,83 @@ pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, Retire
 pub use canvas_range::BeyondCanvas;
 #[cfg(test)]
 use document_ext::free_id;
-pub use document_guides::GuideTransform;
+pub use document_guides::{AngledGuides, GuideTransform};
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The ink conversion applied to generated brush art in a prepared print plate.
+#[derive(Clone)]
+pub struct BrushPlate(Arc<BrushPlateData>);
+
+struct BrushPlateData {
+    convert: Box<dyn Fn(&mut Node) + Send + Sync>,
+    discard_white: Option<overprint::DiscardWhite>,
+    symbols: BTreeMap<String, Arc<Node>>,
+    postscript: bool,
+}
+
+impl BrushPlate {
+    /// Keep the ink conversion and source-ink overprint policy for deferred strokes.
+    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: Option<overprint::DiscardWhite>) -> Self {
+        Self::with_source_symbols(convert, discard_white, Default::default())
+    }
+
+    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes.
+    pub fn with_source_symbols(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: Option<overprint::DiscardWhite>,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+    }
+
+    pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
+        self.0.symbols.get(name).map(Arc::as_ref)
+    }
+
+    pub fn has_source_symbols(&self) -> bool {
+        !self.0.symbols.is_empty()
+    }
+
+    /// Keep a converter for brush artwork drawn on PostScript plates.
+    pub fn postscript(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: overprint::DiscardWhite,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+    }
+
+    pub fn is_postscript(&self) -> bool {
+        self.0.postscript
+    }
+
+    pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
+        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+    }
+
+    pub fn convert(&self, piece: &mut Node) {
+        (self.0.convert)(piece);
+    }
+}
+
+impl std::fmt::Debug for BrushPlate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrushPlate")
+    }
+}
+
+impl PartialEq for BrushPlate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -389,6 +460,14 @@ pub struct Document {
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dimensions: bool,
+    /// The SVG this document was opened from gave its root `width` in points (`216pt`): while
+    /// the document is in Points, an SVG export without `units` writes its size in `pt`, not as
+    /// bare numbers a browser reads as pixels (#11605). Native files keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub svg_size_in_points: bool,
+    /// Some object is a connector. Ordinary edits skip connector refresh while this is false.
+    #[serde(skip)]
+    pub connectors: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
@@ -405,6 +484,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Placement reads retained by a prepared document while its mounted resources are in use.
+    #[serde(skip)]
+    placed_reads: placed_document::PlacedReads,
+    /// Ink conversion for brushes evaluated when drawing this print plate. Never saved.
+    #[serde(skip)]
+    pub brush_plate: Option<BrushPlate>,
 }
 
 fn ppi72() -> f64 {
