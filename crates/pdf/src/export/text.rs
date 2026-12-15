@@ -605,33 +605,42 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     let glyphs_ok = layout.inlines.is_empty()
         && layout.glyphs.iter().all(|g| g.bend.is_none() && g.image.is_none() && g.colour.is_none() && !g.off_path && even(g.xf));
     let eligible = fill_ok && stroke_ok && runs_ok && glyphs_ok && n.appearance.effects.is_empty() && even(t.xf) && width.is_finite();
-    (eligible && !glyphs_overlap(layout, width / 2.0)).then_some((fl, st, width))
+    (eligible && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 
-/// Whether two glyphs of `layout` come within `reach` of each other (one's stroke would reach the
-/// other's fill), or a contour of one lies inside the other. Filled and stroked text paints glyph
-/// by glyph, so a later glyph's fill would cover an earlier one's stroke, which the style paints
-/// over every fill. Their outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs
-/// it says they do.
-fn glyphs_overlap(layout: &TextLayout, reach: f64) -> bool {
-    let tolerance = (reach / 4.0).max(1e-3);
-    let glyphs: Vec<(Rect, Vec<kurbo::Line>, &BezPath)> = layout
+/// Whether one glyph of `layout`, stroked `width` wide with `st`'s join, meets another's fill.
+/// Filled and stroked text paints glyph by glyph, so a later glyph's fill would cover an earlier
+/// one's stroke (miter tips included), which the style paints over every fill. The stroke and fill
+/// outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs it says they do.
+fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool {
+    let tolerance = (width / 32.0).max(1e-3);
+    let join = match st.join {
+        LineJoin::Miter => kurbo::Join::Miter,
+        LineJoin::Round => kurbo::Join::Round,
+        LineJoin::Bevel => kurbo::Join::Bevel,
+    };
+    let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(st.miter_limit.max(1.0));
+    let glyphs: Vec<Shapes> = layout
         .glyphs
         .iter()
         .filter(|g| !g.outline.elements().is_empty())
-        .map(|g| (g.outline.bounding_box().inflate(reach, reach), segments(&g.outline, tolerance), &g.outline))
+        .map(|g| {
+            let stroke = kurbo::stroke(g.outline.iter(), &style, &kurbo::StrokeOpts::default(), tolerance);
+            let fill = (segments(&g.outline, tolerance), &g.outline);
+            (stroke.bounding_box().union(g.outline.bounding_box()), fill, (segments(&stroke, tolerance), stroke))
+        })
         .collect();
     let mut order: Vec<usize> = (0..glyphs.len()).collect();
     order.sort_by(|&a, &b| glyphs.get(a).map_or(0.0, |g| g.0.x0).total_cmp(&glyphs.get(b).map_or(0.0, |g| g.0.x0)));
     let mut budget = OVERLAP_CHECKS;
     for (i, &a) in order.iter().enumerate() {
-        let Some((ra, sa, pa)) = glyphs.get(a) else { continue };
+        let Some((ra, fa, sa)) = glyphs.get(a) else { continue };
         for &b in order.get(i + 1..).unwrap_or_default() {
-            let Some((rb, sb, pb)) = glyphs.get(b) else { continue };
+            let Some((rb, fb, sb)) = glyphs.get(b) else { continue };
             if rb.x0 > ra.x1 {
                 break;
             }
-            let cost = sa.len().saturating_mul(sb.len()).saturating_add(1);
+            let cost = (sa.0.len().saturating_mul(fb.0.len())).saturating_add(sb.0.len().saturating_mul(fa.0.len())).saturating_add(1);
             if cost > budget {
                 return true;
             }
@@ -639,14 +648,22 @@ fn glyphs_overlap(layout: &TextLayout, reach: f64) -> bool {
             if rb.y0 > ra.y1 || ra.y0 > rb.y1 {
                 continue;
             }
-            // A point of each contour: one wholly inside the other glyph has no edge near its edges.
-            let inside = |p: &BezPath, q: &BezPath| q.elements().iter().any(|el| matches!(el, kurbo::PathEl::MoveTo(at) if p.winding(*at) != 0));
-            if inside(pb, pa) || inside(pa, pb) || sa.iter().any(|x| sb.iter().any(|y| distance(x, y) <= reach + tolerance)) {
+            if meet((&sa.0, &sa.1), (&fb.0, fb.1), tolerance) || meet((&sb.0, &sb.1), (&fa.0, fa.1), tolerance) {
                 return true;
             }
         }
     }
     false
+}
+
+/// A glyph's bounds, its fill outline and its stroke outline, each with its flattened segments.
+type Shapes<'a> = (Rect, (Vec<kurbo::Line>, &'a BezPath), (Vec<kurbo::Line>, BezPath));
+
+/// Whether the filled outlines `p` and `q` (with their segments, flattened within `tolerance`)
+/// meet: their edges come together, or a contour of one lies inside the other.
+fn meet((ps, p): (&[kurbo::Line], &BezPath), (qs, q): (&[kurbo::Line], &BezPath), tolerance: f64) -> bool {
+    let inside = |p: &BezPath, q: &BezPath| q.elements().iter().any(|el| matches!(el, kurbo::PathEl::MoveTo(at) if p.winding(*at) != 0));
+    inside(p, q) || inside(q, p) || ps.iter().any(|x| qs.iter().any(|y| distance(x, y) <= 2.0 * tolerance))
 }
 
 /// The outline `bp` flattened to segments within `tolerance`.

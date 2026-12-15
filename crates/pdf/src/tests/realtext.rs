@@ -1314,6 +1314,20 @@ fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     let square = TextRun { style: CharStyle { baseline_shift: -11.55, ..unpainted("\u{25A0}", 50.0).style }, ..unpainted("\u{25A0}", 50.0) };
     let written = ops(&fill_under_stroke(vec![mark, square], 100.0, 1.0, 1.0));
     assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "a glyph inside another stays outlines with invisible text");
+    // The stroke's corners count: two x's whose mitered tips reach each other stay outlines, though
+    // with beveled corners they stay clear and are written as text.
+    let joined = |join| {
+        let xx = TextRun { style: CharStyle { tracking: 26.0, ..unpainted("xx", 48.0).style }, ..unpainted("xx", 48.0) };
+        let mut d = fill_under_stroke(vec![xx], 48.0, 1.0, 4.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = &mut d.node_mut(id).unwrap().appearance.items[1] {
+            st.join = join;
+        }
+        ops(&d)
+    };
+    let (mitered, beveled) = (joined(vectorcraft_doc::LineJoin::Miter), joined(vectorcraft_doc::LineJoin::Bevel));
+    assert!(!mitered.contains("2 Tr") && mitered.contains("3 Tr"), "mitered tips that reach a neighbour stay outlines");
+    assert!(beveled.contains("2 Tr"), "the same type with beveled corners is written as text");
 }
 
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
