@@ -533,6 +533,43 @@ fn a_flare_alt_click_follows_select_newly_drawn_objects() {
     }
 }
 
+/// A Smart Connector drag runs `connector.create` at the release: with the preference off the
+/// connector is left unselected in one undo step whose Undo and Redo keep the selection, on it is
+/// selected.
+#[test]
+fn a_smart_connector_drag_follows_select_newly_drawn_objects() {
+    use PointerKind::{Down, Drag, Up};
+    for select_new in [true, false] {
+        let (mut s, seed) = seeded(select_new);
+        s.select_tool("smartConnector", view()).unwrap();
+        let steps = undo_steps(&s);
+        gesture(&mut s, NONE, &[(Down, 200.0, 200.0), (Drag, 260.0, 240.0), (Up, 300.0, 260.0)]);
+        let what = format!("select new {select_new}");
+        assert_eq!(objects(&s), 2, "{what}: the drag draws a connector");
+        let connector = newest(&s);
+        assert!(s.doc().unwrap().doc.node(connector).is_some_and(|n| n.extras().connector.is_some()), "{what}");
+        let picked = if select_new { connector } else { seed };
+        assert_eq!(selected(&s), [picked], "{what}");
+        assert_eq!(undo_steps(&s), steps + 1, "{what}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((objects(&s), selected(&s)), (1, vec![seed]), "{what}: Undo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!((objects(&s), selected(&s)), (2, vec![picked]), "{what}: Redo");
+    }
+}
+
+/// `connector.create` with `select: false` keeps the selection; a `select` that is not true or
+/// false is an error, and nothing is drawn.
+#[test]
+fn connector_create_takes_select_false_and_refuses_other_values() {
+    let (mut s, seed) = seeded(true);
+    let connector = |select: Value| json!({"start": [200, 200], "end": [300, 260], "select": select});
+    s.execute("connector.create", &connector(json!(false))).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (2, vec![seed]));
+    assert!(s.execute("connector.create", &connector(json!("no"))).is_err());
+    assert_eq!(objects(&s), 2, "a bad select draws nothing");
+}
+
 /// With nothing selected and the preference off, a drawing tool leaves nothing selected; the
 /// journal records the command with `select: false`, and playing it back draws it the same way.
 #[test]

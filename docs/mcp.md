@@ -12386,15 +12386,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   off; guides and clipping paths are still picked by their path only (#9175).
 - `selectNewlyDrawnObjects` (on by default): off, the drawing tools keep the old selection rather than selecting what
   they draw. Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Line Segment, Arc, Three-Point Arc, Spiral,
-  Rectangular Grid, Polar Grid, Flare, Pencil, Paintbrush and Blob Brush gestures, their click-to-size dialogs, and the
-  shapes the Shaper recognizes, leave the new art unselected. The Pen and the Curvature tool keep the path being drawn
+  Rectangular Grid, Polar Grid, Flare, Pencil, Paintbrush, Blob Brush and Smart Connector gestures, their click-to-size
+  dialogs, and the shapes the Shaper recognizes, leave the new art unselected. The Pen and the Curvature tool keep the path being drawn
   selected, so the next click goes on with it, and select the old selection again when the path is finished (Escape,
   Enter, closing it, joining it to another path, or choosing another tool); a path they go on with that was already
   drawn stays selected. The type tools keep new type selected while it is typed and select the old selection again
   when the editing ends.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
   `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
-  `path.freehand` and `brush.freehand` select their new object by default. `path.blob` selects its result only with
+  `path.freehand`, `brush.freehand` and `connector.create` select their new object by default. `path.blob` selects its result only with
   `keepSelected: true` (`keepSelected` defaults to `false`). Pass `select: false` to restore the prior selection in
   the same undo step, with the current layer as the command left it. Objects the command
   removed (blobs it merged) leave that selection, and a path whose anchors the command changed comes back selected

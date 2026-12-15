@@ -34,10 +34,10 @@ pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitTo
 pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
 
 /// The commands that the Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
-/// Paintbrush and Blob Brush tools and their dialogs run to draw. Each takes `select: false`, which
-/// gives back the selection from before the command once it has drawn, in the same undo step.
-/// [`DRAWS_SHAPE`]'s commands take it as well.
-pub const DRAWS_NEW_ART: [&str; 9] = [
+/// Paintbrush, Blob Brush and Smart Connector tools and their dialogs run to draw. Each takes
+/// `select: false`, which gives back the selection from before the command once it has drawn, in
+/// the same undo step. [`DRAWS_SHAPE`]'s commands take it as well.
+pub const DRAWS_NEW_ART: [&str; 10] = [
     "shape.arc",
     "shape.threePointArc",
     "shape.spiral",
@@ -47,6 +47,7 @@ pub const DRAWS_NEW_ART: [&str; 9] = [
     "path.freehand",
     "brush.freehand",
     "path.blob",
+    "connector.create",
 ];
 
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
