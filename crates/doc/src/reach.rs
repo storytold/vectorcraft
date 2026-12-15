@@ -532,6 +532,19 @@ impl StrokeLayer {
                 {
                     return true;
                 }
+                if let Some(pr) = &self.profile
+                    && let Some(al) = &lengths
+                    && on_side(region, d)
+                    && step_face_hits(
+                        (pr, self.profile_start_norm()),
+                        (segs[i], al.lens[i], al.prefix[i], al.total, closed),
+                        (nr.t, p, full + tol),
+                        (half, tol),
+                        region.map(|inside| (bp, rule, inside)),
+                    )
+                {
+                    return true;
+                }
                 if let (Some(cap_scale), Some(pr)) = (dash_caps, &self.profile)
                     && let Some(al) = &lengths
                     && on_side(region, d)
@@ -1355,43 +1368,19 @@ fn shifted_ranges(lo: f64, hi: f64, ps: f64) -> [Option<(f64, f64)>; 2] {
     if a + len <= 1.0 + 1e-12 { [Some((a, (a + len).min(1.0))), None] } else { [Some((a, 1.0)), Some((0.0, (a + len - 1.0).clamp(0.0, 1.0)))] }
 }
 
-/// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
-/// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
-fn profile_step_hits_line(
-    sub: &SubpathCtx<'_>,
+/// Calls `visit(pf, before, after)` for each discontinuous profile step whose path fraction lies
+/// in `[f_lo - 1e-9, f_hi + 1e-9]`, stopping early and returning `true` if `visit` returns `true`.
+fn for_each_profile_step(
     pr: &WidthProfile,
     ps: f64,
-    is_left: bool,
-    (fa, fb): (f64, f64),
-    (ya, yb): (f64, f64),
-    (qa, qb): (Point, Point),
+    closed: bool,
+    (f_lo, f_hi): (f64, f64),
+    mut visit: impl FnMut(f64, (f64, f64), (f64, f64)) -> bool,
 ) -> bool {
-    let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
-    let has_span = (fb - fa).abs() > 1e-12;
-    let check_step = |pf: f64, bf: f64, af: f64| -> bool {
-        let step_w = sub.half * bf.max(af).max(0.0);
-        if has_span {
-            if pf >= f_lo - 1e-9 && pf <= f_hi + 1e-9 {
-                let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
-                let pt = qa.lerp(qb, lam);
-                let y_at_t = ya + (yb - ya) * lam;
-                if y_at_t <= step_w && sub.on_side(pt, y_at_t) {
-                    return true;
-                }
-            }
-        } else if (pf - 0.5 * (fa + fb)).abs() <= 1e-12 {
-            let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
-            if y_near <= step_w && sub.on_side(pt_near, y_near) {
-                return true;
-            }
-        }
-        false
-    };
-    if sub.closed && ps > 0.0 && ps >= f_lo - 1e-9 && ps <= f_hi + 1e-9 {
+    if closed && ps > 0.0 && ps >= f_lo - 1e-9 && ps <= f_hi + 1e-9 {
         let (bl, br) = pr.around(1.0).0;
         let (al, ar) = pr.around(0.0).1;
-        let (bf, af) = if is_left { (bl, al) } else { (br, ar) };
-        if (bf - af).abs() > 1e-12 && check_step(ps, bf, af) {
+        if ((bl - al).abs() > 1e-12 || (br - ar).abs() > 1e-12) && visit(ps, (bl, br), (al, ar)) {
             return true;
         }
     }
@@ -1412,20 +1401,14 @@ fn profile_step_hits_line(
             while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
                 end_k += 1;
             }
-            if end_k > k {
-                if sub.closed && ps > 0.0 && (t_step <= 1e-9 || t_step >= 1.0 - 1e-9) {
-                    k = end_k + 1;
-                    continue;
-                }
+            if end_k > k && !(closed && ps > 0.0 && (t_step <= 1e-9 || t_step >= 1.0 - 1e-9)) {
                 let pf = if ps == 0.0 {
                     t_step
                 } else {
                     let p = (t_step + ps).rem_euclid(1.0);
                     if p >= 1.0 - 1e-12 { 0.0 } else { p }
                 };
-                let bf = if is_left { pts[k].1 } else { pts[k].2 };
-                let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
-                if check_step(pf, bf, af) {
+                if pf >= f_lo - 1e-9 && pf <= f_hi + 1e-9 && visit(pf, (pts[k].1, pts[k].2), (pts[end_k].1, pts[end_k].2)) {
                     return true;
                 }
             }
@@ -1433,6 +1416,72 @@ fn profile_step_hits_line(
         }
     }
     false
+}
+
+/// Checks whether any discontinuous profile step face within `[s_nr - win, s_nr + win]` on `seg`
+/// lies within `tol` of `p`.
+fn step_face_hits(
+    (pr, ps): (&WidthProfile, f64),
+    (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
+    (nr_t, p, win): (f64, Point, f64),
+    (half, tol): (f64, f64),
+    side: Option<(&BezPath, FillRule, bool)>,
+) -> bool {
+    if seg_len <= 1e-12 {
+        return false;
+    }
+    let s_nr = seg.subsegment(0.0..nr_t).arclen(ARCLEN_ACCURACY);
+    let (lo_s, hi_s) = ((s_nr - win).max(0.0), (s_nr + win).min(seg_len));
+    let (f_lo, f_hi) = ((before + lo_s) / total, (before + hi_s) / total);
+    let ps_eff = if closed { ps } else { 0.0 };
+    for_each_profile_step(pr, ps_eff, closed, (f_lo, f_hi), |pf, (bl, br), (al, ar)| {
+        let local_s = (pf * total - before).clamp(0.0, seg_len);
+        let u = seg.inv_arclen(local_s, ARCLEN_ACCURACY).clamp(0.0, 1.0);
+        let q = seg.eval(u);
+        let tn = tangent(&seg, u);
+        let n_left = Vec2::new(tn.y, -tn.x);
+        let eps = 1e-4_f64.min(seg_len * 0.25);
+        let hits_side = |dir: Vec2, w: f64| {
+            w > 0.0
+                && side.is_none_or(|(bp, rule, inside)| fill_contains(bp, rule, q + dir * eps) == inside)
+                && Line::new(q, q + dir * (half * w)).nearest(p, 1e-9).distance_sq.sqrt() <= tol
+        };
+        ((bl - al).abs() > 1e-12 && hits_side(n_left, bl.max(al))) || ((br - ar).abs() > 1e-12 && hits_side(-n_left, br.max(ar)))
+    })
+}
+
+/// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
+/// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
+fn profile_step_hits_line(
+    sub: &SubpathCtx<'_>,
+    pr: &WidthProfile,
+    ps: f64,
+    is_left: bool,
+    (fa, fb): (f64, f64),
+    (ya, yb): (f64, f64),
+    (qa, qb): (Point, Point),
+) -> bool {
+    let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
+    let has_span = (fb - fa).abs() > 1e-12;
+    let pick = |(l, r): (f64, f64)| if is_left { l } else { r };
+    for_each_profile_step(pr, ps, sub.closed, (f_lo, f_hi), |pf, before, after| {
+        let (bf, af) = (pick(before), pick(after));
+        if (bf - af).abs() <= 1e-12 {
+            return false;
+        }
+        let step_w = sub.half * bf.max(af).max(0.0);
+        if has_span {
+            let lam = ((pf - fa) / (fb - fa)).clamp(0.0, 1.0);
+            let pt = qa.lerp(qb, lam);
+            let y_at_t = ya + (yb - ya) * lam;
+            y_at_t <= step_w && sub.on_side(pt, y_at_t)
+        } else if (pf - 0.5 * (fa + fb)).abs() <= 1e-12 {
+            let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
+            y_near <= step_w && sub.on_side(pt_near, y_near)
+        } else {
+            false
+        }
+    })
 }
 
 fn profile_max_on_range(pr: &WidthProfile, lo: f64, hi: f64) -> f64 {
@@ -2167,5 +2216,15 @@ mod tests {
             narrow_round.hits(&sq, FillRule::NonZero, Point::new(100.85, -0.85), 0.4),
             "tol 0.4 extends 1.0 pt round join at (100, 0) to 1.4 > 1.202"
         );
+
+        // Shifted seam step face at (50, 0) includes click tolerance on its wide face, but misses beyond tol.
+        let seam_face = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile::taper_start());
+            s.profile_start = 0.125;
+        });
+        assert!(seam_face.hits(&sq, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "0.2 pt past shifted seam step face hits with tol 0.5");
+        assert!(!seam_face.hits(&sq, FillRule::NonZero, Point::new(50.6, -4.0), 0.5), "0.6 pt past shifted seam step face misses with tol 0.5");
     }
 }

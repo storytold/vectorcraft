@@ -784,10 +784,9 @@ impl<'a> Ctx<'a> {
             // A closed path joins its own start and end: a profile with different widths there
             // is a step, not a stretch across the seam. Non-coincident endpoints stay strictly on
             // their own side of a nearby seam/step rather than snapping into `around`'s 1e-7 band.
-            let step_at_u = self.profile.points.windows(2).any(|w| (w[1].0 - w[0].0).abs() <= 1e-9 && (u - w[0].0).abs() <= 1e-12);
             let (b, a) = if at_seam {
                 (self.profile.around(1.0).0, self.profile.around(0.0).1)
-            } else if is_endpoint && !step_at_u {
+            } else if is_endpoint && !super::has_exact_step_at(self.profile, u) {
                 let v = self.profile.at(u);
                 (v, v)
             } else {
@@ -1641,5 +1640,13 @@ mod tests {
         let out_knot = super::super::line_outline(&sq, &near_knot, 10.0, 0.01);
         assert!(out_knot.contains(Point::new(49.0, -4.0)), "incoming step face before (50, 0) preserved: {out_knot:?}");
         assert!(!out_knot.contains(Point::new(51.0, -4.0)), "outgoing zero side after (50, 0) preserved: {out_knot:?}");
+
+        // A dot 2e-7 pt after the shifted seam keeps the narrow outgoing side (~0 radius), not the 5 pt incoming width.
+        let mut dot_past_seam = capped(LineCap::Round);
+        dot_past_seam.profile = Some(WidthProfile::taper_start());
+        dot_past_seam.profile_start = 0.125;
+        dot_past_seam.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 349.9999998, ..Default::default() });
+        let out_dot_past = super::super::line_outline(&sq, &dot_past_seam, 10.0, 0.01);
+        assert!(!out_dot_past.contains(Point::new(50.0, -1.0)), "dot 2e-7 pt past seam stays on narrow side: {out_dot_past:?}");
     }
 }

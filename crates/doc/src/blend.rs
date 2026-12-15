@@ -390,7 +390,7 @@ fn thin_profile_positions(at: &mut Vec<f64>, x: &WidthProfile, y: &WidthProfile,
 }
 
 impl PreparedProfile {
-    fn new(x: Option<&WidthProfile>, y: Option<&WidthProfile>) -> Self {
+    fn new(x: Option<&WidthProfile>, y: Option<&WidthProfile>, max_points: Option<usize>) -> Self {
         let uniform = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
         let (x, y) = (x.unwrap_or(&uniform), y.unwrap_or(&uniform));
         let mut at: Vec<f64> = x.points.iter().chain(&y.points).map(|p| p.0).filter(|p| p.is_finite()).collect();
@@ -401,10 +401,14 @@ impl PreparedProfile {
         // both curves' shapes where the other profile's points and steps change the tangents. Two
         // profiles with points at the same positions need none (so a preset on both keys stays it).
         let same_positions = x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-7);
-        if !same_positions && at.len() > MAX_BLEND_PROFILE_POINTS {
-            thin_profile_positions(&mut at, x, y, MAX_BLEND_PROFILE_POINTS);
+        if let Some(limit) = max_points
+            && !same_positions
+            && at.len() > limit
+        {
+            thin_profile_positions(&mut at, x, y, limit);
         }
-        let per_span = if same_positions { 1 } else { (MAX_BLEND_PROFILE_POINTS / at.len().max(1)).clamp(1, 8) };
+        let span_budget = max_points.unwrap_or(4096);
+        let per_span = if same_positions { 1 } else { (span_budget / at.len().max(1)).clamp(1, 8) };
         let mut samples = Vec::with_capacity(at.len() * per_span + 2);
         for (k, &p) in at.iter().enumerate() {
             let ((xb, xa), (yb, ya)) = (x.around(p), y.around(p));
@@ -435,7 +439,7 @@ fn lerp_profile(x: Option<&WidthProfile>, y: Option<&WidthProfile>, t: f64) -> O
     if x.is_none() && y.is_none() {
         return None;
     }
-    Some(PreparedProfile::new(x, y).at(t))
+    Some(PreparedProfile::new(x, y, None).at(t))
 }
 
 /// Whether width profile `w` has a discontinuous point at `p` (two points there, within `1e-7`,
@@ -598,7 +602,7 @@ fn prepare_stroke_profile(x: &StrokeLayer, y: &StrokeLayer, closure: (StrokeClos
     };
     let xp = x.profile.as_ref().map(|p| shift(p, xs));
     let yp = y.profile.as_ref().map(|p| shift(p, ys));
-    Some(PreparedProfile::new(xp.as_ref(), yp.as_ref()))
+    Some(PreparedProfile::new(xp.as_ref(), yp.as_ref(), Some(MAX_BLEND_PROFILE_POINTS)))
 }
 
 fn appearance_stacks_match(a: &Appearance, b: &Appearance) -> bool {
@@ -6968,5 +6972,18 @@ mod tests {
         let half = Lerp::new(&n_spike, &n_uni, (None, None)).at(0.5);
         let half_prof = half.appearance.stroke().unwrap().profile.as_ref().unwrap();
         assert!((half_prof.at(1.0 / 599.0).0 - 1.0).abs() < 1e-6, "isolated peak at knot 1 preserved");
+
+        // Ordinary unshifted 513-point alternating blend preserves all interior knots without budget thinning.
+        let mut alt_pts: Vec<(f64, f64, f64)> =
+            (0..=512).map(|k| (k as f64 / 512.0, if k % 2 == 0 { 0.0 } else { 1.0 }, if k % 2 == 0 { 0.0 } else { 1.0 })).collect();
+        alt_pts[1] = (1.0 / 512.0, 0.25, 0.25);
+        let open2 = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(512.0, 0.0)], false));
+        let mut ap_alt = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        ap_alt.stroke_mut().unwrap().profile = Some(WidthProfile { points: alt_pts });
+        let n_alt = Arc::new(Node::path(NodeId(12), open2.clone(), ap_alt));
+        let n_uni2 = Arc::new(Node::path(NodeId(13), open2, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0)));
+        let half_alt = Lerp::new(&n_alt, &n_uni2, (None, None)).at(0.5);
+        let alt_prof = half_alt.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        assert!((alt_prof.at(1.0 / 512.0).0 - 0.625).abs() < 1e-6, "ordinary blend retains knot 1 at 0.625");
     }
 }

@@ -123,9 +123,10 @@ struct Drag {
     /// Unwrapped cumulative displacement (`t` - `spot.t`) for `Mode::Move` on closed paths, so
     /// grouped moves crossing `profile_start` (or the seam) do not jump by `+-1.0`.
     move_dt: f64,
-    /// Last raw subpath fraction `0..1` along `sp`, so opposite-edge jumps do not masquerade as
-    /// seam crossings.
+    /// Last raw subpath fraction `0..1` and point along `sp`, so opposite-edge jumps do not
+    /// masquerade as seam crossings even after clamping `spot.p`.
     path_t: f64,
+    path_p: Point,
     group: Option<Group>,
     /// The other width points of the subpath when the drag began, which a slid point snaps onto.
     others: Vec<WPoint>,
@@ -275,7 +276,14 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     }
     let seg_n = lens.len();
     let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
-    let adjacent = seg_n <= 2 || s0 == s1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n);
+    let between_len: f64 = if s0 == s1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
+        0.0
+    } else if prev_t > next_t {
+        lens[s0 + 1..].iter().sum::<f64>() + lens[..s1].iter().sum::<f64>()
+    } else {
+        lens[..s0].iter().sum::<f64>() + lens[s1 + 1..].iter().sum::<f64>()
+    };
+    let adjacent = seg_n <= 2 || between_len <= 0.5 * chord + 1e-6;
     let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
     adjacent && wrap_arc <= 3.0 * chord + 1e-6
 }
@@ -1203,6 +1211,7 @@ impl Tool for WidthTool {
                             t: w.t,
                             move_dt: 0.0,
                             path_t,
+                            path_p: w.p,
                             group,
                             others,
                             press: p,
@@ -1227,6 +1236,7 @@ impl Tool for WidthTool {
                             t: spot.t,
                             move_dt: 0.0,
                             path_t: 0.0,
+                            path_p: spot.p,
                             group: None,
                             others: vec![],
                             press: p,
@@ -1279,6 +1289,7 @@ impl Tool for WidthTool {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
                         let Some((_, mut raw_t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                        let mut raw_p = q;
                         let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(raw_t, |st| st.profile_t(raw_t, sp.closed));
                         let mut next_t = prof_t;
                         let (mut nq, mut nn) = (q, left_normal(tan));
@@ -1290,14 +1301,16 @@ impl Tool for WidthTool {
                         {
                             (next_t, nq, nn) = (o.t, o.p, o.n);
                             raw_t = stroke_of(cx.doc, d.spot.owner).map_or(o.t, |st| st.path_t(o.t, sp.closed));
+                            raw_p = o.p;
                         }
                         if sp.closed {
                             let mut step = raw_t - d.path_t;
-                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.spot.p.distance(nq)) {
+                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.path_p.distance(raw_p)) {
                                 step -= step.signum();
                             }
                             d.move_dt += step;
                             d.path_t = raw_t;
+                            d.path_p = raw_p;
                         } else {
                             d.move_dt = next_t - d.spot.t;
                         }
@@ -2863,5 +2876,62 @@ mod tests {
             .collect();
         // Sibling triangle on member 2 (x = 200..300) at 0.375 sits on right edge (x > 300, y ~ 50), not top edge (x ~ 250, y < 0).
         assert!(handles_after.iter().any(|q| q.x > 300.0 && (q.y - 50.0).abs() < 15.0), "sibling triangle moves to 0.375: {handles_after:?}");
+
+        // Short grouped drag across a redundant anchor near the 0/1 seam unwraps normally (+0.025, not -0.975).
+        let mut d_sub = Document::new(500.0, 500.0);
+        let l_sub = d_sub.layers[0].id;
+        let id_sub = d_sub.alloc_id();
+        let mut ap_sub = Appearance::default_art();
+        {
+            let st = ap_sub.stroke_mut().unwrap();
+            st.width = 4.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.8625, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sub_poly = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(101.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_sub.insert(Some(l_sub), 0, Node::path(id_sub, sub_poly, ap_sub)).unwrap();
+        let mut t_sub = WidthTool { selected: Some((id_sub, vec![0.8625, 0.5])), ..Default::default() };
+        let c_sub = cx(&d_sub, &s, &p);
+        assert!(!t_sub.pointer(&c_sub, &ev(PointerKind::Down, 100.0, 110.0, Mods::default())).is_empty());
+        let drag_sub = t_sub.pointer(&c_sub, &ev(PointerKind::Drag, 110.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_sub)] = drag_sub.as_slice() else { panic!("expected group preview: {drag_sub:?}") };
+        let pts_sub: Vec<Vec<f64>> = serde_json::from_value(val_sub["points"].clone()).unwrap();
+        assert!(
+            pts_sub.iter().any(|pt| (pt[0] - 0.8875).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_sub.iter().any(|pt| (pt[0] - 0.525).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "subdivided seam crossing stays short (+0.025): {pts_sub:?}"
+        );
+
+        // After a clamped grouped move, the next opposite-edge jump uses the prior raw point for the chord test.
+        let mut d_tri = Document::new(500.0, 500.0);
+        let l_tri = d_tri.layers[0].id;
+        let id_tri = d_tri.alloc_id();
+        let mut ap_tri = Appearance::default_art();
+        {
+            let st = ap_tri.stroke_mut().unwrap();
+            st.width = 4.0;
+            st.profile_start = 0.5;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.01, 1.5, 1.5), (0.2, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let tri_sp = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 104.0)], true);
+        let p_press = eval_fraction(&tri_sp, 0.51).unwrap().0;
+        let p_clamp = eval_fraction(&tri_sp, 0.125).unwrap().0;
+        let p_jump = eval_fraction(&tri_sp, 0.875).unwrap().0;
+        d_tri.insert(Some(l_tri), 0, Node::path(id_tri, PathData::single(tri_sp), ap_tri)).unwrap();
+        let mut t_tri = WidthTool { selected: Some((id_tri, vec![0.01, 0.2])), ..Default::default() };
+        let c_tri = cx(&d_tri, &s, &p);
+        assert!(!t_tri.pointer(&c_tri, &ev(PointerKind::Down, p_press.x, p_press.y, Mods::default())).is_empty());
+        assert!(!t_tri.pointer(&c_tri, &ev(PointerKind::Drag, p_clamp.x, p_clamp.y, Mods::default())).is_empty());
+        let drag_tri = t_tri.pointer(&c_tri, &ev(PointerKind::Drag, p_jump.x, p_jump.y, Mods::default()));
+        let [Action::Preview(_, val_tri)] = drag_tri.as_slice() else { panic!("expected group preview: {drag_tri:?}") };
+        let pts_tri: Vec<Vec<f64>> = serde_json::from_value(val_tri["points"].clone()).unwrap();
+        assert!(
+            pts_tri.iter().any(|pt| (pt[0] - 0.375).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_tri.iter().any(|pt| (pt[0] - 0.565).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "opposite-edge jump after clamp keeps raw chord check: {pts_tri:?}"
+        );
     }
 }

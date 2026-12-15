@@ -157,10 +157,9 @@ impl Lay<'_> {
         };
         let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
         let (at_seam, u) = Self::signed_profile_pos(ps, t, closed);
-        let step_at_u = p.points.windows(2).any(|w| (w[1].0 - w[0].0).abs() <= 1e-9 && (u - w[0].0).abs() <= 1e-12);
         let f = if at_seam {
             if outgoing { p.around(0.0).1 } else { p.around(1.0).0 }
-        } else if step_at_u {
+        } else if super::has_exact_step_at(p, u) {
             let (b, a) = p.around(u);
             if outgoing { a } else { b }
         } else {
@@ -389,15 +388,17 @@ fn cap_zones_for_subpath(
     if cap == LineCap::Butt || total <= 1e-12 || span_len <= 1e-12 {
         return vec![];
     }
-    let spans: Vec<(f64, f64)> = dashed
-        .spans
+    let s0 = dashed.span_sub.partition_point(|&ix| ix < sub_ix);
+    let s1 = s0 + dashed.span_sub[s0..].partition_point(|&ix| ix == sub_ix);
+    let spans: Vec<(f64, f64)> = dashed.spans[s0..s1]
         .iter()
-        .zip(&dashed.span_sub)
-        .zip(&dashed.span_closed)
-        .filter(|&((&(s0, s1), &ix), &sc)| ix == sub_ix && !(closed && sc && (s1 - s0) >= 1.0 - 1e-12))
-        .map(|((&s, _), _)| s)
+        .zip(&dashed.span_closed[s0..s1])
+        .filter(|&(&(a0, a1), &sc)| !(closed && sc && (a1 - a0) >= 1.0 - 1e-12))
+        .map(|(&s, _)| s)
         .collect();
-    let dots: Vec<_> = dashed.dots.iter().zip(&dashed.dot_sub).filter(|&(_, &ix)| ix == sub_ix).map(|(d, _)| *d).collect();
+    let d0 = dashed.dot_sub.partition_point(|&ix| ix < sub_ix);
+    let d1 = d0 + dashed.dot_sub[d0..].partition_point(|&ix| ix == sub_ix);
+    let dots = &dashed.dots[d0..d1];
     if spans.is_empty() && dots.is_empty() {
         return vec![];
     }
@@ -456,7 +457,7 @@ fn cap_zones_for_subpath(
             push_cap_zone(&mut zones, total, false, s_of(last1), s_of(last1) + r, b);
         }
     }
-    append_dot_zones(&mut zones, &spans, &dots, lay, (span0, span_len, total), (closed, side));
+    append_dot_zones(&mut zones, &spans, dots, lay, (span0, span_len, total), (closed, side));
     zones.sort_by(|a, b| a.lo.total_cmp(&b.lo).then_with(|| a.hi.total_cmp(&b.hi)));
     // Keep zones strictly non-overlapping for binary-search lookup.
     let mut clean: Vec<CapZone> = Vec::with_capacity(zones.len());

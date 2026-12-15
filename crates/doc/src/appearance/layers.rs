@@ -272,15 +272,19 @@ impl StrokeLayer {
     }
     /// (left, right) factors of `profile` at subpath fraction `path_t`. At a closed subpath's
     /// shifted seam that is the wider of the one-sided widths the outline draws either side of it
-    /// (the profile's end coming in, its start going out), not an end point neither side uses.
+    /// (the profile's end coming in, its start going out), not an end point neither side uses;
+    /// positions just before or after the seam stay on their own side.
     pub fn profile_width_at(&self, profile: &WidthProfile, path_t: f64, closed: bool) -> (f64, f64) {
         let start = if closed { self.profile_start_norm() } else { 0.0 };
         if start != 0.0 {
-            let u = (path_t - start).rem_euclid(1.0);
-            if u <= 1e-9 || u >= 1.0 - 1e-9 {
+            let raw = path_t - start;
+            let signed = raw - raw.round();
+            if signed.abs() <= 1e-12 {
                 let ((bl, br), (al, ar)) = (profile.around(1.0).0, profile.around(0.0).1);
                 return (bl.max(al), br.max(ar));
             }
+            let u = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
+            return profile.at(u);
         }
         profile.at(self.profile_t(path_t, closed))
     }

@@ -655,7 +655,7 @@ fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
         if st.profile.is_none() {
             return Err(bad(C, "stroke has no width profile"));
         }
-        if (st.profile_start_norm() - start).abs() <= 1e-9 {
+        if st.profile_start_norm() == start {
             return Ok(0);
         }
         st.profile_start = start;

@@ -570,4 +570,11 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     let body_slice = tsl.iter().rev().find(|s| s.shape.contains(Point::new(71.0, 0.5))).expect("dash body at x=71");
     let body_span = body_slice.from.distance(body_slice.to);
     assert!(body_span < 6.4, "trimmed dash body at x=71 uses ~5.86 pt span, not untrimmed end-cap 7.0: {body_span}");
+
+    // A dot 2e-7 pt after the shifted seam keeps its narrow outgoing width rather than widening to the incoming seam.
+    let mut near_dot = dashed.clone();
+    near_dot.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 349.9999998, ..Default::default() });
+    let ndsl = slices(&sq, &near_dot);
+    let nd_slice = ndsl.iter().rev().find(|s| s.shape.contains(Point::new(50.0, 0.0))).expect("narrow dot slice at seam");
+    assert!(nd_slice.from.distance(nd_slice.to) < 1.0, "dot 2e-7 pt past seam stays narrow: {:?}", nd_slice);
 }
