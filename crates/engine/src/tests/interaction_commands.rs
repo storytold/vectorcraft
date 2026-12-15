@@ -252,6 +252,50 @@ fn a_panel_fields_text_interaction_ends_when_its_frame_reflows() {
     }
 }
 
+/// Inserting text at the Type tool's caret ends a field interaction that has yet to preview a value.
+#[test]
+fn a_panel_fields_text_interaction_ends_before_its_first_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello\n\nWorld", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 6}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": id, "start": 6, "end": 6, "insert": "A"})).unwrap();
+    assert!(!s.in_interaction(), "the field interaction ends");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only the text edit adds an undo step");
+}
+
+/// Before its first preview, a field interaction on the Type tool's text stays open when another selected text object
+/// changes.
+#[test]
+fn a_panel_fields_text_interaction_stays_open_when_other_selected_text_changes_before_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    let other = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "World", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [NodeId(id), NodeId(other)]);
+
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": other, "start": 5, "end": 5, "insert": "!"})).unwrap();
+    assert!(s.in_interaction(), "the field interaction stays open");
+}
+
 /// A range that ends at a frame's last newline formats the next frame's first paragraph too, so a change to that
 /// frame's text ends the interaction.
 #[test]

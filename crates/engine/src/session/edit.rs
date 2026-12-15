@@ -680,7 +680,13 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, appearance_item, paint, journaled, refused: false });
+        let field_editing = if interaction.dialog && interaction.field_preview && interaction.preview.is_none() {
+            self.tool_options()["editing"].as_u64()
+        } else {
+            None
+        };
+        self.held_interaction =
+            Some(crate::HeldInteraction { uid, interaction, field_editing, shown, state, appearance_item, paint, journaled, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -704,9 +710,10 @@ impl Session {
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
     /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
-    /// in `ids`, or changes the story's frame list or the plain text of any frame.
+    /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
+    /// the story the Type tool is editing, or the stories of selected text if there is no active Type edit.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, appearance_item, paint, journaled, refused }) =
+        let Some(crate::HeldInteraction { uid, interaction: mut it, field_editing, shown, state, appearance_item, paint, journaled, refused }) =
             self.held_interaction.take()
         else {
             return;
@@ -809,11 +816,19 @@ impl Session {
             return;
         }
         let field = it.dialog && it.field_preview;
+        let field_changed = field
+            && match (&it.preview, field_editing) {
+                (Some((_, params)), _) => field_target_changed(params, &it.doc, &st.doc),
+                (None, Some(id)) => field_target_changed(&serde_json::json!({"id": id}), &it.doc, &st.doc),
+                (None, None) => {
+                    let ids: Vec<_> =
+                        it.selection.objects.iter().filter(|&&id| matches!(it.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)))).collect();
+                    field_target_changed(&serde_json::json!({"ids": ids}), &it.doc, &st.doc)
+                }
+            };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        if renumbered(&it.selection, &it.doc, &st.doc)
-            || (field && it.preview.as_ref().is_some_and(|(_, p)| field_target_changed(p, &it.doc, &st.doc)))
-        {
+        if renumbered(&it.selection, &it.doc, &st.doc) || field_changed {
             self.clear_deferred_overlay_cache();
             return;
         }

@@ -138,6 +138,8 @@ pub(crate) struct HeldInteraction {
     /// The [`crate::DocState::uid`] of the interaction's document.
     pub(crate) uid: u64,
     pub(crate) interaction: Interaction,
+    /// The frame the Type tool edits when the command begins during a field gesture without a preview.
+    pub(crate) field_editing: Option<u64>,
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
