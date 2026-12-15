@@ -599,8 +599,11 @@ fn bad_calls_change_nothing() {
     app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
     assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).is_err(), "added twice");
     assert_eq!(app.ui.quick_actions["path"].iter().filter(|id| *id == SEND_TO_BACK).count(), 1);
-    // A kind other than the selection's resets by name.
     assert_eq!(app.run("select.none", json!({})).map(|_| ()), Ok(()));
+    let kept = app.ui.quick_actions.clone();
+    assert_eq!(app.run(MOVE, json!({"command": SEND_TO_BACK, "by": -1})).unwrap_err(), NOTHING_SELECTED);
+    assert_eq!(app.ui.quick_actions, kept);
+    // A kind other than the selection's resets by name.
     assert_eq!(app.run(RESET, json!({"kind": "path"})).unwrap(), json!({"kind": "path", "reset": true}));
 }
 
@@ -859,7 +862,7 @@ fn live_paint_rows_follow_the_selection() {
     assert_eq!(listed_of(&mut app, live_paint), [""; 0]);
 }
 
-/// Live Paint › Make is listed for a plain path, and not for a guide selected alone, which it has no outline of.
+/// Live Paint › Make is listed for a path with segments and omitted for a guide or stray point selected alone.
 #[test]
 fn live_paint_make_needs_an_outline() {
     let make = ["livePaint.make"];
@@ -869,6 +872,10 @@ fn live_paint_make_needs_an_outline() {
     app.run("select.set", json!({"ids": [guide]})).unwrap();
     app.run("view.guides.make", json!({})).unwrap();
     app.run("select.set", json!({"ids": [guide]})).unwrap();
+    assert!(listed_of(&mut app, make).is_empty());
+
+    let stray = app.run("path.create", json!({"anchors": [{"x": 80, "y": 20}]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [stray]})).unwrap();
     assert!(listed_of(&mut app, make).is_empty());
 
     let plain = rect(&mut app, 120.0);

@@ -150,6 +150,7 @@ impl Pick {
 }
 
 /// Whether Set Corners can act on any of the selected anchors with its default filters.
+/// When a whole path is selected, every corner of that path counts.
 pub fn selection_has_corner_target(s: &Session) -> bool {
     named_corners(s, &Value::Null, "addon.pathtools.cornerSet", Pick::ALL).is_ok()
 }

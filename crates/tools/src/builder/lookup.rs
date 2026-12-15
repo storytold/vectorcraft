@@ -546,9 +546,12 @@ pub fn leaf_shapes<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     collect_leaves(n, false, out);
 }
 
-/// Whether `n` contributes an outline to Live Paint Make. A selected Live Paint group contributes its source paths.
+/// Whether `n` contributes an outline with at least one segment to Live Paint Make.
+/// A selected Live Paint group contributes its source paths.
 pub fn has_live_paint_outline(n: &Node) -> bool {
-    let has_outline = |n: &Node| visit_members(n, false, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| !path.is_empty()));
+    let has_outline = |n: &Node| {
+        visit_members(n, false, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| path.subpaths.iter().any(|sp| sp.segment_count() > 0)))
+    };
     if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| has_outline(c)) } else { has_outline(n) }
 }
 
