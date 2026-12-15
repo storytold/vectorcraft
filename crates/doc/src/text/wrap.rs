@@ -264,8 +264,13 @@ pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId
     changed
 }
 
-/// Remove the cached shapes of released wrap objects when a full rebuild is too expensive.
-fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize) -> Option<(usize, Vec<(NodeId, Vec<usize>)>)> {
+struct ReleasedWrap {
+    remaining: usize,
+    frames: Vec<(NodeId, Vec<usize>)>,
+}
+
+/// The cached shapes to remove when a full rebuild is too expensive.
+fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
     for (index, layer) in doc.layers.iter().enumerate() {
         if same_layer(before, index, layer) {
@@ -321,31 +326,28 @@ fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize)
             return None;
         }
     }
-    Some((remaining, updates))
+    Some(ReleasedWrap { remaining, frames: updates })
 }
 
 /// Reuse the same text-space shapes after an edit that only removes wrap sources from the
 /// affected stacks. Return `None` without modifying the document if any other stack change
 /// needs a full reflow or even the cache scan exceeds the edit's work limit.
 pub fn reuse_wrap_after_release(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
-    let (remaining, updates) = released_wrap_frames(before, doc, *work)?;
-    let mut changed = Vec::with_capacity(updates.len());
-    for (id, removed) in updates {
+    let release = released_wrap_frames(before, doc, *work)?;
+    let mut changed = Vec::with_capacity(release.frames.len());
+    for (id, removed) in release.frames {
         if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) {
             // Resolved shapes are stored bottom first; the old stack scan was top first.
             let mut old_slot = text.wrap.len();
             let mut removed = removed.into_iter().rev().peekable();
             text.wrap.retain(|_| {
                 old_slot -= 1;
-                if removed.next_if_eq(&old_slot).is_some() {
-                    return false;
-                }
-                true
+                removed.next_if_eq(&old_slot).is_none()
             });
             changed.push(id);
         }
     }
-    *work = remaining;
+    *work = release.remaining;
     Some(changed)
 }
 
