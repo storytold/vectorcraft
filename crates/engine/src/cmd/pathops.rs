@@ -1697,11 +1697,11 @@ pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
     matches!(e, EngineError::Other(message) if message == OUTLINE_TOO_COMPLEX)
 }
 
-/// Leave out stroke rows at 0% opacity with no visible effects before measuring their outlines.
-/// A visible object-level Outline Stroke effect takes its stroke settings from the object's
-/// stroke rows, so keep the node unchanged when it has one.
+/// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
+/// Keep the node unchanged if any effect of its own is visible, since that effect can take its
+/// extent or settings from the stroke rows.
 pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.appearance.effects.iter().any(|e| e.visible && e.id == "path.outlineStroke") {
+    if n.appearance.effects.iter().any(|e| e.visible) {
         return std::borrow::Cow::Borrowed(n);
     }
     let transparent =
@@ -1810,7 +1810,8 @@ fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_ren
 /// outlined before the art gets new ids. Random in a Transform effect takes its seed
 /// from the object's id, so these effects give the outline the values the canvas drew. When the
 /// geometry effects leave nothing to paint, an empty group takes the path's place.
-/// Returns `Ok(None)` when `source` has no stroke to outline, or an error if outlining fails.
+/// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
+/// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
@@ -1882,6 +1883,25 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
         parts.push(Node::group(d.alloc_id(), vec![]));
     }
     Ok(assemble(d, l, parts))
+}
+
+/// Retry a failed outline without eligible transparent stroke rows. The second result holds the
+/// filtered source when the retry produces no replacement.
+pub(super) fn try_outline_strokes_with_retry(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    source: &Node,
+) -> Result<(Option<Node>, Option<Node>)> {
+    match try_outline_strokes(d, brushes, source) {
+        Ok(outlined) => Ok((outlined, None)),
+        Err(error) => {
+            let std::borrow::Cow::Owned(filtered) = without_transparent_strokes(source) else { return Err(error) };
+            match try_outline_strokes(d, brushes, &filtered)? {
+                Some(outlined) => Ok((Some(outlined), None)),
+                None => Ok((None, Some(filtered))),
+            }
+        }
+    }
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]).

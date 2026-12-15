@@ -1,14 +1,12 @@
 use std::collections::HashSet;
 
-use crate::cmd::pathops::{try_outline_strokes, without_transparent_strokes};
-
 use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
-    planes_cmyk, po, separate, shape_node, shapes, unique_key,
+    planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
 
 // ---------- plan ----------
@@ -1656,12 +1654,11 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                let outlined = try_outline_strokes(d, brushes, l).or_else(|error| match without_transparent_strokes(l) {
-                    std::borrow::Cow::Owned(filtered) => try_outline_strokes(d, brushes, &filtered),
-                    std::borrow::Cow::Borrowed(_) => Err(error),
-                })?;
-                if let Some(new) = outlined {
-                    put(d, l.id, new, &mut root)?;
+                match try_outline_strokes_with_retry(d, brushes, l) {
+                    Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
+                    Err(error) if d.is_visible(l.id) => return Err(error),
+                    // A hidden shape that cannot be outlined keeps its strokes.
+                    Ok((None, _)) | Err(_) => {}
                 }
             }
         }

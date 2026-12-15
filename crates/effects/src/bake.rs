@@ -1071,6 +1071,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
 }
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
+/// On error, members baked before the error stay baked. The caller drops `n`.
 fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         if let Some(m) = bake_appearance_as(doc, n, outline)? {

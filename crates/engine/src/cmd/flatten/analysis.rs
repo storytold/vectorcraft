@@ -2,7 +2,7 @@ use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
     Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeKind, PlacedDocument, Rect, effects, isolated_doc,
-    try_outline_strokes,
+    try_outline_strokes_with_retry,
 };
 
 // ---------- plain art ----------
@@ -125,6 +125,7 @@ impl Scratch {
     /// object's transparency. Decorated placements stay whole during planning.
     /// A path or compound clipping path stays intact: outlining its
     /// strokes would change the clip region and lose which paint belongs inside or outside it.
+    /// A path whose strokes cannot be outlined keeps them, with the error recorded in `outline_error`.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         if !n.visible || self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return n.clone();
@@ -182,13 +183,8 @@ impl Scratch {
                 if self.preserve_strokes || (self.preparing && !brushed) {
                     None
                 } else {
-                    let filtered = crate::cmd::pathops::without_transparent_strokes(n);
-                    match try_outline_strokes(&mut self.doc, &self.brushes, &filtered) {
-                        Ok(Some(outlined)) => Some(outlined),
-                        Ok(None) => match filtered {
-                            std::borrow::Cow::Owned(left) => Some(left),
-                            std::borrow::Cow::Borrowed(_) => None,
-                        },
+                    match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                        Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
                             self.outline_error.get_or_insert(error);
                             None
@@ -1007,13 +1003,13 @@ mod tests {
         assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
 
         let effect = Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true };
-        n.appearance.stroke_mut().unwrap().effects.push(effect);
+        n.appearance.stroke_mut().unwrap().effects.push(effect.clone());
         assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
 
         n.appearance.stroke_mut().unwrap().effects[0].visible = false;
         assert!(without_transparent_strokes(&n).appearance.stroke().is_none());
 
-        n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+        n.appearance.effects.push(effect);
         assert_eq!(without_transparent_strokes(&n).as_ref(), &n);
 
         n.appearance.effects[0].visible = false;

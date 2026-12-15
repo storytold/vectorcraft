@@ -138,6 +138,7 @@ fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: boo
     let mut region = clean(&body);
     let mut recovered_in_pieces = false;
     if !region.as_ref().is_ok_and(|r| !r.is_empty()) && st.profile.is_none() && !body.elements().is_empty() {
+        let whole = region;
         // After a failed or empty cleanup, try kurbo's compact outline, then unite outlines of short runs.
         region = clean(&outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL));
         if !region.as_ref().is_ok_and(|r| !r.is_empty())
@@ -149,6 +150,8 @@ fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: boo
             };
             recovered_in_pieces = region.as_ref().is_ok_and(|r| !r.is_empty());
         }
+        // If the fallbacks fail, keep a whole body that cleaned to nothing.
+        region = region.or(whole);
     }
     let region = keep(region)?;
     let mut parts = Vec::new();

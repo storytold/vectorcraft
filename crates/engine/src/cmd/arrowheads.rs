@@ -233,11 +233,10 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
         NodeKind::Path { guide: true, .. } => {}
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             fills(n, out);
-            let n = super::pathops::without_transparent_strokes(n);
             // The outline holds a copy of the path for each fill too, which adds nothing new.
-            match super::pathops::try_outline_strokes(d, brushes, &n) {
-                Ok(Some(o)) => fills_in(&o, out),
-                Ok(None) => {}
+            match super::pathops::try_outline_strokes_with_retry(d, brushes, n) {
+                Ok((Some(o), _)) => fills_in(&o, out),
+                Ok((None, _)) => {}
                 Err(_) => out.failed = true,
             }
         }

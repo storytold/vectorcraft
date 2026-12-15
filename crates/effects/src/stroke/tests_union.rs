@@ -594,6 +594,16 @@ fn a_stroke_cleaned_away_as_a_sliver_has_an_empty_outline() {
     assert!(try_outline_region(&path, FillRule::NonZero, &st).expect("a sliver is not an error").is_empty());
 }
 
+#[test]
+fn a_thin_dashed_rectangle_has_an_empty_outline() {
+    let path = PathData::from_bezpath(&Rect::new(0.0, 0.0, 1000.0, 100.0).to_path(OUTLINE_TOL));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 0.001);
+    st.cap = LineCap::Butt;
+    st.dash = Some(Dash { pattern: vec![1.0, 1.0], ..Default::default() });
+
+    assert!(try_outline_region(&path, FillRule::NonZero, &st).unwrap().is_empty());
+}
+
 /// A stroke too thin to cut is kept whole: its pieces paint what the whole outline paints instead
 /// of being cleaned away as slivers.
 #[test]
@@ -684,6 +694,21 @@ fn pairwise_union_preserves_open_holes_and_far_contours_of_overlapping_rings() {
     assert!(union.contains(Point::new(7.0, 5.0)), "the right ring fills part of the left hole");
     assert!(union.contains(Point::new(-19.0, 5.0)), "the far left contour remains");
     assert!(union.contains(Point::new(31.0, 5.0)), "the far right contour remains");
+}
+
+#[test]
+fn pairwise_union_keeps_a_ring_hole_clear_of_the_rectangle() {
+    let contour = |coords: [(f64, f64); 4]| SubPath::polyline(&coords.map(Point::from), true);
+    let ring = PathData::new(vec![
+        contour([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+        contour([(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)]),
+    ]);
+    let rect = PathData::from_bezpath(&Rect::new(-1.0, 4.0, 1.0, 6.0).to_path(OUTLINE_TOL));
+    let union = super::outline::unite_two(&ring, &rect).unwrap().to_bezpath();
+
+    assert!(!union.contains(Point::new(5.0, 5.0)), "the hole stays open");
+    assert!(union.contains(Point::new(-0.5, 5.0)), "the rectangle extends the ring");
+    assert!(union.contains(Point::new(9.0, 5.0)), "the far side of the ring remains");
 }
 
 /// The bounds that decide which contours are united hold a contour's curve, not its handles: a

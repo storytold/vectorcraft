@@ -41,7 +41,7 @@ use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes};
+use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
