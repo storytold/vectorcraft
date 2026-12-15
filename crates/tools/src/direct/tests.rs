@@ -305,11 +305,11 @@ fn the_mesh_point_under_the_pointer_is_highlighted() {
     }
 }
 
-/// An unselected mesh's point is not highlighted where a press does not pick it: with Alt held,
+/// A mesh point is not highlighted where a press does not pick it: with Alt or Cmd held,
 /// under a ruler guide or under a selected path's direction handle, which take the press first.
 #[test]
 fn an_unselected_mesh_point_yields_its_hover_mark_to_what_a_press_takes_first() {
-    let (d, _, corner, inner) = doc_with_mesh();
+    let (d, id, corner, inner) = doc_with_mesh();
     let p = paint();
     let big = hover_mark;
     let s = Selection::default();
@@ -318,6 +318,19 @@ fn an_unselected_mesh_point_yields_its_hover_mark_to_what_a_press_takes_first() 
     let alt = Mods { alt: true, ..Mods::default() };
     t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y).with_mods(alt));
     assert_eq!(big(&t, &on), None, "Alt");
+    // Cmd (Ctrl elsewhere) lends the press to Selection, which takes the whole mesh: no mark, on
+    // an unselected or a selected mesh.
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    assert!(!t.keeps_cmd_press(&on, inner, cmd), "a Cmd press here is lent");
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, inner.x, inner.y).with_mods(cmd));
+    assert_eq!(big(&t, &on), None, "Cmd, unselected");
+    let mut picked = Selection::default();
+    picked.set([id]);
+    let on_picked = cx(&d, &picked, &p);
+    t.pointer(&on_picked, &PointerEvent::new(PointerKind::Move, inner.x, inner.y).with_mods(cmd));
+    assert_eq!(big(&t, &on_picked), None, "Cmd, selected");
+    t.pointer(&on_picked, &PointerEvent::new(PointerKind::Move, inner.x, inner.y));
+    assert_eq!(big(&t, &on_picked), Some(inner), "Cmd let go");
     let mut guided = d.clone();
     guided.add_ruler_guide(&vectorcraft_doc::Guide::new(true, inner.x));
     let on = cx(&guided, &s, &p);

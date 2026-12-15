@@ -1842,8 +1842,12 @@ impl DirectSelectionTool {
     /// ([`crate::meshedit::part_points`]). A mesh point is not marked where a press takes something
     /// else first (the focused point's handle, a corner widget, a bracket, a spine control, and for
     /// an unselected mesh also Alt, a handle, a center, a frame edge or a ruler guide); a path
-    /// anchor a press takes first is marked instead.
+    /// anchor a press takes first is marked instead. Nothing is marked where Cmd (Ctrl elsewhere)
+    /// lends the press to Selection or Group Selection ([`Tool::keeps_cmd_press`]).
     fn hovered_point(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<(NodeId, Point)> {
+        if mods.cmd && !self.keeps_cmd_press(cx, p, mods) {
+            return None;
+        }
         if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
             if g.handle.is_some() || self.press_comes_before_mesh_point(cx, p, mods) {
                 return None;
