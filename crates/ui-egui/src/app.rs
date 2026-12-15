@@ -159,6 +159,7 @@ impl VectorcraftApp {
                 text_nodes: Default::default(),
                 plugin_overlays: None,
                 momentary: None,
+                type_keys_away: Default::default(),
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
