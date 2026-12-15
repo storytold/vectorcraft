@@ -6411,10 +6411,11 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 ## Info panel
 
 `info.readout` takes no params and returns what Window › Info shows for the selection and the tool in use:
-`{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
+`{tool, width?, height?, boundsApproximate?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
 on the page in points, square to the page even when its bounding box is rotated. With Direct Selection, the
 measurements include selected anchors and any whole objects. They follow `usePreviewBounds` and are omitted
-when nothing is selected. `readout` is included when the tool has its own value to show:
+when nothing is selected. `boundsApproximate` is true when geometric bounds reach the transformed symbol
+measurement limit and use a conservative fallback. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
   selection, or the Gradient tool draws a gradient vector on the art.
@@ -22014,7 +22015,8 @@ are points.
 `addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
 square to the page, using visual bounds with Use Preview Bounds. With Direct Selection, the bounds include
 selected anchors and any objects selected whole. It fails with nothing selected. Result: `{width, height}`, each as
-`addon.units.convert` gives a length.
+`addon.units.convert` gives a length. A geometric readout that reaches the transformed symbol measurement limit
+also includes `boundsApproximate: true`.
 
 The panel has one field per unit. A value typed in any field updates the others as it is typed, and text that does not
 read leaves them as they were. Each field's copy button puts its value on the clipboard, with the unit when Copy with

@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Selection Size in Units",
             [],
             None,
-            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the combined bounds of those anchors and any objects selected whole), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}}",
+            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the combined bounds of those anchors and any objects selected whole), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}, boundsApproximate?: true when geometric bounds reach the transformed symbol work limit}",
             has_selection,
             selection_size
         ),
@@ -112,6 +112,10 @@ fn clipped(s: &str) -> String {
 }
 
 fn selection_size(s: &mut Session, _: &Value) -> Result<Value> {
-    let b = s.selection_page_bounds().ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
-    Ok(json!({ "width": in_every_unit(b.width()), "height": in_every_unit(b.height()) }))
+    let measured = s.selection_page_readout().ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
+    let mut output = json!({ "width": in_every_unit(measured.rect.width()), "height": in_every_unit(measured.rect.height()) });
+    if measured.approximate {
+        output["boundsApproximate"] = json!(true);
+    }
+    Ok(output)
 }

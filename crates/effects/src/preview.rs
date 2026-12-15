@@ -106,9 +106,28 @@ pub struct BoundsWorkLimit;
 /// Measure page-aligned bounds for an exact size request. A fallback geometry box would give
 /// the wrong scale, so report a work limit separately from an empty selection.
 pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
+    let (bounds, limited) = exact_page_bounds(doc, ids, m);
+    if limited { Err(BoundsWorkLimit) } else { Ok(bounds) }
+}
+
+fn exact_page_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<Rect>, bool) {
     let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = bounds_using_symbols(&symbols, ids, m);
-    if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
+    (bounds, symbols.geometric_work_limit_hit())
+}
+
+/// A page-aligned readout and whether its geometric bounds include a work-limit fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBoundsReadout {
+    pub rect: Rect,
+    pub approximate: bool,
+}
+
+/// Geometric readouts use the same transformed symbol geometry as sizing, and retain the
+/// conservative rectangle if the work limit is reached. Preview bounds keep their drawn policy.
+pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<PageBoundsReadout> {
+    let (bounds, approximate) = if m.preview { (bounds_of_with(doc, ids, m), false) } else { exact_page_bounds(doc, ids, m) };
+    bounds.map(|rect| PageBoundsReadout { rect, approximate })
 }
 
 fn bounds_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<Rect> {

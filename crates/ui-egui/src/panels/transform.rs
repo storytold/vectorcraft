@@ -471,19 +471,29 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
 /// size it takes on the page, X/Y its reference point. With nothing selected they are blank and disabled. `groups`
 /// picks the cells shown.
 pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) {
-    let bx = app.selection_page_box();
+    let measured = app.selection_page_readout();
+    let bx = measured.map(|readout| OrientedBox::aligned(readout.rect));
     let state = bx.as_ref().map(|b| box_state(app, b));
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
     let out = fields(app, state, start, groups, false).show(ui);
+    show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
+}
+
+fn show_bounds_quality(response: &egui::Response, approximate: bool) {
+    if approximate {
+        let _ = response.clone().on_hover_text(tl!("The symbol measurement reached its work limit. The displayed bounds are approximate."));
+    }
 }
 
 /// One set of the selection's Control bar fields, measured square to the page as `object_fields` does. The output is
 /// absent with nothing selected and records the modifiers held when Enter applied a value.
 pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
-    let bx = app.selection_page_box()?;
+    let measured = app.selection_page_readout()?;
+    let bx = OrientedBox::aligned(measured.rect);
     let state = box_state(app, &bx);
     let out = fields(app, Some(state), bx.rect, groups, true).caption_press(LabelPress::Link).show(ui);
+    show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {

@@ -135,8 +135,8 @@ pub struct CanvasCache {
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
-    /// The bounds of [`VectorcraftApp::selection_page_box`] for a turned selection, keyed as `selection_box` is.
-    pub selection_page_bounds: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<craft_geom::Rect>)>,
+    /// The page-aligned panel readout, keyed as `selection_box` is.
+    pub selection_page_bounds: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// Selection descriptions and announcements, kept with each open document.
