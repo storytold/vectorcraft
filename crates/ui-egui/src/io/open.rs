@@ -702,7 +702,7 @@ pub(crate) fn host_file_name(raw: &str) -> Option<String> {
 /// `fileio::file_name`, then craft-web-host's `cleaned_name` (the last `/` or `\` component,
 /// control characters dropped, surrounding space trimmed). `None` when nothing is left, or only
 /// `.` or `..`.
-fn cleaned_host_file_name(raw: &str) -> Option<String> {
+pub(super) fn cleaned_host_file_name(raw: &str) -> Option<String> {
     let name = fileio::file_name(raw);
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();

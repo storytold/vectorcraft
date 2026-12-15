@@ -47,6 +47,7 @@ use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use super::export_host::{self, After, Export, Open};
 use super::{export_for_screens, form};
 use crate::VectorcraftApp;
+use crate::io::host_file_name;
 
 /// Dialog kind.
 pub const KIND: &str = "saveOptions";
@@ -524,6 +525,9 @@ fn sync(fields: &mut DialogFields, menus: &Menus) {
         }
         let path = with_extension(fields.text("path").unwrap_or_default(), new);
         fields.set("path", path);
+        if let Some(name) = fields.text("__suggested") {
+            fields.set("__suggested", with_extension(name, new));
+        }
         fields.set("__shownFormat", new.id);
     }
     // The Text menu of a legacy file holds `"true"` or `"false"`; the check box of any other, a bool.
@@ -638,12 +642,11 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     let pick = fields.bool("__pick").unwrap_or(false);
     let path = if pick { with_extension(path.trim(), f) } else { path };
-    // The numbered name Save suggested, kept as suggested (only its extension may follow the
-    // format): the file's own name it counts up from.
+    // Keep checking the suggestion if the host receives the same filename in the chosen format.
     let suggested_from = fields
         .text("__suggestedFrom")
         .zip(fields.text("__suggested"))
-        .filter(|(_, name)| pick && fileio::file_stem(name) == fileio::file_stem(&path))
+        .filter(|(_, name)| pick && host_file_name(&with_extension(name, f)) == host_file_name(&path))
         .map(|(base, _)| base.to_string());
     let legacy = legacy_ai(fields);
     let d = form::json_of(&params(f, &Arc::new(Menus::default()), legacy), fields);
@@ -691,15 +694,19 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     let action = action.clone();
     Ok(Some(Box::new(move |app: &mut VectorcraftApp| {
-        if let Some(base) = &suggested_from
-            && let Some(asked) = crate::io::retake_host_name(app, base, f, &path, own_dialog(f))
-        {
-            return Ok(asked);
+        let mode = SaveMode::of(&action).ok_or_else(|| format!("`{action}` is no save command"))?;
+        if own_dialog(f) {
+            if let Some(base) = &suggested_from
+                && let Some(asked) = crate::io::recheck_host_name(app, base, f, &path)
+            {
+                return Ok(asked);
+            }
+            return crate::io::ask_format_options_with(app, mode, f, &path, suggested_from);
         }
-        match SaveMode::of(&action) {
-            Some(mode) if own_dialog(f) => crate::io::ask_format_options(app, mode, f, &path),
-            Some(mode) => crate::io::save(app, mode, &json!({ "path": path, "format": f.id, "options": options }), false),
-            None => Err(format!("`{action}` is no save command")),
+        let params = json!({ "path": path, "format": f.id, "options": options });
+        match &suggested_from {
+            Some(base) => crate::io::save_under_host_suggestion(app, mode, &params, base),
+            None => crate::io::save(app, mode, &params, false),
         }
     })))
 }

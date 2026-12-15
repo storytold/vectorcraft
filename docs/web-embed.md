@@ -57,12 +57,13 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   does for a file opened from disk. A file in a format Save doesn't write (`.png`, `.dxf`, a
   template), a PDF opened in part, or a `.ai` file without VectorCraft's document still asks for a
   name and a format, and one that opened with something left out asks before it is replaced. A
-  file whose name another open document already saves under opens untitled, and Save of a
-  document whose name another open document also saves under asks, suggesting a numbered name
-  (`figure-2.svg`) that no open document uses. When the page opens a file under the suggested
-  name before the dialog's OK, Save asks again with the next unused name. Names compare as the host
-  receives them (the last path component, trimmed). Save As and Save a Copy still ask. A PDF's
-  pages never open linked in the web build.
+  file whose name another open document already saves under opens untitled. Save of a document
+  whose name another open document also saves under asks, suggesting a numbered name
+  (`figure-2.svg`) that no open document uses. The app checks the suggestion again after any
+  follow-up options or confirmation dialog and asks again if another document took the name.
+  The app compares names as received by the host. It takes the last path component, removes
+  control characters, trims surrounding whitespace, and keeps up to 255 characters. Save As
+  and Save a Copy still ask. A PDF's pages never open linked in the web build.
 - **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`: Save,
   Save As, Save a Copy and exports alike, each under its own name (`logo.vectorcraft`,
   `logo.png`), with `saveAs: false`; the host tells them apart by name. A save is done once it is

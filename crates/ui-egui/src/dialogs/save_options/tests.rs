@@ -500,7 +500,12 @@ fn suggesting_figure_2(app: &mut VectorcraftApp, page: &crate::services::Inbox) 
 
 /// The page opens `name`, and the document at `index` becomes the active one again.
 fn page_takes(app: &mut VectorcraftApp, page: &crate::services::Inbox, name: &str, index: usize) {
-    page.lock().unwrap().push((name.into(), HOSTED_SVG.to_vec()));
+    let bytes = if name.ends_with(".pdf") {
+        vectorcraft_testkit::pdf::pdf(&[vectorcraft_testkit::pdf::PdfPage::new(100.0, 80.0, "0 0 10 10 re f")], None)
+    } else {
+        HOSTED_SVG.to_vec()
+    };
+    page.lock().unwrap().push((name.into(), bytes));
     app.drain_inbox();
     frame(app);
     assert!(app.session.documents().iter().any(|st| st.path.as_deref() == Some(name)), "the page's file took {name}");
@@ -529,6 +534,19 @@ fn a_suggested_name_another_document_takes_before_ok_is_asked_again() {
         ok(&mut app);
         ok(&mut app);
         assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-3.svg"));
+    }
+}
+
+#[test]
+fn a_suggested_name_with_the_same_host_filename_is_checked_again() {
+    for path in ["drafts/figure-2.svg", "drafts\\figure-2.svg", "figu\u{7f}re-2.svg"] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        page_takes(&mut app, &page, "figure-2.svg", index);
+        set(&mut app, "path", json!(path));
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "{path:?}: nothing written under the taken name");
+        assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "{path:?}: asks for the next name");
     }
 }
 
@@ -627,6 +645,101 @@ fn a_typed_name_is_written_and_a_canceled_suggestion_is_offered_again() {
     ok(&mut app);
     ok(&mut app);
     assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-2.svg"));
+}
+
+#[test]
+fn a_typed_extension_with_different_case_is_an_explicit_name() {
+    let (mut app, written, page) = hosted(true);
+    let index = suggesting_figure_2(&mut app, &page);
+    page_takes(&mut app, &page, "figure-2.SVG", index);
+    set(&mut app, "path", json!("figure-2.SVG"));
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some("figure-2.SVG"));
+}
+
+#[test]
+fn a_canceled_format_dialog_releases_its_suggestion_for_a_fresh_save_as() {
+    for (format, name) in [("svg", "figure-2.svg"), ("pdf", "figure-2.pdf")] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        ok(&mut app);
+        let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+        host(&app, |h| h.cancel_by_id(&ctx, id));
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 0, "{format}: format dialog canceled");
+        page_takes(&mut app, &page, name, index);
+        save_as(&mut app, "file.saveAs");
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        set(&mut app, "path", json!(name));
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(name), "{format}: fresh Save As writes the typed name");
+    }
+}
+
+#[test]
+fn retrying_a_failed_suggested_save_checks_the_name_again() {
+    for (format, name, next) in [("svg", "figure-2.svg", "figure-3.svg"), ("pdf", "figure-2.pdf", "figure-3.pdf")] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        ok(&mut app);
+        let options = top(&mut app);
+        let download = app.services.download.take();
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        let seen = attempted.clone();
+        app.services.download = Some(Box::new(move |name: &str, _: &[u8]| {
+            seen.borrow_mut().push(name.to_owned());
+            Err("host refused the save".into())
+        }));
+        assert!(!ok(&mut app), "{format}: the format dialog rejects the failed write");
+        assert_eq!(&*attempted.borrow(), &[name], "{format}: tried the suggested name");
+        assert_eq!(top(&mut app), options, "{format}: options remain open for retry");
+
+        app.services.download = download;
+        page_takes(&mut app, &page, name, index);
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "{format}: retry cannot overwrite the other drawing");
+        assert_eq!(dialog(&mut app).text("path"), Some(next), "{format}: retry asks for the next unused name");
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(next));
+        assert!(!app.session.active().unwrap().is_dirty(), "{format}: the successful retry saves the document");
+    }
+}
+
+#[test]
+fn an_accepted_loss_warning_checks_the_suggested_name_again() {
+    for (format, name, next) in [("svg", "figure-2.svg", "figure-3.svg"), ("pdf", "figure-2.pdf", "figure-3.pdf")] {
+        for taken in [false, true] {
+            let (mut app, written, page) = hosted(true);
+            let index = suggesting_figure_2(&mut app, &page);
+            let st = app.session.doc_mut().unwrap();
+            st.imported_from = Some(name.into());
+            st.import_losses.push("an unsupported layer".into());
+            set(&mut app, "format", json!(format));
+            frame(&mut app);
+            ok(&mut app);
+            ok(&mut app);
+            assert!(host(&app, |h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))));
+            assert!(written.borrow().is_empty(), "the loss warning asks before writing");
+            if taken {
+                page_takes(&mut app, &page, name, index);
+            }
+            ok(&mut app);
+            if taken {
+                assert!(written.borrow().is_empty(), "accepting the warning cannot overwrite the other drawing");
+                assert_eq!(dialog(&mut app).text("path"), Some(next));
+            } else {
+                assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(name), "{format}: the name is still available");
+            }
+        }
+    }
 }
 
 /// Save As asks before replacing a hosted EPS that opened with losses, even with a folder prefix or
