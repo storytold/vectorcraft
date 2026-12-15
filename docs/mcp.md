@@ -12441,8 +12441,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   it to another path). A path they continue stays selected. The type tools keep new type selected while typing and
   restore the prior selection when editing ends. If the selection is changed while the path is drawn or the type is
   edited (another object, an anchor other than the last one the Pen placed, a segment, a guide or a Layers panel
-  target is picked), the prior selection is not restored. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
-  graph tools still select what they draw.
+  target is picked), the prior selection is not restored. The Type tool's `stopEditing` option ends editing and
+  leaves the current selection in place. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still
+  select what they draw.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
   `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
   `path.freehand`, `brush.freehand`, `connector.create`, `shape.circleThroughPoints` and `shape.curvatureCircle` select
@@ -12452,6 +12453,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
   command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
   unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn.
+  When a document switch finishes a drawing or text edit, the recording saves the restored selection before
+  the switch. Playback skips a restoration step whose targets are unavailable and continues with the switch.
 - `highlightSimilarObjects` (on by default): while one object is selected with the Selection tool and Global Edit is
   off, the canvas outlines the other objects `select.globalEdit` would take (see Global Edit). Off, those objects are
   outlined only while Global Edit is on; `select.globalEditOptions` still counts them.
@@ -19905,8 +19908,10 @@ EPS files hold its drawn steps, as they do for every blend:
 With the Blend tool active, `tool.select {tool: "blend"}` finishes the blend, as a click on the tool's button or W
 does: it drops the object clicked first and stops the next click adding to the blend just made. The document and the
 selection stay as they are. With the Pen active, `tool.select {tool: "pen"}` ends the path being drawn as Escape does,
-and so do P and a click on the Pen's button: the path stays open and selected (a path inside a compound path leaves
-the compound path selected), and the next click starts a new path. Choosing any other tool that is already active leaves its work as it is.
+and so do P and a click on the Pen's button. The path stays open, and the next click starts a new path. By default,
+a selected path stays selected, or its compound path becomes selected. With Select Newly Drawn Objects off,
+finishing a new path restores the prior selection if the selection has stayed with the path as the Pen placed its
+points.
 
 A blend's spine is the straight lines between its key centres until it is edited. `object.blend.info` lists it
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where

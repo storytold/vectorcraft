@@ -102,7 +102,12 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        r
+        match r {
+            Err(e) if self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id) => {
+                cmd::fileio::skipped_restoration(&e).ok_or(e)
+            }
+            r => r,
+        }
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -255,6 +260,7 @@ impl Session {
             self.journal_query = false;
             self.defaults_only_ran = None;
             self.batch_stash = None;
+            self.batch_step_prefix = None;
             self.batch_steps = None;
         }
         // A selection-only command given `ids` (or `id`) selects them first, in the same undo step
@@ -583,6 +589,7 @@ impl Session {
                 self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
+                self.batch_step_prefix = None;
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };

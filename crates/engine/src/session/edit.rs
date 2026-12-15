@@ -509,20 +509,20 @@ impl Session {
     /// not load its paints, as `symbol.instance.selectPart` and
     /// `object.objectsOnPath.selectMember` do not), so a recorded action replays as it ran.
     pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
-        self.restore_selection_impl(uid, selection, self.depth == 0)
+        self.restore_selection_impl(uid, selection, false)
     }
 
     /// A tool can finish inside a top-level command, before it switches documents. Record the
     /// restored selection while the departing document is still active, just as a tool commit
     /// records its edit before the command.
     pub(crate) fn restore_tool_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
-        // Previews and nested commands manage their own replay steps.
-        let journal = self.depth == 0 || (self.depth == 1 && !self.previewing);
-        self.restore_selection_impl(uid, selection, journal)
+        self.restore_selection_impl(uid, selection, true)
     }
 
-    fn restore_selection_impl(&mut self, uid: u64, selection: Selection, journal: bool) -> Result<()> {
-        let active = journal && self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none());
+    fn restore_selection_impl(&mut self, uid: u64, selection: Selection, tool_finished: bool) -> Result<()> {
+        let in_batch_step = tool_finished && self.depth >= 2 && self.batch_step_prefix.is_some();
+        let standalone = self.depth == 0 || (tool_finished && self.depth == 1 && !self.previewing);
+        let record = self.active().is_some_and(|st| st.uid == uid && (in_batch_step || (standalone && st.interaction.is_none())));
         let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
         let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;
@@ -535,7 +535,7 @@ impl Session {
             st.selection.prune(&st.doc);
         }
         self.select_in_document(uid, |_, _| {})?;
-        if !active {
+        if !record {
             return Ok(());
         }
         let Some(st) = self.document_mut(uid) else { return Ok(()) };
@@ -543,13 +543,21 @@ impl Session {
             return Ok(());
         }
         let steps = selection_steps(&st.selection, &made, &st.doc, layer, &st.highlighted_rows());
+        let group = st.undo_group.as_ref().map(|_| uid);
+        if in_batch_step && let Some(prefix) = &mut self.batch_step_prefix {
+            prefix.extend(steps.into_iter().map(|step| (group, step)));
+            return Ok(());
+        }
         // Only the selection commands load paints on replay: a symbol part comes back through
         // `symbol.instance.selectPart` and an Objects on Path member through
         // `object.objectsOnPath.selectMember`, which load none.
         let loads = steps.iter().any(|(id, _)| id.starts_with("select.") || id == "layer.target");
         let (from, grouped) = (self.journal.len(), self.undo_group_docs());
-        for step in steps {
-            self.journal.push(step);
+        for (id, mut params) in steps {
+            if tool_finished {
+                params[cmd::fileio::RESTORED_SELECTION] = Value::Bool(true);
+            }
+            self.journal.push((id, params));
         }
         self.journal_in_undo_groups(Some(uid), &grouped, from);
         // As `Session::execute` does after a selection command, which starts without the marker

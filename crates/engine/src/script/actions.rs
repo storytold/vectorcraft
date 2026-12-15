@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
 
 use super::{Host, Link, command_value, current, refused_to_scripts};
-use crate::cmd::fileio::save_without_file;
+use crate::cmd::fileio::{RESTORED_SELECTION, save_without_file};
 
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
@@ -111,9 +111,13 @@ pub fn parse(v: Option<&Value>) -> Result<Vec<Playable>, String> {
                     for (k, c) in inner.iter().enumerate() {
                         let at = format!("{at}.params.commands[{k}]");
                         let Value::Object(c) = c else { return Err(format!("{at} must be an object")) };
-                        let (id, params) = command_of(c, &at)?;
+                        let (id, mut params) = command_of(c, &at)?;
                         if id == "command.batch" {
                             return Err(format!("{at} is a command.batch inside a command.batch"));
+                        }
+                        // The script runs each recorded batch step as its own command.
+                        if c.get(RESTORED_SELECTION) == Some(&Value::Bool(true)) {
+                            params[RESTORED_SELECTION] = Value::Bool(true);
                         }
                         let mut held = step(format!("{place}.{}", k + 1), id, params, artboard);
                         let step_no_files = no_files(c.get("fileAccess"), c.get("requireSavePath"), c.get("standalonePaints"), &at)?;

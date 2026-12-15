@@ -149,6 +149,7 @@ impl Session {
             defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
+            batch_step_prefix: None,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
             swatch_renames: Default::default(),

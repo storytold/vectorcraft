@@ -76,6 +76,11 @@ pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 /// The maximum retained identity notifications between frontend drains.
 pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
+pub(crate) enum BatchStepGroups {
+    Command { documents: Vec<u64>, switched: Option<usize> },
+    Selection(Option<u64>),
+}
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
@@ -354,10 +359,13 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
     /// error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// Selection commands to replay before a batch step switches documents. Present only
+    /// while running that step. The optional document UID identifies the departing undo group.
+    pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
     /// After `command.batch` ran its steps, until the top-level command notes its entry in the undo
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
-    pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
+    pub(crate) batch_steps: Option<Vec<BatchStepGroups>>,
     /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
     /// the new-art paints it changed, until the top-level command has inherited the selection's
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the

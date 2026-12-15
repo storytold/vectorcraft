@@ -1239,17 +1239,18 @@ fn switching_tools_after_a_deferred_pen_click_preserves_an_explicit_pick() {
     }
 }
 
+fn seeded_two_documents(select_new: bool) -> (Session, NodeId) {
+    let (mut s, seed) = seeded(select_new);
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    (s, seed)
+}
+
 /// Switching documents ends the new Pen path; the journal records the selection given back in the
 /// document left, so a recorded action plays back the same selection there.
 #[test]
 fn switching_documents_records_the_pen_reselection_in_the_departing_document() {
-    let setup = |select_new| {
-        let (mut s, seed) = seeded(select_new);
-        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-        s.execute("document.activate", &json!({"index": 0})).unwrap();
-        (s, seed)
-    };
-    let (mut s, seed) = setup(false);
+    let (mut s, seed) = seeded_two_documents(false);
     let start = s.journal.len();
     s.select_tool("pen", view()).unwrap();
     pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
@@ -1257,13 +1258,417 @@ fn switching_documents_records_the_pen_reselection_in_the_departing_document() {
     s.execute("document.activate", &json!({"index": 1})).unwrap();
     assert_eq!(s.documents()[0].selection.objects, [seed]);
 
-    let (mut replay, seed) = setup(true);
+    let (mut replay, seed) = seeded_two_documents(true);
     for (cmd, params) in s.journal_for_action(start) {
         replay.replay(&cmd, &params).unwrap();
     }
     assert_eq!(replay.active_index(), Some(1));
     assert_eq!(replay.documents()[0].selection.objects, [seed]);
     assert!(selected(&replay).is_empty(), "the arriving document's selection stays empty");
+}
+
+#[test]
+fn a_batch_records_the_finished_path_selection_before_switching_documents() {
+    for (tool, select_new) in [("pen", false), ("pen", true), ("curvature", false), ("type", false)] {
+        let (mut s, seed) = seeded_two_documents(select_new);
+        let start = s.journal.len();
+        s.select_tool(tool, view()).unwrap();
+        if tool == "type" {
+            gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+            s.tool_text("Hi", view()).unwrap();
+        } else {
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+        }
+        let art = newest(&s);
+        assert_eq!(selected(&s), [art]);
+
+        let steps = json!([
+            {"command": "document.activate", "params": {"index": 1}},
+            {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}
+        ]);
+        let reply = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(reply["results"].as_array().unwrap().len(), steps.as_array().unwrap().len());
+        let expected = [if select_new { art } else { seed }];
+        assert_eq!(s.documents()[0].selection.objects, expected);
+
+        let (mut replay, _) = seeded_two_documents(true);
+        let action = s.journal_for_action(start);
+        assert_eq!(action.last().unwrap().0, "command.batch");
+        let recorded = action.last().unwrap().1["commands"].clone();
+        if select_new {
+            assert_eq!(recorded, steps);
+        }
+        for (cmd, params) in action {
+            replay.replay(&cmd, &params).unwrap();
+        }
+        assert_eq!(replay.active_index(), Some(1));
+        assert_eq!(replay.documents()[0].selection.objects, expected, "{tool}, select new {select_new}");
+        assert_eq!(selected(&replay), selected(&s));
+        if !select_new {
+            let recorded = recorded.as_array().unwrap();
+            assert_eq!(recorded[0], json!({"command": "select.set", "params": {"ids": [seed.0]}, "restoredSelection": true}));
+            assert_eq!(&recorded[1..], steps.as_array().unwrap().as_slice());
+        }
+    }
+}
+
+#[test]
+fn a_batch_records_the_finished_path_selection_before_creating_a_document() {
+    let (mut s, seed) = seeded(false);
+    let start = s.journal.len();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+    assert_ne!(selected(&s), [seed]);
+
+    let steps = json!([{"command": "file.new", "params": {"width": 400, "height": 400}}]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert_eq!(s.documents()[0].selection.objects, [seed]);
+
+    let (mut replay, _) = seeded(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.active_index(), s.active_index());
+    assert_eq!(replay.documents()[0].selection.objects, s.documents()[0].selection.objects);
+}
+
+#[test]
+fn a_batch_restores_selection_when_creating_a_document_from_history() {
+    for params in [json!({}), json!({"index": 1})] {
+        let (mut s, seed) = seeded(false);
+        let start = s.journal.len();
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+        assert_ne!(selected(&s), [seed]);
+        s.execute("command.batch", &json!({"commands": [{"command": "edit.newDocumentFromState", "params": params}]})).unwrap();
+        assert_eq!(s.documents()[0].selection.objects, [seed]);
+
+        let (mut replay, _) = seeded(true);
+        for (cmd, params) in s.journal_for_action(start) {
+            replay.replay(&cmd, &params).unwrap();
+        }
+        assert_eq!(replay.active_index(), s.active_index());
+        assert_eq!(replay.documents()[0].selection.objects, [seed]);
+        assert_eq!(replay.doc().unwrap().doc.layers, s.doc().unwrap().doc.layers);
+    }
+}
+
+#[test]
+fn a_batch_replays_the_symbol_chosen_while_editing_new_text() {
+    let setup = |select_new| {
+        let (mut s, _) = seeded(select_new);
+        let instance = s.execute("symbol.new", &json!({"name": "Selected"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Current"})).unwrap();
+        s.execute("symbol.setCurrent", &json!({"name": "Current"})).unwrap();
+        s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+        s
+    };
+    let mut s = setup(false);
+    let start = s.journal.len();
+    s.select_tool("type", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+    s.tool_text("Hi", view()).unwrap();
+
+    let reply = s.execute("command.batch", &json!({"commands": [{"command": "symbol.edit"}]})).unwrap();
+    assert_eq!(reply["results"][0]["name"], "Current");
+
+    let mut replay = setup(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    let edit = replay.doc().unwrap().doc.symbol_edit.as_ref().unwrap();
+    assert_eq!(edit.symbol, "Current");
+    assert!(edit.instance.is_none());
+}
+
+#[test]
+fn a_failed_batch_leaves_no_selection_restoration_in_the_journal() {
+    for tool in ["pen", "type"] {
+        let (mut s, _) = seeded_two_documents(false);
+        s.select_tool(tool, view()).unwrap();
+        if tool == "type" {
+            gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+        } else {
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+        }
+        let art = newest(&s);
+        let start = s.journal.len();
+        let activate = json!({"command": "document.activate", "params": {"index": 1}});
+        let error =
+            s.execute("command.batch", &json!({"commands": [activate, {"command": "document.activate", "params": {"index": 99}}]})).unwrap_err();
+        assert!(error.to_string().contains("batch step 1"), "{error}");
+        assert_eq!(s.active_index(), Some(0));
+        assert_eq!(selected(&s), [art]);
+        assert!(s.doc().unwrap().doc.node(art).is_some());
+        assert!(s.journal.since(start).is_empty());
+        assert!(s.batch_step_prefix.is_none());
+
+        s.execute("command.batch", &json!({"commands": [activate]})).unwrap();
+        let recorded = s.journal.since(start);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1["commands"], json!([activate]));
+        assert_eq!(s.documents()[0].selection.objects, [art]);
+    }
+}
+
+#[test]
+fn canceling_a_drawing_group_removes_its_batch_selection_restoration() {
+    let (mut s, _) = seeded_two_documents(false);
+    let start = s.journal.len();
+    s.begin_undo_group();
+    let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+    s.execute("shape.rectangle", &rect).unwrap();
+    let seed = newest(&s);
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+
+    let source = s.doc().unwrap().doc.clone();
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "realTimeDrawing", "value": false}},
+        {"command": "document.activate", "params": {"index": 1}},
+        {"command": "shape.rectangle", "params": rect}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&s.documents()[0].doc, &source));
+    assert_eq!(s.documents()[0].selection.objects, [seed]);
+    assert_eq!(s.journal.since(start).last().unwrap().1["commands"][1]["command"], "select.set");
+    s.end_undo_group(true);
+
+    assert!(s.documents()[0].doc.node(seed).is_none());
+    let batch = s.journal.since(start).last().unwrap();
+    assert_eq!(batch.0, "command.batch");
+    assert_eq!(batch.1["commands"], steps);
+    assert_eq!(objects(&s), 1, "the incoming document keeps its batch edit");
+}
+
+#[test]
+fn canceling_a_scope_removes_explicit_selection_before_a_batch_switch() {
+    let (mut s, _) = seeded_two_documents(true);
+    let start = s.journal.len();
+    s.begin_undo_group();
+    let scope = s.begin_undo_scope().unwrap();
+    let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+    s.execute("shape.rectangle", &rect).unwrap();
+    let shape = newest(&s);
+    s.execute("select.none", &json!({})).unwrap();
+    let activate = json!({"command": "document.activate", "params": {"index": 1}});
+    s.execute("command.batch", &json!({"commands": [{"command": "select.set", "params": {"ids": [shape.0]}}, activate]})).unwrap();
+    assert_eq!(s.documents()[0].selection.objects, [shape]);
+
+    s.end_undo_scope(scope, true);
+    assert!(s.documents()[0].doc.node(shape).is_none());
+    assert_eq!(s.journal.last().unwrap().1["commands"], json!([activate]));
+    let (mut replay, _) = seeded_two_documents(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.active_index(), Some(1));
+    assert_eq!(replay.documents()[0].selection, s.documents()[0].selection);
+}
+
+#[test]
+fn a_recorded_batch_switch_skips_missing_restoration_targets() {
+    for batch in [true, false] {
+        let (mut recorded, seed) = seeded_two_documents(false);
+        recorded.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut recorded, &[(100.0, 100.0), (200.0, 150.0)]);
+        let start = recorded.journal.len();
+        let activate = json!({"command": "document.activate", "params": {"index": 1}});
+        if batch {
+            recorded.execute("command.batch", &json!({"commands": [activate]})).unwrap();
+        } else {
+            recorded.execute("document.activate", &activate["params"]).unwrap();
+        }
+        assert_eq!(recorded.documents()[0].selection.objects, [seed]);
+
+        let (mut replay, _) = seeded_two_documents(true);
+        replay.execute("edit.clear", &json!({"ids": [seed.0]})).unwrap();
+        let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+        replay.execute("shape.rectangle", &rect).unwrap();
+        let other = newest(&replay);
+        assert_ne!(seed, other);
+        let explicit = json!({"commands": [{"command": "select.set", "params": {"ids": [seed.0]}}, activate]});
+        assert!(replay.replay("command.batch", &explicit).is_err());
+        assert_eq!(replay.active_index(), Some(0));
+
+        for (cmd, params) in recorded.journal_for_action(start) {
+            let result = replay.replay(&cmd, &params).unwrap();
+            if cmd == "command.batch" {
+                assert_eq!(result["results"][0]["skipped"], true);
+                assert_eq!(result["results"].as_array().unwrap().len(), 2);
+            }
+        }
+        assert_eq!(replay.active_index(), Some(1));
+        assert_eq!(replay.documents()[0].selection.objects, [other]);
+    }
+}
+
+#[test]
+fn canceling_a_group_inside_a_batch_drops_its_pending_selection_restoration() {
+    for restored_selection in [None, Some(true), Some(false)] {
+        let (mut s, _) = seeded_two_documents(false);
+        let start = s.journal.len();
+        s.begin_undo_group();
+        let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+        s.execute("shape.rectangle", &rect).unwrap();
+        let shape = newest(&s);
+        let mut steps = vec![];
+        if let Some(restored) = restored_selection {
+            let mut select = json!({"command": "select.set", "params": {"ids": [shape.0]}});
+            if restored {
+                select["restoredSelection"] = json!(true);
+            }
+            steps.push(select);
+        } else {
+            s.select_tool("pen", view()).unwrap();
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+        }
+        steps.extend([
+            json!({"command": "document.activate", "params": {"index": 1}}),
+            json!({"command": "edit.undoGroup.end", "params": {"cancel": true}}),
+            json!({"command": "shape.rectangle", "params": rect}),
+        ]);
+        let result = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(result["results"].as_array().unwrap().len(), steps.len());
+        assert!(s.documents()[0].doc.node(shape).is_none());
+        assert_eq!(s.journal.last().unwrap().1["commands"][0]["command"], "document.activate");
+
+        let (mut replay, _) = seeded_two_documents(false);
+        for (cmd, params) in s.journal_for_action(start) {
+            replay.replay(&cmd, &params).unwrap();
+        }
+        assert_eq!(replay.active_index(), s.active_index());
+        assert_eq!(replay.documents()[0].selection, s.documents()[0].selection);
+        assert_eq!(objects(&replay), 1);
+    }
+}
+
+#[test]
+fn a_joined_paint_scope_replays_after_canceling_a_selection_only_batch() {
+    let (mut s, seed) = seeded(true);
+    s.begin_undo_group();
+    let scope = s.begin_undo_scope().unwrap();
+    let start = s.journal.len();
+    let paint = ("paint.setFill".to_string(), json!({"color": "#00ff00", "ids": [seed.0]}));
+    s.execute(&paint.0, &paint.1).unwrap();
+    let selection = json!({"command": "select.set", "params": {"ids": [seed.0]}, "restoredSelection": true});
+    s.replay("command.batch", &json!({"commands": [selection]})).unwrap();
+
+    assert!(s.replay_paint_scope(scope, std::slice::from_ref(&paint), |_, before, after| before != after));
+    assert_eq!(s.journal.since(start), [paint]);
+}
+
+#[test]
+fn canceling_a_group_removes_selection_restored_by_a_replayed_batch() {
+    let (mut recorded, _) = seeded_two_documents(false);
+    let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+    recorded.execute("shape.rectangle", &rect).unwrap();
+    recorded.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut recorded, &[(100.0, 100.0), (200.0, 150.0)]);
+    let steps = json!([{"command": "document.activate", "params": {"index": 1}}]);
+    recorded.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let (cmd, params) = recorded.journal.last().unwrap();
+
+    let (mut s, _) = seeded_two_documents(true);
+    let start = s.journal.len();
+    s.begin_undo_group();
+    s.execute("shape.rectangle", &rect).unwrap();
+    let shape = newest(&s);
+    s.replay(cmd, params).unwrap();
+    assert_eq!(s.documents()[0].selection.objects, [shape]);
+    s.end_undo_group(true);
+    assert!(s.documents()[0].doc.node(shape).is_none());
+
+    let (mut replay, _) = seeded_two_documents(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.active_index(), s.active_index());
+    assert_eq!(replay.documents()[0].selection, s.documents()[0].selection);
+}
+
+#[test]
+fn canceling_a_joined_scope_keeps_a_batch_shared_with_another_document() {
+    for (replay_paints, return_to_source) in [(true, false), (true, true), (false, false)] {
+        let (mut s, seed) = seeded_two_documents(false);
+        s.begin_undo_group();
+        let scope = s.begin_undo_scope().unwrap();
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+        let path = newest(&s);
+        let mut steps = vec![
+            json!({"command": "document.activate", "params": {"index": 1}}),
+            json!({"command": "shape.rectangle", "params": {"x": 60, "y": 20, "width": 30, "height": 25}}),
+        ];
+        if return_to_source {
+            steps.push(json!({"command": "document.activate", "params": {"index": 0}}));
+        }
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(s.documents()[0].selection.objects, [seed]);
+        let journal = s.journal.clone();
+        if replay_paints {
+            assert!(!s.replay_paint_scope(scope, &[], |_, _, _| true));
+            assert_eq!(s.journal, journal);
+            assert!(s.documents()[0].doc.node(path).is_some());
+        } else {
+            s.end_undo_scope(scope, true);
+            assert!(s.documents()[0].doc.node(path).is_none());
+            assert_eq!(s.journal.last().unwrap().1["commands"], json!(steps));
+        }
+        assert_eq!(s.documents()[1].doc.layers[0].children().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn canceling_a_drawing_group_keeps_all_batch_tab_switches() {
+    let (mut s, _) = seeded_two_documents(false);
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let start = s.journal.len();
+    s.begin_undo_group();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0)]);
+    let steps = json!([
+        {"command": "document.activate", "params": {"index": 1}},
+        {"command": "document.activate", "params": {"index": 2}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    s.end_undo_group(true);
+
+    let (mut replay, _) = seeded_two_documents(true);
+    replay.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    replay.execute("document.activate", &json!({"index": 0})).unwrap();
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.front_order(), s.front_order());
+    assert_eq!(s.journal.since(start).last().unwrap().1["commands"], steps);
+}
+
+#[test]
+fn canceling_a_drawing_group_keeps_a_batch_preference_change_before_switching_documents() {
+    let (mut s, _) = seeded_two_documents(true);
+    let start = s.journal.len();
+    s.begin_undo_group();
+    s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap();
+    let shape = newest(&s);
+
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "selectNewlyDrawnObjects", "value": false}},
+        {"command": "document.activate", "params": {"index": 1}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    s.end_undo_group(true);
+    assert!(s.documents()[0].doc.node(shape).is_none());
+    assert!(!s.prefs.select_newly_drawn_objects);
+
+    let (mut replay, _) = seeded_two_documents(true);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.active_index(), s.active_index());
+    assert_eq!(replay.prefs.select_newly_drawn_objects, s.prefs.select_newly_drawn_objects);
 }
 
 /// The Curvature tool: Enter, or a click on the first point that closes the path, ends the path;

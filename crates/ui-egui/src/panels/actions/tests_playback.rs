@@ -919,6 +919,27 @@ fn review_successful_restricted_dataset_playback() {
 }
 
 #[test]
+fn a_recorded_tab_switch_survives_a_missing_selection_in_panel_and_script_playback() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.ui.actions.replace(ActionList::new());
+    let batch = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true},
+        {"command": "document.activate", "params": {"index": 1}}
+    ]});
+    push_set(&mut app, "Test", vec![action("Switch Tabs", &[("command.batch", batch)])]);
+
+    play(&mut app, 0, 0).unwrap();
+    assert_eq!(app.session.active_index(), Some(1));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.session.script_frames = false;
+    app.run("script.run", json!({"source": "app.doScript('Switch Tabs', 'Test');", "name": "switch-tabs.js"})).unwrap();
+    assert_eq!(app.session.active_index(), Some(1));
+}
+
+#[test]
 fn review_playback_rejects_malformed_outer_options_before_saving() {
     for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
         for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {

@@ -248,10 +248,15 @@ pub struct UndoGroup {
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
