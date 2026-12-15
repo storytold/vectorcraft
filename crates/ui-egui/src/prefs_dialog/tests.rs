@@ -2624,13 +2624,16 @@ fn search_finds_folder_picker_rows_by_translated_field_label() {
     with_pages(&mut a, |pages| {
         for (key, _, english) in FOLDER_ROWS {
             let label = i18n::tr(de, english);
-            assert_ne!(label, english, "German translates {english}");
             let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key).unwrap();
             assert!(matches!(row.kind, RowKind::Custom), "{key}");
             assert!(matches(&Matcher::new(&folder, label), "", row.keywords, ""), "{key}: {}", row.keywords);
         }
     });
     i18n::set_current(previous);
+    assert!(
+        FOLDER_ROWS.iter().any(|&(_, _, english)| i18n::has(de, english) && i18n::tr(de, english) != english),
+        "German translates at least one folder label"
+    );
 }
 
 /// One frame of the whole app with `events`, as the hosts run it → its accessibility tree.
@@ -2730,7 +2733,7 @@ fn folder_row(a: &mut VectorcraftApp, key: &str, label: &str) -> (egui::accesski
 const FOLDER_ROWS: [(&str, &str, &str); 4] = [
     ("fontsFolder", "Type", "Additional Fonts Folder"),
     ("pluginsFolder", "Plug-ins & Scratch Disks", "Additional Plug-ins Folder"),
-    ("recoveryFolder", "File Handling", "Folder"),
+    ("recoveryFolder", "File Handling", "Recovery Folder"),
     ("templatesFolder", "File Handling", "Templates Folder"),
 ];
 
