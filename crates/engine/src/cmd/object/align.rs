@@ -828,6 +828,9 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let mut items = spaced_items(s, &ids, m, horiz)?;
     items.sort_by(|a, b| if horiz { a.1.x0.total_cmp(&b.1.x0) } else { a.1.y0.total_cmp(&b.1.y0) });
     if optical {
+        if board.is_some() {
+            return Err(EngineError::Other("optical spacing does not support Align to Artboard".into()));
+        }
         if spacing.is_none_or(|gap| gap < 0.0) {
             return Err(EngineError::Other("optical spacing requires a non-negative `spacing` value".into()));
         }
@@ -887,28 +890,9 @@ fn distribute_optical_spacing(s: &mut Session, p: &Value, ids: &[NodeId], horiz:
     }
     let key = key_root(s, ids);
     let key_index = key.and_then(|id| items.iter().position(|(object, _)| *object == id));
-    let mut shifts = vec![0.0; items.len()];
-    if let Some(k) = key_index {
-        for i in (0..k).rev() {
-            let delta = effects::optical::clearance_shift(&items[i].1, &items[i + 1].1, horiz, gap)
-                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
-            shifts[i] = shifts[i + 1] - delta;
-            translate_silhouette(&mut items[i].1, horiz, -delta);
-        }
-        for i in (k + 1)..items.len() {
-            let delta = effects::optical::clearance_shift(&items[i - 1].1, &items[i].1, horiz, gap)
-                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
-            shifts[i] = shifts[i - 1] + delta;
-            translate_silhouette(&mut items[i].1, horiz, delta);
-        }
-    } else {
-        for i in 1..items.len() {
-            let delta = effects::optical::clearance_shift(&items[i - 1].1, &items[i].1, horiz, gap)
-                .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
-            shifts[i] = shifts[i - 1] + delta;
-            translate_silhouette(&mut items[i].1, horiz, delta);
-        }
-    }
+    let mut placed: Vec<_> = items.iter().map(|(_, shape)| shape.clone()).collect();
+    let shifts = optical_spacing_shifts(&mut placed, horiz, gap, key_index)
+        .ok_or_else(|| EngineError::Other("optical spacing could not find a finite contour clearance".into()))?;
     let moves: Vec<_> = items
         .iter()
         .enumerate()
@@ -918,6 +902,58 @@ fn distribute_optical_spacing(s: &mut Session, p: &Value, ids: &[NodeId], horiz:
         })
         .collect();
     apply_moves(s, "Optical Spacing", p, ids, &moves, &[])
+}
+
+/// Plans absolute translations against the already placed neighbor. Each right-hand silhouette
+/// starts at its original position; its translation is measured once, then that final silhouette
+/// becomes the reference for the next placement.
+fn optical_spacing_shifts(shapes: &mut [effects::optical::Silhouette], horiz: bool, gap: f64, key: Option<usize>) -> Option<Vec<f64>> {
+    if shapes.len() < 2 || key.is_some_and(|k| k >= shapes.len()) || !gap.is_finite() || gap < 0.0 {
+        return None;
+    }
+    let mut shifts = vec![0.0; shapes.len()];
+    let anchor = key.unwrap_or(0);
+    for i in (0..anchor).rev() {
+        let delta = optical_shift_left_of(&shapes[i], &shapes[i + 1], horiz, gap)?;
+        shifts[i] = delta;
+        translate_silhouette(&mut shapes[i], horiz, delta);
+    }
+    for i in anchor + 1..shapes.len() {
+        let delta = optical_shift_right_of(&shapes[i - 1], &shapes[i], horiz, gap)?;
+        shifts[i] = delta;
+        translate_silhouette(&mut shapes[i], horiz, delta);
+    }
+    Some(shifts)
+}
+
+/// Places `right` so its axis-aligned extent begins at `left`'s far edge, then uses the existing
+/// contour clearance solver to add only the distance needed for the requested optical gap.
+fn optical_shift_right_of(left: &effects::optical::Silhouette, right: &effects::optical::Silhouette, horiz: bool, gap: f64) -> Option<f64> {
+    let (left_end, right_start) = if horiz { (left.bounds.x1, right.bounds.x0) } else { (left.bounds.y1, right.bounds.y0) };
+    let touch = left_end - right_start;
+    let mut touching = right.clone();
+    translate_silhouette(&mut touching, horiz, touch);
+    Some(touch + effects::optical::clearance_shift(left, &touching, horiz, gap)?)
+}
+
+/// Mirrors the pair across the spacing axis so the same rightward contour solver places a left neighbor.
+fn optical_shift_left_of(left: &effects::optical::Silhouette, right: &effects::optical::Silhouette, horiz: bool, gap: f64) -> Option<f64> {
+    let reflected = |shape: &effects::optical::Silhouette| {
+        let mut shape = shape.clone();
+        for contour in &mut shape.contours {
+            for point in contour {
+                if horiz { point.x = -point.x } else { point.y = -point.y }
+            }
+        }
+        shape.centroid = if horiz { Point::new(-shape.centroid.x, shape.centroid.y) } else { Point::new(shape.centroid.x, -shape.centroid.y) };
+        shape.bounds = if horiz {
+            Rect::new(-shape.bounds.x1, shape.bounds.y0, -shape.bounds.x0, shape.bounds.y1)
+        } else {
+            Rect::new(shape.bounds.x0, -shape.bounds.y1, shape.bounds.x1, -shape.bounds.y0)
+        };
+        shape
+    };
+    Some(-optical_shift_right_of(&reflected(right), &reflected(left), horiz, gap)?)
 }
 
 fn translate_silhouette(shape: &mut effects::optical::Silhouette, horiz: bool, delta: f64) {
@@ -933,4 +969,36 @@ fn translate_silhouette(shape: &mut effects::optical::Silhouette, horiz: bool, d
     } else {
         Rect::new(shape.bounds.x0, shape.bounds.y0 + delta, shape.bounds.x1, shape.bounds.y1 + delta)
     };
+}
+
+#[cfg(test)]
+mod optical_spacing_tests {
+    use super::{Point, Rect, effects, optical_spacing_shifts};
+    use craft_geom::FillRule;
+    use effects::optical::Silhouette;
+
+    fn unit_rect(x: f64) -> Silhouette {
+        let points = [Point::new(x, 0.0), Point::new(x + 1.0, 0.0), Point::new(x + 1.0, 1.0), Point::new(x, 1.0), Point::new(x, 0.0)];
+        Silhouette {
+            contours: vec![points.into_iter().collect()],
+            fill_rule: FillRule::NonZero,
+            area: 1.0,
+            centroid: Point::new(x + 0.5, 0.5),
+            bounds: Rect::new(x, 0.0, x + 1.0, 1.0),
+        }
+    }
+
+    #[test]
+    fn optical_spacing_closes_wide_gaps_once_with_and_without_key() {
+        let mut selection = [unit_rect(0.0), unit_rect(1.0), unit_rect(4.0), unit_rect(8.0)];
+        let selected = optical_spacing_shifts(&mut selection, true, 0.25, None).unwrap();
+        assert_eq!(selected, [0.0, 0.25, -1.5, -4.25]);
+        assert_eq!(selection.iter().map(|shape| shape.bounds.x0).collect::<Vec<_>>(), [0.0, 1.25, 2.5, 3.75]);
+
+        let mut keyed = [unit_rect(0.0), unit_rect(1.0), unit_rect(4.0), unit_rect(8.0)];
+        let key_positions = optical_spacing_shifts(&mut keyed, true, 0.25, Some(1)).unwrap();
+        assert_eq!(key_positions, [-0.25, 0.0, -1.75, -4.5]);
+        assert_eq!(keyed.iter().map(|shape| shape.bounds.x0).collect::<Vec<_>>(), [-0.25, 1.0, 2.25, 3.5]);
+        assert_eq!(selected.iter().map(|shape| shape.bounds.width()).collect::<Vec<_>>(), [1.0; 4]);
+    }
 }
