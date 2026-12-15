@@ -1036,6 +1036,260 @@ fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
     assert!(close(measured, actual), "{measured:?} versus {actual:?}");
 }
 
+fn square_grid(s: &mut Session) -> NodeId {
+    run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(s, "paint.setStroke", json!({"none": true}));
+    NodeId(run(s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 5}))["id"].as_u64().unwrap())
+}
+
+fn grid_symbol(s: &mut Session) -> NodeId {
+    let grid = square_grid(s);
+    run(s, "select.set", json!({"ids": [grid.0]}));
+    let id = NodeId(run(s, "symbol.new", json!({"name": "Grid"}))["id"].as_u64().unwrap());
+    run(s, "select.set", json!({"ids": [id.0]}));
+    id
+}
+
+#[test]
+fn aligned_symbol_measures_a_grid_rebuilt_under_nonuniform_scale() {
+    let mut s = session();
+    let id = grid_symbol(&mut s);
+    preview(&mut s, false);
+    let initial = s.selection_page_bounds().unwrap();
+    run(&mut s, "object.transform", json!({"matrix": [2, 0, 0, 1, 0, 0]}));
+    let scaled = s.selection_page_bounds().unwrap();
+    assert!(close(scaled, s.transform_bounds(&[id]).unwrap()));
+    assert!((scaled.width() - (40.0 + 5.0 * 2.0_f64.sqrt())).abs() < 1e-6, "{initial:?} to {scaled:?}");
+    assert!((scaled.height() - initial.height()).abs() < 1e-6);
+}
+
+#[test]
+fn preview_sizing_fits_the_drawn_grid_in_direct_and_nested_symbols() {
+    for nested in [false, true] {
+        for basis in ["page", "box"] {
+            let mut s = session();
+            grid_symbol(&mut s);
+            if nested {
+                run(&mut s, "symbol.new", json!({"name": "Wrapped grid"}));
+            }
+            preview(&mut s, true);
+            let before = s.selection_page_bounds().unwrap();
+            let width = before.width() * 2.0;
+            run(&mut s, "object.setBounds", json!({"basis": basis, "width": width, "reference": 0}));
+            let readout = s.selection_page_bounds().unwrap();
+            preview(&mut s, false);
+            let art = s.selection_page_bounds().unwrap();
+            assert!((art.width() - width).abs() < 1e-6, "{basis}, nested {nested}: {art:?}, expected width {width}");
+            assert!(close(readout, art), "{readout:?} versus {art:?}");
+            assert!((art.height() - before.height()).abs() < 1e-6 && art.origin().distance(before.origin()) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn linked_preview_sizing_fits_an_inset_stroke_in_a_grid_symbol() {
+    for basis in ["page", "box"] {
+        let mut s = session();
+        // A square grid stays uniformly scaled through symbol normalization.
+        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 100, "width": 50, "height": 100}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 0}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 115, "width": 10, "height": 20}));
+        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+        run(&mut s, "stroke.set", json!({"weight": 10}));
+        run(&mut s, "select.all", json!({}));
+        let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Grid with inset stroke"}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+
+        let before = s.selection_page_bounds().unwrap();
+        let width = before.width() / 5.0;
+        run(&mut s, "object.setBounds", json!({"basis": basis, "width": width, "reference": 0, "proportional": true, "strokes": false}));
+        let after = s.selection_page_bounds().unwrap();
+        assert!((after.width() - width).abs() < 1e-6, "{basis}: {after:?}, expected width {width}");
+        assert!(after.origin().distance(before.origin()) < 1e-6, "{basis}: {before:?} to {after:?}");
+        preview(&mut s, false);
+        assert!(after.width() > s.selection_page_bounds().unwrap().width(), "the inset stroke now sets the width");
+    }
+}
+
+#[test]
+fn proportional_sizing_refits_grids_at_the_pitch_floor() {
+    let mut d = Document::new(400.0, 400.0);
+    let tile =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(tile)], -0.998, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, .. } = &mut repeat.kind {
+        *rows = 1;
+    }
+    let grid = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+    d.symbols.push(Symbol { dynamic: false, name: "Tight grid".into(), art: Arc::new(grid.clone()) });
+    let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tight grid".into(), xf: Affine::IDENTITY });
+    let scaled = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tight grid".into(), xf: Affine::scale(2.0) });
+    d.symbols.push(Symbol { dynamic: false, name: "Scaled tight grid".into(), art: Arc::new(scaled) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Scaled tight grid".into(), xf: Affine::IDENTITY });
+    for (placement, node) in [("direct", grid), ("symbol", placed), ("nested symbol", nested)] {
+        for basis in ["page", "box"] {
+            let mut doc = d.clone();
+            doc.insert(Some(doc.layers[0].id), 0, node.clone()).unwrap();
+            let mut s = Session::new();
+            s.add_document(doc, None);
+            run(&mut s, "select.set", json!({"ids": [node.id.0]}));
+            preview(&mut s, false);
+            let before = s.selection_page_bounds().unwrap();
+            let width = before.width() / 8.0;
+            run(&mut s, "object.setBounds", json!({"basis": basis, "width": width, "proportional": true, "reference": 0}));
+            let after = s.selection_page_bounds().unwrap();
+            assert!((after.width() - width).abs() < 1e-8, "{basis}, {placement}: {after:?}, expected width {width}");
+            assert!(after.height() < before.height() / 8.0, "{basis}, {placement}: {before:?} to {after:?}");
+            assert!(after.origin().distance(before.origin()) < 1e-8, "{before:?} to {after:?}");
+
+            run(&mut s, "object.setBounds", json!({"basis": basis, "width": before.width(), "proportional": true, "reference": 0}));
+            let restored = s.selection_page_bounds().unwrap();
+            assert!(
+                (restored.width() - before.width()).abs() < 1e-8
+                    && (restored.height() - before.height()).abs() < 1e-8
+                    && restored.origin().distance(before.origin()) < 1e-8,
+                "{basis}, {placement}: {restored:?} versus {before:?}"
+            );
+        }
+    }
+}
+
+/// Place each symbol in document space as the renderer does, then project the expanded copies.
+fn expanded_grid_box(doc: &Document, node: &Node, to_box: Affine) -> Rect {
+    match &node.kind {
+        NodeKind::SymbolInstance { symbol, xf } => {
+            let art = &doc.symbols.iter().find(|def| def.name == *symbol).unwrap().art;
+            expanded_grid_box(doc, &doc.place_symbol_art(symbol, art, *xf).unwrap(), to_box)
+        }
+        NodeKind::Group { children, .. } => children.iter().map(|n| expanded_grid_box(doc, n, to_box)).reduce(|a, b| a.union(b)).unwrap(),
+        NodeKind::Repeat(repeat) => repeat.expand(Some(doc)).iter().map(|n| expanded_grid_box(doc, n, to_box)).reduce(|a, b| a.union(b)).unwrap(),
+        NodeKind::Path { path, .. } => path.transformed(to_box).bounds().unwrap(),
+        _ => panic!("unexpected grid artwork"),
+    }
+}
+
+#[test]
+fn box_sizing_refits_the_rebuilt_symbol_grid_in_its_own_frame() {
+    for (angle, nesting) in [(0, 0), (30, 0), (30, 1), (30, 2)] {
+        for use_preview in [false, true] {
+            let mut s = session();
+            let mut id = if nesting == 0 { square_grid(&mut s) } else { grid_symbol(&mut s) };
+            if nesting == 2 {
+                id = NodeId(run(&mut s, "symbol.new", json!({"name": "Wrapped grid"}))["id"].as_u64().unwrap());
+            }
+            preview(&mut s, use_preview);
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "object.rotate", json!({"angle": angle}));
+            let frame = s.transform_box(&[id]).unwrap();
+            let measure = |s: &Session| {
+                let doc = &s.doc().unwrap().doc;
+                expanded_grid_box(doc, doc.node(id).unwrap(), frame.to_doc().inverse())
+            };
+            let before = measure(&s);
+            let width = before.width() * 2.0;
+            run(&mut s, "object.setBounds", json!({"width": width, "reference": 0}));
+            let after = measure(&s);
+            assert!((after.width() - width).abs() < 1e-6, "{angle}°, nesting {nesting}, preview {use_preview}: {before:?} to {after:?}");
+            assert!((after.height() - before.height()).abs() < 1e-6, "{before:?} to {after:?}");
+            assert!(after.origin().distance(before.origin()) < 1e-6, "{before:?} to {after:?}");
+            assert!(close(s.transform_box(&[id]).unwrap().rect, after), "{after:?}");
+        }
+    }
+}
+
+#[test]
+fn linked_sizing_refits_legacy_rounded_corners_inside_nested_symbols() {
+    let mut d = Document::new(400.0, 400.0);
+    // Model a saved definition directly. Creating a new symbol would normalize its art.
+    let shape = vectorcraft_doc::LiveShape::Rectangle {
+        w: 100.0,
+        h: 60.0,
+        radii: [22.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Affine::rotate(std::f64::consts::FRAC_PI_6) * Affine::scale_non_uniform(1.5, 0.7),
+    };
+    let mut art = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let NodeKind::Path { live, .. } = &mut art.kind else { panic!("expected a path") };
+    *live = Some(Box::new(shape));
+    d.symbols.push(Symbol { dynamic: false, name: "Legacy rectangle".into(), art: Arc::new(art) });
+    let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Legacy rectangle".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Wrapped rectangle".into(), art: Arc::new(inner) });
+    let outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrapped rectangle".into(), xf: Affine::IDENTITY });
+    let id = outer.id;
+    d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+    for basis in ["box", "page"] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, false);
+        let bounds = |s: &Session| {
+            if basis == "box" { s.transform_box(&[id]).unwrap().rect } else { s.selection_page_bounds().unwrap() }
+        };
+        let before = bounds(&s);
+        let width = before.width() * 1.7;
+        run(&mut s, "object.setBounds", json!({"basis": basis, "width": width, "proportional": true, "corners": true, "reference": 0}));
+        let after = bounds(&s);
+        assert!((after.width() - width).abs() < 1e-6, "{basis}: {before:?} to {after:?}, expected width {width}");
+        assert!(after.origin().distance(before.origin()) < 1e-6, "{basis}: {before:?} to {after:?}");
+    }
+}
+
+#[test]
+fn page_sizing_refits_a_rotated_grid_inside_nested_symbols() {
+    let mut s = session();
+    grid_symbol(&mut s);
+    let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Wrapped grid"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    preview(&mut s, false);
+    run(&mut s, "object.transform", json!({"matrix": Affine::rotate(std::f64::consts::FRAC_PI_4).as_coeffs()}));
+    let before = s.selection_page_bounds().unwrap();
+    run(&mut s, "object.setBounds", json!({"basis": "page", "width": before.width() * 2.0}));
+    let after = s.selection_page_bounds().unwrap();
+    assert!((after.width() - before.width() * 2.0).abs() < 1e-6, "{before:?} to {after:?}");
+    assert!((after.height() - before.height()).abs() < 1e-6);
+    assert!(after.center().distance(before.center()) < 1e-6);
+}
+
+#[test]
+fn mixed_page_sizing_refits_the_grid_and_only_moves_selected_anchors() {
+    let mut s = session();
+    let grid = square_grid(&mut s);
+    let line = NodeId(run(&mut s, "path.create", json!({"d": "M5 4 L100 80"}))["id"].as_u64().unwrap());
+    preview(&mut s, false);
+    run(&mut s, "select.set", json!({"ids": [grid.0]}));
+    run(&mut s, "select.anchors", json!({"id": line.0, "anchors": [[0, 0]], "mode": "add"}));
+    let before = s.selection_page_bounds().unwrap();
+    let anchor_box = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.selection.anchors_box(&st.doc).unwrap()
+    };
+    let initial_anchor = anchor_box(&s);
+    let width = 100.0;
+    let params = json!({"basis": "page", "width": width, "reference": 0});
+    let check = |s: &Session| {
+        let after = s.selection_page_bounds().unwrap();
+        // The measured fit stops within 1e-9 of the larger requested dimension.
+        let fit_tolerance = 1e-9 * width;
+        assert!((after.width() - width).abs() <= fit_tolerance, "{before:?} to {after:?}");
+        assert_eq!(after.origin(), before.origin());
+        assert!((after.height() - before.height()).abs() <= fit_tolerance, "{before:?} to {after:?}");
+        let changed = anchor_box(s);
+        assert!(changed.x0 > initial_anchor.x0 && (changed.y0 - initial_anchor.y0).abs() <= fit_tolerance, "{changed:?}");
+        let path = s.doc().unwrap().doc.node(line).unwrap().path_data().unwrap();
+        assert_eq!(path.subpaths[0].anchors[1].p, Point::new(100.0, 80.0));
+    };
+    run(&mut s, "object.setBounds", params.clone());
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.setBounds", &params).unwrap();
+    s.commit_interaction().unwrap();
+    check(&s);
+}
+
 fn nested_rotated_triangle() -> (Document, NodeId, [Point; 3], Affine) {
     let mut d = Document::new(400.0, 400.0);
     let vertices = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
@@ -1061,8 +1315,10 @@ fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
         s.add_document(d.clone(), None);
         preview(&mut s, false);
         run(&mut s, "select.set", json!({"ids": [id.0]}));
-        let readout = s.transform_bounds(&[id]).unwrap();
-        assert!((readout.height() - 100.0 * 2.0_f64.sqrt()).abs() < 1e-6, "{readout:?}");
+        let readout = if basis == "box" { s.transform_box(&[id]).unwrap().rect } else { s.selection_page_bounds().unwrap() };
+        let original = s.doc().unwrap().doc.node(id).unwrap().clone();
+        run(&mut s, "object.setBounds", json!({"basis": basis, "height": readout.height()}));
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap(), &original, "{basis}: {readout:?}");
         let target = 100.0;
         run(&mut s, "object.setBounds", json!({"basis": basis, "height": target}));
         let doc = &s.doc().unwrap().doc;
@@ -1091,8 +1347,7 @@ fn transform_review_mixed_page_sizing_agrees_with_the_nested_symbol_readout() {
     assert_eq!(xf, Affine::IDENTITY);
 }
 
-#[test]
-fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
+fn expensive_symbol_group() -> (Document, NodeId) {
     let mut d = Document::new(400.0, 400.0);
     let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
     // The clip limits how much geometry the fixture has to measure at each placement.
@@ -1111,6 +1366,35 @@ fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
     group.bbox_angle = 15.0;
     let id = group.id;
     d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    (d, id)
+}
+
+#[test]
+fn mixed_preview_bounds_flag_exhaustion_and_reject_sizing() {
+    let (d, group) = expensive_symbol_group();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    let repeat = NodeId(run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2}))["id"].as_u64().unwrap());
+    let line = NodeId(run(&mut s, "path.create", json!({"d": "M0 0 L100 80"}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [repeat.0]}));
+    run(&mut s, "select.anchors", json!({"id": line.0, "anchors": [[0, 0]], "mode": "add"}));
+    let before = s.selection_page_readout().unwrap();
+    assert!(before.approximate, "{before:?}");
+    let msg = s.execute("object.setBounds", &json!({"basis": "page", "width": before.rect.width() * 2.0})).unwrap_err().to_string();
+    assert!(msg.contains("exact bounds exceed the work limit"), "{msg}");
+    assert_eq!(s.selection_page_readout(), Some(before));
+
+    let x = before.rect.center().x + 15.0;
+    run(&mut s, "object.setBounds", json!({"basis": "page", "x": x}));
+    let moved = s.selection_page_readout().unwrap();
+    assert!(moved.approximate && (moved.rect.center().x - x).abs() < 1e-6, "{moved:?}");
+}
+
+#[test]
+fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
+    let (d, id) = expensive_symbol_group();
     let mut s = Session::new();
     s.add_document(d, None);
     preview(&mut s, false);

@@ -14,6 +14,7 @@ use super::{
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     match bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)? {
         Bounds::Anchors(ids, b) => set_anchor_bounds(s, p, ids, b),
+        Bounds::Mixed(ids, xf) => apply_bounds_transform(s, ids, xf, p, true, warns_on_snap(p)),
         Bounds::Objects(ids, xf) => apply_bounds_transform(s, ids, xf, p, false, warns_on_snap(p)),
     }
 }
@@ -23,6 +24,8 @@ enum Bounds {
     /// With anchors selected with Direct Selection: the objects and the box of the anchors that
     /// [`set_anchor_bounds`] moves or scales.
     Anchors(Vec<NodeId>, Rect),
+    /// Whole objects and directly selected anchors fitted together in page coordinates.
+    Mixed(Vec<NodeId>, Affine),
     /// The objects and the transform that gives them the values.
     Objects(Vec<NodeId>, Affine),
 }
@@ -35,8 +38,7 @@ enum Bounds {
 /// 1e-4 of its width and height, as with [`vectorcraft_tools::bbox::scale_for_drag`]. The box basis
 /// applies that minimum only to nonnegative scales. `None` with anchors selected with
 /// Direct Selection. An invalid fit is an error, so the preview cannot retry with a smaller
-/// minimum. The optional warning belongs to the
-/// preview reply, since the rewritten command has no bounds reference.
+/// minimum. The rewrite keeps whether the preview should report pixel alignment.
 pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<(String, Value, bool)>> {
     if cmd != "object.setBounds" {
         return Ok(None);
@@ -44,6 +46,13 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     // Let Set Bounds report unknown keys, including keys the matrix command accepts.
     if !s.replaying() {
         s.check_params(cmd, params)?;
+    }
+    // Direct Selection applies its fitted anchors and whole objects in Set Bounds itself.
+    if transforms_objects(params) && !bool_or(params, "copy", false) {
+        let st = s.doc()?;
+        if st.selection.anchors_box(&st.doc).is_some() {
+            return Ok(None);
+        }
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
     let Bounds::Objects(_, xf) = bounds_transform(s, params, selected_roots_to_transform(s)?, least, true)? else { return Ok(None) };
@@ -67,7 +76,7 @@ pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Res
 pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
     match bounds_transform(s, p, vec![id], least, false)? {
         Bounds::Objects(_, xf) => Ok(xf),
-        Bounds::Anchors(..) => Err(EngineError::Other("no bounds".into())),
+        Bounds::Anchors(..) | Bounds::Mixed(..) => Err(EngineError::Other("no bounds".into())),
     }
 }
 
@@ -220,25 +229,30 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let how = s.bounds_measure();
     let sizing = given(p, "width") || given(p, "height");
     let d = &st.doc;
-    if anchors && transforms_objects(p) && !bool_or(p, "copy", false) {
-        let bounds = if page {
-            let readout = effects::preview::anchor_page_readout_with(&st.selection, d, how);
-            if sizing && readout.is_some_and(|r| r.approximate) {
-                return Err(symbol_geometry_limit());
-            }
-            readout.map(|r| r.rect)
-        } else {
-            effects::preview::anchor_bounds_with(&st.selection, d, how)
-        };
-        if let Some(b) = bounds {
-            if origin.is_some() {
-                return Err(bad("object.setBounds", "origin cannot be given with anchor points selected"));
-            }
-            return Ok(Bounds::Anchors(ids, b));
+    if anchors
+        && transforms_objects(p)
+        && !bool_or(p, "copy", false)
+        && let Some(readout) = effects::preview::anchor_page_readout_with(&st.selection, d, how)
+    {
+        if origin.is_some() {
+            return Err(bad("object.setBounds", "origin cannot be given with anchor points selected"));
         }
+        if sizing && readout.approximate {
+            return Err(symbol_geometry_limit());
+        }
+        let whole = st.selection.whole();
+        if page
+            && sizing
+            && !whole.is_empty()
+            && let Some(anchors) = st.selection.anchors_box(d)
+        {
+            let xf = fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?;
+            return Ok(Bounds::Mixed(ids, xf));
+        }
+        return Ok(Bounds::Anchors(ids, readout.rect));
     }
     // A move places the reference point of the displayed box. Even when exact symbol
-    // geometry is too expensive for a size fit, its conservative readout can be translated.
+    // geometry is too expensive for a size fit, its approximate readout can be translated.
     if !sizing {
         let frame = if page {
             effects::preview::page_bounds_readout_with(d, &ids, how).map(|r| OrientedBox::aligned(r.rect))
@@ -250,14 +264,27 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         let target = Point::new(f64_or(p, "x", at.x), f64_or(p, "y", at.y));
         return Ok(Bounds::Objects(ids, Affine::translate(target - at)));
     }
+    fitted_size(s, p, &ids, least, page, size, None).map(|xf| Bounds::Objects(ids, xf))
+}
+
+/// Fit whole objects and, for a mixed Page selection, the selected anchor coordinates.
+fn fitted_size(s: &Session, p: &Value, ids: &[NodeId], least: f64, page: bool, size: Option<[f64; 2]>, anchors: Option<Rect>) -> Result<Affine> {
+    let d = &s.doc()?.doc;
+    let how = s.bounds_measure();
+    let refi = reference_index(p)?;
+    let origin = point_param(p, "origin");
     // Sizes are measured square to the bounding box, which a rotation turns with the objects, or
     // square to the page with `basis` "page": the math below runs in that frame. With Measure Type by
     // Glyph Bounds, point type is measured by its glyphs' ink, which a transform of the type moves and
     // scales with it.
     let geometric = effects::preview::Measure { preview: false, ..how };
-    let frame = basis_box(d, &ids, geometric, page)?.ok_or_else(|| EngineError::Other("no bounds".into()))?;
+    let with_anchors = |b| craft_geom::union_opt(anchors, b);
+    let frame = basis_box(d, ids, geometric, page)?
+        .map(|b| OrientedBox { rect: anchors.map_or(b.rect, |a| a.union(b.rect)), ..b })
+        .or_else(|| anchors.map(OrientedBox::aligned))
+        .ok_or_else(|| EngineError::Other("no bounds".into()))?;
     let g = frame.rect;
-    let v = if s.prefs.use_preview_bounds { basis_box(d, &ids, how, page)?.map_or(g, |b| b.rect) } else { g };
+    let v = if how.preview { with_anchors(basis_box(d, ids, how, page)?.map(|b| b.rect)).unwrap_or(g) } else { g };
     let rp = craft_geom::reference_point(v, refi);
     let (w, h) = size.map_or_else(|| wanted_size(p, v), |[w, h]| (w, h));
     // x, y place the reference point on the page. With no size change, translating that point
@@ -265,7 +292,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let at = frame.to_doc() * rp;
     let target = Point::new(f64_or(p, "x", at.x), f64_or(p, "y", at.y));
     if (w, h) == (v.width(), v.height()) {
-        return Ok(Bounds::Objects(ids, Affine::translate(target - at)));
+        return Ok(Affine::translate(target - at));
     }
     let symbols = d.symbol_boxes().with_exact_geometry();
     let roots = || ids.iter().filter_map(|id| d.node(*id));
@@ -280,7 +307,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     } else if by_glyphs {
         v
     } else {
-        scaling_box(d, &ids, &frame)?.unwrap_or(g)
+        with_anchors(scaling_box(d, ids, &frame)?).unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -291,15 +318,37 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let options = scaling_options(s, p);
     // Only directly transformed area type outside perspective can reflow in apply_transform.
     // A normal transform models every other root, including groups containing area type.
-    let resize_areas = transforms_objects(p) && bool_or(p, "typeAreas", false);
+    let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
     let areas = || roots().filter_map(area_text);
     let reflows_area = resize_areas && areas().next().is_some();
     let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
-    let rebuilds_corners = |only_legacy| page && roots().any(|n| has_live_corners(n, only_legacy));
+    let recuts_corners = |keep| keep && roots().any(has_live_corners) || roots().any(|n| symbols.has_legacy_corners(n));
+    let rebuilds_uniformly = |k| roots().any(|n| symbols.rebuilds_at_uniform_scale(n, k));
+    let rebuilds_geometry = |sx: f64, sy: f64| {
+        if sx == sy { rebuilds_uniformly(sx) } else { roots().any(|n| symbols.rebuilds_when_scaled(n)) }
+    };
+    // Spans keep symbols with live geometry as one part. Measure resized art so a fixed
+    // stroke inside the symbol can set an edge even when the trial preserves its layout.
+    let preview_rebuilds_symbol = how.preview
+        && roots().any(|n| {
+            use std::ops::ControlFlow::{Break, Continue};
+            n.try_walk(&mut |part| {
+                if matches!(part.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) && symbols.rebuilds_when_scaled(part) {
+                    Break(())
+                } else {
+                    Continue(())
+                }
+            })
+            .is_break()
+        });
     let drawn = || {
         by_glyphs
+            || preview_rebuilds_symbol
             || roots().any(|n| {
-                effects::preview::draws_geometry(&symbols, n) || n.has_slanted_stroke_corners(&symbols, to_local) || page && has_lone_anchors(n)
+                effects::preview::draws_geometry(&symbols, n)
+                    || symbols.draws_sliced_symbols(n)
+                    || n.has_slanted_stroke_corners(&symbols, to_local)
+                    || page && has_lone_anchors(n)
             })
     };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
@@ -312,7 +361,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let xf = keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))));
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
-        let mut bounds = None;
+        let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
             let mut n = root.clone();
             if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns)) {
@@ -355,14 +404,21 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let geometric_size = [g.width(), g.height()];
     let stroke_axes = std::array::from_fn::<_, 2, _>(|axis| page && strokes && geometric_size[axis] <= 1e-9 && scaling_margins[axis] > 1e-9);
     let scalable_axis = |axis: usize| geometric_size[axis] > 1e-9 || stroke_axes[axis];
+    let uniform_scale = |axis: usize| fit_uniform([w, h][axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
-    let linked_axis = if page && proportional {
+    let linked_axis = if proportional {
         let requested = |axis: usize| given(p, keys[axis]);
         let has_size = |axis: usize| current[axis] > 1e-9;
-        let axis = (0..2).find(|&axis| requested(axis) && has_size(axis)).or_else(|| (0..2).find(|&axis| requested(axis)));
+        let axis = (0..2)
+            .find(|&axis| requested(axis) && has_size(axis))
+            .or_else(|| (0..2).find(|&axis| requested(axis)))
+            .filter(|&axis| page || preview_rebuilds_symbol || recuts_corners(options.keep_corners) || rebuilds_uniformly(uniform_scale(axis)));
         if let Some(axis) = axis
             && !scalable_axis(axis)
         {
+            if !has_size(axis) {
+                return Ok(Affine::translate(target - at));
+            }
             return Err(bad("object.setBounds", format!("the linked {} cannot change with the current scaling options", keys[axis])));
         }
         axis
@@ -372,7 +428,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let fit_axis = linked_axis.or(auto_height_axis);
     let gp = craft_geom::reference_point(g, refi);
     let sp = craft_geom::reference_point(vs, refi);
-    let spans = || Spans::measure(d, &ids, &frame, strokes).map_err(|_| symbol_geometry_limit());
+    let spans = || Spans::measure(d, ids, &frame, strokes).map_err(|_| symbol_geometry_limit());
     let closed_fit = |sx, sy| {
         let scale = about(rp, Affine::scale_non_uniform(sx, sy));
         // The geometric reference moves with the art. The scaling margins grow by the strokes'
@@ -380,7 +436,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         let f = if strokes { (sx * sy).abs().sqrt() } else { 1.0 };
         (sx, sy, scale * gp + (sp - gp) * f + (rp - sp))
     };
-    // Fit one requested side for proportional page sizing or an Auto Size width edit. Fixed
+    // Fit one requested side for linked sizing that needs a fit or an Auto Size width edit. Fixed
     // radii, preview margins and reflow can change the other side, so let it follow the artwork.
     let mut uniform_spans = None;
     let measure_art;
@@ -395,7 +451,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 target[axis] = size;
                 unlinked_scales(target, g, vs, scaling_margins, fixed_margins, strokes)[axis]
             } else {
-                fit_uniform(size, geometric_size[axis], scaling, fixed, strokes)
+                uniform_scale(axis)
             };
             let scales = |k| {
                 let mut scales = [k; 2];
@@ -409,8 +465,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             let preview = s.prefs.use_preview_bounds;
             measure_art = reflows_area
                 || k < 0.0
-                || rebuilds_corners(!options.keep_corners)
-                || preview && (drawn() || !roots().all(|n| uniform_span_fits(n, strokes, to_local)));
+                || recuts_corners(options.keep_corners)
+                || rebuilds_geometry(sx, sy)
+                || preview && (anchors.is_some() || drawn() || !roots().all(|n| uniform_span_fits(n, strokes, to_local)));
             if preview && !measure_art {
                 // Reuse the measured margins at every trial scale, including a minimum-scale clamp.
                 uniform_spans = Some(spans()?);
@@ -459,13 +516,13 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                         needs_measure
                     })
             };
-            // Reflection exchanges the two edges on an axis. A live Repeat also rebuilds its
-            // layout after an unlinked resize: its spacing follows the mean scale.
-            let page_fit = page && (w < 0.0 || h < 0.0 || rebuilds_corners(false) || sx.abs() != sy.abs() && roots().any(has_live_repeat));
+            // Reflection exchanges the two edges on an axis. Live layout and corners can
+            // also rebuild after an unlinked resize, including inside placed symbols.
+            let rebuild_fit = rebuilds_geometry(sx, sy) || recuts_corners(page || options.keep_corners) || page && (w < 0.0 || h < 0.0);
             // The drawn fit can change the stroke on a zero-width or zero-height path by
             // scaling that axis. The geometric span solver leaves such an axis fixed.
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
-            measure_art = reflows_area || preview_fit && (stroke_only || drawn() || fixed_stroke_needs_measure()) || page_fit;
+            measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             if measure_art {
                 let size = std::array::from_fn(|i| drawn_size([w, h][i], scaling_margins[i], fixed_margins[i], strokes));
                 let free = std::array::from_fn(scalable_axis);
@@ -509,7 +566,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     {
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
-    Ok(Bounds::Objects(ids, xf))
+    Ok(xf)
 }
 
 /// The area text that a direct transform can reshape.
@@ -563,26 +620,15 @@ fn unlinked_scales(size: [f64; 2], g: Rect, vs: Rect, scaling: [f64; 2], fixed: 
     })
 }
 
-/// Live corners in the selected art can be cut again by a page scale. With a uniform scale and
-/// Scale Corners on, only legacy rectangles with unequal scales can change their proportions.
-fn has_live_corners(node: &vectorcraft_doc::Node, only_legacy: bool) -> bool {
+/// Live corners in the selected art can be cut again when a transform keeps their radius.
+fn has_live_corners(node: &vectorcraft_doc::Node) -> bool {
     use vectorcraft_doc::LiveShape;
     let radii: &[f64] = match node.live_shape() {
-        Some(LiveShape::Rectangle { radii, xf, .. }) => {
-            let [a, b, c, d, ..] = xf.as_coeffs();
-            let (x, y) = (a.hypot(b), c.hypot(d));
-            if !only_legacy || (x - y).abs() > 1e-12 * x.max(y) { radii } else { &[] }
-        }
-        Some(LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. }) if !only_legacy => radii,
+        Some(LiveShape::Rectangle { radii, .. }) => radii,
+        Some(LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. }) => radii,
         _ => &[],
     };
-    radii.iter().any(|r| *r > 0.0) || node.children().is_some_and(|children| children.iter().any(|child| has_live_corners(child, only_legacy)))
-}
-
-/// Whether the transformed art includes a live Repeat whose arrangement can change.
-fn has_live_repeat(node: &vectorcraft_doc::Node) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
-    node.try_walk(&mut |n| if matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(_)) { Break(()) } else { Continue(()) }).is_break()
+    radii.iter().any(|r| *r > 0.0) || node.children().is_some_and(|children| children.iter().any(|child| has_live_corners(child)))
 }
 
 /// Keep the negative-size allowance for fixed preview margins that increase the measured size.
@@ -849,7 +895,7 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Opti
     let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
     let to_local = frame.to_doc().inverse();
     let bounds = ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
-        let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
+        let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in_frame(&symbols, to_local, true) };
         craft_geom::union_opt(acc, b)
     });
     if symbols.geometric_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(bounds) }

@@ -48,7 +48,7 @@ impl Spans {
         let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
             (true, false) => n.geometric_bounds_with(s),
             (true, true) => n.visual_bounds_with(s),
-            (false, _) => n.bounds_in(s, to_local, visual),
+            (false, _) => n.bounds_in_frame(s, to_local, visual),
         };
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`).
@@ -219,6 +219,8 @@ fn open<'a>(
                 let xf = to_local * *xf;
                 if n.projection().is_none()
                     && square(xf)
+                    && !symbols.rebuilds_when_scaled(n)
+                    && !symbols.draws_sliced_symbols(n)
                     && symbols.art_bounds(symbol).is_some()
                     && let Some(art) = d.symbols.iter().find(|s| s.name == *symbol)
                 {

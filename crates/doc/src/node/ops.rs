@@ -512,7 +512,9 @@ impl Node {
     /// in [`Node::reach_bounds_with`]. In boxes made by [`SymbolBoxes::with_brush_art`], the box of
     /// an instance whose art holds brushed strokes grows by as far as their brush art can paint. In
     /// boxes made by [`SymbolBoxes::without_art_strokes`], an instance is measured as its art's
-    /// geometric box placed by its transform, grown by its own strokes.
+    /// geometric box placed by its transform, grown by its own strokes. With
+    /// [`SymbolBoxes::with_exact_geometry`], these boxes follow the rebuilt outline when live art
+    /// or nested placements change the symbol's measured shape.
     pub fn visual_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         self.visual(Some(symbols))
     }
@@ -591,7 +593,7 @@ impl Node {
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
     /// the box all of its visible members' boxes share; `None` when they share none.
-    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    pub(crate) fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
             return self.geometric(symbols);
         }
@@ -648,7 +650,9 @@ impl Node {
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let b = match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
+                let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
+                let rebuilt = art.and_then(|(s, art)| s.rebuilt_visual(symbol, *xf, art));
+                let b = rebuilt.unwrap_or_else(|| match art {
                     Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.geometric, *xf).is_none() => {
@@ -656,7 +660,9 @@ impl Node {
                     }
                     Some((s, art)) => {
                         let placed = xf.transform_rect_bbox(art.geometric);
-                        match s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf)) {
+                        let visual =
+                            (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
+                        match visual {
                             Some(v) => v.union(placed),
                             // Art placed through 9-slice guides can draw outside `placed`.
                             None => s
@@ -667,7 +673,7 @@ impl Node {
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
-                };
+                });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.brush_pad(symbol));
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }

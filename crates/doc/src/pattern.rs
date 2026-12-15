@@ -710,6 +710,9 @@ pub fn reflect_about(c: Point, deg: f64) -> Affine {
     Affine::translate(c.to_vec2()) * Affine::new([c2, s2, s2, -c2, 0.0, 0.0]) * Affine::translate(-c.to_vec2())
 }
 
+/// The minimum tile pitch of a Grid Repeat, in document units.
+pub(crate) const MIN_GRID_PITCH: f64 = 1e-3;
+
 /// Instance transforms of a repeat (source space → document), in paint order. Gives none for a
 /// Repeater, whose transforms come from [`RepeatSpec::transforms`].
 pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<Affine> {
@@ -738,7 +741,7 @@ pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<
             v
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
-            let (w, h) = ((b.width() + h_spacing).max(1e-3), (b.height() + v_spacing).max(1e-3));
+            let (w, h) = ((b.width() + h_spacing).max(MIN_GRID_PITCH), (b.height() + v_spacing).max(MIN_GRID_PITCH));
             let mut v = vec![];
             for j in 0..(*rows).clamp(1, 500) as i64 {
                 for i in 0..(*cols).clamp(1, 500) as i64 {
@@ -789,11 +792,16 @@ impl RepeatSpec {
     /// Where the instances go, counting toward the budget the Repeats in the art of the symbols
     /// of `doc` that instances in the source show (none without a document).
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
+        self.transforms_and_layout_count(doc).0
+    }
+
+    fn transforms_and_layout_count(&self, doc: Option<&Document>) -> (Vec<Affine>, usize) {
         let count = NestedCount::new(doc);
         let source = self.budget_source_bounds(count.geometry());
         let mut transforms = self.laid_out_in(source, count.geometry());
+        let layout_count = transforms.len();
         transforms.truncate(self.kept(count.nodes(self.repeated())));
-        transforms
+        (transforms, layout_count)
     }
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
     /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
@@ -1027,6 +1035,57 @@ impl RepeatSpec {
             _ => copies,
         }
     }
+    /// Measure copies in a rotated frame after laying them out in document space.
+    pub(crate) fn bounds_in_frame(&self, symbols: &crate::SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
+        let estimate = || {
+            let outset = if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+            let source = symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))?;
+            self.copies_bounds(source, Some(symbols.document())).map(|b| to_frame.transform_rect_bbox(b).inflate(outset, outset))
+        };
+        let repeater = matches!(self.kind, RepeatKind::Repeater(_));
+        if !repeater && symbols.charge_repeat_measurement(self.kind.count() as u64).is_none() {
+            return estimate();
+        }
+        let (transforms, layout_count) = self.transforms_and_layout_count(Some(symbols.document()));
+        if repeater && symbols.charge_repeat_measurement(layout_count as u64).is_none() {
+            return estimate();
+        }
+        if transforms.is_empty() {
+            return None;
+        }
+        if let (RepeatKind::Repeater(grid), Some(boundary)) = (&self.kind, self.boundary())
+            && grid.clipped
+        {
+            return boundary.bounds_in_frame(symbols, to_frame, false);
+        }
+        let source_work = self
+            .repeated()
+            .iter()
+            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, to_frame != Affine::IDENTITY)));
+        // Grid offsets commonly differ only by translation. Measure each distinct linear copy once.
+        let mut measured = HashMap::new();
+        let mut bounds = None;
+        for xf in transforms {
+            let [a, b, c, d, x, y] = xf.as_coeffs();
+            let linear = [a, b, c, d];
+            let copy = measured.entry(linear.map(f64::to_bits)).or_insert_with(|| {
+                symbols.charge_repeat_measurement(source_work)?;
+                if linear == [1.0, 0.0, 0.0, 1.0] {
+                    self.repeated().iter().filter_map(|n| n.bounds_in_frame(symbols, to_frame, visual)).reduce(|a, b| a.union(b))
+                } else {
+                    let placed = self.copy(Affine::new([a, b, c, d, 0.0, 0.0]));
+                    placed.bounds_in_frame(symbols, to_frame, visual)
+                }
+            });
+            if symbols.geometric_work_limit_hit() {
+                return estimate();
+            }
+            let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
+            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+        }
+        bounds
+    }
+
     /// Measure each immutable nested source once. The same walk supplies geometry to frame
     /// measurement and copy budgets, including cached empty and invalid layouts.
     fn measured_layout(&self, count: &NestedCount) -> Arc<RepeatLayout> {

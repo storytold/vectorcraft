@@ -11,7 +11,7 @@ impl Session {
     /// [`effects::preview`]), else geometric bounds; with Measure Type by Glyph Bounds on, point
     /// type by the ink of its glyphs ([`Session::bounds_measure`]).
     pub fn transform_bounds(&self, ids: &[NodeId]) -> Option<Rect> {
-        effects::preview::bounds_of_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+        effects::preview::page_bounds_readout_with(&self.doc().ok()?.doc, ids, self.bounds_measure()).map(|readout| readout.rect)
     }
     /// [`Session::transform_bounds`] square to the objects' own angle (their rotated bounding
     /// box, see [`Document::oriented_bounds`]).

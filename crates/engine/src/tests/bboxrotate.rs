@@ -725,8 +725,7 @@ fn linked_page_sizes_scale_strokes_that_supply_a_lines_short_dimension() {
         s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
         let points = anchors(&s, id);
         let no_stroke = json!({key: 20, "basis": "page", "proportional": true, "strokes": true});
-        let err = s.execute("object.setBounds", &no_stroke).unwrap_err().to_string();
-        assert!(err.contains(&format!("linked {key} cannot change")), "{err}");
+        s.execute("object.setBounds", &no_stroke).unwrap();
         assert_eq!(anchors(&s, id), points, "a geometric zero has no stroke width to fit");
     }
 }

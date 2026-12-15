@@ -380,8 +380,10 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
             // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
             let (symbols, to_local) = (doc.symbol_boxes(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
-            let rect =
-                ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
+            let rect = ids
+                .iter()
+                .filter_map(|id| doc.node(*id))
+                .fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in_frame(&symbols, to_local, false)));
             OrientedBox { angle, rect: rect.ok_or_else(|| bad(C, "nothing to distort"))? }
         }
         Some(v) => {

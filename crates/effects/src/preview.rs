@@ -116,17 +116,17 @@ fn exact_page_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<Rect
     (bounds, symbols.geometric_work_limit_hit())
 }
 
-/// A page-aligned readout and whether its geometric bounds include a work-limit fallback.
+/// A page-aligned readout and whether its bounds include a work-limit fallback.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageBoundsReadout {
     pub rect: Rect,
     pub approximate: bool,
 }
 
-/// Geometric readouts use the same transformed symbol geometry as sizing, and retain the
-/// conservative rectangle if the work limit is reached. Preview bounds keep their drawn policy.
+/// Measure the page readout using the sizing policy. If transformed symbol measurement reaches
+/// its work limit, retain the fallback rectangle and mark it approximate.
 pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<PageBoundsReadout> {
-    let (bounds, approximate) = if m.preview { (bounds_of_with(doc, ids, m), false) } else { exact_page_bounds(doc, ids, m) };
+    let (bounds, approximate) = exact_page_bounds(doc, ids, m);
     bounds.map(|rect| PageBoundsReadout { rect, approximate })
 }
 
@@ -143,17 +143,22 @@ fn bounds_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Op
     doc.bounds_of_with(ids, false, symbols)
 }
 
-/// [`oriented_bounds`] measured by `m`.
+/// [`oriented_bounds`] measured by `m`, with cached art boxes as a fallback at the symbol work limit.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    oriented_using_symbols(&doc.symbol_boxes(), ids, m)
+    measured_oriented_bounds(doc, ids, m).0
 }
 
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
 /// had to fall back to conservative geometry.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
+    let (bounds, limited) = measured_oriented_bounds(doc, ids, m);
+    if limited { Err(BoundsWorkLimit) } else { Ok(bounds) }
+}
+
+fn measured_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<OrientedBox>, bool) {
     let symbols = doc.symbol_boxes().with_exact_geometry();
     let bounds = oriented_using_symbols(&symbols, ids, m);
-    if symbols.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(bounds) }
+    (bounds, symbols.geometric_work_limit_hit())
 }
 
 fn oriented_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
@@ -170,10 +175,7 @@ fn oriented_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> 
 
 /// [`anchor_bounds`] with the objects selected whole measured by `m`.
 pub fn anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Option<Rect> {
-    if selection.anchors.is_empty() {
-        return None;
-    }
-    union_opt(bounds_of_with(doc, &selection.whole(), m), selection.anchors_box(doc))
+    anchor_page_readout_with(selection, doc, m).map(|readout| readout.rect)
 }
 
 /// The Page readout for mixed Direct Selection, including exact or approximate whole-object
@@ -187,9 +189,8 @@ pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measur
     Some(PageBoundsReadout { rect, approximate: objects.is_some_and(|result| result.approximate) })
 }
 
-/// The box of `n` as `a` would place it, without changing it, measured by `m`: [`bounds_in`] with
-/// `preview`, else [`Node::bounds_in`] of its geometric bounds, and point type by its glyphs as
-/// [`Measure`] says.
+/// Measure `n` in the frame `a` maps document coordinates to, with live layouts placed in
+/// document space. Use Preview Bounds and point-type glyph bounds as [`Measure`] says.
 pub fn bounds_in_with(symbols: &SymbolBoxes, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     measured_in(&Drawn::new(symbols), n, a, m)
 }
@@ -207,7 +208,7 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     match (m.preview, a == Affine::IDENTITY) {
         (true, _) => drawn.next().bounds_in(n, a),
         (false, true) => n.geometric_bounds_with(drawn.symbols),
-        (false, false) => n.bounds_in(drawn.symbols, a, false),
+        (false, false) => n.bounds_in_frame(drawn.symbols, a, false),
     }
 }
 
@@ -245,8 +246,7 @@ pub fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     Drawn::new(symbols).visual_bounds(n)
 }
 
-/// [`visual_bounds`] of `n` as `a` would place it, without changing it ([`Node::bounds_in`]):
-/// the art is drawn where `n` is and then placed by `a`.
+/// [`visual_bounds`] of `n` in the frame `a` maps document coordinates to.
 pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
     Drawn::new(symbols).bounds_in(n, a)
 }
@@ -313,8 +313,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.visual_bounds(n);
         }
         match self.drawn_art(n) {
-            Some(art) => art.bounds_in(self.symbols, a, true),
-            None => n.bounds_in(self.symbols, a, true),
+            Some(art) => art.bounds_in_frame(self.symbols, a, true),
+            None => n.bounds_in_frame(self.symbols, a, true),
         }
     }
 

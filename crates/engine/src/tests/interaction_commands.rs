@@ -907,6 +907,29 @@ fn a_command_during_a_quick_pen_press_runs_inside_it() {
 }
 
 #[test]
+fn reapplied_page_bounds_preview_reports_only_actual_pixel_snapping() {
+    for offset in [1.0, 1.3] {
+        let (mut s, target, other) = two_squares(true);
+        s.execute("object.setPixelAligned", &json!({"ids": [target.0]})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        let x = s.doc().unwrap().interaction.as_ref().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().x0;
+        let preview = s.preview("object.setBounds", &json!({"basis": "page", "x": x + offset, "reference": 0})).unwrap();
+        let snaps = offset.fract() != 0.0;
+        assert_eq!(preview.get("warning").is_some(), snaps, "{preview}");
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        assert_eq!(edit.get("previewWarning"), preview.get("warning"), "{edit}");
+
+        let matrix = json!({"matrix": [1, 0, 0, 1, 1.3, 0]});
+        s.preview("object.transform", &matrix).unwrap();
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 5})).unwrap();
+        assert!(edit.get("previewWarning").is_none(), "{edit}");
+        s.cancel_interaction().unwrap();
+    }
+}
+
+#[test]
 fn a_rebased_drag_advances_its_baseline_revision() {
     for real_time in [true, false] {
         let (mut s, _, other) = two_squares(real_time);

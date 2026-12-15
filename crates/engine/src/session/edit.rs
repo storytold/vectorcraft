@@ -842,6 +842,7 @@ impl Session {
                 it.selection = Arc::new(st.selection.clone());
             }
             it.preview = None;
+            it.preview_warn_on_snap = false;
             it.preview_commands.clear();
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
@@ -854,12 +855,14 @@ impl Session {
         // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.preview_warn_on_snap = false;
             it.preview_commands.clear();
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off the preview waits for the commit, as it did before the command.
         let again = it.preview.clone().filter(|_| previewed && active);
+        let warn_on_snap = it.preview_warn_on_snap;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
         if again.is_none() && st.selection != *it.selection {
@@ -876,7 +879,7 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         if let Some((cmd, p)) = again {
-            match self.preview(&cmd, &p) {
+            match self.preview_with_snap_warning(&cmd, &p, warn_on_snap) {
                 Ok(v) => {
                     if let Some(w) = v.get("warning").and_then(Value::as_str) {
                         self.note_settled_warning(w);
@@ -949,6 +952,7 @@ impl Session {
             appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
+            preview_warn_on_snap: false,
             preview_queued: false,
             preview_commands: Vec::new(),
             tool: false,
@@ -988,6 +992,10 @@ impl Session {
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_with_snap_warning(cmd, params, false)
+    }
+
+    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -1091,7 +1099,7 @@ impl Session {
                 Err(error) => (None, Some(error)),
             }
         };
-        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, false), |(c, p, warn)| (c.as_str(), p, *warn));
+        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, stored_snap_warning), |(c, p, warn)| (c.as_str(), p, *warn));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
@@ -1142,6 +1150,7 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.preview_warn_on_snap = r.is_ok() && warn_on_snap;
             it.preview_queued = false;
             it.preview_commands.clear();
             if r.is_err() {

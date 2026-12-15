@@ -131,8 +131,8 @@ impl Node {
     /// This object's center point (Attributes panel › Show Center), symbol instances measured by
     /// their art from `symbols`: the center a live rectangle, ellipse, polygon or star was drawn
     /// about ([`LiveShape::center`](crate::LiveShape::center)), else the center of its geometric
-    /// bounding box square to its own angle ([`Node::bbox_angle`]). Either one stays in place when
-    /// the object turns about it. None for an object with no bounds and no finite live-shape center.
+    /// bounding box square to its own angle ([`Node::bbox_angle`]). None for an object with no
+    /// bounds and no finite live-shape center.
     pub fn center_point_with(&self, symbols: &SymbolBoxes) -> Option<Point> {
         if let Some(c) = self.live_shape().and_then(crate::LiveShape::center).filter(|c| c.x.is_finite() && c.y.is_finite()) {
             return Some(c);
@@ -141,7 +141,7 @@ impl Node {
             return self.geometric_bounds_with(symbols).map(|b| b.center());
         }
         let frame = OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO };
-        let rect = self.bounds_in(symbols, frame.to_doc().inverse(), false)?;
+        let rect = self.bounds_in_frame(symbols, frame.to_doc().inverse(), false)?;
         Some(OrientedBox { rect, ..frame }.center())
     }
 
@@ -149,30 +149,70 @@ impl Node {
     /// without changing it, symbol instances measured by their art from `symbols`
     /// ([`Node::geometric_bounds_with`]).
     pub fn bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        self.bounds_after_transform(symbols, a, visual, false)
+    }
+
+    /// Measure in a rotated frame. Live layouts keep their document-space placements.
+    pub fn bounds_in_frame(&self, symbols: &SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
+        if to_frame == Affine::IDENTITY {
+            return if visual { self.visual_bounds_with(symbols) } else { self.geometric_bounds_with(symbols) };
+        }
+        self.bounds_after_transform(symbols, to_frame, visual, true)
+    }
+
+    fn bounds_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
         match &self.kind {
-            NodeKind::Group { clip: false, .. } => {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if frame || !self.is_layer() => {
                 // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
                 let stroked = visual && self.appearance.painted_strokes().next().is_some();
-                self.editing_children().iter().fold(None, |acc, c| {
-                    let own = stroked.then(|| {
+                self.editing_children().iter().filter(|c| !self.is_layer() || c.visible || visual).fold(None, |acc, c| {
+                    let bounds = c.bounds_after_transform(symbols, a, visual, frame);
+                    let own = if stroked && frame && c.visible && matches!(c.kind, NodeKind::Repeat(_)) {
+                        let outset = self.appearance.outset();
+                        bounds.map(|b| b.inflate(outset, outset))
+                    } else if stroked {
                         let mut placed = (**c).clone();
                         placed.transform(a, false);
                         placed.painted_by_container(&self.appearance, Some(symbols))
-                    });
-                    union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
+                    } else {
+                        None
+                    };
+                    union_opt(union_opt(acc, bounds), own)
                 })
             }
-            NodeKind::Group { children, clip: true } => {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let clip = children.first()?;
-                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
-                clip.bounds_in(symbols, a, visual && stroked)
+                if clip.clips_by_overlap() && !(visual && clip.extras().clip_pieces) {
+                    let mut placed = (**clip).clone();
+                    placed.transform(a, false);
+                    return placed.clip_box(Some(symbols));
+                }
+                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
+                clip.bounds_after_transform(symbols, a, visual && stroked, frame)
             }
-            _ => {
-                let mut n = self.clone();
-                n.transform(a, false);
-                if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
+            NodeKind::Intertwine { children } if frame => {
+                children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
             }
+            NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
+            NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
+                if let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
+                    let outset = if visual { self.appearance.outset() + symbols.brush_pad(symbol) } else { 0.0 };
+                    return Some(bounds.inflate(outset, outset));
+                }
+                self.transformed_bounds(symbols, a, visual, frame)
+            }
+            _ => self.transformed_bounds(symbols, a, visual, frame),
         }
+    }
+
+    fn transformed_bounds(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
+        let mut n = self.clone();
+        if frame && let NodeKind::Path { live, .. } = &mut n.kind {
+            // The stored path already shows the live corners in document space.
+            *live = None;
+        }
+        n.transform(a, false);
+        if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
     }
 }
 
@@ -203,7 +243,7 @@ impl Document {
             return self.bounds_of_with(ids, visual, symbols).map(OrientedBox::aligned);
         }
         let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-        let rect = ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| union_opt(acc, n.bounds_in(symbols, to_local, visual)))?;
+        let rect = ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| union_opt(acc, n.bounds_in_frame(symbols, to_local, visual)))?;
         Some(OrientedBox { angle, rect })
     }
 }

@@ -379,6 +379,7 @@ impl Session {
                 // An unapplied tool preview is replaced by the direct edit, not journaled as art.
                 if it.preview_queued {
                     it.preview = None;
+                    it.preview_warn_on_snap = false;
                     it.preview_queued = false;
                 }
                 // Cancellation must preserve the baseline defaults even when the restored selection
