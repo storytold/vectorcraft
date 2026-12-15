@@ -845,6 +845,22 @@ fn the_web_downloads_one_zip_or_the_file() {
     );
 }
 
+/// Two identical format rows write one file: the status line counts it once, and the web
+/// downloads that file as itself rather than as a ZIP of one file.
+#[test]
+fn identical_format_rows_count_and_download_as_one_file() {
+    let (mut app, log) = app(1, true);
+    open(&mut app);
+    let row = json!({"format": "png", "scale": "1x", "suffix": ""});
+    set(&mut app, "formats", json!([row.clone(), row]));
+    let names = Window::default().names(&mut app);
+    assert!(names.iter().any(|n| n.contains("Selected: 1, Total number of files to export: 1")), "{names:?}");
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    let downloads: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(downloads, ["Artboard-1.png"]);
+}
+
 /// Include Artboard Fill: checked, the file shows the artboard's background color behind the art
 /// (on transparency too); unchecked, it doesn't, and the dialog reopens unchecked.
 #[test]
