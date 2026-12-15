@@ -178,6 +178,58 @@ fn isolate(s: &mut Session, iso: Option<NodeId>) {
     }
 }
 
+#[test]
+fn reselect_reuses_the_active_appearance_row() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let reference = rect(&mut s, 10.0, 10.0, "#ff0000");
+    let same_fill = rect(&mut s, 30.0, 10.0, "#ff0000");
+    let other_fill = rect(&mut s, 50.0, 10.0, "#0000ff");
+    sel(&mut s, &[reference]);
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let expected = vec![reference, same_fill];
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, expected, "Select Same uses the active fill");
+
+    for _ in 0..2 {
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "select.reselect", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, expected, "Reselect must use the original Appearance row");
+    }
+
+    sel(&mut s, &[other_fill]);
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [other_fill], "an existing selection is the current reference");
+}
+
+#[test]
+fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    let from_path = s.doc().unwrap().last_selection_cmd.as_ref().unwrap();
+    assert_eq!(from_path.objects, [frame]);
+    assert!(from_path.type_paths);
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "the targeted layer has no art");
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, Some(layer));
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, None);
+}
+
 /// The walk visits the objects it visited before, in the same order and with the same objects left
 /// out, and hands each the node that `Document::parent_of` names for it.
 #[test]
@@ -252,7 +304,8 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
                 let st = s.doc().unwrap();
                 assert_eq!(st.selection.objects, expected, "{cmd} from {from:?} isolating {iso:?}");
                 assert_eq!(reply, json!({"count": expected.len()}));
-                assert_eq!(st.last_selection_cmd, Some((cmd.to_string(), json!({}), before)));
+                let recorded = st.last_selection_cmd.as_ref().unwrap();
+                assert_eq!((recorded.command.as_str(), &recorded.params, &recorded.objects), (cmd, &json!({}), &before));
                 checked += 1;
             }
         }
@@ -265,7 +318,7 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
             let st = s.doc().unwrap();
             assert_eq!(st.selection.objects, expected, "select.color {hex} isolating {iso:?}");
             assert_eq!(reply, json!({"count": expected.len()}));
-            assert_eq!(st.last_selection_cmd.as_ref().map(|(c, p, _)| (c.as_str(), p)), Some(("select.color", &p)));
+            assert_eq!(st.last_selection_cmd.as_ref().map(|last| (last.command.as_str(), &last.params)), Some(("select.color", &p)));
         }
     }
     // Most of the references can be selected in some scope.

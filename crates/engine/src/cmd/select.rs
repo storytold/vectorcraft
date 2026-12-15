@@ -16,7 +16,7 @@ use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
     switch_or, text_param,
 };
-use crate::DocState;
+use crate::{DocState, LastSelectionCommand};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -306,7 +306,7 @@ fn similar(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             // Select › Reselect repeats `all`, whichever attribute is kept by then.
             if let Some(last) = s.doc_mut()?.last_selection_cmd.as_mut() {
-                last.1 = json!({ "by": by.0 });
+                last.params = json!({ "by": by.0 });
             }
             r
         }
@@ -531,19 +531,56 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let Some((c, p, from)) = st.last_selection_cmd.clone() else { return ok() };
+    let Some(last) = st.last_selection_cmd.clone() else { return ok() };
     // After Deselect, a Same command takes its reference again from the objects that were selected
-    // when it ran, those still there (#903).
-    let from: Vec<NodeId> = from.into_iter().filter(|id| st.doc.node(*id).is_some()).collect();
-    let restore = st.selection.objects.is_empty() && !from.is_empty();
-    if restore {
-        s.select(|_, sel| sel.set(from))?;
-    }
-    let r = s.execute(&c, &p);
+    // when it ran, those still there (#903), with their target and Appearance context.
+    let restore = st.selection.objects.is_empty() && st.selection.target.is_none() && restore_reselect_source(s, &last)?;
+    let r = s.execute(&last.command, &last.params);
     if restore && r.is_err() {
         s.select(|_, sel| sel.clear())?;
     }
     r
+}
+
+fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Result<bool> {
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
+    let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
+    let ids: Vec<_> = last
+        .objects
+        .iter()
+        .copied()
+        .filter(|id| {
+            d.node(*id).is_some_and(|n| {
+                !last.type_paths
+                    || (n.extras().perspective.is_none()
+                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
+                        && d.is_editable_with(&locks, *id)
+                        && is_selectable(d, st.isolation, &locks, *id))
+            })
+        })
+        .collect();
+    if ids.is_empty() && target.is_none() {
+        return Ok(false);
+    }
+    s.select(|_, sel| {
+        if last.type_paths {
+            sel.set_type_paths(ids);
+        } else {
+            sel.set(ids);
+        }
+        sel.target = target;
+    })?;
+    let sel = &s.doc()?.selection;
+    if let Some(index) = last.appearance_item
+        && sel.target == last.target
+        && sel.is_type_paths() == last.type_paths
+        && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+    {
+        s.reactivate_appearance_item(index);
+    }
+    Ok(true)
 }
 
 fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1328,10 +1365,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
     if found.objects.is_empty() {
         return Err(not_found());
     }
-    let before = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((C.to_string(), selection_params(p), before));
+    select_and_remember(s, C, p, ids)?;
     selection_result(s)
 }
 
@@ -1475,12 +1509,25 @@ fn live_paint_group(parent: Option<&Node>) -> Option<NodeId> {
 pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node, Option<&Node>) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let ids = matching(&st.doc, st.isolation, |n, parent| f(&st.doc, n, parent));
-    let from = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), selection_params(p), from));
+    select_and_remember(s, cmd, p, ids)?;
     // The objects selected, after Lock Guides has left out guide paths.
-    Ok(json!({ "count": st.selection.objects.len() }))
+    Ok(json!({ "count": s.doc()?.selection.objects.len() }))
+}
+
+/// Select the results of a repeatable command, remembering how it read its reference.
+pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
+    let sel = &s.doc()?.selection;
+    let last = LastSelectionCommand {
+        command: cmd.to_string(),
+        params: selection_params(p),
+        objects: sel.objects.clone(),
+        target: sel.target,
+        type_paths: sel.is_type_paths(),
+        appearance_item: s.appearance_item(),
+    };
+    s.select(|_, sel| sel.set(ids))?;
+    s.doc_mut()?.last_selection_cmd = Some(last);
+    Ok(())
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside

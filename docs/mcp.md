@@ -6290,7 +6290,9 @@ such as a symbol instance just placed, is not passed over for being on a locked 
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
 the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null; a
 value that is not a whole number of 0 or more fails with "`item` must be a whole number" and leaves the selection as it
-was.
+was. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
+still valid type-path selection, Layers target and active Appearance row. If art is already selected or targeted,
+Reselect repeats the command using that current selection.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
