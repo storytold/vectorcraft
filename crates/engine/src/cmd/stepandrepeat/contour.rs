@@ -94,7 +94,7 @@ impl Contour {
 /// The rightmost axis translation where these two flattened segments remain within `gap`.
 /// The segment difference is a parallelogram, and `outward` finds its farthest reach after
 /// growing it by a disk of `gap` radius and intersecting the across-axis origin.
-pub(super) fn segment_pair_outward(a0: Point, a1: Point, b0: Point, b1: Point, horizontal: bool, reverse: bool, gap: f64) -> Option<f64> {
+pub(in crate::cmd) fn segment_pair_outward(a0: Point, a1: Point, b0: Point, b1: Point, horizontal: bool, reverse: bool, gap: f64) -> Option<f64> {
     if !gap.is_finite() || gap < 0.0 {
         return None;
     }
