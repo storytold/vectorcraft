@@ -801,6 +801,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "object.repeater.tool",
             "prefs.set",
             "stroke.arrowheads.list",
         ] {

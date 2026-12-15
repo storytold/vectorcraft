@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::pattern::{Overlap, PatternDef, TileType};
-use vectorcraft_doc::{Document, Node};
+use vectorcraft_doc::{ColorMode, Document, Node};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -34,10 +34,10 @@ use crate::{Frame, RenderOptions, Rendered, Renderer};
 /// Largest super-tile raster side (pixels).
 const MAX_TILE_PX: f64 = 2048.0;
 
-/// What a tile is kept under: the pattern's name, the bits of its raster scale
-/// ([`raster_scale`]), ink plane, and the undecoded-image mark, image smoothing and Low-quality 3D
+/// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
+/// plane, document color mode, and the undecoded-image mark, image smoothing and Low-quality 3D
 /// ([`RenderOptions::three_d_draft`]) settings, plate tables, neutral mark reference and visibility probe.
-type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
+type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -425,6 +425,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             name.to_string(),
             scale.to_bits(),
             ink,
+            std::mem::discriminant(&doc.color_mode),
             (f.opts.mark_undecoded_images, f.opts.smooth_images, draft),
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),

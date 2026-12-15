@@ -9,7 +9,7 @@ use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -739,8 +739,9 @@ pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
     }
 }
 
-/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA), with the
-/// note that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
+/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA; the
+/// background of `opts`, when it has one, is opaque and under all of `region`), with the note
+/// that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
 fn render_pixels(
     doc: &vectorcraft_doc::Document,
     region: Rect,
@@ -759,7 +760,7 @@ fn render_pixels(
     let failed = vectorcraft_render::decode_failures();
     let mut img = r.render_region_with(doc, region, scale, opts);
     let warning = super::rasterfx::undecoded_warning(failed);
-    RasterEffectsSettings { color_model: color, ..Default::default() }.finish_pixels(&mut img.pixels);
+    color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok((img, warning))
 }
 

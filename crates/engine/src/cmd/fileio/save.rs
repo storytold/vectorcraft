@@ -163,11 +163,28 @@ fn documents_folder() -> Option<std::path::PathBuf> {
     if cfg!(all(unix, not(target_os = "macos"))) {
         let config =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-        if let Some(dir) = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| xdg_documents(&t, &home)) {
+        if let Some(dir) = read_small(&config.join("user-dirs.dirs")).and_then(|t| xdg_documents(&t, &home)) {
             return Some(dir);
         }
     }
     Some(home.join("Documents"))
+}
+
+/// Reads up to 64 KiB of text from a regular file and replaces invalid UTF-8 with replacement characters.
+/// If the file exceeds 64 KiB, only lines ending within the limit are returned.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(LIMIT as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() == LIMIT && file.metadata().ok()?.len() > LIMIT as u64 {
+        bytes.truncate(bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1));
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A Save As after a refused Save starts in Documents, else home, never the refused folder.
@@ -1595,6 +1612,25 @@ mod tests_folders {
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home), None);
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"docs\"", home), None);
         assert_eq!(super::xdg_documents("XDG_MUSIC_DIR=\"$HOME/Musica\"", home), None);
+    }
+
+    /// A `user-dirs.dirs` over 64 KiB is read up to the last complete line within 64 KiB, so a documents folder set
+    /// near its top is still used.
+    #[test]
+    fn an_oversized_user_dirs_file_keeps_complete_lines_within_the_limit() {
+        let base = std::env::temp_dir().join(format!("vc-user-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(super::read_small(&base), None);
+        let file = base.join("user-dirs.dirs");
+        let line = "XDG_DOCUMENTS_DIR=\"$HOME/Documenti\"\n";
+        std::fs::write(&file, line).unwrap();
+        assert_eq!(super::read_small(&file).as_deref(), Some(line));
+        std::fs::write(&file, format!("{line}{}", "#".repeat(64 * 1024))).unwrap();
+        let text = super::read_small(&file).unwrap();
+        assert_eq!(text, line);
+        assert_eq!(super::xdg_documents(&text, Path::new("/home/david")), Some(PathBuf::from("/home/david/Documenti")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #4122: File → Open starts in the folder of the last opened file.
