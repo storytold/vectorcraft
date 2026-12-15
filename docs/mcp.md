@@ -16826,8 +16826,10 @@ Retype skips this retry in the preceding line's font for a shape with an exact m
 glyphs, or a shape after an unmatched shape. After the font search, Retype retries unmatched shapes with a positive
 tolerance. It compares each eligible shape as a whole with the glyphs of the 256 outlines closest to it in each of
 up to 4 fonts. It ranks those fonts the same way it ranks fonts for a line. It skips shapes that cannot be looked up
-for near matches, including those with more than 8 contours. Retype indexes those fonts separately using up to
-1,024 distinct near keys from eligible unmatched shapes.
+for near matches, including those with more than 8 contours. Retype indexes those fonts separately using the
+first 1,024 distinct near keys from eligible unmatched shapes. Once that limit is reached, the retry skips a
+later shape with a new key and still compares a shape whose key is already in the index. You can retry skipped
+shapes in a smaller selection that includes nearby recognized letters.
 The index has its own budget of 2 billion point comparisons, and each comparison of a shape with one of the fonts
 takes at most 50 million. A shape with a match from this pass can join the preceding line in that line's font when
 its glyph fits there. It can also start a new line after an unmatched shape, using the highest-ranked font it matches.

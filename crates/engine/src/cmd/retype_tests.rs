@@ -3208,6 +3208,41 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
 }
 
 #[test]
+fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
+    use kurbo::Shape;
+    let limit = vectorcraft_text::retype::MAX_NEAR_KEYS;
+    let piece = |i: usize| super::Piece {
+        id: NodeId(i as u64),
+        parent: None,
+        after_barrier: false,
+        path: kurbo::Rect::new(0.0, 0.0, 1.0, (i + 1) as f64).to_path(0.1),
+        nonzero: true,
+        filled: true,
+        appearance: vectorcraft_doc::Appearance::default(),
+        opacity: 1.0,
+        blend: vectorcraft_color::BlendMode::Normal,
+        keeps_outline: false,
+        image: None,
+    };
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
+    pieces.push(piece(0));
+    let mut kept = piece(0);
+    kept.keeps_outline = true;
+    pieces.push(kept);
+    let mut image = piece(0);
+    image.image = Some(NodeId(1));
+    pieces.push(image);
+    let found = vec![vec![]; pieces.len()];
+
+    let (misses, keys) = super::shared_face_misses(&pieces, &found, tolerance, 0.0);
+    assert_eq!(misses.len(), limit + 1, "one shape per distinct key and one repeat");
+    assert_eq!(misses[limit - 1], (limit - 1, tolerance), "the last new key that fits");
+    assert_eq!(misses[limit], (limit + 1, tolerance), "the late repeat still gets a retry");
+    assert_eq!(keys.len(), limit);
+}
+
+#[test]
 fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes_nothing() {
     for bytes in [None, Some(vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3])] {
         let mut s = session();

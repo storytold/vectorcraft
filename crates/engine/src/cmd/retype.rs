@@ -1892,6 +1892,28 @@ fn face_votes(found: &[Vec<Vec<GlyphMatch>>]) -> Vec<(u32, usize, f64)> {
     votes
 }
 
+/// Shapes eligible for the shared-face retry, in piece order, and the near keys to index.
+/// Once the key limit is reached, only shapes with a key already admitted can still be retried.
+fn shared_face_misses(pieces: &[Piece], found: &[Vec<Vec<GlyphMatch>>], tolerance: f64, image_tolerance: f64) -> (Vec<(usize, f64)>, Vec<NearKey>) {
+    let mut misses = vec![];
+    let mut near = vec![];
+    for (i, (pc, parts)) in pieces.iter().zip(found.iter()).enumerate() {
+        let tol = if pc.image.is_some() { image_tolerance } else { tolerance };
+        if pc.keeps_outline || !parts.is_empty() || tol <= 0.0 {
+            continue;
+        }
+        let Some(key) = near_key(&pc.path) else { continue };
+        if !near.contains(&key) {
+            if near.len() >= MAX_NEAR_KEYS {
+                continue;
+            }
+            near.push(key);
+        }
+        misses.push((i, tol));
+    }
+    (misses, near)
+}
+
 /// Matches whole shapes with no parts in `found`, a positive tolerance, and a near key. `build`
 /// indexes only the near keys of these shapes and up to [`MAX_SHARED_FACES`] faces, ranked by
 /// votes and then by the least summed distance ([`face_votes`]). Returns the indices of the shapes
@@ -1904,23 +1926,7 @@ fn matched_in_shared_faces(
     image_tolerance: f64,
 ) -> std::collections::HashSet<usize> {
     let mut rescued = std::collections::HashSet::new();
-    let tolerance_of = |pc: &Piece| if pc.image.is_some() { image_tolerance } else { tolerance };
-    let mut misses = vec![];
-    let mut near = vec![];
-    for (i, (pc, parts)) in pieces.iter().zip(found.iter()).enumerate() {
-        let tol = tolerance_of(pc);
-        if pc.keeps_outline || !parts.is_empty() || tol <= 0.0 {
-            continue;
-        }
-        let Some(key) = near_key(&pc.path) else { continue };
-        if !near.contains(&key) {
-            if near.len() >= MAX_NEAR_KEYS {
-                continue;
-            }
-            near.push(key);
-        }
-        misses.push((i, pc, tol));
-    }
+    let (misses, near) = shared_face_misses(pieces, found, tolerance, image_tolerance);
     if misses.is_empty() {
         return rescued;
     }
@@ -1936,7 +1942,8 @@ fn matched_in_shared_faces(
     }
     let ids: Vec<u32> = faces.iter().map(|f| f.id()).collect();
     let index = [build(faces, &near)];
-    for (i, pc, tol) in misses {
+    for (i, tol) in misses {
+        let pc = &pieces[i];
         let ms: Vec<GlyphMatch> = ids.iter().flat_map(|face| near_in_face(pc, &index, tol, *face)).collect();
         if !ms.is_empty() {
             rescued.insert(i);
