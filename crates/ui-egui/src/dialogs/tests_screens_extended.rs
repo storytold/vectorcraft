@@ -553,10 +553,14 @@ fn start_at_keeps_to_its_range() {
 /// `ui.dialog.set` of `counterStart` takes a whole number from 0 to 999,999 and refuses anything else, leaving the
 /// value as it was.
 #[test]
-fn counter_start_refuses_values_outside_its_range() {
+fn counter_start_accepts_only_whole_numbers_in_range() {
     let panel = panel(true);
+    for (input, expected) in [(2.0, 2), (0.0, 0), (999_999.0, 999_999)] {
+        tests_export::set(&mut panel.app(), "counterStart", json!(input));
+        assert_eq!(fields(&panel)["counterStart"].as_u64(), Some(expected));
+    }
     tests_export::set(&mut panel.app(), "counterStart", json!(12));
-    for bad in [json!(-1), json!(1_000_000), json!(2.5), json!("7"), Value::Null] {
+    for bad in [json!(-1), json!(1_000_000), json!(-1.0), json!(1_000_000.0), json!(2.5), json!("2"), Value::Null] {
         assert!(tests_export::try_set(&mut panel.app(), "counterStart", bad.clone()).is_err(), "{bad} is refused");
         assert_eq!(fields(&panel)["counterStart"], 12, "{bad} leaves the value");
     }

@@ -1244,10 +1244,13 @@ impl StackDialog for ExportForScreensDialog {
         if field == "name" && !value.is_string() {
             return Err(FieldRefusal::Rejects(&value).message(field));
         }
-        if field == "counterStart" && !value.as_u64().is_some_and(|n| n <= screen_extended::MAX_COUNTER_START) {
-            return Err(FieldRefusal::Rejects(&value).message(field));
-        }
-        if field == "folders" {
+        if field == "counterStart" {
+            let max = screen_extended::MAX_COUNTER_START;
+            let Some(counter) = value.as_f64().map(super::form::typed_number).filter(|n| n.as_u64().is_some_and(|n| n <= max)) else {
+                return Err(FieldRefusal::Rejects(&value).message(field));
+            };
+            self.fields.insert(field.into(), counter);
+        } else if field == "folders" {
             if !value.as_str().is_some_and(|mode| screen_extended::set_folders(&mut self.fields, mode)) {
                 return Err(FieldRefusal::Rejects(&value).message(field));
             }
