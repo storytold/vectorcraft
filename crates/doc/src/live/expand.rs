@@ -210,7 +210,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 *c = Arc::new(map_node(c, w)?);
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Image(im) => {
             let im = im.clone();
             let image = warp_image(&out, &im, w);

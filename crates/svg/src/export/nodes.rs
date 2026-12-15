@@ -46,8 +46,10 @@ fn sampled_symbol_ink(node: &Node) -> Option<[u32; 3]> {
 pub(crate) struct Reuse {
     /// Translations (no pattern paints or unlinked masks).
     moves: bool,
-    /// Rotations and reflections (nor effects or brushes).
+    /// Rigid transforms (nor effects or brushes).
     turns: bool,
+    /// Reflections when the other restrictions allow them (no uneven width profiles).
+    reflects: bool,
     /// Any other transform (nor strokes or live objects).
     scales: bool,
 }
@@ -80,6 +82,41 @@ fn export_shape_bounds(n: &Node) -> Option<Rect> {
         .flatten()
 }
 
+fn uneven_width(stroke: &StrokeLayer) -> bool {
+    stroke.profile.as_ref().is_some_and(|profile| profile.points.iter().any(|&(_, left, right)| left != right))
+}
+
+/// The canvas places the centerline before stroking it. When SVG outlines in local coordinates,
+/// a reflection reverses the path normal, so exchange the two widths before forming the outline.
+fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Option<vectorcraft_doc::Appearance> {
+    if !appearance.painted_strokes().any(|s| s.width > 0.0 && uneven_width(s)) {
+        return None;
+    }
+    let mut appearance = appearance.clone();
+    for item in &mut appearance.items {
+        if let AppearanceItem::Stroke(stroke) = item
+            && uneven_width(stroke)
+            && let Some(profile) = &mut stroke.profile
+        {
+            for (_, left, right) in &mut profile.points {
+                std::mem::swap(left, right);
+            }
+            if stroke.gradient_mode == vectorcraft_doc::StrokeGradientMode::Across
+                && stroke.path_gradient().is_some()
+                && let Paint::Gradient(paint) = &mut stroke.paint
+            {
+                // Across uses the same path normal. Reverse its complete visible ramp, including
+                // repeated runs, so its colors reach the same sides as on the canvas.
+                if let std::borrow::Cow::Owned(ramp) = paint.gradient.unrolled() {
+                    paint.gradient = ramp;
+                }
+                paint.gradient.reverse();
+            }
+        }
+    }
+    Some(appearance)
+}
+
 /// The node's appearance and, for type outside perspective, its drawable type path's appearance.
 fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
@@ -90,12 +127,12 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 }
 
 impl Reuse {
-    const NONE: Self = Self { moves: false, turns: false, scales: false };
+    const NONE: Self = Self { moves: false, turns: false, reflects: false, scales: false };
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
     pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &'d Node) -> Self {
-        let mut r = Self { moves: true, turns: true, scales: true };
+        let mut r = Self { moves: true, turns: true, reflects: true, scales: true };
         r.scan(doc, find, art, 0, &mut HashSet::new());
         r
     }
@@ -134,6 +171,7 @@ impl Reuse {
                     // Stroke weights don't scale; brushes can orient their art to the page.
                     self.scales = false;
                     self.turns &= s.brush.is_none();
+                    self.reflects &= !uneven_width(s);
                 }
             }
         }
@@ -199,6 +237,9 @@ impl Reuse {
 
     /// Can the def stand for an instance with transform `xf`?
     pub(crate) fn allows(self, xf: Affine) -> bool {
+        if !self.reflects && xf.determinant() < 0.0 {
+            return false;
+        }
         const EPS: f64 = 1e-9;
         let [a, b, c, d, _, _] = xf.as_coeffs();
         if (a - 1.0).abs() < EPS && b.abs() < EPS && c.abs() < EPS && (d - 1.0).abs() < EPS {
@@ -299,8 +340,9 @@ impl Writer<'_> {
     ) {
         let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{}\"", path_data(self))));
         let id = self.id_attr(n);
-        let items: Vec<&AppearanceItem> = n
-            .appearance
+        let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(&n.appearance) } else { None };
+        let appearance = reflected.as_ref().unwrap_or(&n.appearance);
+        let items: Vec<&AppearanceItem> = appearance
             .items
             .iter()
             .filter(|i| match i {

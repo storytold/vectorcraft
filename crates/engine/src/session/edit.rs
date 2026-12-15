@@ -1,5 +1,9 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 
+use craft_geom::Affine;
+
+use crate::cmd::globaledit::{MeshEffect, Propagation};
 use crate::swatch_state::Delivery;
 
 use super::{
@@ -284,13 +288,13 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], |d, sel, _| f(d, sel)))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], MeshEffect::None, |d, sel, _| f(d, sel))).map(|(value, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], |d, sel, _| f(d, sel)))
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::None, |d, sel, _| f(d, sel))).map(|(value, _)| value)
     }
 
     /// Edit with the IDs of generated Repeaters whose placed samples belong to this edit.
@@ -299,7 +303,53 @@ impl Session {
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::None, f)).map(|(value, _)| value)
+    }
+
+    /// Create meshes and use the same conversion settings for Global Edit peers.
+    pub(crate) fn edit_with_mesh_creation<T>(
+        &mut self,
+        label: &str,
+        settings: cmd::MeshCreate,
+        requested: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<(T, Propagation)> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::Create { settings, requested }, |d, sel, _| f(d, sel)))
+    }
+
+    /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
+    pub(crate) fn edit_with_mesh_effect<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], effect, |d, sel, _| f(d, sel))).map(|(value, _)| value)
+    }
+
+    /// Record each whole object's affine transform, or identity to keep it in place.
+    /// Global Edit respects recorded decisions and can transform other peers' meshes or expanded pieces.
+    pub(crate) fn edit_with_mesh_transforms<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
+    ) -> Result<T> {
+        let transforms = RefCell::new(BTreeMap::new());
+        let track = self.doc()?.global_edit.is_some();
+        let transform = |doc: &Document, id| {
+            let transforms = transforms.borrow();
+            if transforms.is_empty() {
+                return None;
+            }
+            doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
+        };
+        self.edit_with_mesh_effect(label, MeshEffect::RecordedTransforms(&transform), |d, sel| {
+            f(d, sel, &mut |id, xf, scaling| {
+                if track {
+                    transforms.borrow_mut().insert(id, (xf, scaling));
+                }
+            })
+        })
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
@@ -312,7 +362,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, |d, sel, _| f(d, sel)))
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, MeshEffect::None, |d, sel, _| f(d, sel))).map(|(value, _)| value)
     }
 
     fn edit_unwatched<T>(
@@ -321,8 +371,9 @@ impl Session {
         rename: Option<(&str, &str)>,
         propagate_from_before: bool,
         check_ids: &[NodeId],
+        mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, Propagation)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -344,17 +395,17 @@ impl Session {
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
         // The Global Edit members the edit reached besides the selection.
-        let mut spread = vec![];
+        let mut spread = Propagation::default();
         let mut bound_art = vec![];
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let mut placed_backdrops = HashSet::new();
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
-        let result = match edited.map(|v| {
+        let result = match edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
-                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect)?;
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
@@ -370,7 +421,7 @@ impl Session {
                 cmd::keep_aligned_in(doc, &placed);
             }
             let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
-            (v, bound_art)
+            Ok((v, bound_art))
         }) {
             Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
@@ -422,13 +473,15 @@ impl Session {
                             &placed_backdrops,
                             &mut wrap,
                             false,
-                        )
+                        )?;
+                        spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
+                        Ok(())
                     }) {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
+                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread.edited) && objects_in_range(&st.doc, check_ids) {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
@@ -497,7 +550,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r
+        r.map(|value| (value, spread))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`
@@ -1454,6 +1507,16 @@ impl Session {
     pub fn in_interaction(&self) -> bool {
         self.active().is_some_and(|d| d.interaction.is_some())
     }
+}
+
+/// Keep direct conversions first and append requested peers that became meshes at their mapped clicks.
+fn select_created_meshes(before: &Document, doc: &Document, selection: &mut Selection, mesh_effect: MeshEffect<'_>) -> Vec<NodeId> {
+    let MeshEffect::Create { requested, .. } = mesh_effect else { return vec![] };
+    let direct = std::mem::take(&mut selection.objects);
+    selection.set(direct.into_iter().chain(requested.iter().copied()).filter(|id| {
+        doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_))) && before.node(*id).is_some_and(|n| !matches!(n.kind, NodeKind::Mesh(_)))
+    }));
+    selection.objects.clone()
 }
 
 /// Copy into `target` each field of `now` that differs from `left`. The pattern lists every field,

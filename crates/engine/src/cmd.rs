@@ -60,6 +60,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
 pub(crate) mod newart;
