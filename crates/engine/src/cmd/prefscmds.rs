@@ -152,6 +152,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("interpolateControlPoints", "General", "Options", "Interpolate Control Points When Moving Anchors", bool),
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
+    p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -799,6 +800,10 @@ impl Session {
         }
         self.note_export_presets(&p);
         self.prefs = p;
+        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
+        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
+        // measured again.
+        self.clear_deferred_overlay_cache();
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.
         if lock_guides_changed {
