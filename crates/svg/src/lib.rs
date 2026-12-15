@@ -109,9 +109,11 @@ mod entities;
 mod export;
 mod glyph;
 mod import;
+mod path_data;
 pub mod source;
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
 

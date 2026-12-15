@@ -182,7 +182,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
@@ -192,6 +192,74 @@ pub struct SvgSourceId {
     /// The sanitized name or custom SVG ID used when this assignment was retained.
     pub base: String,
     pub id: String,
+}
+
+/// The ink conversion applied to generated brush art in a prepared print plate.
+#[derive(Clone)]
+pub struct BrushPlate(Arc<BrushPlateData>);
+
+struct BrushPlateData {
+    convert: Box<dyn Fn(&mut Node) + Send + Sync>,
+    discard_white: Option<overprint::DiscardWhite>,
+    symbols: BTreeMap<String, Arc<Node>>,
+    postscript: bool,
+}
+
+impl BrushPlate {
+    /// Keep the ink conversion and source-ink overprint policy for deferred strokes.
+    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: Option<overprint::DiscardWhite>) -> Self {
+        Self::with_source_symbols(convert, discard_white, Default::default())
+    }
+
+    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes.
+    pub fn with_source_symbols(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: Option<overprint::DiscardWhite>,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+    }
+
+    pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
+        self.0.symbols.get(name).map(Arc::as_ref)
+    }
+
+    pub fn has_source_symbols(&self) -> bool {
+        !self.0.symbols.is_empty()
+    }
+
+    /// Keep a converter for brush artwork drawn on PostScript plates.
+    pub fn postscript(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: overprint::DiscardWhite,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+    }
+
+    pub fn is_postscript(&self) -> bool {
+        self.0.postscript
+    }
+
+    pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
+        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+    }
+
+    pub fn convert(&self, piece: &mut Node) {
+        (self.0.convert)(piece);
+    }
+}
+
+impl std::fmt::Debug for BrushPlate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrushPlate")
+    }
+}
+
+impl PartialEq for BrushPlate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -428,6 +496,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Placement reads retained by a prepared document while its mounted resources are in use.
+    #[serde(skip)]
+    placed_reads: placed_document::PlacedReads,
+    /// Ink conversion for brushes evaluated when drawing this print plate. Never saved.
+    #[serde(skip)]
+    pub brush_plate: Option<BrushPlate>,
 }
 
 fn ppi72() -> f64 {

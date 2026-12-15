@@ -473,11 +473,13 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
+        let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
         self.pattern_depth += 1;
         for t in &tiles {
             self.node(&mut cs, t, cell, true);
         }
         self.pattern_depth -= 1;
+        self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
             cs.pop();

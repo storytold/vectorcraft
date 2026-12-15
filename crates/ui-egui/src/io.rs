@@ -31,7 +31,7 @@ pub use open::{
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
 };
 pub(crate) use open::{asks_first, open_document_then};
-pub(crate) use open::{install_module_as, open_bytes_reporting, report_installed};
+pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(test)]
 pub(crate) use open::{open_file, opened_with_notes};
 #[cfg(test)]
@@ -41,8 +41,8 @@ pub use save::{
     SAVE_CANCELED, ask_format_options, ask_pdf_options, cancel_saves, hide_saves, remember_active_artboard, remember_view, save, save_pdf,
 };
 pub(crate) use save::{
-    clear_notes_left, export_path, is_web, notes_of, prepend_save_note, report_saved, show_with_notes, target_path, write_named, write_named_over,
-    write_reporting, write_to,
+    ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, prepend_save_note, recheck_host_name, report_saved, save_pdf_with,
+    save_under_host_suggestion, show_with_notes, target_path, write_named, write_named_over, write_reporting, write_to,
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};

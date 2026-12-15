@@ -7,6 +7,7 @@
 //! makes the file the document's own (path, format, options, saved state) for Save and Save As.
 
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -1154,7 +1155,16 @@ impl SaveJob {
     /// canceled ([`crate::cancel`]) before the first file is written returns
     /// [`crate::EngineError::Cancelled`] and writes nothing; once the first file is written, the
     /// others are written too.
-    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+        self.write_unless_with_content_names(|paths, _| stop(paths), write)
+    }
+
+    /// [`Self::write_unless`] with the range of paths whose names come from their content.
+    pub fn write_unless_with_content_names(
+        &self,
+        stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+        mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<Value> {
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1172,7 +1182,11 @@ impl SaveJob {
         if let Some(source) = &plan.lossy_source {
             super::check_files_not_lossy_overwrite(source, files.iter().map(|(p, _)| p.as_str()), plan.mode.command())?;
         }
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
+        // The SVG encoder lists generated images after the main files. Placed links are
+        // references to existing paths.
+        let generated = if is_svg(plan.format) { enc.linked.len() } else { 0 };
+        let content_named = enc.files.len()..enc.files.len() + generated;
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named) {
             return Ok(stopped);
         }
         // Every path is checked against the file access in force, and as a write target, before

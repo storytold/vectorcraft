@@ -95,8 +95,11 @@ impl Document {
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            placed_reads: _,
+            brush_plate,
         } = self;
-        *version == other.version
+        *brush_plate == other.brush_plate
+            && *version == other.version
             && *title == other.title
             && *template == other.template
             && *units == other.units
@@ -312,6 +315,8 @@ impl Document {
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            placed_reads: Default::default(),
+            brush_plate: None,
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));
