@@ -1177,6 +1177,128 @@ fn save_summary_replaces_a_held_stale_check() {
     assert_eq!(summary(&app), text, "the stale result leaves the replacement in place");
 }
 
+/// A check whose worker is in the encoder: it ends when the test drops the sender, with a result or without one.
+fn encoding_check(app: &VectorcraftApp) -> (Checking, mpsc::Sender<Result<Vec<String>, String>>) {
+    let (worker, result) = mpsc::channel();
+    let checking = Checking {
+        key: egui::Id::unique("a check of other fields"),
+        scope: ScopeHandle::capture(),
+        result,
+        cancel: CancelToken::new(),
+        retired: false,
+        claimed: Arc::new(AtomicBool::new(true)),
+        settling: app.pdf_checks_settling.clone(),
+    };
+    (checking, worker)
+}
+
+/// A check that Cancel drops while its worker is in the encoder holds the next dialog's check until it ends, with a
+/// result or without one. The new dialog opens at once.
+#[test]
+fn a_reopened_summary_waits_for_a_check_the_closed_dialog_left_encoding() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_reopened_summary_waits_for_a_check_the_closed_dialog_left_encoding") {
+        return;
+    }
+    for sends in [true, false] {
+        let (mut app, _) = app();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        let (encoding, worker) = encoding_check(&app);
+        app.save_pdf.as_mut().unwrap().checking = Some(encoding);
+        cancel(&mut app);
+        assert!(app.save_pdf.is_none(), "Cancel closed the dialog");
+
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        assert!(is_open(&app), "the new dialog opens at once");
+        set_field(&app, "section", json!("summary"));
+        for _ in 0..2 {
+            pump(&mut app);
+            assert_eq!(jobs.count(), 0, "no check starts while the dropped one encodes (sends: {sends})");
+        }
+        if sends {
+            worker.send(Ok(vec![])).unwrap();
+        }
+        drop(worker);
+        pump(&mut app);
+        assert_eq!(jobs.count(), 1, "the check starts once the dropped one ends (sends: {sends})");
+    }
+}
+
+/// A check dropped before its worker starts holds up no later check, and its worker, when the host runs it, encodes no
+/// page.
+#[test]
+fn a_check_dropped_before_its_worker_starts_encodes_nothing() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_check_dropped_before_its_worker_starts_encodes_nothing") {
+        return;
+    }
+    let (mut app, _) = app();
+    let jobs = holding_jobs(&mut app);
+    let open_summary = |app: &mut VectorcraftApp| {
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(app, "section", json!("summary"));
+        pump(app);
+    };
+    open_summary(&mut app);
+    assert_eq!(jobs.count(), 1);
+    cancel(&mut app);
+    assert_eq!(pages_on_this_thread(&mut app, |_| jobs.run_all()), 0, "the dropped check's worker encodes no page");
+
+    open_summary(&mut app);
+    cancel(&mut app);
+    open_summary(&mut app);
+    assert_eq!(jobs.count(), 2, "the next check starts while the dropped one's worker has not started");
+    assert!(pages_on_this_thread(&mut app, |_| jobs.run_all()) > 0, "a check that runs encodes its pages");
+}
+
+/// Runs each job at once and records whether the check in the encoder had ended when the job was spawned.
+struct AfterEncoding {
+    ended: Arc<AtomicBool>,
+    spawned: std::sync::Mutex<Vec<bool>>,
+}
+
+impl craft::host::Jobs for AfterEncoding {
+    fn spawn(&self, _: &str, job: Box<dyn FnOnce() + Send>) {
+        self.spawned.lock().unwrap().push(self.ended.load(Ordering::Acquire));
+        job();
+    }
+}
+
+/// `ui.pdfSummary.save` replaces a stale check that is already in the encoder only once that check has ended.
+#[test]
+fn save_summary_waits_for_a_stale_check_already_encoding() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_waits_for_a_stale_check_already_encoding") {
+        return;
+    }
+    let (mut app, written) = app();
+    // Wait for the installed fonts scan, so it cannot make the command check twice.
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    let jobs = Arc::new(AfterEncoding { ended: Arc::default(), spawned: Default::default() });
+    app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    let ctx = app.ui_ctx.clone().unwrap();
+    let _host = app.host.as_ref().clone().install_scoped(&ctx);
+    let (encoding, worker) = encoding_check(&app);
+    let canceled = encoding.cancel.clone();
+    app.save_pdf.as_mut().unwrap().checking = Some(encoding);
+    let ended = jobs.ended.clone();
+    // The worker leaves the encoder only after the command has canceled it.
+    let encoder = std::thread::spawn(move || {
+        while !canceled.is_cancelled() {
+            std::thread::yield_now();
+        }
+        ended.store(true, Ordering::Release);
+        drop(worker);
+    });
+
+    app.run(SAVE_SUMMARY, json!({"path": "/tmp/after-encoding-summary.txt"})).unwrap();
+
+    encoder.join().unwrap();
+    assert_eq!(app.pdf_checks_settling.0.lock().unwrap().len(), 0, "the command waited for the stale check's end");
+    let spawned = jobs.spawned.lock().unwrap().clone();
+    assert!(!spawned.is_empty() && spawned.iter().all(|&ended| ended), "the command's checks started after the stale one ended: {spawned:?}");
+    assert_eq!(written.borrow().len(), 1);
+}
+
 /// A different comparison preset drops a pending press even when the export settings stay the same.
 #[test]
 fn a_pending_save_summary_is_dropped_when_the_comparison_preset_changes() {

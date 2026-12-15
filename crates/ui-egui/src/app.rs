@@ -305,6 +305,7 @@ impl VectorcraftApp {
             flatten_dialog: Default::default(),
             print_dialog: Default::default(),
             save_pdf: None,
+            pdf_checks_settling: Default::default(),
             object_dialogs: Default::default(),
             color_dialogs: Default::default(),
             plugin_dialog: None,

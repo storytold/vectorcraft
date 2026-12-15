@@ -14,7 +14,8 @@
 //! The same dialog edits a preset (from Edit → PDF Presets): a name and description instead of the
 //! preset and artboards, and OK saves the preset.
 
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
@@ -821,7 +822,7 @@ const CHECK_STOPPED: &str = "the document check stopped before it finished";
 const SUMMARY_COMMAND: &str = "document.pdfSettings";
 
 /// A document check running on a worker for the fields, document and presets of `key`. Dropping it cancels
-/// the check, and its result is not read.
+/// the check, and its result is not read; the next check waits for a worker already in the encoder.
 struct Checking {
     key: egui::Id,
     scope: ScopeHandle,
@@ -829,6 +830,32 @@ struct Checking {
     cancel: CancelToken,
     /// Canceled by OK or by another drawing: every later check, the command's too, waits for this one to end.
     retired: bool,
+    /// Set by the worker as it starts, or by a drop before that: a worker that finds it set runs no encoder.
+    claimed: Arc<AtomicBool>,
+    /// Where a drop leaves the result of a worker already in the encoder.
+    settling: SettlingChecks,
+}
+
+/// The results of Summary checks dropped while their worker was in the encoder, kept across Save PDF dialogs: no
+/// check starts until they end, so two checks never encode at once.
+#[derive(Clone, Default)]
+pub(crate) struct SettlingChecks(Arc<Mutex<Vec<CheckResult>>>);
+
+/// Where the result of a Summary check arrives: its warnings, or the error that stopped it.
+type CheckResult = mpsc::Receiver<Result<Vec<String>, String>>;
+
+impl SettlingChecks {
+    /// Whether every dropped check has ended. With `wait`, waits for them to end first.
+    fn settled(&self, wait: bool) -> bool {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if wait {
+            for result in running.drain(..) {
+                let _ = result.recv();
+            }
+        }
+        running.retain(|result| matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        running.is_empty()
+    }
 }
 
 impl Checking {
@@ -865,6 +892,13 @@ impl PendingSummary {
 
 impl Drop for Checking {
     fn drop(&mut self) {
+        // A worker that has not started runs no encoder; the result of one still running is kept until it ends. It is
+        // kept before the cancel, so the worker cannot end in between.
+        if self.claimed.swap(true, Ordering::AcqRel) && matches!(self.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            let (_, ended) = mpsc::channel();
+            let result = std::mem::replace(&mut self.result, ended);
+            self.settling.0.lock().unwrap_or_else(PoisonError::into_inner).push(result);
+        }
         self.cancel.cancel();
     }
 }
@@ -874,7 +908,8 @@ impl Drop for Checking {
 /// available fonts change, or the caller needs a scope with different read access. The export runs on a
 /// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
 /// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
-/// can replace a stale worker at once, except one that OK or another drawing canceled. `None` also when fonts or
+/// can replace a stale worker that has not started at once; it waits for one already in the encoder, and for one that
+/// OK or another drawing canceled. A check dropped by a closed dialog is waited for the same way. `None` also when fonts or
 /// a color profile arrived before the check ended, with a result or without one: the next call checks again.
 fn check<'a>(
     app: &VectorcraftApp,
@@ -905,8 +940,12 @@ fn check<'a>(
             } else if stale.retired {
                 let _ = stale.result.recv();
             }
-            // Dropping it cancels the worker and drops its receiver.
+            // Dropping it cancels the worker; one already in the encoder is waited for below.
             open.checking = None;
+        }
+        // A check this dialog or a closed one dropped while it was encoding ends before another starts.
+        if open.checking.is_none() && !app.pdf_checks_settling.settled(wait) {
+            return None;
         }
         if open.checking.is_none() {
             open.outcome_due = true;
@@ -956,7 +995,13 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     // The automation roots in force here are in force there, as for a background export.
     let scope = ScopeHandle::capture();
     let worker_scope = scope.clone();
+    let claimed = Arc::new(AtomicBool::new(false));
+    let claim = claimed.clone();
     let job = move || {
+        // Dropped before it started: the reply closes without a result.
+        if claim.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let warnings = worker_scope
             .run(|| {
                 vectorcraft_engine::guard::catch_panic(|| {
@@ -970,7 +1015,7 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
         reply.send(warnings);
     };
     app.jobs().spawn("pdf-summary", Box::new(job));
-    Ok(Checking { key, scope, result, cancel: stop, retired: false })
+    Ok(Checking { key, scope, result, cancel: stop, retired: false, claimed, settling: app.pdf_checks_settling.clone() })
 }
 
 /// Wakes the dialog after the host runs or discards the queued job.
