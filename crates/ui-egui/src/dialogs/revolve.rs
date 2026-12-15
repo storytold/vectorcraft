@@ -5,14 +5,14 @@
 
 use std::sync::{Arc, RwLock};
 
-use craft::behavior::{DisplayOrder, ItemSource, SelectionChange};
+use craft::behavior::{DisplayOrder, ItemSource, Mixed, SelectionChange};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
-use craft::ui::form::SliderFieldLayout;
+use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamRows};
 use craft::ui::pickers::Select;
@@ -195,11 +195,41 @@ fn choices(effect: &str, key: &str) -> Vec<(String, craft::ui::runtime::env::Lab
         .collect()
 }
 
+/// Decimal places kept and shown by the 3D Rotation X/Y/Z fields: three places hold exact isometric angles such as
+/// `35.264°` without trailing zeros on whole degrees.
+const ROTATION_DECIMALS: usize = 3;
+
+/// Automation's write of a rotation axis (`rotationX`, `rotationY`, `rotationZ`) within `-limit..=limit`.
+fn set_rotation_in(fields: &mut DialogFields, key: &str, value: Value, limit: f64) -> Result<(), String> {
+    if !matches!(key, "rotationX" | "rotationY" | "rotationZ") {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    let Some(angle) = value.as_f64().filter(|n| n.is_finite()) else {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    };
+    if !(-limit..=limit).contains(&angle) {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    fields.set(key, angle);
+    Ok(())
+}
+
+/// Automation's write of a rotation axis in `-180..=180`.
+fn set_rotation_180(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_rotation_in(fields, key, value, 180.0)
+}
+
+/// Automation's write of a rotation axis in `-360..=360` (Revolve).
+fn set_rotation_360(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_rotation_in(fields, key, value, 360.0)
+}
+
 /// The numeric and flag rows of one effect, with the defaults it resets to.
 struct Rows<'a> {
     defaults: &'a Value,
     unit: Unit,
     bare_points: bool,
+    place: Place,
 }
 
 impl Rows<'_> {
@@ -218,6 +248,41 @@ impl Rows<'_> {
 
     fn degrees(&self, key: &str, label: &'static str, range: (f64, f64), decimals: u32) -> Param {
         self.range(key, label, range, decimals, UnitKind::Degrees)
+    }
+
+    /// A rotation slider and number field over `range` degrees that keeps and shows up to [`ROTATION_DECIMALS`] typed
+    /// decimal places without trailing zeros, while slider drags and arrow keys step by 1°.
+    fn rotation(&self, key: &'static str, label: &'static str, (lo, hi): (f64, f64)) -> Param {
+        let default = self.default_number(key);
+        let on_set = if hi > 180.0 { set_rotation_360 } else { set_rotation_180 };
+        let layout = match self.place {
+            Place::Dialog => SliderFieldLayout::Stacked,
+            Place::Panel => SliderFieldLayout::Inline,
+        };
+        let row = Param::custom(key, label, move |ui, fields, cx| {
+            let value = if fields.is_mixed(key) { Mixed::Mixed } else { Mixed::Same(fields.number(key).unwrap_or(default)) };
+            let mut slider = SliderField::new(label, Bind::given(value).reset(default), lo..=hi)
+                .layout(layout)
+                .step(1.0)
+                .typed_decimals(ROTATION_DECIMALS)
+                .unit_kind(UnitKind::Degrees)
+                .id_salt(key);
+            if let Some(auto) = cx.part_key(key) {
+                slider = slider.automation_key(auto);
+            }
+            let shown = slider.show(ui);
+            cx.unparsed(shown.edit.unparsed || shown.out_of_range.is_some());
+            cx.gesture(&shown.edit.events);
+            if let Some(angle) = shown.edit.events.landed().copied() {
+                fields.set(key, angle);
+            }
+            shown.edit.response
+        })
+        .opens_with(default)
+        .unit(UnitKind::Degrees)
+        .resettable()
+        .on_set(on_set);
+        if self.place == Place::Dialog { row.full_width() } else { row }
     }
 
     fn percent(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
@@ -246,7 +311,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     let Some(effect) = data.effect.as_deref() else { return vec![] };
     let classic = vectorcraft_effects::is_classic_three_d(effect);
     let defaults = vectorcraft_effects::default_params(effect).unwrap_or(json!({}));
-    let rows = Rows { defaults: &defaults, unit: data.unit, bare_points: data.bare_points };
+    let rows = Rows { defaults: &defaults, unit: data.unit, bare_points: data.bare_points, place };
     let pages = pages(effect, place);
     // Map Art takes the place of the tabs until its Done.
     if vectorcraft_effects::takes_map_art(effect) && fields.text("__page") == Some("mapArt") {
@@ -472,10 +537,10 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
-        presets_row(),
-        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
-        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
-        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
+        presets_row(set_rotation_360),
+        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0)),
+        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0)),
+        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0)),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -488,19 +553,19 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
 /// which have the track cube below the presets.
 fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
     let _ = effect;
-    let mut out = vec![Param::section(tl!("Rotation")), presets_row()];
+    let mut out = vec![Param::section(tl!("Rotation")), presets_row(set_rotation_180)];
     if classic {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.degrees(key, name, (-180.0, 180.0), 2));
+        out.push(rows.rotation(key, name, (-180.0, 180.0)));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
 }
 
 /// The rotation presets by name, then Custom for angles none of them has.
-fn presets_row() -> Param {
+fn presets_row(on_set: fn(&mut DialogFields, &str, Value) -> Result<(), String>) -> Param {
     const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
     let names = [
         tl!("Front"),
@@ -525,7 +590,7 @@ fn presets_row() -> Param {
             None
         } else {
             let angles = ROTATION_KEYS.map(|key| fields.number(key).unwrap_or(0.0));
-            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005))
+            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.0005))
         };
         let mut titles: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         titles.push(tl!("Custom").to_string());
@@ -538,6 +603,7 @@ fn presets_row() -> Param {
         ui.response()
     })
     .companions(ROTATION_KEYS)
+    .on_set(on_set)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).
