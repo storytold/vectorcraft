@@ -755,13 +755,13 @@ mod tests {
         let mode = row(crate::addons::pathtools::CIRCLE, "bounding", &json!(true), Setting::of(&app)).expect("mode row");
         assert!(matches!(mode.kind, ParamKind::Radio { .. }));
         let params = [mode];
-        let Value::Object(opening) = json!({ "bounding": true }) else { unreachable!() };
+        let opening = Map::from_iter([("bounding".to_string(), json!(true))]);
         let mut fields = form::fields_of(&params, &opening);
         assert_eq!(form::json_of(&params, &fields)["bounding"], json!(true));
         fields.set("bounding", FieldValue::Text("false".into()));
         assert_eq!(form::json_of(&params, &fields)["bounding"], json!(false));
 
-        let Value::Object(opening) = json!({ "bounding": true, "offset": 0, "each": false }) else { unreachable!() };
+        let opening = Map::from_iter([("bounding".to_string(), json!(true)), ("offset".to_string(), json!(0)), ("each".to_string(), json!(false))]);
         assert!(previews(crate::addons::pathtools::CIRCLE, &opening));
         assert_eq!(length_range(crate::addons::pathtools::CIRCLE, "offset"), Some(0.0..=vectorcraft_engine::MAX_COORD));
     }
