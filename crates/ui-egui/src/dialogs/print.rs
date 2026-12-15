@@ -2224,15 +2224,8 @@ mod plate_cache_tests {
         let composite = texture(&app, &mut open, &set, None, false).unwrap();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
-        assert!(
-            texture(&app, &mut open, &set, None, true).is_none(),
-            "a different composite mode requires a rebuilt texture"
-        );
-        assert_eq!(
-            texture(&app, &mut open, &set, None, false),
-            Some(composite),
-            "a failed upload preserves the cached composite"
-        );
+        assert!(texture(&app, &mut open, &set, None, true).is_none(), "a different composite mode requires a rebuilt texture");
+        assert_eq!(texture(&app, &mut open, &set, None, false), Some(composite), "a failed upload preserves the cached composite");
         assert!(texture(&app, &mut open, &set, Some("Cyan"), false).is_none(), "no context cannot upload a new plate");
         app.session = Session::new();
         assert!(texture(&app, &mut open, &set, None, false).is_none(), "no document cannot reuse stale art");
