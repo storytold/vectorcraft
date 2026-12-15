@@ -76,7 +76,10 @@ impl Spans {
         for part in parts {
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
-                    let Some(g) = measure(n, &symbols, false) else { continue };
+                    // An unopened instance's preview includes its transformed art box. That box
+                    // scales with the instance, including the space around an oblique outline.
+                    let geometry = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &art } else { &symbols };
+                    let Some(g) = measure(n, geometry, false) else { continue };
                     let v = craft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
                     let vs = if strokes { craft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
